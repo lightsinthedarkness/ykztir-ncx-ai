@@ -1,18 +1,29 @@
 use crate::parser::{check_image_budget, normalize_image_bytes, ResourceLimits};
+use flate2::read::ZlibDecoder;
 use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
 use lopdf::{Document, Object, Stream};
 use sop_core::{
     BlockType, ParsedBlock, ParsedDocument, ParsedImage, SopIngestionError, SopIngestionErrorCode,
 };
 use std::collections::HashSet;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
-fn is_dct_filter(stream: &Stream) -> bool {
+fn is_only_dct_filter(stream: &Stream) -> bool {
     match stream.dict.get(b"Filter") {
         Ok(Object::Name(n)) => n == b"DCTDecode",
-        Ok(Object::Array(arr)) => arr
-            .iter()
-            .any(|o| matches!(o, Object::Name(n) if n == b"DCTDecode")),
+        Ok(Object::Array(arr)) => {
+            arr.len() == 1 && matches!(arr.first(), Some(Object::Name(n)) if n == b"DCTDecode")
+        }
+        _ => false,
+    }
+}
+
+fn is_only_flate_filter(stream: &Stream) -> bool {
+    match stream.dict.get(b"Filter") {
+        Ok(Object::Name(n)) => n == b"FlateDecode",
+        Ok(Object::Array(arr)) => {
+            arr.len() == 1 && matches!(arr.first(), Some(Object::Name(n)) if n == b"FlateDecode")
+        }
         _ => false,
     }
 }
@@ -38,13 +49,42 @@ fn color_space_name(doc: &Document, stream: &Stream) -> String {
     }
 }
 
+fn decompress_stream_bounded(stream: &Stream, cap: u64) -> Result<Vec<u8>, SopIngestionError> {
+    if is_only_flate_filter(stream) {
+        let mut decoder = ZlibDecoder::new(stream.content.as_slice()).take(cap.saturating_add(1));
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_err() {
+            return Ok(stream.content.clone());
+        }
+        if (out.len() as u64) > cap {
+            return Err(SopIngestionError::new(
+                SopIngestionErrorCode::ResourceLimitExceeded,
+                "PDF FlateDecode stream exceeds uncompressed byte limit",
+            ));
+        }
+        return Ok(out);
+    }
+
+    let pixels = match stream.decompressed_content() {
+        Ok(buf) => buf,
+        Err(_) => stream.content.clone(),
+    };
+    if (pixels.len() as u64) > cap {
+        return Err(SopIngestionError::new(
+            SopIngestionErrorCode::ResourceLimitExceeded,
+            "PDF image stream exceeds max_uncompressed_entry_bytes",
+        ));
+    }
+    Ok(pixels)
+}
+
 fn encode_raw_pdf_image_to_png(
     doc: &Document,
     stream: &Stream,
     limits: &ResourceLimits,
     total_uncompressed: &mut u64,
 ) -> Result<Option<(Vec<u8>, String, String)>, SopIngestionError> {
-    if is_dct_filter(stream) {
+    if is_only_dct_filter(stream) {
         return Ok(normalize_image_bytes(&stream.content, "xobj.jpg"));
     }
 
@@ -70,29 +110,31 @@ fn encode_raw_pdf_image_to_png(
         return Ok(None);
     }
 
-    let pixels = match stream.decompressed_content() {
-        Ok(buf) => buf,
-        Err(_) => stream.content.clone(),
+    let cs = color_space_name(doc, stream);
+    let channels: u64 = match cs.as_str() {
+        "DeviceGray" => 1,
+        "DeviceCMYK" => 4,
+        _ => 3,
     };
+    let expected_bytes = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(channels);
+    let remaining = limits
+        .max_total_uncompressed_bytes
+        .saturating_sub(*total_uncompressed);
+    let cap = limits.max_uncompressed_entry_bytes.min(remaining);
+    if expected_bytes > cap {
+        return Err(SopIngestionError::new(
+            SopIngestionErrorCode::ResourceLimitExceeded,
+            "PDF image dimensions exceed uncompressed byte budget",
+        ));
+    }
 
-    let plen = pixels.len() as u64;
-    if plen > limits.max_uncompressed_entry_bytes {
-        return Err(SopIngestionError::new(
-            SopIngestionErrorCode::ResourceLimitExceeded,
-            "PDF image stream exceeds max_uncompressed_entry_bytes",
-        ));
-    }
-    *total_uncompressed = total_uncompressed.saturating_add(plen);
-    if *total_uncompressed > limits.max_total_uncompressed_bytes {
-        return Err(SopIngestionError::new(
-            SopIngestionErrorCode::ResourceLimitExceeded,
-            "PDF total decompressed stream bytes exceed limit",
-        ));
-    }
+    let pixels = decompress_stream_bounded(stream, cap)?;
+    *total_uncompressed = total_uncompressed.saturating_add(pixels.len() as u64);
 
     let w = width as u32;
     let h = height as u32;
-    let cs = color_space_name(doc, stream);
 
     let dyn_img: Option<DynamicImage> =
         if cs == "DeviceGray" || pixels.len() == (w as usize).saturating_mul(h as usize) {
@@ -141,21 +183,7 @@ pub fn parse_pdf(
     source_file_sha256: &str,
     limits: &ResourceLimits,
 ) -> Result<ParsedDocument, SopIngestionError> {
-    let doc = Document::load_mem(bytes).map_err(|_| {
-        SopIngestionError::new(
-            SopIngestionErrorCode::CorruptFile,
-            "failed to parse PDF structure",
-        )
-    })?;
-
-    if doc.is_encrypted() {
-        return Err(SopIngestionError::new(
-            SopIngestionErrorCode::CorruptFile,
-            "encrypted PDF is not readable without credentials",
-        ));
-    }
-
-    // 1. High-level text extraction via pdf-extract (handles CMap/ToUnicode).
+    // 1. Run pdf-extract first and release its internal lopdf::Document before loading ours (halves peak RAM).
     let mut blocks = Vec::new();
     if let Ok(raw_text) = pdf_extract::extract_text_from_mem(bytes) {
         for (page_idx, page_text) in raw_text.split('\x0c').enumerate() {
@@ -178,7 +206,21 @@ pub fn parse_pdf(
         }
     }
 
-    // 2. XObject image extraction via lopdf + PNG normalization via `image`.
+    // 2. Load lopdf::Document for structure/encryption check & XObject image extraction.
+    let doc = Document::load_mem(bytes).map_err(|_| {
+        SopIngestionError::new(
+            SopIngestionErrorCode::CorruptFile,
+            "failed to parse PDF structure",
+        )
+    })?;
+
+    if doc.is_encrypted() {
+        return Err(SopIngestionError::new(
+            SopIngestionErrorCode::CorruptFile,
+            "encrypted PDF is not readable without credentials",
+        ));
+    }
+
     let mut images = Vec::new();
     let mut total_img_bytes = 0usize;
     let mut total_uncompressed = 0u64;

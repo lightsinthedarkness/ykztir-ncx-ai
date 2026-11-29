@@ -111,6 +111,15 @@ fn format_markdown_table(rows: &[Vec<String>]) -> String {
     lines.join("\n")
 }
 
+#[derive(Default)]
+struct ParaState {
+    text: String,
+    style: Option<String>,
+    outline: Option<usize>,
+    rids: Vec<String>,
+    in_text: bool,
+}
+
 struct ImageCollector<'a> {
     archive: &'a mut ZipArchive<Cursor<&'a [u8]>>,
     rels: &'a HashMap<String, String>,
@@ -222,212 +231,275 @@ pub fn parse_docx(
     let mut reader = Reader::from_str(&doc_xml);
     let mut buf = Vec::new();
 
+    let mut fallback_depth = 0usize;
     let mut in_table = false;
     let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut table_rids: Vec<String> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
     let mut in_cell = false;
     let mut cell_parts: Vec<String> = Vec::new();
 
-    let mut in_para = false;
-    let mut in_text = false;
-    let mut para_text = String::new();
-    let mut para_style: Option<String> = None;
-    let mut para_outline: Option<usize> = None;
-    let mut para_rids: Vec<String> = Vec::new();
+    // Stack supports nested `<w:p>` inside textboxes (`<w:txbxContent>`) without clobbering outer paragraphs.
+    let mut para_stack: Vec<ParaState> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => match local_name(e.name().as_ref()) {
-                b"tbl" => {
-                    in_table = true;
-                    table_rows.clear();
+            Ok(Event::Start(ref e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"Fallback" {
+                    fallback_depth += 1;
+                    buf.clear();
+                    continue;
                 }
-                b"tr" if in_table => {
-                    current_row.clear();
+                if fallback_depth > 0 {
+                    buf.clear();
+                    continue;
                 }
-                b"tc" if in_table => {
-                    in_cell = true;
-                    cell_parts.clear();
-                }
-                b"p" => {
-                    in_para = true;
-                    para_text.clear();
-                    para_style = None;
-                    para_outline = None;
-                    para_rids.clear();
-                }
-                b"t" if in_para => {
-                    in_text = true;
-                }
-                b"pStyle" if in_para => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"val" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_style = Some(v.into_owned());
+                match name {
+                    b"tbl" => {
+                        in_table = true;
+                        table_rows.clear();
+                        table_rids.clear();
+                    }
+                    b"tr" if in_table => {
+                        current_row.clear();
+                    }
+                    b"tc" if in_table => {
+                        in_cell = true;
+                        cell_parts.clear();
+                    }
+                    b"p" => {
+                        para_stack.push(ParaState::default());
+                    }
+                    b"t" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            cur.in_text = true;
+                        }
+                    }
+                    b"pStyle" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"val" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.style = Some(v.into_owned());
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                b"outlineLvl" if in_para => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"val" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_outline = v.parse::<usize>().ok();
+                    b"outlineLvl" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"val" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.outline = v.parse::<usize>().ok();
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                b"blip" => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"embed" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_rids.push(v.into_owned());
+                    b"blip" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"embed" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.rids.push(v.into_owned());
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                b"imagedata" => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"id" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_rids.push(v.into_owned());
+                    b"imagedata" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"id" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.rids.push(v.into_owned());
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) => match local_name(e.name().as_ref()) {
-                b"br" | b"cr" if in_para => para_text.push('\n'),
-                b"tab" if in_para => para_text.push('\t'),
-                b"pStyle" if in_para => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"val" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_style = Some(v.into_owned());
-                            }
-                        }
-                    }
-                }
-                b"outlineLvl" if in_para => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"val" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_outline = v.parse::<usize>().ok();
-                            }
-                        }
-                    }
-                }
-                b"blip" => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"embed" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_rids.push(v.into_owned());
-                            }
-                        }
-                    }
-                }
-                b"imagedata" => {
-                    for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"id" {
-                            if let Ok(v) = attr.unescape_value() {
-                                para_rids.push(v.into_owned());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Text(ref e)) if in_text => {
-                if let Ok(t) = e.unescape() {
-                    para_text.push_str(&t);
+                    _ => {}
                 }
             }
-            Ok(Event::End(ref e)) => match local_name(e.name().as_ref()) {
-                b"t" => {
-                    in_text = false;
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    buf.clear();
+                    continue;
                 }
-                b"p" if in_para => {
-                    in_para = false;
-                    let trimmed = para_text.trim();
-                    if in_table && in_cell {
-                        if !trimmed.is_empty() {
-                            cell_parts.push(trimmed.to_string());
+                match local_name(e.name().as_ref()) {
+                    b"br" | b"cr" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            cur.text.push('\n');
                         }
-                        let anchor_idx = blocks.len();
-                        for rid in &para_rids {
-                            collector.collect_rid(
-                                rid,
-                                anchor_idx,
-                                &section_path,
-                                &section_heading,
-                            )?;
+                    }
+                    b"tab" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            cur.text.push('\t');
                         }
-                    } else {
-                        if !trimmed.is_empty() {
-                            let block_index = blocks.len();
-                            if let Some(level) = infer_heading_level(
-                                para_style.as_deref(),
-                                para_outline,
-                                &style_levels,
-                            ) {
-                                update_section_path(&mut section_path, level, trimmed);
-                                section_heading = trimmed.to_string();
-                                blocks.push(ParsedBlock {
-                                    block_index,
-                                    block_type: BlockType::Heading,
-                                    section_path: section_path.clone(),
-                                    section_heading: section_heading.clone(),
-                                    text: trimmed.to_string(),
-                                });
-                            } else {
-                                blocks.push(ParsedBlock {
-                                    block_index,
-                                    block_type: BlockType::Paragraph,
-                                    section_path: section_path.clone(),
-                                    section_heading: section_heading.clone(),
-                                    text: trimmed.to_string(),
-                                });
+                    }
+                    b"pStyle" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"val" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.style = Some(v.into_owned());
+                                    }
+                                }
                             }
                         }
-                        let anchor_idx = blocks.len();
-                        for rid in &para_rids {
+                    }
+                    b"outlineLvl" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"val" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.outline = v.parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"blip" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"embed" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.rids.push(v.into_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"imagedata" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if local_name(attr.key.as_ref()) == b"id" {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur.rids.push(v.into_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if fallback_depth == 0 {
+                    if let Some(cur) = para_stack.last_mut() {
+                        if cur.in_text {
+                            if let Ok(t) = e.unescape() {
+                                cur.text.push_str(&t);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qname = e.name();
+                let name = local_name(qname.as_ref());
+                if name == b"Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    buf.clear();
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    buf.clear();
+                    continue;
+                }
+                match name {
+                    b"t" => {
+                        if let Some(cur) = para_stack.last_mut() {
+                            cur.in_text = false;
+                        }
+                    }
+                    b"p" => {
+                        if let Some(para) = para_stack.pop() {
+                            let trimmed = para.text.trim();
+                            if in_table && in_cell {
+                                if !trimmed.is_empty() {
+                                    cell_parts.push(trimmed.to_string());
+                                }
+                                table_rids.extend(para.rids);
+                            } else {
+                                if !trimmed.is_empty() {
+                                    let block_index = blocks.len();
+                                    if let Some(level) = infer_heading_level(
+                                        para.style.as_deref(),
+                                        para.outline,
+                                        &style_levels,
+                                    ) {
+                                        update_section_path(&mut section_path, level, trimmed);
+                                        section_heading = trimmed.to_string();
+                                        blocks.push(ParsedBlock {
+                                            block_index,
+                                            block_type: BlockType::Heading,
+                                            section_path: section_path.clone(),
+                                            section_heading: section_heading.clone(),
+                                            text: trimmed.to_string(),
+                                        });
+                                    } else {
+                                        blocks.push(ParsedBlock {
+                                            block_index,
+                                            block_type: BlockType::Paragraph,
+                                            section_path: section_path.clone(),
+                                            section_heading: section_heading.clone(),
+                                            text: trimmed.to_string(),
+                                        });
+                                    }
+                                }
+                                // Anchor images to the most recently emitted block (not the future next section!).
+                                let anchor_idx = blocks.len().saturating_sub(1);
+                                for rid in &para.rids {
+                                    collector.collect_rid(
+                                        rid,
+                                        anchor_idx,
+                                        &section_path,
+                                        &section_heading,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    b"tc" if in_table && in_cell => {
+                        in_cell = false;
+                        current_row.push(cell_parts.join(" "));
+                    }
+                    b"tr" if in_table => {
+                        if !current_row.is_empty() {
+                            table_rows.push(std::mem::take(&mut current_row));
+                        }
+                    }
+                    b"tbl" if in_table => {
+                        in_table = false;
+                        let md = format_markdown_table(&table_rows);
+                        if !md.is_empty() {
+                            let block_index = blocks.len();
+                            blocks.push(ParsedBlock {
+                                block_index,
+                                block_type: BlockType::Table,
+                                section_path: section_path.clone(),
+                                section_heading: section_heading.clone(),
+                                text: md,
+                            });
+                        }
+                        let anchor_idx = blocks.len().saturating_sub(1);
+                        for rid in std::mem::take(&mut table_rids) {
                             collector.collect_rid(
-                                rid,
+                                &rid,
                                 anchor_idx,
                                 &section_path,
                                 &section_heading,
                             )?;
                         }
+                        table_rows.clear();
                     }
-                    para_rids.clear();
+                    _ => {}
                 }
-                b"tc" if in_table && in_cell => {
-                    in_cell = false;
-                    current_row.push(cell_parts.join(" "));
-                }
-                b"tr" if in_table => {
-                    if !current_row.is_empty() {
-                        table_rows.push(std::mem::take(&mut current_row));
-                    }
-                }
-                b"tbl" if in_table => {
-                    in_table = false;
-                    let md = format_markdown_table(&table_rows);
-                    if !md.is_empty() {
-                        let block_index = blocks.len();
-                        blocks.push(ParsedBlock {
-                            block_index,
-                            block_type: BlockType::Table,
-                            section_path: section_path.clone(),
-                            section_heading: section_heading.clone(),
-                            text: md,
-                        });
-                    }
-                    table_rows.clear();
-                }
-                _ => {}
-            },
+            }
             Ok(Event::Eof) => break,
             Err(_) => {
                 return Err(SopIngestionError::new(

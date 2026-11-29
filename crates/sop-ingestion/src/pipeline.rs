@@ -133,6 +133,11 @@ impl<A: AssetStore, V: VisionCaptioner> SopIngestionPipeline<A, V> {
                     }
                 }
             }
+        } else {
+            // Re-ingesting the same (doc_id, doc_version) with 0 images must clear stale assets.
+            self.asset_store
+                .delete_version_dir(&doc_id, req.doc_version)
+                .await?;
         }
 
         let chunker = CommandSafeChunker::new(self.chunker_cfg.clone());

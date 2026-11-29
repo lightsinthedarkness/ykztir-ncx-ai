@@ -25,11 +25,11 @@ enum Commands {
     Ingest {
         #[arg(long)]
         file: PathBuf,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, ignore_case = true)]
         segment: CliSegment,
         #[arg(long)]
         version: NonZeroU32,
-        #[arg(long, value_enum, default_value_t = CliSourceType::Sop)]
+        #[arg(long, value_enum, ignore_case = true, default_value_t = CliSourceType::Sop)]
         source_type: CliSourceType,
         #[arg(long)]
         doc_id: Option<String>,

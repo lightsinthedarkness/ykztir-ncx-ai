@@ -381,3 +381,145 @@ fn parses_markdown_yaml_sql_xml_and_scripts_with_utf16_cp1252_and_binary_rejecti
     let err = parse_document(&bin_path, &ResourceLimits::default()).expect_err("binary as .sh");
     assert_eq!(err.code, SopIngestionErrorCode::CorruptFile);
 }
+
+#[test]
+fn parses_docx_nested_textbox_without_clobbering_outer_paragraph_and_skips_emf() {
+    let dir = tempdir().expect("tempdir");
+    let png_box = make_valid_png_bytes(12, 34, 56);
+    let png_after = make_valid_png_bytes(78, 90, 12);
+
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdBox" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/box.png"/>
+  <Relationship Id="rIdAfter" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/after.png"/>
+  <Relationship Id="rIdEmf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/legacy.emf"/>
+</Relationships>"#;
+
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Step 1</w:t></w:r></w:p>
+    <w:p>
+      <w:r><w:t>Outer before textbox. </w:t></w:r>
+      <w:r><w:drawing><wps:txbx><w:txbxContent>
+        <w:p><w:r><w:t>Inside textbox</w:t></w:r><w:r><w:drawing><a:blip r:embed="rIdBox"/></w:drawing></w:r></w:p>
+      </w:txbxContent></wps:txbx></w:drawing></w:r>
+      <w:r><w:t>Outer after textbox.</w:t></w:r>
+      <w:r><w:drawing><a:blip r:embed="rIdAfter"/></w:drawing></w:r>
+      <w:r><w:drawing><a:blip r:embed="rIdEmf"/></w:drawing></w:r>
+    </w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Step 2</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Second section body</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+
+    let bytes = make_synthetic_docx(
+        doc_xml,
+        None,
+        Some(rels_xml),
+        &[
+            ("word/media/box.png", &png_box),
+            ("word/media/after.png", &png_after),
+            ("word/media/legacy.emf", b"not-a-png-emf"),
+        ],
+    );
+    let path = dir.path().join("textbox.docx");
+    fs::write(&path, bytes).expect("write docx");
+
+    let doc = parse_document(&path, &ResourceLimits::default()).expect("parse textbox docx");
+    let full: String = doc
+        .blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        full.contains("Outer before textbox."),
+        "outer prefix clobbered:\n{full}"
+    );
+    assert!(
+        full.contains("Inside textbox"),
+        "inner textbox lost:\n{full}"
+    );
+    assert!(
+        full.contains("Outer after textbox."),
+        "outer suffix dropped:\n{full}"
+    );
+    assert_eq!(doc.images.len(), 2, "must keep 2 PNGs and skip .emf");
+
+    // Both images belong to Step 1 and their block_index MUST be < Step 2's heading block_index
+    let step2_idx = doc
+        .blocks
+        .iter()
+        .find(|b| b.text == "Step 2")
+        .expect("Step 2 heading")
+        .block_index;
+    for img in &doc.images {
+        assert!(
+            img.block_index < step2_idx,
+            "Step 1 image block_index {} leaked into Step 2 (index {step2_idx})",
+            img.block_index
+        );
+    }
+}
+
+#[test]
+fn enforces_remaining_resource_limits_file_entries_and_images() {
+    let dir = tempdir().expect("tempdir");
+    let png = make_valid_png_bytes(1, 2, 3);
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/i1.png"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/i2.png"/>
+</Relationships>"#;
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Hello</w:t><w:drawing><a:blip r:embed="rId1"/></w:drawing><w:drawing><a:blip r:embed="rId2"/></w:drawing></w:r></w:p>
+  </w:body>
+</w:document>"#;
+    let bytes = make_synthetic_docx(
+        doc_xml,
+        None,
+        Some(rels_xml),
+        &[("word/media/i1.png", &png), ("word/media/i2.png", &png)],
+    );
+    let path = dir.path().join("limits.docx");
+    fs::write(&path, &bytes).expect("write");
+
+    let cases = [
+        ResourceLimits {
+            max_file_bytes: 10,
+            ..Default::default()
+        },
+        ResourceLimits {
+            max_zip_entries: 1,
+            ..Default::default()
+        },
+        ResourceLimits {
+            max_total_uncompressed_bytes: 100,
+            ..Default::default()
+        },
+        ResourceLimits {
+            max_images_per_doc: 1,
+            ..Default::default()
+        },
+        ResourceLimits {
+            max_image_bytes: 10,
+            ..Default::default()
+        },
+        ResourceLimits {
+            max_total_image_bytes: png.len(),
+            ..Default::default()
+        },
+    ];
+    for lim in cases {
+        let err = parse_document(&path, &lim).expect_err("must enforce resource limit");
+        assert_eq!(err.code, SopIngestionErrorCode::ResourceLimitExceeded);
+    }
+}

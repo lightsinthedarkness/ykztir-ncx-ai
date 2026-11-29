@@ -247,8 +247,8 @@ impl AssetStore for LocalFsAssetStore {
             caption: scrub_secrets(&req.caption),
             caption_status: req.caption_status,
             review_status: AssetReviewStatus::PendingReview,
-            section_path: req.section_path,
-            section_heading: req.section_heading,
+            section_path: req.section_path.iter().map(|s| scrub_secrets(s)).collect(),
+            section_heading: scrub_secrets(&req.section_heading),
             block_index: req.block_index,
             order_index: req.order_index,
         })
@@ -325,8 +325,8 @@ impl<S: S3PutObject> AssetStore for MinioAssetStore<S> {
             caption: scrub_secrets(&req.caption),
             caption_status: req.caption_status,
             review_status: AssetReviewStatus::PendingReview,
-            section_path: req.section_path,
-            section_heading: req.section_heading,
+            section_path: req.section_path.iter().map(|s| scrub_secrets(s)).collect(),
+            section_heading: scrub_secrets(&req.section_heading),
             block_index: req.block_index,
             order_index: req.order_index,
         })

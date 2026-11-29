@@ -84,3 +84,37 @@ fn secret_scrubber_preserves_normal_non_secret_cli_and_sql() {
         "Non-secret operational commands must not be mangled by scrubber"
     );
 }
+
+#[test]
+fn secret_scrubber_handles_angle_brackets_prefixed_keys_equals_flags_and_self_closing_xml() {
+    let raw = concat!(
+        "keytool -storepass=EqPass1 -keypass Pass<123\n",
+        "db_password=<AngleSecret> -Djavax.net.ssl.keyStorePassword=JvmPass9\n",
+        "<Config><Password/><Host>ok.internal</Host><ns:Password>NsSec8</ns:Password></Config>\n",
+        "https://docs.example.com/user@host/guide"
+    );
+    let clean = scrub_secrets(raw);
+    for leaked in [
+        "EqPass1",
+        "Pass<123",
+        "<123",
+        "AngleSecret",
+        "JvmPass9",
+        "NsSec8",
+    ] {
+        assert!(
+            !clean.contains(leaked),
+            "leaked secret '{leaked}':\n{clean}"
+        );
+    }
+    assert!(
+        clean.contains("<Password/><Host>ok.internal</Host>"),
+        "self-closing <Password/> must not swallow following XML:\n{clean}"
+    );
+    assert!(
+        clean.contains("https://docs.example.com/user@host/guide"),
+        "HTTP URL must not be false-matched as Oracle TNS:\n{clean}"
+    );
+    // Idempotency check
+    assert_eq!(scrub_secrets(&clean), clean);
+}

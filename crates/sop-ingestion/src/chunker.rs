@@ -430,13 +430,17 @@ impl CommandSafeChunker {
             let heading = if first.section_heading.is_empty() {
                 metadata.source_filename.clone()
             } else {
-                first.section_heading.clone()
+                scrub_secrets(&first.section_heading)
             };
             let content = format!("[Image-backed SOP document: {heading}]");
             drafts.push(DraftChunk {
                 start_block: 0,
                 end_block: 0,
-                section_path: first.section_path.clone(),
+                section_path: first
+                    .section_path
+                    .iter()
+                    .map(|s| scrub_secrets(s))
+                    .collect(),
                 section_heading: heading,
                 content,
                 has_code_or_cli: false,
@@ -492,8 +496,8 @@ impl CommandSafeChunker {
                     valid_from: metadata.valid_from,
                     valid_until: metadata.valid_until,
                     role_acl: metadata.role_acl.clone(),
-                    section_path: d.section_path,
-                    section_heading: d.section_heading,
+                    section_path: d.section_path.iter().map(|s| scrub_secrets(s)).collect(),
+                    section_heading: scrub_secrets(&d.section_heading),
                     content: d.content,
                     has_code_or_cli: d.has_code_or_cli,
                     oversized_atomic_split: d.oversized_atomic_split,

@@ -211,3 +211,32 @@ async fn treats_empty_200_as_failed_and_trips_circuit_breaker_after_3_failures()
     }
     // wiremock verifies exact count == 3 on drop, proving 4th call was short-circuited!
 }
+
+#[tokio::test]
+async fn pins_dns_for_localhost_honors_allowed_hosts_allow_and_resets_circuit_breaker() {
+    let server = MockServer::start().await;
+    let port = server.address().port();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{ "message": { "content": "Localhost pinned caption" } }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut cfg = VisionConfig::local_default(
+        format!("http://localhost:{port}/v1/chat/completions"),
+        "qwen2.5-vl",
+    );
+    cfg.allowed_hosts = vec!["localhost".to_string()];
+    let cap = OpenAiCompatibleVisionCaptioner::try_new(cfg)
+        .await
+        .expect("localhost hostname DNS resolution + allowed_hosts allow must succeed");
+    let res = cap
+        .caption_image(&make_valid_png_bytes(8, 8, 8), "image/png", "DNS test")
+        .await;
+    assert_eq!(res.status, CaptionStatus::Ok);
+    assert_eq!(res.caption, "Localhost pinned caption");
+    cap.reset_circuit_breaker();
+}

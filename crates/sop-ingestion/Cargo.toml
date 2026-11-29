@@ -11,6 +11,7 @@ calamine.workspace = true
 chrono.workspace = true
 clap.workspace = true
 encoding_rs.workspace = true
+flate2.workspace = true
 image.workspace = true
 lopdf.workspace = true
 pdf-extract.workspace = true

@@ -33,3 +33,9 @@
 ## Update 2026-11-28 (VM lightvela-vm siap)
 - Seluruh stack dev/smoke-test Pure Rust terpasang & aktif di lightvela-vm (100.76.73.71): Rust 1.100.1 + cargo-llvm-cov + gitleaks, mistral.rs v0.9.5 (Qwen3-1.7B-Q8_0.gguf, port 8000), Qdrant (6333/6334), PostgreSQL 18.6.
 - Recommended Next Step: Buka Coding Gate & mulai Phase 4 TDD (Task 1: crates/sop-core + sop-test-support + sop-ingestion) langsung di lightvela-vm (Linux gcc native, tanpa masalah MSVC Windows).
+
+## Update 2026-11-29 — Module #1 (F1-sop-ingestion) DONE
+- Last Updated: 2026-11-29
+- Current Objective: Module #1 (crates/sop-core + sop-test-support + sop-ingestion) complete & verified on branch feat/sop-ingestion (44/44 tests, 81.83% line coverage, 0 clippy/fmt/gitleaks issues).
+- Blockers: None (lightvela-vm handles Rust builds/tests cleanly; Windows PC lacks MSVC linker).
+- Recommended Next Step: Integrate feat/sop-ingestion (push/PR/merge to main), then begin Spec -> Plan -> TDD for Module #2 (F2-sop-memory-rag: Qdrant Hybrid + fastembed + temporal ACL).

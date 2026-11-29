@@ -4,7 +4,7 @@ pub mod pptx;
 pub mod script;
 pub mod xlsx;
 
-use image::ImageFormat;
+use image::{ImageFormat, ImageReader, Limits as ImageLimits};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use sop_core::{sha256_bytes, ParsedDocument, SopIngestionError, SopIngestionErrorCode};
@@ -200,7 +200,15 @@ pub(crate) fn normalize_image_bytes(
     if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Some((raw.to_vec(), "jpg".to_string(), "image/jpeg".to_string()));
     }
-    let decoded = image::load_from_memory(raw).ok()?;
+    let mut reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut img_limits = ImageLimits::default();
+    img_limits.max_image_width = Some(16_384);
+    img_limits.max_image_height = Some(16_384);
+    img_limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(img_limits);
+    let decoded = reader.decode().ok()?;
     let mut out = Cursor::new(Vec::new());
     decoded.write_to(&mut out, ImageFormat::Png).ok()?;
     Some((out.into_inner(), "png".to_string(), "image/png".to_string()))

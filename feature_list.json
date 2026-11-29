@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Pre-Coding Complete — Stopped at Coding Gate (Module 1: crates/sop-core + crates/sop-ingestion in Pure Rust)",
+  "active_phase": "Module 1 (F1-sop-ingestion) Complete & Verified — Ready for Module 2 (F2-sop-memory-rag) Spec",
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -15,11 +15,11 @@
     {
       "id": "F1-sop-ingestion",
       "name": "Multimodal SOP & Domain Pack Ingestion Pipeline (100% Pure Rust)",
-      "description": "Rust crates/sop-core + crates/sop-ingestion (zip + quick-xml + calamine + lopdf + encoding_rs + reqwest Local Vision private allowlist + Command/Table-Safe Chunker + Versioned AssetStore LocalFS/MinIO + clap CLI).",
+      "description": "Rust crates/sop-core + crates/sop-test-support + crates/sop-ingestion (zip + quick-xml + calamine + pdf-extract + lopdf + flate2 + image + encoding_rs + reqwest Local Vision private allowlist + shared Secret Scrubber + Command/Table-Safe Chunker + Async Versioned AssetStore LocalFS/MinIO with PendingReview gate + clap CLI).",
       "module": "sop-ingestion",
-      "status": "pending",
+      "status": "done",
       "dependencies": ["F0-foundation-docs"],
-      "verification": "SPEC, tasks/plan.md, & tasks/todo.md converted to Rust 2021 & hardened via doubt-driven-development (19/19 adversarial findings + source-driven crate research reconciled; cross-model skipped per Owner); paused at Coding Gate pending rustup installation."
+      "verification": "Verified on lightvela-vm (rustc 1.100.1) after fresh-context adversarial review & TDD fix pass (2 Critical + 6 Important fixed): cargo fmt --all -- --check PASS; cargo clippy --workspace --all-targets -- -D warnings PASS (0 warnings); cargo test --workspace 44/44 PASS (7 scrubber, 8 models+zero_db_policy, 5 assets, 8 vision, 9 parser, 3 chunker, 4 pipeline/CLI); cargo llvm-cov --workspace --fail-under-lines 80 PASS (81.83% lines / 86.77% functions); gitleaks 0 leaks; bash ./init.sh PASS."
     },
     {
       "id": "F2-sop-memory-rag",

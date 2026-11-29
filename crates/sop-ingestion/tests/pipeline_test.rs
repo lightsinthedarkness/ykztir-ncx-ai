@@ -29,7 +29,7 @@ fn build_secret_docx_bytes() -> Vec<u8> {
             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
   <w:body>
-    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Step 1 Import Cert</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Step 1 Import Cert -storepass HeadLeak88</w:t></w:r></w:p>
     <w:p><w:r><w:t>keytool -import -keystore /opt/ohs/cert.jks -storepass RealLeak99</w:t></w:r></w:p>
     <w:p><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p>
     <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Step 2 Verify</w:t></w:r></w:p>
@@ -78,8 +78,8 @@ async fn end_to_end_docx_scrubs_secrets_links_assets_and_supports_explicit_doc_i
 
     let json = serde_json::to_string(&r1).expect("serialize");
     assert!(
-        !json.contains("RealLeak99"),
-        "secret leaked into IngestResult JSON!"
+        !json.contains("RealLeak99") && !json.contains("HeadLeak88"),
+        "secret leaked into IngestResult JSON (chunks, headings, or captions)!"
     );
     assert!(json.contains(REDACTED_SECRET));
     assert_eq!(r1.assets.len(), 2);
@@ -92,6 +92,47 @@ async fn end_to_end_docx_scrubs_secrets_links_assets_and_supports_explicit_doc_i
     for ch in &r1.chunks {
         assert_eq!(ch.valid_from, r1.metadata.valid_from);
     }
+
+    // Critical #1 regression guard: img0 MUST belong to Step 1's chunk, img1 ONLY to Step 2's chunk!
+    let c_step1 = r1
+        .chunks
+        .iter()
+        .find(|c| c.content.contains("keytool -import"))
+        .expect("Step 1 chunk");
+    let c_step2 = r1
+        .chunks
+        .iter()
+        .find(|c| c.content.contains("opmnctl status"))
+        .expect("Step 2 chunk");
+    assert_eq!(c_step1.asset_ids, vec![r1.assets[0].asset_id.clone()]);
+    assert_eq!(c_step2.asset_ids, vec![r1.assets[1].asset_id.clone()]);
+
+    // Important #6 regression guard: re-ingesting same (doc_id, v1) with 0 images MUST clean stale assets!
+    let zero_img_md = dir.path().join("no_images.md");
+    fs::write(
+        &zero_img_md,
+        "# Step 1\nText-only update without screenshots.\n",
+    )
+    .expect("write md");
+    let r_zero = pipe
+        .ingest_document(IngestRequest {
+            file_path: zero_img_md,
+            segment: SopSegment::Ebis,
+            doc_version: NonZeroU32::new(1).expect("1"),
+            source_type: SourceType::Sop,
+            doc_id_override: Some(r1.metadata.doc_id.clone()),
+        })
+        .await
+        .expect("re-ingest 0-image v1");
+    assert!(r_zero.assets.is_empty());
+    assert!(
+        !dir.path()
+            .join("assets")
+            .join(&r1.metadata.doc_id)
+            .join("v1/img0.png")
+            .exists(),
+        "stale img0.png must be deleted when re-ingesting (doc_id, v1) with 0 images"
+    );
 
     // Explicit doc_id override binds a renamed v2 file to the exact same doc_id as v1
     let r2 = pipe
@@ -264,7 +305,7 @@ fn cli_binary_ingests_docx_and_writes_scrubbed_json() {
             "--file",
             docx_path.to_str().expect("utf8"),
             "--segment",
-            "ebis",
+            "EBIS",
             "--version",
             "1",
             "--source-type",

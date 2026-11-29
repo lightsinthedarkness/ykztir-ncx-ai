@@ -243,7 +243,17 @@ impl OpenAiCompatibleVisionCaptioner {
             return Ok(None);
         }
 
-        let body: serde_json::Value = match resp.json().await {
+        const MAX_VISION_RESPONSE_BYTES: usize = 1024 * 1024;
+        let mut raw_body = Vec::new();
+        let mut resp = resp;
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if raw_body.len().saturating_add(chunk.len()) > MAX_VISION_RESPONSE_BYTES {
+                return Ok(None);
+            }
+            raw_body.extend_from_slice(&chunk);
+        }
+
+        let body: serde_json::Value = match serde_json::from_slice(&raw_body) {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };

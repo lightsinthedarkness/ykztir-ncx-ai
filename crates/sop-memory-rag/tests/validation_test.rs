@@ -246,3 +246,128 @@ fn local_model_configs_validate_max_length_bounds() {
         SopMemoryErrorCode::InvalidArgument
     );
 }
+
+#[test]
+fn strict_tokens_extracts_case_insensitive_prioritized_domain_ids_and_anchored_paths() {
+    use sop_memory_rag::{extract_strict_tokens, MAX_STRICT_TOKENS_PER_CHUNK};
+
+    // Lowercase & mixed case domain IDs, anchored server paths, URL non-match, generic CLI excluded
+    let text =
+        "Error ora-01017 dan SBL-EAI-04307 pada tabel s_order_x serta CX_NCX_ORD dan EIM_ACCOUNT. \
+        Cek /opt/Siebel16/bin/backup.sh. dan /etc/hosts, lalu abaikan https://example.com/opt/fake \
+        dan perintah chmod 750 sqlplus openssl systemctl -keystore -f.";
+    let tok = extract_strict_tokens(text);
+
+    assert!(tok.domain_ids.contains(&"ora-01017".to_string()));
+    assert!(tok.domain_ids.contains(&"sbl-eai-04307".to_string()));
+    assert!(tok.domain_ids.contains(&"s_order_x".to_string()));
+    assert!(tok.domain_ids.contains(&"cx_ncx_ord".to_string()));
+    assert!(tok.domain_ids.contains(&"eim_account".to_string()));
+    assert!(tok
+        .paths
+        .contains(&"/opt/siebel16/bin/backup.sh".to_string()));
+    assert!(tok.paths.contains(&"/etc/hosts".to_string()));
+    // URL path must NOT be extracted; generic OS path must NOT be in domain_ids; CLI words excluded
+    assert!(!tok.paths.iter().any(|p| p.contains("fake")));
+    assert!(!tok.domain_ids.iter().any(|p| p.contains("/etc/hosts")));
+    for banned in [
+        "chmod",
+        "sqlplus",
+        "openssl",
+        "systemctl",
+        "-keystore",
+        "-f",
+    ] {
+        assert!(
+            !tok.all_tokens().contains(&banned.to_string()),
+            "generic CLI word '{banned}' must not enter strict_tokens"
+        );
+    }
+
+    // Priority preservation under 64-token cap: 70 paths followed by ORA-01017 at the very end
+    let mut big = String::new();
+    for i in 0..70 {
+        big.push_str(&format!(" /opt/siebel16/logs/file_{i}.log"));
+    }
+    big.push_str(" error ORA-01017 on S_ORDER_X");
+    let capped = extract_strict_tokens(&big);
+    assert_eq!(capped.all_tokens().len(), MAX_STRICT_TOKENS_PER_CHUNK);
+    assert!(capped.domain_ids.contains(&"ora-01017".to_string()));
+    assert!(capped.domain_ids.contains(&"s_order_x".to_string()));
+}
+
+#[test]
+fn custom_stopwords_includes_common_id_en_words_and_preserves_negations() {
+    use sop_memory_rag::custom_stopwords;
+
+    let sw = custom_stopwords();
+    for expected in [
+        "bagaimana",
+        "cara",
+        "yang",
+        "dan",
+        "di",
+        "untuk",
+        "the",
+        "how",
+        "is",
+    ] {
+        assert!(
+            sw.contains(&expected),
+            "missing expected stopword '{expected}'"
+        );
+    }
+    for keep in [
+        "tidak", "belum", "bukan", "jangan", "gagal", "error", "not", "no", "cannot", "timeout",
+        "stop", "down", "off",
+    ] {
+        assert!(
+            !sw.contains(&keep),
+            "troubleshooting word '{keep}' must NOT be in stopwords"
+        );
+    }
+}
+
+#[test]
+fn lexical_text_joins_section_path_and_scrubs_secrets() {
+    use sop_memory_rag::build_lexical_text;
+
+    let path = vec!["BAB 2 TLS".to_string(), "Before Changes".to_string()];
+    let content = "keytool -importcert -storepass MySecret123 -keystore /opt/Siebel16/ks.jks";
+    let captions = vec!["Screenshot password=TopSecret456".to_string()];
+    let out = build_lexical_text(&path, content, &captions);
+
+    assert!(out.starts_with("BAB 2 TLS > Before Changes\n"));
+    assert!(!out.contains("MySecret123"));
+    assert!(!out.contains("TopSecret456"));
+    assert!(out.contains(sop_core::REDACTED_SECRET));
+}
+
+#[test]
+fn chunk_point_id_is_deterministic_and_scoped_by_doc_version_chunk() {
+    use sop_memory_rag::chunk_point_id;
+
+    let v1 = NonZeroU32::new(1).expect("nonzero");
+    let v2 = NonZeroU32::new(2).expect("nonzero");
+    let a1 = chunk_point_id("doc_a", v1, "c0");
+    let a1_again = chunk_point_id("doc_a", v1, "c0");
+    let a2 = chunk_point_id("doc_a", v2, "c0");
+    let b1 = chunk_point_id("doc_b", v1, "c0");
+
+    assert_eq!(a1, a1_again);
+    assert_ne!(a1, a2);
+    assert_ne!(a1, b1);
+    assert_ne!(a1, uuid::Uuid::nil());
+}
+
+#[test]
+fn cosine_similarity_handles_normal_zero_and_mismatched_slices() {
+    use sop_memory_rag::cosine_similarity;
+
+    assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+    assert!((cosine_similarity(&[1.0, 0.0], &[0.0, 1.0])).abs() < 1e-6);
+    assert!((cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]) + 1.0).abs() < 1e-6);
+    assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+    assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), 0.0);
+    assert_eq!(cosine_similarity(&[], &[]), 0.0);
+}

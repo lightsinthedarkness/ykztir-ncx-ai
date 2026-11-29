@@ -10,7 +10,7 @@ Source plan: [tasks/plan-sop-memory-rag.md](plan-sop-memory-rag.md)
   - Verify: `cargo test -p sop-memory-rag --test validation_test && cargo test zero_db_policy && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: None
 
-- [ ] **Task 2: `tokens.rs` — `strict_tokens`, ID/EN Stopwords, `lexical_text`, `cosine`, & Scoped `point_id`** *(Size: S — 2 files)*
+- [x] **Task 2: `tokens.rs` — `strict_tokens`, ID/EN Stopwords, `lexical_text`, `cosine`, & Scoped `point_id`** *(Size: S — 2 files)*
   - Acceptance: `extract_strict_tokens` uses `(?i)` Priority 1–2 (`ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*`) > anchored Priority 3 paths (strip trailing punct, ignore URLs, exclude generic CLI `chmod`/`sqlplus`/`openssl`), cap 64; `custom_stopwords()` preserves troubleshooting negations (`tidak`/`belum`/`not`); `build_lexical_text` joins `section_path` (`" > "`) + scrubs secrets; `chunk_point_id` scoped `(doc_id, doc_version, chunk_id)`; `cosine_similarity` panic-free.
   - Verify: `cargo test -p sop-memory-rag --test validation_test && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Task 1

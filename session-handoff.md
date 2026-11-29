@@ -1,41 +1,49 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-11-28T01:10:00+07:00`
-- **Current Objective:** Complete 100% conversion and adversarial hardening of **Design 2.5 / PRD 2.5 / ADR-003 (100% Pure Rust Backend Workspace + On-Prem Siebel 16 / Oracle 12c Zero-Direct-DB Advisory)** — all 19/19 Pure-Rust adversarial findings + `source-driven-development` crate checks + `documentation-and-adrs` checks reconciled (cross-model skipped per Owner); holding cleanly at Coding Gate pending `rustup` install & Phase 4 TDD go-ahead.
-- **Active Branch:** `feat/sop-ingestion` (synced with `main`)
+- **Last Updated:** `2026-11-29T19:50:30+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **Module #1 (`F1-sop-ingestion` — 100% Pure Rust) is COMPLETE & VERIFIED** (`44/44` tests PASS, `81.83%` line coverage, `0` clippy/fmt/gitleaks issues, fresh-context adversarial review 2 Critical + 6 Important fixed via TDD). Awaiting Owner branch-integration choice before starting **Module #2 (`F2-sop-memory-rag`)**.
+- **Active Branch:** `feat/sop-ingestion` at `6fbb196` (10 local commits ahead of `origin/feat/sop-ingestion`; `main` at `5390e0c`)
+- **Obsidian Synced Handoff:** `AI-Memory/handoffs/2026-11-29T195030+0700_antigravity_mo-ncx-sop-triage-ai_4626aab7.md`
+
+---
 
 ## Architecture Lock (Design 2.5 — `ADR-001`, `ADR-002`, & `ADR-003`)
-- **100% Pure Rust Backend (`ADR-003`):** Single Cargo Workspace (`crates/sop-core`, `crates/sop-ingestion`, `crates/sop-memory-rag`, `crates/triage-engine` + `rmcp` Non-DB MCP Tools) + Pure-Rust inference option (`EricLBuehler/mistral.rs` / `huggingface/candle` alongside `vLLM`/`Ollama`) — zero Python production runtime.
-- **Hard Boundary (`ADR-002`):** Zero direct Oracle 12c DB connections (`SELECT`/`UPDATE`/`DDL` prohibited) and zero SSH execution on Siebel 16 production servers.
-- **100% Intranet / On-Prem First:** Offline-ready local LLM (`vLLM` Guided JSON / `Ollama`), optional Jev (`E1` redacted only + local fallback), Office 2-Tier RBAC (`User Kantor` / `Admin SOP`) + Immutable Audit Log.
-- **Standalone UI (Module #4):** `web/` (`opendesign-web-portal`) completely separate from `https://ncxall.my.id/dashboard` (`C:/Users/Administrator/web` untouched).
+- **100% Pure Rust Backend (`ADR-003`):** Single Cargo Workspace (Rust 2021):
+  - `crates/sop-core` *(DONE)* + `crates/sop-test-support` *(DONE)* + `crates/sop-ingestion` *(DONE)*
+  - `crates/sop-memory-rag` *(NEXT)* → `crates/triage-engine` *(PENDING)*
+- **Hard Boundary (`ADR-002`):** Zero direct Oracle 12c DB connections (`SELECT`/`UPDATE`/`DDL` prohibited) and zero SSH execution on Siebel 16 production servers (`zero_db_policy` passing across `Cargo.toml`, `Cargo.lock`, & `crates/*/src`).
+- **100% Intranet / On-Prem First:** `mistral.rs` default Pure Rust inference (`llguidance`), optional Jev (`E1` redacted only + offline local fallback), Office 2-Tier RBAC (`user_kantor` / `admin_sop`), Shared Secret Scrubber (`sop-core`), Asset Review Gate (`PendingReview -> Approved`), Append-Only Hash-Chain Audit Log + Cryptographic Tool Receipts.
+- **Standalone UI (Module #4):** `web/` (`opendesign-web-portal`) served by Rust Axum, completely separate from `https://ncxall.my.id/dashboard` (`C:/Users/Administrator/web` untouched).
 
-## Files Ready for Next Session
-- Intent & ADRs: `docs/intent/sop-triage-ai.md`, `docs/adr/ADR-001-*.md`, `docs/adr/ADR-002-*.md`, `docs/adr/ADR-003-*.md`, `DESIGN.md`, `PRD.md`, `README.md`
-- Domain, Infra & Evals: `knowledge/domain-pack/README.md`, `infra/HARDWARE-SIZING.md`, `evals/README.md`
-- Quality & Harness: `CONSTRAINTS.md`, `AGENTS.md`, `feature_list.json`, `progress.md`, `init.sh`, `init.ps1`, `session-handoff.md`
-- Module 1 Rust Spec & Plan: `spec/capability-map.md`, `spec/SPEC-sop-ingestion.md`, `tasks/plan.md`, `tasks/todo.md`
+---
 
-## Blockers
-- Coding intentionally paused at Coding Gate per Owner instruction.
-- `rustup` (`rustc`, `cargo`, `rustfmt`, `clippy`, `cargo-llvm-cov`) must be installed on this Windows PC before executing Step 0 / Task 1 in `tasks/plan.md`.
+## Active Environments
+- **Local Windows PC (`c:/Users/Administrator/LLM`):** Primary editor & git repo (`rustfmt`, `gitleaks`, `init.ps1` work locally; lacks MSVC C++ Build Tools for local `cargo build`).
+- **Remote Dev/Build VM (`lightvela-vm`, Tailscale `100.76.73.71`):**
+  - Ubuntu 26.04.1 LTS (2 vCPU, 7.4 GB RAM, no local GPU) — handles all Rust builds/tests/coverage cleanly (`rustc 1.100.1`, `cargo-llvm-cov 0.9.2`, `gitleaks 8.30.1`).
+  - Active Tailscale-only services: `ykztir-mistralrs` (`http://100.76.73.71:8000/v1`, offline `Qwen3-1.7B-Q8_0.gguf`), `ykztir-qdrant` (`http://100.76.73.71:6333` / gRPC `6334`), `postgresql` (`18.6`).
+- **Google Colab T4 (`~/vela-colab-llm` on VM):** On-demand GPU for synthetic/anonymized benchmarks only (never real office SOPs).
+
+---
+
+## Key Files
+- **Authoritative Docs:** `DESIGN.md`, `PRD.md`, `CONSTRAINTS.md`, `AGENTS.md`, `docs/intent/sop-triage-ai.md`, `docs/adr/ADR-001..003.md`, `infra/HARDWARE-SIZING.md`, `knowledge/domain-pack/README.md`, `evals/README.md`
+- **Archify Visuals (4 diagrams):** `docs/diagrams/sop-triage-{architecture,lifecycle,sequence}.{html,dark.svg,light.svg}`, `docs/diagrams/sop-rag-dataflow.{html,dark.svg,light.svg}`
+- **Module 1 Implementation & Tests (DONE):** `Cargo.toml`, `Cargo.lock`, `crates/sop-core/`, `crates/sop-test-support/`, `crates/sop-ingestion/`, `spec/SPEC-sop-ingestion.md`, `tasks/plan.md`, `tasks/todo.md`
+- **State & Tracking:** `feature_list.json` (`F0` & `F1` = `done`), `progress.md` (includes full error/fix log)
+
+---
+
+## Blockers & Deferred Items
+- **Blockers:** None for Module #2 work. (Optional: install Visual Studio C++ Build Tools on Windows PC if local Windows `cargo build` is desired; otherwise continue building on `lightvela-vm`.)
+- **Open Empirical Spikes:**
+  - **Spike S1 (real PDFs):** Synthetic PDFs pass with `pdf-extract 0.12` + `lopdf 0.42`; re-verify when anonymized real NCX PDFs are provided.
+  - **Spike S2 (before Module #2 Spec):** Benchmark `bge-m3` + `bge-reranker-v2-m3` CPU vs GPU latency against 800 ms p95 target.
+  - **Spike S3 (before locking office GPU tier):** Measure VRAM & TTFT of `Qwen3-14B/32B` on office GPU.
+- **8 Deferred Minors from Module #1 Review (`ec3618cf`):** Documented in Obsidian handoff & review summary (`xlsx` blank row header, `chunker` generic verb SQL detection & overlap cap, `assets` `create_new` & `try_exists` propagation, `script` `#word` ATX heading, `vision` per-doc circuit breaker before Mod #3, `parser` `!meta.is_file()`).
+
+---
 
 ## Recommended Next Step
-1. Install Rust toolchain (`winget install Rustlang.Rustup` + `rustup component add rustfmt clippy llvm-tools-preview` + `cargo install cargo-llvm-cov`).
-2. Run `powershell -ExecutionPolicy Bypass -File .\init.ps1` and verify `[OK] Rust detected`.
-3. Begin **Phase 4 TDD** on branch `feat/sop-ingestion`: Tasks 1–3 in `tasks/plan.md` (`Cargo.toml` workspace, `crates/sop-core`, `assets.rs`, `vision.rs`).
-
-## Update 2026-11-28
-- Last Updated: 2026-11-28. Objective: doc phase hardening selesai; menunggu go-ahead Coding Gate.
-- Blockers: Rust belum terpasang; push GitHub sebelumnya gagal (connection reset).
-- Recommended Next Step: Step 0 rustup, lalu Task 1 (sop-core + scrubber); jalankan Spike S1 sebelum Task 4c.
-
-## Update 2026-11-28 (VM lightvela-vm siap)
-- Seluruh stack dev/smoke-test Pure Rust terpasang & aktif di lightvela-vm (100.76.73.71): Rust 1.100.1 + cargo-llvm-cov + gitleaks, mistral.rs v0.9.5 (Qwen3-1.7B-Q8_0.gguf, port 8000), Qdrant (6333/6334), PostgreSQL 18.6.
-- Recommended Next Step: Buka Coding Gate & mulai Phase 4 TDD (Task 1: crates/sop-core + sop-test-support + sop-ingestion) langsung di lightvela-vm (Linux gcc native, tanpa masalah MSVC Windows).
-
-## Update 2026-11-29 — Module #1 (F1-sop-ingestion) DONE
-- Last Updated: 2026-11-29
-- Current Objective: Module #1 (crates/sop-core + sop-test-support + sop-ingestion) complete & verified on branch feat/sop-ingestion (44/44 tests, 81.83% line coverage, 0 clippy/fmt/gitleaks issues).
-- Blockers: None (lightvela-vm handles Rust builds/tests cleanly; Windows PC lacks MSVC linker).
-- Recommended Next Step: Integrate feat/sop-ingestion (push/PR/merge to main), then begin Spec -> Plan -> TDD for Module #2 (F2-sop-memory-rag: Qdrant Hybrid + fastembed + temporal ACL).
+1. Confirm branch integration for `feat/sop-ingestion` (push & merge to `main` vs push for PR) and sync `lightvela-vm`.
+2. Start **Module #2 (`F2-sop-memory-rag`)**: run **Spike S2** → write `spec/SPEC-sop-memory-rag.md` (`spec-driven-development` + `qdrant-search-quality` + `hybrid-search-implementation`) → `doubt-driven-development` → TDD plan → implement against live Qdrant (`100.76.73.71:6333`).

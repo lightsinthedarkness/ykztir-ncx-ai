@@ -3,139 +3,158 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: `incremental-implementation` + `test-driven-development` (RED → GREEN → REFACTOR) + `verification-before-completion`. Setiap task menjalankan `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, dan test terfokus di `lightvela-vm` sebelum lanjut.
 
 - **Module ID:** `triage-engine-api` (`F3-triage-engine-api`)
-- **Approved Spec:** [spec/SPEC-triage-engine-api.md](../spec/SPEC-triage-engine-api.md) *(status: Draft Phase 1 — menunggu audit AGY; plan ini tidak dieksekusi sebelum spec disetujui)*
+- **Approved Spec:** [spec/SPEC-triage-engine-api.md](../spec/SPEC-triage-engine-api.md) *(v2 — menutup seluruh temuan audit AGY atas commit 4596713)*
 - **Task Checklist:** [tasks/todo-triage-engine-api.md](todo-triage-engine-api.md)
 - **Quality Contract:** [CONSTRAINTS.md](../CONSTRAINTS.md)
-- **Upstream (DONE):** `crates/sop-core`, `crates/sop-ingestion`, `crates/sop-memory-rag` (contract §5 spec Modul #2)
-- **Branch:** `feat/triage-engine-api` (base: `feat/sop-memory-rag` `f7c6e87`/`81a9d48` — `main` belum memuat F2, §14 D10)
+- **Upstream (DONE):** `crates/sop-core`, `crates/sop-ingestion`, `crates/sop-memory-rag`
+- **Branch:** `feat/triage-engine-api` (base `81a9d48` = `feat/sop-memory-rag`; rebase ke `main` setelah AGY merge — spec D10 **DECIDED**)
 
 ---
 
 ## 1. Goal & Architecture
 
-Bangun `crates/triage-engine` (Rust 2021) di dalam Cargo Workspace yang sudah ada untuk menyediakan:
-1. **HTTP API Axum + SSE** dengan 2-tier RBAC (`user_kantor`/`admin_sop`), `argon2id`, JWT ≤ 15 menit, refresh berotasi ≤ 8 jam, rate limit 30 req/menit, 3 sesi aktif/user.
-2. **State machine 4-tahap compile-time + Fast Path** (`INTERVIEW → ANALYZE → CONFIRM → VERDICT`) dengan `ConfirmedAnalysis` sebagai satu-satunya bukti sah menuju `VERDICT` dan `NoSopMatch` yang selalu mencatat *SOP-Gap*.
-3. **Agent-Loop Hardening:** `max_steps_per_turn` (6–8), `wall_clock_ms` 60 s, no-progress 3×, kompaksi 75% (6–8 giliran verbatim), tool result ≤ 8 KB, *tool error-as-observation*, *tool receipts* ber-rantai `prev_hash`, *provider fallback chain*, *tolerant tool-call parser*.
-4. **Immutable Audit Log append-only** PostgreSQL (rantai hash + `pg_advisory_xact_lock` + trigger anti-mutasi) sebagai satu-satunya jalur audit.
-5. **Asset Review Gate + Document Listing** (registry kanonik `sop_documents`/`sop_assets`/`sop_gaps`) dengan 0 kebocoran aset `pending_review`.
-6. **Non-DB MCP Tools (rmcp)** — `sop_search`, `sop_gap_record`, `handover_note_generate`, `document_list`, `asset_metadata` — tanpa shell/DB Oracle.
-7. **Langfuse OTel** dengan atribut ter-redaksi + `trace_id` yang dapat direkonsiliasi ke audit.
-8. **100% offline-testable:** seluruh dependensi eksternal (PG, Qdrant, model, MCP) di balik trait; test offline memakai fake sehingga `cargo test --workspace` tetap deterministik dan `llvm-cov ≥ 80%` terjaga.
+Bangun `crates/triage-engine` (Rust 2021) di dalam Cargo Workspace yang ada untuk menyediakan:
+1. **HTTP API Axum + SSE** dengan 2-tier RBAC (`user_kantor`/`admin_sop`), `argon2id`, JWT 15 menit (klaim `fid`) + refresh berotasi 8 jam, rate limit 30 req/menit, 3 sesi **terbuka**/user, dan endpoint `/close` agar user tidak terkunci.
+2. **State machine 4-tahap compile-time + Fast Path**, dengan `ConfirmedAnalysis` berupa **enum bertipe** (`Grounded { citations }` / `NoSopMatch { gap_id }`) sehingga jalur tanpa-SOP sah tanpa melonggarkan aturan sitasi.
+3. **Agent-Loop Hardening:** stop caps, kompaksi 75%, *tool error-as-observation*, *tool receipts* ber-`prev_hash`, *provider fallback chain*, *tolerant tool-call parser*, framing input tidak-terpercaya (`<untrusted_log_paste>` / `<sop_chunk>`).
+4. **Immutable Audit Log append-only** PostgreSQL: `recorded_at` milidetik dari Rust dipakai untuk hash **dan** insert; `pg_advisory_xact_lock`; trigger anti-mutasi; `verify` dengan anchor `from_seq-1`.
+5. **Registrasi dokumen tanpa split-brain:** `IngestRegisterRequest` → kunci per `doc_id` → `upsert_ingest_result` (retry 2× `PartialUpsert`) **sebelum** promosi `active_version` + audit `DOCUMENT_REGISTERED`.
+6. **Asset Review Gate + preview admin + `content_sha256`** dan **Document Listing/Similar Docs** untuk Panel Admin.
+7. **Non-DB MCP Tools (rmcp 1.4.0)** dengan principal *least-privilege* default `user_kantor`.
+8. **Langfuse OTel** (eksporter `reqwest-rustls`, nol OpenSSL) dengan atribut ter-redaksi.
+9. **Offline-first & coverage-safe:** 5 trait repository + adapter sqlx tipis + fake in-memory; bin < 25 baris; live test di `tests/*_live_test.rs` (bukan subfolder).
 
 ## 2. Dependency Graph
 
 ```text
-Task 1 (workspace + config/error/DTO + migrasi 0001 + zero_db_policy)
-  ├── Task 2 (auth/RBAC/rate-limit + route guard + auth_test/rbac_test)
-  │     └── Task 3 (pool + repositories + migrasi 0002–0004 + AuditChain + trigger live)
-  │           ├── Task 4 (state machine + slots + HeuristicRouter + Fast Path, murni offline)
-  │           │     └── Task 5 (retrieval adaptor + citations + gap + registry/documents/ingest-results)
-  │           │           ├── Task 6 (Asset Review Gate + admin review + assets_gate_test)
-  │           │           └── Task 7 (agent loop + parser + compaction + receipts + provider chain + SSE + MCP + OTel)
-  └── Task 8 (final gate: live PG/Qdrant/LLM, llvm-cov, gitleaks, init.sh, fresh-context review, docs sync)
+Task 1 (workspace + deps terverifikasi + config/error/DTO + http_client + migrasi 0001 + zero_db_policy)
+  ├── Task 2 (auth/RBAC/fid/refresh/lockout/rate limit + auth_test/rbac_test/http_client_test)
+  │     └── Task 3 (pool + 5 repository trait & adapter sqlx + fake in-memory + migrasi 0002–0004
+  │           │    + AuditChain milidetik + trigger + verify anchor + postgres_live_test)
+  │           ├── Task 4 (state machine enum + slots + HeuristicRouter + Fast Path + session_lifecycle)
+  │           │     └── Task 5 (retrieval adaptor + filter asset_ids approved + gap RecordedGap
+  │           │           │    + registry/ingest-results berurutan + documents listing + similar docs)
+  │           │           └── Task 6 (Asset Review Gate + admin preview + review queue + content_sha256)
+  │           └── Task 7a (Spike S5 rig-core, parser, compaction, receipts, provider chain, jev/, agent loop)
+  │                 └── Task 7b (Spike S4 rmcp 1.4.0, ToolRegistry, principal, 5 tool, triage-mcp)
+  │                       └── Task 7c (SSE streaming, handover endpoint, telemetry.rs, triage-api wiring)
+  │                             └── Task 8 (final gate: live PG/Qdrant/LLM, llvm-cov, gitleaks, init.sh, review, docs)
 ```
 
 ## 3. Global Constraints & Risk Mitigations
 
 - **Zero `unsafe`, zero `#[allow(warnings)]`, zero `.unwrap()`/`.expect()` pada input runtime, zero `std::env::set_var` di test paralel, zero `#[ignore]`.**
-- **Zero Direct DB (ADR-002):** `zero_db_policy` diperluas ke `crates/triage-engine` (scan `Cargo.toml`, `Cargo.lock`, sumber untuk `Command::new("sqlplus"/"ssh")`).
-- **Test offline-first:** PG/Qdrant/model/MCP hanya di test `live/` yang digerbangi env (`TRIAGE_TEST_DATABASE_URL`, `QDRANT_TEST_URL`, `TRIAGE_MODEL_BASE_URL`); tanpa env → test berhenti awal dengan pesan jelas (pola Modul #2, bukan `#[ignore]`).
-- **Coverage headroom:** baseline workspace **80.17% lines** — margin tipis. Setiap modul tipis (`db/pool.rs`, `telemetry.rs`, `bin/*.rs`) harus kecil dan dipanggil dari test offline, atau coverage akan jatuh di bawah 80% saat crate ketiga bertambah.
-- **VM disk:** `lightvela-vm` ~10 GB bebas; bersihkan `target/llvm-cov-target` di antara run penuh.
-- **Kontrak Modul #2 tidak diubah:** `SearchRequest/SearchResponse/MatchStatus`, `SopRetriever`, `SopVectorStore` dipakai apa adanya; `caller_role` diisi dari JWT.
-- **Rahasia:** semua teks melewati `sop_core::scrub_secrets` sebelum LLM, audit, trace, dan penyimpanan.
+- **Zero Direct DB (ADR-002):** `zero_db_policy` diperluas ke `crates/triage-engine`; advisory `SELECT` hanya teks, eksekusi ditolak (`ZeroDbRefusal`).
+- **Offline-first:** PG/Qdrant/model hanya di `tests/postgres_live_test.rs` & `tests/triage_live_test.rs` yang digerbangi env; tanpa env → berhenti awal dengan pesan jelas.
+- **Coverage headroom:** baseline workspace **80.17%**. Semua logika diuji lewat fake repository; adapter sqlx, `telemetry.rs`, dan kedua binari dibuat tipis (bin < 25 baris, hanya memanggil `run_api()`/`run_mcp()`).
+- **Nol OpenSSL:** `sqlx [runtime-tokio, tls-rustls]`, `jsonwebtoken [rust_crypto]`, `opentelemetry-otlp [reqwest-rustls]`; bukti `cargo tree -i openssl-sys` kosong pada Task 1.
+- **Kontrak Modul #2 tidak diubah:** `SopRetriever`/`SopVectorStore` dipakai apa adanya.
 
 ## 4. Task Breakdown (TDD Vertical Slices)
 
-### Task 1: Workspace Member, Config/Error/DTO, Migrasi `0001` & `zero_db_policy` (Size: S — 5 files)
-**Files:**
-- Edit: `Cargo.toml` (members + `axum`, `tower`, `tower-http`, `sqlx`, `jsonwebtoken`, `argon2`, `rand`, `rig-core`, `rmcp`, `opentelemetry`, `opentelemetry-otlp`, `async-stream`, `tokio-stream`, `futures-util`, `tracing-subscriber`, `hex`; tokio fitur `signal`/`fs`)
-- Create: `crates/triage-engine/{Cargo.toml, src/lib.rs, src/config.rs, src/error.rs, src/models.rs, migrations/0001_auth.sql}`
-- Create: `crates/triage-engine/tests/{config_test.rs, error_mapping_test.rs}`
+### Task 1: Workspace Member, Dependensi Terverifikasi, Config/Error/DTO, HTTP Client & Migrasi `0001` (Size: S — 7 files)
+**Files:** `Cargo.toml`; `crates/triage-engine/{Cargo.toml,src/lib.rs,src/config.rs,src/error.rs,src/models.rs,src/http_client.rs,migrations/0001_auth.sql}`; `tests/{config_test.rs,http_client_test.rs,error_mapping_test.rs}`
 
 **Steps (RED → GREEN):**
-1. Scaffold crate + manifest; daftarkan ke workspace.
-2. Tulis test gagal: `TriageConfig::validate()` menolak `TRIAGE_JWT_SECRET` < 32 byte, `sample_ratio` NaN/`>1`, `compaction_ratio` di luar `0.5..=0.9`, `max_steps_per_turn` di luar `1..=8`, `assets_root` non-absolut, `otlp_endpoint` non-http(s); `TriageErrorCode` serde/Display SCREAMING_SNAKE_CASE; `IntoResponse` memetakan **setiap** kode ke status §11; `schemars::schema_for!` untuk semua DTO publik.
-3. Implement `config.rs` (loader `from_env` **tanpa** `set_var`), `error.rs`, `models.rs` (`#[serde(deny_unknown_fields)]` pada DTO request).
-4. Perluas `zero_db_policy` (di `crates/sop-ingestion/tests/models_test.rs` atau test baru) agar memindai `crates/triage-engine`.
-5. Verify: `cargo test -p triage-engine --test config_test --test error_mapping_test && cargo test zero_db_policy && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`.
+1. Daftarkan crate + dependensi sesuai spec §2 (`sqlx runtime-tokio + tls-rustls`, `jsonwebtoken rust_crypto`, `opentelemetry-otlp reqwest-rustls`); buktikan `cargo tree -i openssl-sys` kosong.
+2. Test gagal: `TriageConfig::validate()` (JWT secret < 32 B, `sample_ratio` NaN/out-of-range, `compaction_ratio` di luar `0.5..=0.9`, `max_steps_per_turn` di luar `1..=8`, `assets_root` non-absolut); `build_outbound_client()` tanpa proxy + tanpa redirect; `TriageErrorCode` SCREAMING_SNAKE_CASE; `IntoResponse` memetakan setiap kode (total `match`); `IngestRegisterRequest` menolak field tak dikenal.
+3. Implement; juga perbaiki D7 (`export PATH="$HOME/.local/bin:$PATH"` di `init.sh`).
+4. Verify: `cargo test -p triage-engine --test config_test --test http_client_test --test error_mapping_test && cargo test zero_db_policy && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`.
 
-### Task 2: Auth, RBAC, Rate Limit & Route Guard (Size: M — 6 files)
-**Files:** `src/auth/{password,jwt,refresh,rbac,middleware,ratelimit}.rs`, `tests/{auth_test.rs, rbac_test.rs}`
-
-**Steps (RED → GREEN):**
-1. Test gagal: `argon2id` hash+verify (round-trip, salah password gagal, parameter `m/t/p` sesuai §7), JWT exp/iss/aud/nbf, token kedaluwarsa ditolak, rotasi refresh mencabut token lama, pemakaian token `revoked` mencabut satu `family_id`, `lockout` setelah 5 gagal (`ACCOUNT_LOCKED`), rate limit 30/menit dan 10/menit login, ekstraktor `AuthUser`/`RequireAdmin` menolak tanpa bearer/role salah (via `tower::ServiceExt::oneshot`).
-2. Implement modul auth memakai `argon2`, `jsonwebtoken 12`, `tokio::sync::Mutex` sliding window; semua kegagalan auth diaudit lewat `AuditSink` (fake di test).
-3. Verify: `cargo test -p triage-engine --test auth_test --test rbac_test` + fmt/clippy.
-
-### Task 3: DB Layer, Repositories, Migrasi `0002–0004` & `AuditChain` (Size: L — 9 files)
-**Files:** `migrations/0002_triage.sql`, `0003_sop_registry.sql`, `0004_audit_chain.sql`; `src/db/{mod,pool,repositories/{users,sessions,documents,assets,gaps}}.rs`; `src/audit/{mod,chain,events}.rs`; `tests/{audit_chain_test.rs, gaps_test.rs}`; `tests/live/postgres_live_test.rs`
+### Task 2: Auth, RBAC, `fid`, Refresh Rotation, Lockout & Rate Limit (Size: M — 6 files)
+**Files:** `src/auth/{password,jwt,refresh,rbac,middleware,ratelimit}.rs`; `tests/{auth_test.rs,rbac_test.rs}`
 
 **Steps (RED → GREEN):**
-1. Test offline: `canonical_json` stabil, `record_hash` cocok dengan vektor tetap, `prev_hash` berurutan, mutasi payload terdeteksi, `InMemoryAudit` tidak menyimpan token/kredensial.
-2. Tulis migrasi; repository memakai **query runtime** (D2) dengan `query_as` + tipe domain.
-3. Test live (`TRIAGE_TEST_DATABASE_URL`): migrasi dari DB kosong; `UPDATE`/`DELETE` `audit_log` → error trigger; 2 append konkuren (`tokio::join!`) → rantai valid; `ON CONFLICT` gap menaikkan `occurrence_count`; keyset pagination `(updated_at, doc_id)`.
-4. Verify: `cargo test -p triage-engine` (offline) + `TRIAGE_TEST_DATABASE_URL=... cargo test -p triage-engine --test postgres_live_test` + fmt/clippy.
+1. Test gagal: `argon2id` (`m=19_456`, `t=2`, `p=1`, salt `password_hash::rand_core::OsRng`) round-trip + salah password; klaim `fid` ada di access token; `logout` tanpa body mencabut family dari `fid`; rotasi refresh + `REFRESH_REUSE_DETECTED` mencabut satu family; lockout 5×15 menit; rate limit 30/menit & 10/menit login; `?token=` pada rute mana pun → `401 UNAUTHORIZED {reason: TOKEN_IN_QUERY_FORBIDDEN}`; `AuthUser`/`RequireAdmin` via `oneshot`.
+2. Implement; semua kegagalan auth diaudit lewat `AuditSink` fake.
+3. Verify: `cargo test -p triage-engine --test auth_test --test rbac_test && cargo clippy --workspace --all-targets -- -D warnings`.
+
+### Task 3: Pool, 5 Trait Repository, Mock In-Memory, Migrasi `0002–0004`, `AuditChain` (Size: L — 12 files)
+**Files:** `migrations/{0002_triage,0003_sop_registry,0004_audit_chain}.sql`; `src/db/{mod,pool}.rs`; `src/db/repositories/{mod,users,sessions,documents,assets,gaps}.rs`; `src/audit/{mod,chain,events,verify}.rs`; `tests/{audit_chain_test.rs,gaps_test.rs,postgres_live_test.rs}`
+
+**Steps (RED → GREEN):**
+1. Test offline: `canonical_json` stabil; `record_hash` vektor tetap dengan `recorded_at` milidetik; `prev_hash` berurutan; `verify(from_seq > 1)` memakai anchor `record_hash` baris `from_seq-1`; mutasi payload terdeteksi; fake repository tidak menyimpan kredensial.
+2. Tulis migrasi (termasuk `UNIQUE (session_id, turn_index, role)`, `sop_assets.content_sha256`, partial index sesi terbuka) + trait/adapter sqlx + fake in-memory.
+3. Test live (`TRIAGE_TEST_DATABASE_URL`): migrasi dari nol; trigger menolak `UPDATE/DELETE`; 2 append konkuren valid; `ON CONFLICT` gap idempoten; keyset pagination.
+4. Verify: `cargo test -p triage-engine` + `TRIAGE_TEST_DATABASE_URL=... cargo test -p triage-engine --test postgres_live_test` + fmt/clippy.
 
 ### Checkpoint 1 (setelah Task 1–3)
-- Crate compile bersih di `lightvela-vm`, `zero_db_policy` PASS, migrasi 0001–0004 idempoten, rantai audit + trigger anti-mutasi terbukti di PostgreSQL nyata, 0 fmt/clippy warning.
+- Crate compile bersih (nol OpenSSL), `zero_db_policy` PASS, migrasi 0001–0004 idempoten, rantai audit milidetik + trigger + `verify` parsial terbukti di PostgreSQL nyata, coverage offline ≥ 80% terjaga.
 
-### Task 4: State Machine, Slots, Heuristic Router & Fast Path (Size: M — 5 files)
-**Files:** `src/state/{mod,machine,slots,router}.rs`, `tests/{state_machine_test.rs, slots_test.rs, router_test.rs}`
-
-**Steps (RED → GREEN):**
-1. Test gagal untuk **seluruh** pasangan `(TriageStage, StageSignal)`: `ANALYZE`+`Confirmation::Yes` → tidak menghasilkan `VERDICT`; `CONFIRM`+`Yes` tanpa `ConfirmedAnalysis` → `SLOT_INCOMPLETE`; `NoSopMatch` → `CONFIRM` → `VERDICT { verdict_kind: NoSopMatch, langkah = 0 }`; `max_interview_turns = 4`; `max_stage_hops = 3`; `fast_path` hanya pada `turn_index == 0`; `InjectionRefused`/`ZeroDbRefusal` tidak mengubah stage.
-2. Implement mesin + `HeuristicRouter` deterministik (regex/keyword ID/EN; dipakai offline & sebagai fallback terakhir router terstruktur).
-3. Verify: `cargo test -p triage-engine --test state_machine_test --test slots_test --test router_test` + fmt/clippy.
-
-### Task 5: Retrieval Adaptor, Citations, SOP-Gap, Document Registry & Listing (Size: M — 6 files)
-**Files:** `src/retrieval.rs`, `src/api/handlers/admin.rs`, `src/db/repositories/{documents,gaps}.rs`, `tests/{documents_api_test.rs, gaps_test.rs, session_api_test.rs}`
+### Task 4: State Machine (enum `ConfirmedAnalysis`), Slots, Router, Fast Path & Siklus Sesi (Size: M — 6 files)
+**Files:** `src/state/{mod,machine,slots,router}.rs`; `src/api/handlers/sessions.rs` (close); `tests/{state_machine_test.rs,slots_test.rs,router_test.rs,session_lifecycle_test.rs}`
 
 **Steps (RED → GREEN):**
-1. Test gagal dengan `FakeRetriever`: `SearchRequest.caller_role` = role JWT; `include_inactive` hanya admin; `Matched` → `citations.len() ≥ 1`; `NoSopMatch` → gap dicatat **sekali** per giliran; `POST /admin/ingest-results` menulis registry + aset + audit, `STALE_VERSION_REJECTED` diteruskan, `PartialUpsert` di-retry 2×; listing keyset + filter segmen/arsip; `consistency` melaporkan drift.
-2. Implement adaptor, handler admin, repository.
-3. Verify: `cargo test -p triage-engine --test documents_api_test --test gaps_test --test session_api_test` + fmt/clippy.
+1. Test gagal untuk seluruh `(stage, signal)`: `ANALYZE+Yes` ≠ `VERDICT`; `grounded(vec![])` → `SLOT_INCOMPLETE`; `no_sop_match(RecordedGap)` → payload 0 langkah; `max_interview_turns`/`max_stage_hops`; `POST /close` idempoten (`already_closed`), `SESSION_LIMIT` hanya sesi terbuka, turn pada sesi tertutup → 409.
+2. Implement mesin + `HeuristicRouter` deterministik + handler `/close`.
+3. Verify: `cargo test -p triage-engine --test state_machine_test --test slots_test --test router_test --test session_lifecycle_test && cargo clippy --workspace --all-targets -- -D warnings`.
 
-### Task 6: Asset Review Gate, Admin Review Queue & Endpoint Aset (Size: M — 4 files)
-**Files:** `src/assets.rs`, `src/api/handlers/{assets,admin}.rs`, `tests/assets_gate_test.rs`
-
-**Steps (RED → GREEN):**
-1. Test wajib bernama `asset_review_gate`: matriks §8.2 (pending/rejected/tidak-aktif/role salah → 404; approved+aktif+ACL → 200 + `ETag`/`nosniff`/`no-store`); `local://` di dalam `assets_root`; `../` dan nama perangkat Windows ditolak; `s3://` → `ASSET_STORAGE_UNSUPPORTED`; `mime_type` di luar whitelist ditolak; `POST /admin/assets/{id}/review` idempoten untuk keputusan sama, `REVIEW_CONFLICT` untuk keputusan berbeda.
-2. Implement `AssetGate` + handler.
-3. Verify: `cargo test -p triage-engine --test assets_gate_test` + fmt/clippy.
-
-### Task 7: Agent Loop, Parser, Compaction, Receipts, Provider Chain, SSE, MCP Tools & OTel (Size: L — 10 files)
-**Files:** `src/agent/{agent_loop,compaction,parser,receipts,provider/*}.rs`, `src/api/sse.rs`, `src/mcp/{registry,tools/*}.rs`, `src/telemetry.rs`, `src/bin/{triage-api,triage-mcp}.rs`, `tests/{parser_test,compaction_test,receipts_test,provider_fallback_test,sse_test,input_scrub_test,jev_redaction_test,telemetry_redaction_test}.rs`
+### Task 5: Retrieval Adaptor, Filter Aset Approved, Gap, Registrasi Berurutan, Listing & Similar Docs (Size: L — 7 files)
+**Files:** `src/retrieval.rs`; `src/api/handlers/admin.rs`; `tests/{documents_api_test.rs,gaps_test.rs,ingest_register_test.rs,similar_docs_test.rs,session_api_test.rs}`
 
 **Steps (RED → GREEN):**
-1. Spike S4 & S5 lebih dulu (rmcp + rig-core) — hasil dicatat di plan saat eksekusi.
-2. Test gagal: 4 bentuk tool-call + argumen invalid + `> 8 KB` + kedalaman `> 8` + perbaikan 1×; stop conditions (`max_steps`, `no_progress 3×`, `token budget`); kompaksi mempertahankan `slots/stage/citations`; `ToolObservation` untuk semua error tool; receipt `prev_hash` & `args_sha256` deterministik; `wiremock` provider gagal → fallback + `notice`; SSE urutan `stage→token→citations→done` dan `done` selalu ada; `input_scrub` (chat, paste log, tool message, audit, atribut trace); `jev_redaction` (payload hanya slot-state + fallback lokal); `telemetry_redaction`.
-3. Implement; `triage-mcp` hanya mengekspos 5 tool whitelist.
-4. Verify: `cargo test -p triage-engine` (seluruh test offline) + fmt/clippy.
+1. Test gagal (`FakeRetriever` + fake repository): `caller_role` dari JWT; `include_inactive` admin-only; `asset_ids` non-approved **tersaring** sebelum `citations`; `NoSopMatch` → `RecordedGap` dicatat sekali; `/admin/ingest-results` mengikuti urutan §8.4 (fake store gagal → registry **tidak** berubah, audit `pending_reconcile`; `PartialUpsert` retry 2× lalu 503; `STALE_VERSION_REJECTED` sebelum store); `content_sha256` dari byte file; `approved` dipertahankan hanya bila `(storage_uri, mime_type, content_sha256)` identik; `similar` memanggil retriever `admin_sop` (title kosong → 400, limit clamp); guard turn paralel → 409.
+2. Implement.
+3. Verify: `cargo test -p triage-engine --test documents_api_test --test gaps_test --test ingest_register_test --test similar_docs_test --test session_api_test && cargo clippy --workspace --all-targets -- -D warnings`.
+
+### Task 6: Asset Review Gate, Preview Admin & Review Queue (Size: M — 4 files)
+**Files:** `src/assets.rs`; `src/api/handlers/{assets,admin}.rs`; `tests/{assets_gate_test.rs,admin_preview_test.rs}`
+
+**Steps (RED → GREEN):**
+1. Test wajib `asset_review_gate`: matriks §8.2 (pending/rejected/tidak aktif/role salah → 404; approved+aktif+ACL → 200 + `ETag = content_sha256`/`nosniff`/`no-store`); `local://` di dalam `assets_root`; traversal & nama perangkat Windows ditolak; `s3://` → `ASSET_STORAGE_UNSUPPORTED`; mime di luar whitelist ditolak. Test `admin_preview`: admin melihat pending/rejected + audit `ADMIN_ASSET_PREVIEWED`; `user_kantor` → 403.
+2. Implement.
+3. Verify: `cargo test -p triage-engine --test assets_gate_test --test admin_preview_test && cargo clippy --workspace --all-targets -- -D warnings`.
+
+### Task 7a: Spike S5 + Tool-Call Parser, Compaction, Receipts, Provider Chain, `src/jev/`, Agent Loop (Size: L — 9 files)
+**Files:** `src/agent/{mod,agent_loop,compaction,parser,receipts,provider/{mod,rig_adapter,local,jev}}.rs`; `src/jev/{mod,client,payload}.rs`; `tests/{parser_test,compaction_test,receipts_test,provider_fallback_test,input_scrub_test,jev_redaction_test}.rs`
+
+**Steps (RED → GREEN):**
+1. **Spike S5** (`rig-core 0.47.1` ↔ `mistral.rs` `:8000`, tool-call round-trip) — catat hasilnya di plan saat eksekusi.
+2. Test gagal: 4 bentuk tool-call + argumen invalid + `> 8 KB` + kedalaman `> 8` + perbaikan 1×; stop conditions (`max_steps`, `no_progress 3×`, token sesi) yang gagal bila dimatikan; kompaksi mempertahankan `slots/stage/citations` dan 6–8 giliran verbatim; receipt `prev_hash`/`args_sha256` deterministik; `wiremock` → `PROVIDER_FALLBACK`; framing `<untrusted_log_paste>`/`<sop_chunk>` disisipkan; `input_scrub` + `jev_redaction` PASS.
+3. Implement; Jev client **hanya** di `src/jev/**` (re-export tipis via `agent::provider::jev`) agar sesuai `CONSTRAINTS.md` Exception `E1`.
+4. Verify: `cargo test -p triage-engine --test parser_test --test compaction_test --test receipts_test --test provider_fallback_test --test input_scrub_test --test jev_redaction_test && cargo clippy --workspace --all-targets -- -D warnings`.
+
+### Task 7b: Spike S4 + ToolRegistry, 5 MCP Tool, Principal & `triage-mcp` (Size: M — 6 files)
+**Files:** `src/mcp/{mod,registry,principal,tools/{search,gap,handover,documents,assets}}.rs`; `src/bin/triage-mcp.rs` (< 25 baris); `tests/mcp_principal_test.rs`
+
+**Steps (RED → GREEN):**
+1. **Spike S4** (`rmcp 1.4.0`: macro/trait, schema tool, stdio tanpa socket) — catat hasilnya; bila 1.4.0 tidak memadai, hentikan dan ajukan amandemen ADR.
+2. Test gagal: principal default `user_kantor` (tidak pernah `admin_sop` default); `document_list` → `FORBIDDEN` untuk `user_kantor`; `handover_note_generate` sesi orang lain → `FORBIDDEN`; tool di luar whitelist → `TOOL_NOT_ALLOWED`; respons > batas → `truncated`; setiap panggilan menulis `TOOL_RECEIPT`.
+3. Implement + `run_mcp()` untuk binari tipis.
+4. Verify: `cargo test -p triage-engine --test mcp_principal_test && cargo clippy --workspace --all-targets -- -D warnings`.
+
+### Task 7c: SSE Streaming, Handover Endpoint, Telemetry & Wiring `triage-api` (Size: M — 6 files)
+**Files:** `src/api/{router,sse,guard}.rs`; `src/api/handlers/{sessions,health}.rs`; `src/telemetry.rs`; `src/bin/triage-api.rs` (< 25 baris); `tests/{sse_test.rs,telemetry_redaction_test.rs}`
+
+**Steps (RED → GREEN):**
+1. Test gagal: urutan event `stage→token→citations→done`; `done` tepat sekali termasuk jalur error; timeout SSE → `event: error` + `done {partial:true}` (sedangkan `?stream=false` → 504); `POST /handover` hanya di `VERDICT` (selain itu 409) dan memuat sitasi approved; `telemetry_redaction` (tanpa token/URL/kredensial, `statement_name` saja).
+2. Implement + `run_api()`.
+3. Verify: `cargo test -p triage-engine --test sse_test --test telemetry_redaction_test && cargo clippy --workspace --all-targets -- -D warnings`.
 
 ### Task 8: Final Gate, Live End-to-End & Fresh-Context Review (Size: M — 4 files)
-**Files:** `tests/live/{postgres_live_test.rs, triage_live_test.rs}`, `progress.md`, `feature_list.json`, `session-handoff.md`
+**Files:** `tests/{postgres_live_test.rs,triage_live_test.rs}`, `progress.md`, `feature_list.json`, `session-handoff.md`
 
 **Steps:**
-1. Full offline: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo llvm-cov --workspace --fail-under-lines 80`, `cargo test zero_db_policy`.
-2. Live di `lightvela-vm`: `TRIAGE_TEST_DATABASE_URL` + `QDRANT_TEST_URL` + `TRIAGE_MODEL_BASE_URL` → sesi `INTERVIEW→ANALYZE→CONFIRM→VERDICT` nyata, `NoSopMatch` mencatat gap, aset `approved` dilayani.
-3. `gitleaks detect --source . --redact --no-banner` + `bash ./init.sh` (dengan `PATH=$HOME/.local/bin:$PATH`; D7).
-4. Fresh-context adversarial review (subagent `code-reviewer`) atas seluruh crate; perbaiki Critical/Important via TDD; re-verify semua gate.
-5. Update `feature_list.json` (`F3`), `progress.md`, `session-handoff.md` + handoff Obsidian.
+1. Offline penuh: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo llvm-cov --workspace --fail-under-lines 80`, `cargo test zero_db_policy`.
+2. Live: `TRIAGE_TEST_DATABASE_URL` + `QDRANT_TEST_URL` + `TRIAGE_MODEL_BASE_URL` → sesi `INTERVIEW→ANALYZE→CONFIRM→VERDICT` nyata, `NoSopMatch` mencatat gap, aset approved dilayani, preview admin bekerja.
+3. `gitleaks detect --source . --redact --no-banner` + `bash ./init.sh` (D7 sudah diperbaiki pada Task 1).
+4. Fresh-context adversarial review (subagent `code-reviewer`); perbaiki Critical/Important via TDD; re-verify.
+5. Update `feature_list.json`/`progress.md`/`session-handoff.md` dengan bukti perintah + keluaran.
 
 ### Checkpoint 2 (Module 3 Complete Gate)
-- Seluruh gate offline + live PASS, `llvm-cov ≥ 80%`, 0 fmt/clippy/gitleaks, `zero_db_policy` PASS, review fresh-context bersih, dokumen state diperbarui.
+- Semua gate PASS, coverage workspace ≥ 80%, 0 fmt/clippy/gitleaks, `zero_db_policy` PASS, review fresh-context bersih, dokumen state diperbarui.
 
 ## 5. Estimasi Ukuran & Risiko
 
 | Task | Ukuran | Risiko utama | Mitigasi |
 | :--- | :---: | :--- | :--- |
-| 1 | S | `sqlx 0.9` menarik banyak dependensi transitif → coverage & build time | `default-features = false` + hanya fitur yang dipakai |
-| 2 | M | Parameter `argon2` memperlambat test | Parameter produksi di kode, parameter test diturunkan lewat `Argon2Config` di-inject |
-| 3 | L | Trigger + advisory lock bisa deadlock | `pg_advisory_xact_lock` per transaksi, tanpa lock bersarang; test konkuren wajib |
-| 4 | M | Guard state machine bocor | `match` exhaustive + test per pasangan + tidak ada default arm |
-| 5 | M | Kontrak Modul #2 berubah | Pakai trait yang ada; `PartialUpsert` di-retry, bukan diabaikan |
-| 6 | M | Path traversal pada `local://` | Kanonik + `starts_with` + tolak `..`/nama perangkat |
-| 7 | L | `rmcp`/`rig-core` API berbeda dari asumsi | Spike S4/S5 sebelum implementasi; adaptor terisolasi |
-| 8 | M | Coverage jatuh karena crate baru | Test offline menyeluruh; hindari glue tebal |
+| 1 | S | Fitur crate berubah antar versi | Bukti `cargo tree` + test konfigurasi |
+| 2 | M | Parameter `argon2` memperlambat test | Parameter produksi di kode, di-inject untuk test |
+| 3 | L | Trigger + advisory lock deadlock | Satu kunci per transaksi; test konkuren wajib |
+| 4 | M | Guard state machine bocor | `match` exhaustive; enum `ConfirmedAnalysis` bertipe |
+| 5 | L | Split-brain registrasi | Urutan §8.4 diuji dengan fake store yang gagal |
+| 6 | M | Path traversal / kebocoran aset | Kanonik + `starts_with` + matriks test |
+| 7a | L | API `rig-core` berbeda | Spike S5 + adapter terisolasi |
+| 7b | M | API `rmcp 1.4.0` berbeda | Spike S4; stop & ajukan ADR bila gagal |
+| 7c | M | SSE bocor resource | `done` dijamin + flush audit |
+| 8 | M | Coverage jatuh karena crate baru | Trait repository + fake; bin tipis |

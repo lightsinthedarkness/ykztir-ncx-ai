@@ -43,4 +43,4 @@ Source plan: [tasks/plan-sop-memory-rag.md](plan-sop-memory-rag.md)
   - Dependencies: Tasks 1–5
 
 ### Checkpoint 2 (Module 2 Complete Gate)
-- [ ] All offline & live tests PASS, offline workspace `llvm-cov >= 80%`, `0` fmt/clippy/gitleaks issues, `zero_db_policy` PASS, Fresh-Context Code Review clean, `feature_list.json` (`F2` = `done`), `progress.md`, `session-handoff.md`, & Obsidian handoff updated.
+- [x] All offline & live tests PASS, offline workspace `llvm-cov >= 80%`, `0` fmt/clippy/gitleaks issues, `zero_db_policy` PASS, Fresh-Context Code Review clean (`APPROVED` after resolving 11/11 findings in `aabc617`), `feature_list.json` (`F2` = `done`), `progress.md`, `session-handoff.md`, & Obsidian handoff updated.

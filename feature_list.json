@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Module 2 (F2-sop-memory-rag) Spec Approved & Hardened (Spike S2 + S2b Verified) — Ready for Phase 2 Plan & TDD",
+  "active_phase": "Module 2 (F2-sop-memory-rag) DONE & APPROVED (feat/sop-memory-rag) — Ready for Merge to main & Module 3 (F3-triage-engine-api)",
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -26,9 +26,9 @@
       "name": "Hybrid SOP Memory & Retrieval Engine (Rust + Qdrant + fastembed)",
       "description": "Rust crates/sop-memory-rag (qdrant-client 1.20.0 + fastembed 7.8.0 offline local-disk, rustls-tls) 1x RPC query_batch Hybrid Search (Dense bge-m3 INT8 + BM25 Full-Text custom ID/EN stopwords + vector-ranked strict_tokens) + Rust RRF + calibrated NoSopMatch gate + optional Reranker (NoopReranker default CPU; GPU opt-in) + race-safe Temporal Versioning & ACL consuming sop-core IngestResult.",
       "module": "sop-memory-rag",
-      "status": "in_progress",
+      "status": "done",
       "dependencies": ["F1-sop-ingestion"],
-      "verification": "Spike S2 + S2b verified on lightvela-vm (embed+hybrid p95 28.6 ms; OOD max 0.494 vs in-domain min 0.552 -> min_dense_cosine=0.52; max_length=1024 4800-char chunk 1.53s / 1.24GB RSS); SPEC-sop-memory-rag.md approved & hardened after 2-pass adversarial audits."
+      "verification": "Verified on lightvela-vm (rustc 1.100.1, Qdrant 1.20.2 at 100.76.73.71:6334, bge-m3-onnx-int8) after fresh-context adversarial review (3aaf5bb8) & re-audit APPROVED (11/11 findings fixed in aabc617): cargo fmt --all -- --check PASS; cargo clippy --workspace --all-targets -- -D warnings PASS (0 warnings, 0 unsafe, 0 #[allow]); cargo test --workspace 77/77 PASS offline (7 sop-core, 37 sop-ingestion, 33 sop-memory-rag); cargo llvm-cov --workspace --fail-under-lines 80 PASS (80.17% lines offline); live embedder_live_test PASS (5.81s, dim 1024, max_length 1024, 4800-char chunk, repeat>=0.9999, cross-batch>=0.98); live qdrant_live_test PASS (5.04s, 11/11 OOD NoSopMatch, near-collision #1, v1->v2 zero leakage, live Recall@5>=90%, p95<=800ms, collections: []); zero_db_policy PASS; gitleaks 0 leaks; bash ./init.sh PASS."
     },
     {
       "id": "F3-triage-engine-api",

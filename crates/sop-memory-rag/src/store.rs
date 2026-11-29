@@ -1,0 +1,600 @@
+use crate::embedder::DenseEmbedder;
+use crate::error::{PartialUpsertReport, SopMemoryError, SopMemoryErrorCode};
+use crate::models::{SopMemoryConfig, UpsertOptions, UpsertReport};
+use crate::tokens::{build_lexical_text, chunk_point_id, extract_strict_tokens};
+use crate::transport::{
+    ChunkPayload, PayloadIndexKind, PayloadIndexSpec, PayloadUpdate, PointFilter, QdrantTransport,
+    StoredPoint,
+};
+use chrono::{DateTime, Utc};
+use sop_core::{scrub_secrets, sha256_text, IngestResult};
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+const LONG_CHUNK_CHAR_THRESHOLD: usize = 1500;
+
+pub const REQUIRED_PAYLOAD_INDEXES: &[PayloadIndexSpec] = &[
+    PayloadIndexSpec {
+        field_name: "doc_id",
+        kind: PayloadIndexKind::Keyword,
+    },
+    PayloadIndexSpec {
+        field_name: "segment",
+        kind: PayloadIndexKind::Keyword,
+    },
+    PayloadIndexSpec {
+        field_name: "source_type",
+        kind: PayloadIndexKind::Keyword,
+    },
+    PayloadIndexSpec {
+        field_name: "doc_version",
+        kind: PayloadIndexKind::Integer,
+    },
+    PayloadIndexSpec {
+        field_name: "is_active",
+        kind: PayloadIndexKind::Bool,
+    },
+    PayloadIndexSpec {
+        field_name: "valid_from",
+        kind: PayloadIndexKind::Datetime,
+    },
+    PayloadIndexSpec {
+        field_name: "role_acl",
+        kind: PayloadIndexKind::Keyword,
+    },
+    PayloadIndexSpec {
+        field_name: "ingest_run_id",
+        kind: PayloadIndexKind::Keyword,
+    },
+    PayloadIndexSpec {
+        field_name: "strict_tokens",
+        kind: PayloadIndexKind::Keyword,
+    },
+    PayloadIndexSpec {
+        field_name: "lexical_text",
+        kind: PayloadIndexKind::TextBm25,
+    },
+];
+
+#[async_trait::async_trait]
+pub trait SopVectorStore: Send + Sync {
+    async fn ensure_collection(&self) -> Result<(), SopMemoryError>;
+    async fn health_check(&self) -> Result<(), SopMemoryError>;
+    async fn upsert_ingest_result(
+        &self,
+        result: &IngestResult,
+        opts: UpsertOptions,
+    ) -> Result<UpsertReport, SopMemoryError>;
+    async fn archive_document(
+        &self,
+        doc_id: &str,
+        archived_at: DateTime<Utc>,
+    ) -> Result<u64, SopMemoryError>;
+    async fn active_version(&self, doc_id: &str) -> Result<Option<NonZeroU32>, SopMemoryError>;
+}
+
+pub struct QdrantSopStore<T: QdrantTransport, E: DenseEmbedder> {
+    config: SopMemoryConfig,
+    transport: Arc<T>,
+    embedder: Arc<E>,
+    doc_locks: StdMutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+}
+
+impl<T: QdrantTransport, E: DenseEmbedder> QdrantSopStore<T, E> {
+    pub fn new(
+        config: SopMemoryConfig,
+        transport: Arc<T>,
+        embedder: Arc<E>,
+    ) -> Result<Self, SopMemoryError> {
+        config.validate()?;
+        if embedder.dimension() == 0 || embedder.max_length() == 0 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "embedder dimension and max_length must be > 0",
+            ));
+        }
+        Ok(Self {
+            config,
+            transport,
+            embedder,
+            doc_locks: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    fn doc_lock(&self, doc_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self
+            .doc_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, w| w.strong_count() > 0);
+        if let Some(existing) = map.get(doc_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let fresh = Arc::new(AsyncMutex::new(()));
+        map.insert(doc_id.to_string(), Arc::downgrade(&fresh));
+        fresh
+    }
+
+    fn validate_doc_id(doc_id: &str) -> Result<(), SopMemoryError> {
+        if doc_id.is_empty() || doc_id != doc_id.trim() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "doc_id must be non-empty and trimmed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_ingest_input(
+        result: &IngestResult,
+        opts: UpsertOptions,
+    ) -> Result<(), SopMemoryError> {
+        if opts.batch_size == 0 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "UpsertOptions.batch_size must be > 0",
+            ));
+        }
+        let meta = &result.metadata;
+        if meta.doc_id.is_empty() || meta.doc_id != meta.doc_id.trim() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "metadata.doc_id must be non-empty and trimmed",
+            ));
+        }
+        if !meta.is_active || meta.valid_until.is_some() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "active ingest requires metadata.is_active == true and metadata.valid_until == None",
+            ));
+        }
+        if result.chunks.is_empty() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "IngestResult.chunks must not be empty",
+            ));
+        }
+
+        let mut seen_ids = HashSet::with_capacity(result.chunks.len());
+        for chunk in &result.chunks {
+            if chunk.chunk_id.is_empty() || chunk.chunk_id != chunk.chunk_id.trim() {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidChunk,
+                    "chunk.chunk_id must be non-empty and trimmed",
+                ));
+            }
+            if !seen_ids.insert(chunk.chunk_id.as_str()) {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidChunk,
+                    "duplicate chunk_id within IngestResult",
+                ));
+            }
+            if chunk.content.trim().is_empty() {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidChunk,
+                    "chunk.content must not be empty",
+                ));
+            }
+            if !chunk.is_active || chunk.valid_until.is_some() {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidChunk,
+                    "active ingest requires chunk.is_active == true and chunk.valid_until == None",
+                ));
+            }
+            if chunk.doc_id != meta.doc_id
+                || chunk.doc_version != meta.doc_version
+                || chunk.segment != meta.segment
+                || chunk.source_type != meta.source_type
+            {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidChunk,
+                    "chunk metadata does not match IngestResult.metadata",
+                ));
+            }
+            if chunk.asset_ids.len() != chunk.asset_captions.len() {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidChunk,
+                    "chunk asset_ids and asset_captions length mismatch",
+                ));
+            }
+            if chunk.role_acl.is_empty()
+                || chunk.role_acl.iter().any(|r| r.is_empty() || r != r.trim())
+            {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidRoleAcl,
+                    "chunk.role_acl must be non-empty and contain only trimmed non-empty roles",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn embed_batch_checked(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+        let timeout = Duration::from_millis(self.config.ingest_batch_timeout_ms);
+        let vectors = tokio::time::timeout(timeout, self.embedder.embed(texts))
+            .await
+            .map_err(|_| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::EmbeddingFailed,
+                    "ingestion embedding batch timed out",
+                )
+            })??;
+        let expected_dim = self.embedder.dimension();
+        if vectors.len() != texts.len() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::EmbeddingFailed,
+                "embedder returned mismatched vector count",
+            ));
+        }
+        for vec in &vectors {
+            if vec.len() != expected_dim || vec.iter().any(|x| !x.is_finite()) {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::EmbeddingFailed,
+                    "embedder returned wrong vector dimension or non-finite values",
+                ));
+            }
+        }
+        Ok(vectors)
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, E> {
+    async fn ensure_collection(&self) -> Result<(), SopMemoryError> {
+        let expected_dim = self.embedder.dimension() as u64;
+        let existing = self
+            .transport
+            .collection_schema(&self.config.collection)
+            .await?;
+
+        let existing_indexes = match existing {
+            None => {
+                self.transport
+                    .create_collection(&self.config.collection, expected_dim)
+                    .await?;
+                HashMap::new()
+            }
+            Some(schema) => {
+                if schema.dense_dim != expected_dim || !schema.is_cosine {
+                    return Err(SopMemoryError::new(
+                        SopMemoryErrorCode::SchemaMismatch,
+                        "existing Qdrant collection has incompatible dense vector dimension or distance",
+                    ));
+                }
+                schema.payload_indexes
+            }
+        };
+
+        for spec in REQUIRED_PAYLOAD_INDEXES {
+            match existing_indexes.get(spec.field_name) {
+                None => {
+                    self.transport
+                        .create_payload_index(&self.config.collection, *spec)
+                        .await?;
+                }
+                Some(kind) if *kind == spec.kind => {}
+                Some(_) => {
+                    return Err(SopMemoryError::new(
+                        SopMemoryErrorCode::SchemaMismatch,
+                        format!(
+                            "existing payload index '{}' has incompatible type",
+                            spec.field_name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn health_check(&self) -> Result<(), SopMemoryError> {
+        self.transport.health_check(&self.config.collection).await
+    }
+
+    async fn upsert_ingest_result(
+        &self,
+        result: &IngestResult,
+        opts: UpsertOptions,
+    ) -> Result<UpsertReport, SopMemoryError> {
+        // Step 1: fail-closed validation before lock / Qdrant
+        Self::validate_ingest_input(result, opts)?;
+
+        let meta = &result.metadata;
+        let doc_id = meta.doc_id.as_str();
+
+        // Step 2: acquire per-doc_id async lock
+        let lock = self.doc_lock(doc_id);
+        let _guard = lock.lock().await;
+
+        // Step 3: rollback guard against max known version (active + archived)
+        if let Some(max_v) = self
+            .transport
+            .max_doc_version(&self.config.collection, doc_id, false)
+            .await?
+        {
+            if meta.doc_version < max_v && !opts.allow_version_rollback {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::StaleVersionRejected,
+                    format!(
+                        "doc_version {} is older than known version {} for doc_id '{}'",
+                        meta.doc_version, max_v, doc_id
+                    ),
+                ));
+            }
+        }
+
+        // Step 4: scrub, extract strict_tokens, warn on long heuristic, & length-sorted batch embed
+        let run_id = Uuid::new_v4().to_string();
+        let warn_char_limit = self.embedder.max_length().saturating_mul(3);
+        let mut prepared_payloads = Vec::with_capacity(result.chunks.len());
+        for chunk in &result.chunks {
+            let scrubbed_path: Vec<String> = chunk
+                .section_path
+                .iter()
+                .map(|s| scrub_secrets(s))
+                .collect();
+            let scrubbed_heading = scrub_secrets(&chunk.section_heading);
+            let scrubbed_content = scrub_secrets(&chunk.content);
+            let scrubbed_captions: Vec<String> = chunk
+                .asset_captions
+                .iter()
+                .map(|s| scrub_secrets(s))
+                .collect();
+            let content_sha256 = sha256_text(&scrubbed_content);
+            let lexical_text =
+                build_lexical_text(&scrubbed_path, &scrubbed_content, &scrubbed_captions);
+            let char_len = lexical_text.chars().count();
+            if char_len > warn_char_limit {
+                tracing::warn!(
+                    chunk_id = %chunk.chunk_id,
+                    char_len,
+                    max_length = self.embedder.max_length(),
+                    "chunk lexical_text exceeds conservative 3x max_length heuristic and may be truncated"
+                );
+            }
+            let strict_tokens = extract_strict_tokens(&lexical_text).all_tokens();
+            prepared_payloads.push(ChunkPayload {
+                chunk_id: chunk.chunk_id.clone(),
+                chunk_index: chunk.chunk_index,
+                doc_id: chunk.doc_id.clone(),
+                source_filename: chunk.source_filename.clone(),
+                source_file_sha256: chunk.source_file_sha256.clone(),
+                segment: chunk.segment,
+                source_type: chunk.source_type,
+                doc_version: chunk.doc_version,
+                is_active: true,
+                valid_from: meta.valid_from,
+                valid_until: None,
+                role_acl: chunk.role_acl.clone(),
+                section_path: scrubbed_path,
+                section_heading: scrubbed_heading,
+                content: scrubbed_content,
+                has_code_or_cli: chunk.has_code_or_cli,
+                oversized_atomic_split: chunk.oversized_atomic_split,
+                asset_ids: chunk.asset_ids.clone(),
+                asset_captions: scrubbed_captions,
+                content_sha256,
+                lexical_text,
+                strict_tokens,
+                ingest_run_id: run_id.clone(),
+            });
+        }
+
+        // Sort indices by char length; short chunks batched up to opts.batch_size, >1500 chars forced batch=1
+        let mut order: Vec<usize> = (0..prepared_payloads.len()).collect();
+        order.sort_by_key(|&i| prepared_payloads[i].lexical_text.chars().count());
+
+        let mut embeddings: Vec<Option<Vec<f32>>> = vec![None; prepared_payloads.len()];
+        let mut cursor = 0usize;
+        while cursor < order.len() {
+            let first_len = prepared_payloads[order[cursor]]
+                .lexical_text
+                .chars()
+                .count();
+            let batch_indices: Vec<usize> = if first_len > LONG_CHUNK_CHAR_THRESHOLD {
+                let slice = vec![order[cursor]];
+                cursor += 1;
+                slice
+            } else {
+                let mut batch = Vec::with_capacity(opts.batch_size);
+                while cursor < order.len() && batch.len() < opts.batch_size {
+                    let len = prepared_payloads[order[cursor]]
+                        .lexical_text
+                        .chars()
+                        .count();
+                    if len > LONG_CHUNK_CHAR_THRESHOLD {
+                        break;
+                    }
+                    batch.push(order[cursor]);
+                    cursor += 1;
+                }
+                batch
+            };
+
+            let batch_texts: Vec<String> = batch_indices
+                .iter()
+                .map(|&idx| prepared_payloads[idx].lexical_text.clone())
+                .collect();
+            let vecs = self.embed_batch_checked(&batch_texts).await?;
+            for (idx, vec) in batch_indices.into_iter().zip(vecs) {
+                embeddings[idx] = Some(vec);
+            }
+        }
+
+        // Step 5: upsert new version points (wait = true)
+        let mut points = Vec::with_capacity(prepared_payloads.len());
+        for (payload, maybe_vec) in prepared_payloads.into_iter().zip(embeddings) {
+            let dense_vector = maybe_vec.ok_or_else(|| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::EmbeddingFailed,
+                    "missing embedding vector after batching",
+                )
+            })?;
+            let point_id = chunk_point_id(&payload.doc_id, payload.doc_version, &payload.chunk_id);
+            points.push(StoredPoint {
+                point_id,
+                dense_vector,
+                payload,
+            });
+        }
+        let points_upserted = points.len();
+        self.transport
+            .upsert_points(&self.config.collection, points)
+            .await?;
+
+        // Step 6: count & deactivate older/other active versions (wait = true)
+        let deactivate_filter = if opts.allow_version_rollback {
+            PointFilter {
+                doc_id: Some(doc_id.to_string()),
+                is_active: Some(true),
+                doc_version_ne: Some(meta.doc_version.get()),
+                ..Default::default()
+            }
+        } else {
+            PointFilter {
+                doc_id: Some(doc_id.to_string()),
+                is_active: Some(true),
+                doc_version_lt: Some(meta.doc_version.get()),
+                ..Default::default()
+            }
+        };
+        let to_deactivate = match self
+            .transport
+            .count_points(&self.config.collection, &deactivate_filter)
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(SopMemoryError::partial_upsert(
+                    format!("step 6 count failed after upsert: {}", e.message),
+                    PartialUpsertReport {
+                        failed_step: "deactivate_old_versions".to_string(),
+                        points_upserted,
+                        points_deactivated: 0,
+                        points_pruned: 0,
+                    },
+                ));
+            }
+        };
+        let points_deactivated = if to_deactivate > 0 {
+            let update = PayloadUpdate {
+                is_active: false,
+                valid_until: Utc::now().max(meta.valid_from),
+            };
+            if let Err(e) = self
+                .transport
+                .set_payload(&self.config.collection, &deactivate_filter, &update)
+                .await
+            {
+                return Err(SopMemoryError::partial_upsert(
+                    format!("step 6 deactivate failed after upsert: {}", e.message),
+                    PartialUpsertReport {
+                        failed_step: "deactivate_old_versions".to_string(),
+                        points_upserted,
+                        points_deactivated: 0,
+                        points_pruned: 0,
+                    },
+                ));
+            }
+            to_deactivate
+        } else {
+            0
+        };
+
+        // Step 7: O(1) count & prune stale chunks from previous uploads of the same (doc_id, doc_version)
+        let prune_filter = PointFilter {
+            doc_id: Some(doc_id.to_string()),
+            doc_version_eq: Some(meta.doc_version.get()),
+            ingest_run_id_ne: Some(run_id),
+            ..Default::default()
+        };
+        let to_prune = match self
+            .transport
+            .count_points(&self.config.collection, &prune_filter)
+            .await
+        {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(SopMemoryError::partial_upsert(
+                    format!("step 7 prune count failed: {}", e.message),
+                    PartialUpsertReport {
+                        failed_step: "prune_stale_chunks".to_string(),
+                        points_upserted,
+                        points_deactivated,
+                        points_pruned: 0,
+                    },
+                ));
+            }
+        };
+        let points_pruned = if to_prune > 0 {
+            if let Err(e) = self
+                .transport
+                .delete_points(&self.config.collection, &prune_filter)
+                .await
+            {
+                return Err(SopMemoryError::partial_upsert(
+                    format!("step 7 prune delete failed: {}", e.message),
+                    PartialUpsertReport {
+                        failed_step: "prune_stale_chunks".to_string(),
+                        points_upserted,
+                        points_deactivated,
+                        points_pruned: 0,
+                    },
+                ));
+            }
+            to_prune
+        } else {
+            0
+        };
+
+        Ok(UpsertReport {
+            points_upserted,
+            points_deactivated,
+            points_pruned,
+        })
+    }
+
+    async fn archive_document(
+        &self,
+        doc_id: &str,
+        archived_at: DateTime<Utc>,
+    ) -> Result<u64, SopMemoryError> {
+        Self::validate_doc_id(doc_id)?;
+        let lock = self.doc_lock(doc_id);
+        let _guard = lock.lock().await;
+
+        let filter = PointFilter {
+            doc_id: Some(doc_id.to_string()),
+            is_active: Some(true),
+            ..Default::default()
+        };
+        let count = self
+            .transport
+            .count_points(&self.config.collection, &filter)
+            .await?;
+        if count > 0 {
+            self.transport
+                .set_payload(
+                    &self.config.collection,
+                    &filter,
+                    &PayloadUpdate {
+                        is_active: false,
+                        valid_until: archived_at,
+                    },
+                )
+                .await?;
+        }
+        Ok(count)
+    }
+
+    async fn active_version(&self, doc_id: &str) -> Result<Option<NonZeroU32>, SopMemoryError> {
+        Self::validate_doc_id(doc_id)?;
+        self.transport
+            .max_doc_version(&self.config.collection, doc_id, true)
+            .await
+    }
+}

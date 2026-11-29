@@ -2,6 +2,7 @@ pub mod embedder;
 pub mod error;
 pub mod models;
 pub mod reranker;
+pub mod store;
 pub mod tokens;
 pub mod transport;
 
@@ -13,6 +14,7 @@ pub use models::{
     DEFAULT_BGE_M3_DIM, MAX_MODEL_CONTEXT_LENGTH,
 };
 pub use reranker::{NoopReranker, Reranker};
+pub use store::{QdrantSopStore, SopVectorStore, REQUIRED_PAYLOAD_INDEXES};
 pub use tokens::{
     build_lexical_text, chunk_point_id, cosine_similarity, custom_stopwords, extract_strict_tokens,
     StrictTokens, MAX_STRICT_TOKENS_PER_CHUNK,

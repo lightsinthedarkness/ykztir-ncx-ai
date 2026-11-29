@@ -25,7 +25,7 @@ Source plan: [tasks/plan-sop-memory-rag.md](plan-sop-memory-rag.md)
 
 ## Phase 2: Core Production Store & Hybrid Retrieval Engine (Tasks 4–5)
 
-- [ ] **Task 4: `store.rs` — `QdrantSopStore<T, E>` (Schema, `Weak` Lock, 7-Step Zero-Downtime Upsert, Archive, Health)** *(Size: M — 2 files)*
+- [x] **Task 4: `store.rs` — `QdrantSopStore<T, E>` (Schema, `Weak` Lock, 7-Step Zero-Downtime Upsert, Archive, Health)** *(Size: M — 2 files)*
   - Acceptance: Fallible `QdrantSopStore::new()`; idempotent `ensure_collection()` + `SCHEMA_MISMATCH`; strict step-1 validation (untrimmed `doc_id`/`role_acl`, `is_active`, `valid_until`); defense-in-depth scrub + recomputed `content_sha256`; `Weak` per-`doc_id` lock + `retain()` cleanup serializes concurrent `v2`/`v3`; 7-step upsert-before-deactivate (`doc_version < new_ver`) + O(1) `ingest_run_id` prune + `Err(PartialUpsert)` with `partial_report`; length-sorted batching (`batch=1` for `> 1500` chars) + char heuristic `tracing::warn!`; `archive_document`, `active_version`, `health_check`.
   - Verify: `cargo test -p sop-memory-rag --test versioning_test && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Tasks 1–3

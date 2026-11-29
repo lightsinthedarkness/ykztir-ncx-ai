@@ -20,6 +20,7 @@ target/
 # Local runtime data, scratch & logs
 .data/
 .scratch/
+.superpowers/
 .archify/
 docs/diagrams/*.finalize*.json
 docs/diagrams/*.browser-check.json

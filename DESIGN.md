@@ -118,6 +118,26 @@ flowchart TD
 
 > Versi interaktif **Archify** (zoom, pan, dark/light toggle): [`docs/diagrams/sop-triage-lifecycle.html`](docs/diagrams/sop-triage-lifecycle.html)
 
+### 2.3 Alur Data Multimodal SOP Ingestion & Hybrid RAG (Pure Rust)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/sop-rag-dataflow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/diagrams/sop-rag-dataflow-light.svg">
+  <img alt="NCX Multimodal SOP Ingestion & Hybrid RAG Data Flow (Pure Rust)" src="docs/diagrams/sop-rag-dataflow-dark.svg" width="100%">
+</picture>
+
+> Versi interaktif **Archify**: [`docs/diagrams/sop-rag-dataflow.html`](docs/diagrams/sop-rag-dataflow.html)
+
+### 2.4 Alur Request End-to-End Triage Agent (Sequence)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/sop-triage-sequence-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/diagrams/sop-triage-sequence-light.svg">
+  <img alt="NCX Triage Agent End-to-End Request Sequence (Pure Rust On-Prem)" src="docs/diagrams/sop-triage-sequence-dark.svg" width="100%">
+</picture>
+
+> Versi interaktif **Archify**: [`docs/diagrams/sop-triage-sequence.html`](docs/diagrams/sop-triage-sequence.html)
+
 ---
 
 ## 3. Batasan Arsitektural & Pola Terbaik (Design 2.5)

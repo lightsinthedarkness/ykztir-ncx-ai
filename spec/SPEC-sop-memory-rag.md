@@ -88,7 +88,7 @@ Membangun crate **100% Pure Rust 2021** `crates/sop-memory-rag` yang mengonsumsi
 - **`strict_tokens` (pengenal teknis ber-spesifisitas tinggi saja — *case-insensitive* `(?i)`, dinormalisasi huruf kecil, diprioritaskan sebelum batas 64 token/chunk):**
   1. **Prioritas 1 — Kode error Oracle/Siebel:** `(?i)\bORA-\d{4,5}\b`, `(?i)\bSBL-[A-Z]{3}-\d{5}\b`
   2. **Prioritas 2 — Nama tabel Siebel/NCX:** `(?i)\b(?:S|CX|EIM)_[A-Z0-9_]{2,}\b`
-  3. **Prioritas 3 — Path konfigurasi/biner server:** `/(?:opt|etc|var|usr)/[a-zA-Z0-9_./-]+` (pangkas tanda baca ujung `.`, `,`, `;`, `)`, `]`, `/`)
+  3. **Prioritas 3 — Path konfigurasi/biner server:** `(?:^|[\s"'(\[=])(/(?:opt|etc|var|usr)/[a-zA-Z0-9_./-]+)` (pangkas tanda baca ujung `.`, `,`, `;`, `)`, `]`, `/`) — berpartisipasi di Leg C & RRF, namun **hanya Prioritas 1–2** (`ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*`) yang mendapat bypass `min_dense_cosine` tanpa syarat (Prioritas 3 tetap memerlukan `dense_cosine >= min_lexical_floor_cosine` agar path umum seperti `/etc/hosts` tidak membobol `NoSopMatch`).
   - *Bukan `strict_tokens`:* kata/perintah CLI umum (`chmod`, `chown`, `openssl`, `sqlplus`, `systemctl`, flag `-f`/`-v`) **tidak** masuk `strict_tokens` agar query OOD seperti *"cara chmod file musik di laptop pribadi"* tidak pernah membobol `NoSopMatch`; kata-kata tersebut tetap ditangani oleh BM25 + Dense.
 - **Point ID (tercakup per dokumen & versi):** `Uuid::new_v5(&CHUNK_POINT_NAMESPACE, format!("{}\0{}\0{}", doc_id, doc_version, chunk_id).as_bytes())`.
 
@@ -100,7 +100,7 @@ Membangun crate **100% Pure Rust 2021** `crates/sop-memory-rag` yang mengonsumsi
    - `result.chunks.is_empty()` → `INVALID_CHUNK`.
    - Tiap chunk: `chunk_id.is_empty()` atau `chunk_id != chunk_id.trim()`, `content.trim().is_empty()`, `!chunk.is_active`, `chunk.valid_until.is_some()`, `doc_id`/`doc_version`/`segment`/`source_type` tidak sama dengan `metadata`, `asset_ids.len() != asset_captions.len()`, atau `chunk_id` duplikat → `INVALID_CHUNK`.
    - Tiap chunk: `role_acl.is_empty()` atau ada entri `r.is_empty() || r != r.trim()` → `INVALID_ROLE_ACL`.
-2. **Akuisisi per-`doc_id` async lock (eviction otomatis via `Weak`):** `QdrantSopStore` memegang `Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>` untuk menserialisasi mutasi dokumen yang sama dalam satu proses tanpa pertumbuhan memori tak terbatas. *(Multi-replica di Modul #3 wajib menambah PostgreSQL `pg_advisory_xact_lock(hash(doc_id))`.)*
+2. **Akuisisi per-`doc_id` async lock (eviction otomatis via `Weak` + tombstone cleanup):** `QdrantSopStore` memegang `Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>` dan memanggil `map.retain(|_, w| w.strong_count() > 0)` saat akuisisi lock untuk menserialisasi mutasi dokumen yang sama dalam satu proses tanpa pertumbuhan *tombstone* tak terbatas. *(Multi-replica di Modul #3 wajib menambah PostgreSQL `pg_advisory_xact_lock(hash(doc_id))`.)*
 3. **Guard urutan versi (di dalam lock):** baca `max_known_version(doc_id)` (`scroll` dengan `order_by("doc_version", Direction::Desc)`, `limit = 1`, lintas titik aktif maupun terarsip). Bila `Some(max_v)` dan `metadata.doc_version < max_v` dan `!opts.allow_version_rollback` → `STALE_VERSION_REJECTED`.
 4. **Scrub, `strict_tokens`, warning heuristik, & Embed:** scrub seluruh field (§3.2), hasilkan `run_id = Uuid::new_v4().to_string()`, catat `tracing::warn!` bila `lexical_text.chars().count() > max_length * 3`, urutkan menurut panjang & embed per batch (`batch_size = 1` untuk chunk `> 1500` char) di bawah `ingest_batch_timeout_ms` + validasi dimensi & `is_finite()`.
 5. **Upsert titik versi baru (`wait = true`):** simpan dengan `is_active = true`, `valid_from = metadata.valid_from`, `valid_until = null`, `ingest_run_id = run_id`.
@@ -123,20 +123,21 @@ Membangun crate **100% Pure Rust 2021** `crates/sop-memory-rag` yang mengonsumsi
 
 ## 4. Hybrid Search, Filter Wajib & Gerbang `NoSopMatch`
 
-### 4.1 Alur (1× RPC `query_batch`, Semua Leg Terurut Semantik, `with_vectors(true)` di Leg B)
+### 4.1 Alur (1× RPC `query_batch`, Semua Leg Terurut Semantik, `VectorsSelector(["dense"])` di Leg B)
 ```text
 SearchRequest ─► validasi + scrub(query) ─► extract_strict_tokens(query) + embed(query) [query_timeout_ms]
  ─► Qdrant 1× RPC `query_batch` (filter keamanan F wajib dipasang di SETIAP leg):
       Leg A (Dense):  Query::new_nearest(q_vec), using "dense", filter F, with_payload=true, limit P
-      Leg B (BM25):   Query::new_text(query), using "lexical_text", filter F, with_payload=true, with_vectors=true, limit P
+      Leg B (BM25):   Query::new_text(query), using "lexical_text", filter F, with_payload=true,
+                      with_vectors=VectorsSelector(["dense"]), limit P   ← ekstrak named vector "dense" tanpa .unwrap()
       Leg C (Strict): HANYA jika query punya strict_tokens (ORA-*/SBL-*/S_*/CX_*/path):
                       Query::new_nearest(q_vec), using "dense", filter (F AND strict_tokens match any),
                       with_payload=true, limit P   ← terurut dense cosine, TIDAK PERNAH urutan UUID!
- ─► Untuk kandidat BM25-only (tidak muncul di top-P Leg A): hitung cosine eksak di Rust terhadap q_vec dari vektor Leg B (~0.01 ms)
- ─► Fusi RRF sisi Rust (k = config.rrf_k, default 60.0) + simpan (dense_cosine, bm25_score, strict_token_hit)
+ ─► Untuk kandidat BM25-only (tidak muncul di top-P Leg A): hitung cosine eksak di Rust terhadap q_vec dari vektor "dense" Leg B (~0.01 ms)
+ ─► Fusi RRF sisi Rust pada composite key `(doc_id, doc_version, chunk_id)` (k = config.rrf_k, default 60.0) + simpan (dense_cosine, bm25_score, strict_domain_id_hit)
  ─► Gerbang admisi dasar §4.3 (SELALU jalan sebelum rerank!)
- ─► Jika reranker.is_enabled(): rerank ≤ rerank_candidates (validasi is_finite()) + filter >= min_rerank_score (wajib Some)
- ─► Dedup chunk_id + highest-version collapse (hanya saat include_inactive == false)
+ ─► Jika reranker.is_enabled(): cek fail-closed `min_rerank_score.is_some()` + rerank ≤ rerank_candidates (validasi is_finite()) + filter >= min_rerank_score
+ ─► Dedup composite key `(doc_id, doc_version, chunk_id)` + highest-version collapse (hanya saat include_inactive == false)
  ─► Potong ke top_k ─► SearchResponse { status: Matched | NoSopMatch, hits }
 ```
 `P = max(20, top_k × 4)` untuk `search()`.
@@ -154,17 +155,17 @@ SearchRequest ─► validasi + scrub(query) ─► extract_strict_tokens(query)
 ### 4.3 Gerbang admisi `NoSopMatch` (terkalibrasi Spike S2b, anti-bypass)
 1. **Gerbang dasar (SELALU dijalankan sebelum reranker):** kandidat lolos hanya jika memenuhi minimal satu syarat:
    - `dense_cosine >= config.min_dense_cosine` (default **`0.52`** — Spike S2b: maks OOD Indonesia = `0.494`, min in-domain = `0.552`), **ATAU**
-   - `strict_token_hit == true` (kecocokan eksak pada pengenal ketat `ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*`/path — bukan kata CLI umum!), **ATAU**
-   - `bm25_score >= config.min_bm25_solo_score` (default **`3.0`**) **DAN** `dense_cosine >= config.min_lexical_floor_cosine` (default **`0.35`**) *(berkat `with_vectors(true)` di Leg B, kandidat BM25-only tetap punya `dense_cosine` eksak sehingga tidak pernah gugur semu pada korpus besar!)*.
+   - `strict_domain_id_hit == true` (kecocokan eksak pada pengenal domain **Prioritas 1–2** `ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*` — bukan kata CLI umum maupun path OS generik seperti `/etc/hosts`!), **ATAU**
+   - (`bm25_score >= config.min_bm25_solo_score` (default **`3.0`**) **ATAU** `strict_path_hit == true`) **DAN** `dense_cosine >= config.min_lexical_floor_cosine` (default **`0.35`**) *(berkat `VectorsSelector(["dense"])` di Leg B, kandidat BM25-only tetap punya `dense_cosine` eksak sehingga tidak pernah gugur semu pada korpus besar!)*.
 2. **Gerbang reranker (saat `reranker.is_enabled() == true`):**
-   - `SopMemoryConfig::validate_for_reranker(reranker.is_enabled())` mewajibkan `min_rerank_score = Some(th)` (terhingga) — mustahil ada bypass `None`!
+   - Ditegakkan keras pada konstruktor fallible **`HybridRetriever::new(...) -> Result<Self, SopMemoryError>`** (wajib memanggil `config.validate_for_reranker(reranker.is_enabled())?`) **dan** cek *fail-closed* tambahan di `search()` (`Err(INVALID_ARGUMENT)` bila `reranker.is_enabled() && min_rerank_score.is_none()`) — mustahil ada bypass `None`!
    - `LocalOnnxReranker` (`fastembed::TextRerank`) menghasilkan skor *raw logit* (`f32`, tak terbatas, positif = relevan, negatif = tidak relevan; titik awal kalibrasi `0.0` di GPU). Kandidat dengan `score < th` dibuang.
 3. Jika 0 kandidat tersisa → `SearchResponse { status: MatchStatus::NoSopMatch, hits: vec![] }`.
 4. *Catatan kalibrasi:* Nilai awal `0.52` / `3.0` / `0.35` terkalibrasi pada Spike S2b (10 OOD vs 10 in-domain NCX) dan wajib diverifikasi ulang pada korpus SOP nyata ter-anonymize dari Owner.
 
 ### 4.4 Dedup & kontrol versi di sisi pencarian
-- Deduplikasi per `chunk_id` (pertahankan skor tertinggi).
-- **Hanya saat `req.include_inactive == false`:** per `doc_id`, pertahankan **seluruh** chunk milik `max_doc_version(doc_id)` dan buang chunk ber-`doc_version` lebih rendah. Saat `include_inactive == true` (`admin_sop`), seluruh versi tetap dikembalikan.
+- Deduplikasi dan akumulasi RRF memakai **composite key `(doc_id, doc_version, chunk_id)`** (konsisten dengan cakupan Point ID di §3.2 — mencegah kolisi lintas versi/dokumen bila pemanggil memakai `chunk_id` non-berversi).
+- **Hanya saat `req.include_inactive == false`:** per `doc_id`, pertahankan **seluruh** chunk milik `max_doc_version(doc_id)` dan buang chunk ber-`doc_version` lebih rendah. Saat `include_inactive == true` (`admin_sop`), seluruh versi (`v1` & `v2`) tetap dikembalikan.
 
 ### 4.5 Deteksi kemungkinan revisi (PRD FR-1)
 `find_similar_active_documents(caller_role, title_text, segment, limit)`:
@@ -347,6 +348,18 @@ pub struct SimilarDocCandidate {
     pub valid_from: DateTime<Utc>,
     pub score: f32,
 }
+
+// Fallible constructors (wajib menegakkan validasi config — mustahil bypass di runtime):
+// impl<T: QdrantTransport, E: DenseEmbedder> QdrantSopStore<T, E> {
+//     pub fn new(config: SopMemoryConfig, transport: T, embedder: E) -> Result<Self, SopMemoryError> {
+//         config.validate()?; ...
+//     }
+// }
+// impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R> {
+//     pub fn new(config: SopMemoryConfig, transport: T, embedder: E, reranker: R) -> Result<Self, SopMemoryError> {
+//         config.validate_for_reranker(reranker.is_enabled())?; ...
+//     }
+// }
 ```
 
 **Error contract (`crates/sop-memory-rag/src/error.rs`):**
@@ -400,7 +413,7 @@ crates/sop-memory-rag/
 
 ## 8. Testing Strategy
 
-- **Offline (`cargo test --workspace`, nol jaringan/Qdrant/model, target ≥ 80% `llvm-cov`):** seluruh logika produksi `QdrantSopStore`, `HybridRetriever`, `tokens`, dan `models` diuji langsung lewat trait tipis `QdrantTransport` + `FakeTransport` (menjaga margin coverage di atas 80%). Mencakup seluruh skenario validasi, *race* upsert konkuren, `PartialUpsert`, BM25-only cosine via `with_vectors(true)`, Leg C vector-ranked `strict_tokens`, penolakan OOD `chmod`/`nasi goreng`, reranker aktif + `min_rerank_score: None` → `INVALID_ARGUMENT`, serta `retrieval_recall` offline (Recall@5 ≥ 90%).
+- **Offline (`cargo test --workspace`, nol jaringan/Qdrant/model, target ≥ 80% `llvm-cov`):** seluruh logika produksi `QdrantSopStore`, `HybridRetriever`, `tokens`, dan `models` diuji langsung lewat trait tipis `QdrantTransport` + `FakeTransport` (menjaga margin coverage di atas 80%). Mencakup seluruh skenario validasi, konstruktor fallible `new()`, *race* upsert konkuren, `PartialUpsert`, BM25-only cosine via `VectorsSelector(["dense"])`, Leg C vector-ranked `strict_tokens`, penolakan OOD `chmod`/`/etc/hosts`/`nasi goreng`, dedup composite key `(doc_id, doc_version, chunk_id)` pada `include_inactive = true`, reranker aktif + `min_rerank_score: None` → `INVALID_ARGUMENT`, serta `retrieval_recall` offline (Recall@5 ≥ 90%).
 - **Live Qdrant (`qdrant_live_test.rs`, gerbang `QDRANT_TEST_URL`, teardown guard per-koleksi `test_sop_<uuid>`, bukan `#[ignore]`):** memverifikasi seluruh perilaku nyata di Qdrant `1.20.2` termasuk all-stopword query (`Ok(0 hits)`), negasi `"tidak bisa login"`, near-collision `ora-01017` vs `ORA-12154` & `S_ORDER_X` vs `S_ORDER`, 10 OOD Indonesia → `NoSopMatch`, `v1 → v2` zero leakage, `role_acl`, dan `retrieval_recall` live.
 - **Model Lokal (`embedder_live_test.rs`, gerbang `SOP_BGE_M3_DIR`):** memverifikasi pemuatan offline `bge-m3` INT8 (`max_length = 1024`), dimensi `1024`, chunk 4.800 char, dan stabilitas INT8 lintas ukuran batch (`cosine >= 0.999`).
 
@@ -410,15 +423,15 @@ crates/sop-memory-rag/
 
 1. **Zero Expired SOP Leakage & Race-Safe Versioning:** `v1 → v2` dan upsert konkuren tidak meninggalkan 0 versi aktif maupun membangkitkan versi basi; kegagalan parsial selalu `Err(PartialUpsert)` (dan 0% leakage pulih penuh setelah *retry*).
 2. **Fail-Closed Access:** 0 chunk tanpa/dengan `role_acl` tak cocok dikembalikan; filter terpasang di setiap leg `query_batch`; non-admin ditolak untuk `include_inactive` & `find_similar_active_documents`.
-3. **Presisi Hybrid & Pengenal Ketat:** `ora-01017` menang atas `ORA-12154`, `S_ORDER_X` menang atas `S_ORDER`, negasi `"tidak bisa login"` terjawab tepat, dan BM25-only recall pada korpus > 20 chunk tetap hidup berkat `with_vectors(true)`.
-4. **`NoSopMatch` Tahan Stopword & CLI OOD:** query OOD Bahasa Indonesia (*"nasi goreng"*, *"cuti tahunan"*, *"BPJS"*, *"chmod file musik"*) → `MatchStatus::NoSopMatch` (`hits = []`); reranker aktif tanpa `min_rerank_score` ditolak keras di `validate_for_reranker()`.
+3. **Presisi Hybrid & Pengenal Ketat:** `ora-01017` menang atas `ORA-12154`, `S_ORDER_X` menang atas `S_ORDER`, negasi `"tidak bisa login"` terjawab tepat, dan BM25-only recall pada korpus > 20 chunk tetap hidup berkat `VectorsSelector(["dense"])`.
+4. **`NoSopMatch` Tahan Stopword & CLI OOD:** query OOD Bahasa Indonesia (*"nasi goreng"*, *"cuti tahunan"*, *"BPJS"*, *"chmod file musik"*, *"/etc/hosts"*) → `MatchStatus::NoSopMatch` (`hits = []`); reranker aktif tanpa `min_rerank_score` ditolak keras di `HybridRetriever::new()` & `search()`.
 5. **Secret Hygiene:** 0 kredensial di payload Qdrant, input embedder, `api_key` `Debug`, error message, atau log.
 6. **Latensi:** `embed + hybrid` p95 ≤ 800 ms (baseline Spike S2: `28.6 ms` p95 untuk 2-leg 539-char di 2 vCPU; 3-leg `query_batch` pada `max_length = 1024` diverifikasi ulang di `qdrant_live_test.rs`); reranker hanya diaktifkan bila terukur lolos target yang sama.
 7. **Air-Gapped & Zero-DB:** 100% pemuatan model dari disk lokal (`rustls-tls`, nol `hf-hub`); nol crate Oracle/SSH (`zero_db_policy`).
 8. **Quality Gates:** `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo llvm-cov --workspace --fail-under-lines 80`, `gitleaks` PASS.
 
 **Boundaries**
-- **Always:** `wait = true` pada tulis; `Weak` per-`doc_id` lock; filter keamanan di setiap leg `query_batch`; `Query::new_nearest` pada Leg C; `with_vectors(true)` pada Leg B; scrub sebelum embed/upsert/query/log; validasi `is_finite()` & untrimmed input; ID titik scoped `(doc_id, doc_version, chunk_id)`.
+- **Always:** `wait = true` pada tulis; `Weak` per-`doc_id` lock + `retain` cleanup; filter keamanan di setiap leg `query_batch`; `Query::new_nearest` pada Leg C; `VectorsSelector(["dense"])` pada Leg B; konstruktor fallible `new()`; composite key `(doc_id, doc_version, chunk_id)` untuk RRF/dedup; scrub sebelum embed/upsert/query/log; validasi `is_finite()` & untrimmed input.
 - **Ask first:** menambah dependensi di luar §2; mengubah skema koleksi; mengaktifkan reranker secara default; mengubah ambang produksi `NoSopMatch`.
 - **Never:** `.unwrap()`/`.expect()` pada input/respons eksternal; `#[allow(warnings)]`/`unsafe`; mengunduh model saat runtime; melayani byte/URL gambar; menyentuh Oracle/SSH; menurunkan `CONSTRAINTS.md`; `#[ignore]` pada tes; menggemakan teks mentah pada error/log.
 

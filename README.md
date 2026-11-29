@@ -1,7 +1,7 @@
 # NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
 Sistem **100% Pure Rust On-Prem Local LLM + Multimodal RAG & Knowledge Automation** khusus **internal kantor operasional MO NCX** berbasis **Siebel CRM 16 + Oracle Database 12c** (`SOP EBIS`, `SOP RETAIL`, `SOP WIBS`). Dirancang dengan arsitektur **Design 2.5** ([ADR-001](docs/adr/ADR-001-hybrid-python-rust-and-jev-orchestrator.md), [ADR-002](docs/adr/ADR-002-internal-siebel16-oracle12c-zero-db-advisory-and-knowledge-automation.md), & [ADR-003](docs/adr/ADR-003-pure-rust-backend-workspace.md)):
-- **100% Pure Rust Backend Workspace (`ADR-003`):** Satu Cargo Workspace (`crates/sop-core`, `crates/sop-ingestion`, `crates/sop-memory-rag`, `crates/triage-engine`) tanpa Python runtime di server kantor — 1 binary statis (< 50 MB RAM idle), *compile-time type safety* lintas modul.
+- **100% Pure Rust Backend Workspace (`ADR-003`):** Satu Cargo Workspace (`crates/sop-core`, `crates/sop-ingestion`, `crates/sop-memory-rag`, `crates/triage-engine`) tanpa Python runtime di server kantor — 1 binary statis (logika API < 256 MB RAM di luar bobot model ML *in-process* `bge-m3` INT8 ~1.2 GB RSS per Spike S2/S2b), *compile-time type safety* lintas modul.
 - **Zero Direct DB / Zero Prod Touch (`ADR-002`):** AI **tidak** melakukan `SELECT`/`UPDATE` ke Oracle 12c maupun eksekusi ke server Siebel 16 — fokus penuh pada panduan *"bagaimana caranya..."*, analisa log paste user, referensi query/command siap salin, *Auto Handover Note*, dan *Auto SOP-Gap Detector*.
 - **100% On-Prem Intranet First + Standalone OpenDesign Portal:** Berjalan penuh di LAN kantor (`vLLM`/`Ollama`, Qdrant, MinIO, PostgreSQL 16, Langfuse, **OpenDesign Web Portal** yang terpisah penuh dari `ncxall.my.id/dashboard`), dengan **Jev (`E1`)** opsional + *offline local fallback*.
 
@@ -50,7 +50,8 @@ Baca dokumen secara berurutan jika baru membuka proyek ini:
 | [knowledge/domain-pack/README.md](knowledge/domain-pack/README.md) | Struktur konteks statis Siebel 16 & Oracle 12c (*read-only*, nol koneksi DB). |
 | [evals/README.md](evals/README.md) | Skema & rubrik **Golden Benchmark 80–100 Kasus NCX** sebelum rilis ke tim kantor. |
 | [spec/capability-map.md](spec/capability-map.md) | Peta 4 modul Fase 1 (`sop-ingestion` → `sop-memory-rag` → `triage-engine-api` → `opendesign-web-portal`). |
-| [spec/SPEC-sop-ingestion.md](spec/SPEC-sop-ingestion.md) | Spesifikasi resmi Modul #1 (`crates/sop-core` + `crates/sop-ingestion` — Rust Approved). |
+| [spec/SPEC-sop-ingestion.md](spec/SPEC-sop-ingestion.md) | Spesifikasi resmi Modul #1 (`crates/sop-core` + `crates/sop-ingestion` — Rust DONE & Merged). |
+| [spec/SPEC-sop-memory-rag.md](spec/SPEC-sop-memory-rag.md) | Spesifikasi resmi Modul #2 (`crates/sop-memory-rag` — Approved & Hardened via Spike S2/S2b). |
 | [tasks/plan.md](tasks/plan.md) & [tasks/todo.md](tasks/todo.md) | Rencana teknis & daftar tugas TDD Rust Modul #1. |
 | [AGENTS.md](AGENTS.md), [feature_list.json](feature_list.json), [progress.md](progress.md) | *Agent Harness* (24 skill proyek di `.agents/skills/` + pelacakan progres lintas sesi). |
 
@@ -85,7 +86,7 @@ gitleaks detect --source . --redact --no-banner
 
 1. **Fase 1 (Aktif — Core RAG, Advisory Triage, Domain Pack & Standalone Portal):**
    * `crates/sop-core` + `crates/sop-ingestion` *(Rust 2021)*: `zip` + `quick-xml` + `calamine` + `oxidize-pdf`/`lopdf`/`image` + **Secret Scrubber** + Local Vision (`reqwest` DNS-pinned) + Command-Safe Chunker + `knowledge/domain-pack/` (`.md`/`.yaml`) + Async LocalFS/MinIO
-   * `crates/sop-memory-rag` *(Rust)*: `qdrant-client` + `rig-qdrant` + `fastembed` Hybrid `bge-m3` + BM25 + Reranker + Temporal Versioning
+   * `crates/sop-memory-rag` *(Rust)*: `qdrant-client 1.20.0` + `fastembed 7.8.0` (offline local-disk) 1× RPC `query_batch` Hybrid (`bge-m3` INT8 + BM25 Full-Text + `strict_tokens`) + Rust RRF + Reranker opsional GPU + Temporal Versioning
    * `crates/triage-engine` *(Rust)*: `Axum` + `Rig` + `rmcp` (`modelcontextprotocol/rust-sdk`) + `sqlx` 4-Stage Triage + Offline-First Local Router (+ **Jev** opsional `E1`) + Office RBAC & Immutable Audit Log + *Auto Handover Note* + *Auto SOP-Gap Detector* + **`mistral.rs` (`candle`)** / `vLLM` / `Ollama` + Langfuse OTel
    * `web/` (`opendesign-web-portal`): Web App Mandiri berbasis OpenDesign (intranet kantor — terpisah penuh dari `ncxall.my.id/dashboard`)
 2. **Fase 2 (Continuous Self-Evaluation — Self-Hosted):** `Graphiti` bi-temporal memory, **Golden Benchmark 80–100 Kasus NCX** (`Promptfoo` + opsi `Jev Score`), *Session-Branch Git PR*, & pemisahan `Redis Cache/Queue`.

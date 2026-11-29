@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+[[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
+[[ -d "$HOME/.local/bin" ]] && export PATH="$HOME/.local/bin:$PATH"
+
 echo "=== NCX Triage & Internal Autonomous AI (ykztir-ncx-ai — Pure Rust): Baseline Check ==="
 
 required_docs=(

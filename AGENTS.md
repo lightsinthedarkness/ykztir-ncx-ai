@@ -40,6 +40,7 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
 - **Module 3 (`crates/triage-engine`):** `axum`, `tokio`, `rig-core` (`0.47.1`), `rmcp` (`1.4.0`), `sqlx`, `jsonwebtoken`, `argon2`, `opentelemetry-otlp`
 
 ## Verification Commands
+On Windows (no local MSVC linker), execute Rust gates on `lightvela-vm` via `powershell -ExecutionPolicy Bypass -File .\scripts\vm-cargo.ps1 [-PullLock] -CargoCmd "..."` (or `bash ./scripts/vm-cargo.sh [--pull-lock] "..."` in Git Bash):
 ```powershell
 ./init.sh
 powershell -ExecutionPolicy Bypass -File .\init.ps1

@@ -19,6 +19,28 @@ Panduan sizing server internal kantor (100% *intranet / on-prem first*) untuk me
 > [!NOTE]
 > Angka VRAM, kapasitas user, dan latensi pada tabel ini adalah **estimasi yang wajib diukur** di hardware kantor. Kuantisasi bergantung engine: `mistral.rs` memakai ISQ/GGUF/UQFF; AWQ/FP8 relevan untuk `vLLM`. Reranker `bge-reranker-v2-m3` di CPU dapat melampaui target 800 ms; gunakan GPU atau kurangi jumlah kandidat bila terukur lambat.
 
+### 1b. Hasil Pengukuran Spike S2 (CPU 2 vCPU, `lightvela-vm`, Qdrant 1.20.2, `fastembed 7.8.0`)
+
+Diukur 2026-11-29 pada VM dev (2 vCPU, 7.4 GB RAM, **tanpa GPU**), build `--release`, Qdrant `1.20.2` via gRPC (Tailscale), 30 chunk sintetis NCX (rata-rata 539 karakter, campuran ID/EN, kode `ORA-*`/`SBL-*`/`S_*`/`CX_*`), 15 query hangat setelah 1 ronde *warmup* (n = 15, sehingga p95 ≈ max).
+
+| Tahap | p50 | p95 | Catatan |
+| :--- | :---: | :---: | :--- |
+| Embed query `bge-m3` INT8 (`gpahal/bge-m3-onnx-int8`, 544 MiB disk) | 20.8 ms | 25.8 ms | Satu *forward pass* menghasilkan dense 1024 + sparse + ColBERT; indexing ≈ 122 ms/chunk |
+| Qdrant hybrid (Dense 1024 Cosine + BM25 full-text `scoring`, `Fusion::Rrf`, prefetch 20) | 1.1 ms | 2.7 ms | Korpus hanya 30 titik, HNSW belum teruji |
+| **Total `embed + hybrid` (tanpa reranker)** | **22.0 ms** | **28.6 ms** | **Lolos** target `≤ 800 ms` p95 dengan margin besar |
+| Rerank `bge-reranker-v2-m3` FP32 (`rozgo/bge-reranker-v2-m3`, 2.1 GiB disk) `k=5` | 2269 ms | 2391 ms | ≈ 450 ms/kandidat di 2 vCPU |
+| Rerank `k=10` | 4465 ms | 5017 ms | **Gagal** target 800 ms |
+| Rerank `k=20` | 9058 ms | 9635 ms | **Gagal** target 800 ms |
+
+**RAM (RSS):** `bge-m3` INT8 termuat ≈ 1.1 GB (`VmHWM` 1145 MB); reranker FP32 tambahan sehingga total proses ≈ 1.8 GB. VM tetap memiliki ≥ 5.2 GiB *available* selama uji. Waktu muat: `bge-m3` 3.5 s, reranker 4.8 s.
+
+**Keputusan arsitektur dari Spike S2:**
+1. **Reranker opsional:** `NoopReranker` menjadi default di CPU/dev; `LocalOnnxReranker` hanya diaktifkan di server GPU atau CPU besar yang terbukti lolos `≤ 800 ms` p95 pada pengukuran ulang.
+2. **Muat model dari disk lokal (air-gapped):** ONNX + tokenizer dimuat dari direktori lokal lewat `Bgem3Embedding::try_new_from_path` dan `TextRerank::try_new_from_user_defined` (`OnnxSource::File`). Klien `hf-hub` **tidak dipakai** di runtime (terbukti gagal `Content-Range` pada mirror dan `429` pada akses langsung, serta tidak cocok untuk jaringan tertutup). Bobot di-*pre-stage* sekali ke `~/ykztir-services/models/{bge-m3-onnx-int8,bge-reranker-v2-m3}`.
+3. **Klarifikasi RAM:** target `< 256 MB` pada tabel layanan berlaku untuk proses logika Rust (API/orchestrator) **di luar bobot model ML**. Bila `bge-m3` dimuat *in-process*, alokasikan tambahan ≈ 1.1–1.2 GB RSS (≈ 1.8–2.2 GB bila reranker FP32 aktif di CPU); alternatifnya embedder/reranker dipisah ke proses/sidecar lokal agar proses API tetap `< 256 MB`.
+4. **Catatan kualitas:** korpus sintetik 30 chunk terlalu mudah (hit@1 = 15/15 untuk hybrid, dense-only, BM25-only, dan rerank), sehingga spike ini hanya membuktikan **kelayakan latensi/memori/API**, bukan keunggulan kualitas. `Recall@5 ≥ 90%` dan kalibrasi RRF/DBSF wajib diukur ulang pada korpus SOP NCX ter-anonymize nyata.
+5. **Keterbatasan build:** `fastembed` default menarik ONNX Runtime lewat `ort-download-binaries-native-tls` (unduh saat *build*); build air-gapped perlu *pre-stage* pustaka ONNX Runtime atau fitur `ort-load-dynamic`. Disk VM dev saat ini terpakai 91% (≈ 4.5 GB bebas) — sisakan ruang untuk bobot model (≈ 2.7 GiB).
+
 ## 2. Alokasi Layanan Self-Hosted (100% Intranet / LAN Kantor)
 
 Seluruh komponen berjalan dalam jaringan internal kantor (`docker-compose.yml` di `infra/` saat tahap deployment):

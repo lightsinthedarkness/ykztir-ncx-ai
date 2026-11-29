@@ -30,7 +30,7 @@ Source plan: [tasks/plan-sop-memory-rag.md](plan-sop-memory-rag.md)
   - Verify: `cargo test -p sop-memory-rag --test versioning_test && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Tasks 1–3
 
-- [ ] **Task 5: `engine.rs` — `HybridRetriever<T, E, R>` (1× `query_batch`, Rust RRF, `NoSopMatch` Gate, Similar Docs, Offline `retrieval_recall`)** *(Size: M — 2 files)*
+- [x] **Task 5: `engine.rs` — `HybridRetriever<T, E, R>` (1× `query_batch`, Rust RRF, `NoSopMatch` Gate, Similar Docs, Offline `retrieval_recall`)** *(Size: M — 2 files)*
   - Acceptance: Fallible `HybridRetriever::new()` + fail-closed `search()` reranker check; security filter `F` on every `query_batch` leg; Leg B BM25-only exact Rust cosine via `"dense"` vector; Leg C `Query::new_nearest` vector-ranked `strict_tokens`; calibrated `NoSopMatch` gate (`0.52`/`3.0`/`0.35`, Priority 1–2 bypass only, rejects `chmod`/`/etc/hosts`/`nasi goreng`); composite key `(doc_id, doc_version, chunk_id)` RRF/dedup preserving `v1`+`v2` when `include_inactive=true` and collapsing to all chunks of `max_doc_version` when `false`; `find_similar_active_documents()` admin-only grouped by `doc_id` (`P = max(40, limit*8)`); offline `retrieval_recall` ≥ 90%.
   - Verify: `cargo test -p sop-memory-rag --test retrieval_gate_test && cargo test -p sop-memory-rag retrieval_recall && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Tasks 1–4

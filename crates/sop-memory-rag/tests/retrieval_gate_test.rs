@@ -1,0 +1,801 @@
+use chrono::Utc;
+use sop_core::{SopSegment, SourceType};
+use sop_memory_rag::{
+    cosine_similarity, custom_stopwords, extract_strict_tokens, ChunkPayload, CollectionSchemaInfo,
+    DenseEmbedder, HybridRetriever, MatchStatus, NoopReranker, PayloadIndexSpec, PayloadUpdate,
+    PointFilter, QdrantTransport, QueryLeg, Reranker, ScoreKind, ScoredChunkHit, SearchRequest,
+    SopMemoryConfig, SopMemoryError, SopMemoryErrorCode, SopRetriever, StoredPoint,
+};
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+/// Deterministic bag-of-trigrams/words hashed unit-vector embedder for offline retrieval tests.
+struct HashEmbedder {
+    dim: usize,
+    queries_seen: Mutex<Vec<String>>,
+}
+
+impl HashEmbedder {
+    fn new(dim: usize) -> Self {
+        Self {
+            dim,
+            queries_seen: Mutex::new(vec![]),
+        }
+    }
+
+    fn encode(&self, text: &str) -> Vec<f32> {
+        let sw: HashSet<&str> = custom_stopwords().iter().copied().collect();
+        let mut v = vec![0.0f32; self.dim];
+        for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/') {
+            let tok = raw.to_ascii_lowercase();
+            if tok.len() < 2 || sw.contains(tok.as_str()) {
+                continue;
+            }
+            let h = sop_core::sha256_text(&tok);
+            let b0 = u32::from_str_radix(&h[0..4], 16).unwrap_or(0) as usize;
+            let b1 = u32::from_str_radix(&h[4..8], 16).unwrap_or(1) as usize;
+            v[b0 % self.dim] += 1.0;
+            v[b1 % self.dim] += 0.5;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 0.0 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        v
+    }
+}
+
+#[async_trait::async_trait]
+impl DenseEmbedder for HashEmbedder {
+    fn dimension(&self) -> usize {
+        self.dim
+    }
+
+    fn max_length(&self) -> usize {
+        1024
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+        self.queries_seen
+            .lock()
+            .expect("lock")
+            .extend(texts.iter().cloned());
+        Ok(texts.iter().map(|t| self.encode(t)).collect())
+    }
+}
+
+struct MockReranker {
+    enabled: bool,
+    return_nan: bool,
+    fixed_scores: Option<Vec<f32>>,
+}
+
+#[async_trait::async_trait]
+impl Reranker for MockReranker {
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    async fn score(&self, _query: &str, documents: &[String]) -> Result<Vec<f32>, SopMemoryError> {
+        if self.return_nan {
+            return Ok(vec![f32::NAN; documents.len()]);
+        }
+        if let Some(scores) = &self.fixed_scores {
+            return Ok(scores.iter().take(documents.len()).copied().collect());
+        }
+        // Reverse preference score for testing rerank reordering
+        Ok((0..documents.len())
+            .map(|i| (documents.len() - i) as f32)
+            .collect())
+    }
+}
+
+#[derive(Default)]
+struct QueryFakeTransport {
+    points: Mutex<Vec<StoredPoint>>,
+    recorded_legs: Mutex<Vec<QueryLeg>>,
+    /// Optional forced Leg A dense limit override to simulate BM25-only hits outside Dense top-P.
+    force_dense_empty: Mutex<bool>,
+}
+
+impl QueryFakeTransport {
+    fn add_point(&self, pt: StoredPoint) {
+        self.points.lock().expect("lock").push(pt);
+    }
+
+    fn matches(pt: &StoredPoint, f: &PointFilter) -> bool {
+        let p = &pt.payload;
+        if let Some(d) = &f.doc_id {
+            if &p.doc_id != d {
+                return false;
+            }
+        }
+        if let Some(a) = f.is_active {
+            if p.is_active != a {
+                return false;
+            }
+        }
+        if let Some(role) = &f.role_acl_contains {
+            if !p.role_acl.contains(role) {
+                return false;
+            }
+        }
+        if let Some(segs) = &f.segments_in {
+            if !segs.contains(&p.segment) {
+                return false;
+            }
+        }
+        if let Some(st) = f.source_type {
+            if p.source_type != st {
+                return false;
+            }
+        }
+        if let Some(toks) = &f.strict_tokens_any {
+            if !toks.iter().any(|t| p.strict_tokens.contains(t)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn bm25_sim(query: &str, doc: &str) -> f32 {
+        let sw: HashSet<&str> = custom_stopwords().iter().copied().collect();
+        let doc_tokens: HashSet<String> = doc
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s.len() >= 2 && !sw.contains(s.as_str()))
+            .collect();
+        let mut score = 0.0f32;
+        let mut seen = HashSet::new();
+        for raw in query.split(|c: char| !c.is_alphanumeric()) {
+            let t = raw.to_ascii_lowercase();
+            if t.len() < 2 || sw.contains(t.as_str()) || !seen.insert(t.clone()) {
+                continue;
+            }
+            if doc_tokens.contains(&t) {
+                score += 3.5;
+            }
+        }
+        score
+    }
+}
+
+#[async_trait::async_trait]
+impl QdrantTransport for QueryFakeTransport {
+    async fn health_check(&self, _collection: &str) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+
+    async fn collection_schema(
+        &self,
+        _collection: &str,
+    ) -> Result<Option<CollectionSchemaInfo>, SopMemoryError> {
+        Ok(None)
+    }
+
+    async fn create_collection(
+        &self,
+        _collection: &str,
+        _dense_dim: u64,
+    ) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+
+    async fn create_payload_index(
+        &self,
+        _collection: &str,
+        _spec: PayloadIndexSpec,
+    ) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+
+    async fn max_doc_version(
+        &self,
+        _collection: &str,
+        _doc_id: &str,
+        _active_only: bool,
+    ) -> Result<Option<NonZeroU32>, SopMemoryError> {
+        Ok(None)
+    }
+
+    async fn upsert_points(
+        &self,
+        _collection: &str,
+        points: Vec<StoredPoint>,
+    ) -> Result<(), SopMemoryError> {
+        self.points.lock().expect("lock").extend(points);
+        Ok(())
+    }
+
+    async fn count_points(
+        &self,
+        _collection: &str,
+        _filter: &PointFilter,
+    ) -> Result<u64, SopMemoryError> {
+        Ok(0)
+    }
+
+    async fn set_payload(
+        &self,
+        _collection: &str,
+        _filter: &PointFilter,
+        _update: &PayloadUpdate,
+    ) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+
+    async fn delete_points(
+        &self,
+        _collection: &str,
+        _filter: &PointFilter,
+    ) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+
+    async fn query_batch(
+        &self,
+        _collection: &str,
+        legs: Vec<QueryLeg>,
+    ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError> {
+        *self.recorded_legs.lock().expect("lock") = legs.clone();
+        let pts = self.points.lock().expect("lock");
+        let force_dense_empty = *self.force_dense_empty.lock().expect("lock");
+        let mut results = Vec::with_capacity(legs.len());
+
+        for leg in legs {
+            let mut hits: Vec<ScoredChunkHit> = match leg {
+                QueryLeg::Dense {
+                    vector,
+                    filter,
+                    limit,
+                } => {
+                    if force_dense_empty {
+                        vec![]
+                    } else {
+                        let mut v: Vec<ScoredChunkHit> = pts
+                            .iter()
+                            .filter(|pt| Self::matches(pt, &filter))
+                            .map(|pt| ScoredChunkHit {
+                                payload: pt.payload.clone(),
+                                score: cosine_similarity(&vector, &pt.dense_vector),
+                                dense_vector: None,
+                            })
+                            .collect();
+                        v.sort_by(|a, b| b.score.total_cmp(&a.score));
+                        v.truncate(limit as usize);
+                        v
+                    }
+                }
+                QueryLeg::Bm25 {
+                    text,
+                    filter,
+                    limit,
+                    return_dense_vector,
+                } => {
+                    let mut v: Vec<ScoredChunkHit> = pts
+                        .iter()
+                        .filter(|pt| Self::matches(pt, &filter))
+                        .filter_map(|pt| {
+                            let s = Self::bm25_sim(&text, &pt.payload.lexical_text);
+                            if s > 0.0 {
+                                Some(ScoredChunkHit {
+                                    payload: pt.payload.clone(),
+                                    score: s,
+                                    dense_vector: if return_dense_vector {
+                                        Some(pt.dense_vector.clone())
+                                    } else {
+                                        None
+                                    },
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    v.sort_by(|a, b| b.score.total_cmp(&a.score));
+                    v.truncate(limit as usize);
+                    v
+                }
+                QueryLeg::StrictVector {
+                    vector,
+                    filter,
+                    limit,
+                } => {
+                    let mut v: Vec<ScoredChunkHit> = pts
+                        .iter()
+                        .filter(|pt| Self::matches(pt, &filter))
+                        .map(|pt| ScoredChunkHit {
+                            payload: pt.payload.clone(),
+                            score: cosine_similarity(&vector, &pt.dense_vector),
+                            dense_vector: None,
+                        })
+                        .collect();
+                    v.sort_by(|a, b| b.score.total_cmp(&a.score));
+                    v.truncate(limit as usize);
+                    v
+                }
+            };
+            results.push(std::mem::take(&mut hits));
+        }
+        Ok(results)
+    }
+}
+
+fn make_stored_point(
+    emb: &HashEmbedder,
+    key: (&str, u32, &str),
+    seg: SopSegment,
+    is_active: bool,
+    roles: &[&str],
+    text: &str,
+) -> StoredPoint {
+    let (doc_id, ver, chunk_id) = key;
+    let nz = NonZeroU32::new(ver).expect("nz");
+    let vec = emb.encode(text);
+    let strict = extract_strict_tokens(text).all_tokens();
+    StoredPoint {
+        point_id: Uuid::new_v4(),
+        dense_vector: vec,
+        payload: ChunkPayload {
+            chunk_id: chunk_id.to_string(),
+            chunk_index: 0,
+            doc_id: doc_id.to_string(),
+            source_filename: format!("{doc_id}.docx"),
+            source_file_sha256: "fhash".to_string(),
+            segment: seg,
+            source_type: SourceType::Sop,
+            doc_version: nz,
+            is_active,
+            valid_from: Utc::now(),
+            valid_until: None,
+            role_acl: roles.iter().map(|s| (*s).to_string()).collect(),
+            section_path: vec!["BAB 1".to_string()],
+            section_heading: "BAB 1".to_string(),
+            content: text.to_string(),
+            has_code_or_cli: true,
+            oversized_atomic_split: false,
+            asset_ids: vec![],
+            asset_captions: vec![],
+            content_sha256: sop_core::sha256_text(text),
+            lexical_text: text.to_string(),
+            strict_tokens: strict,
+            ingest_run_id: "run-1".to_string(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn constructor_and_search_enforce_fail_closed_reranker_acl_segment_and_scrub() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(64));
+
+    // Active reranker with min_rerank_score: None MUST fail at construction
+    let active_rr = Arc::new(MockReranker {
+        enabled: true,
+        return_nan: false,
+        fixed_scores: None,
+    });
+    let err = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        emb.clone(),
+        active_rr,
+    )
+    .err()
+    .expect("active reranker without min_rerank_score must fail");
+    assert_eq!(err.code, SopMemoryErrorCode::InvalidArgument);
+
+    let retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("retriever");
+
+    // Empty query
+    assert_eq!(
+        retriever
+            .search(SearchRequest::new("   ", "user_kantor"))
+            .await
+            .expect_err("empty query")
+            .code,
+        SopMemoryErrorCode::EmptyQuery
+    );
+    // Untrimmed role
+    assert_eq!(
+        retriever
+            .search(SearchRequest::new("ORA-01017", " user_kantor "))
+            .await
+            .expect_err("untrimmed role")
+            .code,
+        SopMemoryErrorCode::InvalidRoleAcl
+    );
+    // Non-admin include_inactive
+    let mut bad_inactive = SearchRequest::new("ORA-01017", "user_kantor");
+    bad_inactive.include_inactive = true;
+    assert_eq!(
+        retriever
+            .search(bad_inactive)
+            .await
+            .expect_err("non-admin inactive")
+            .code,
+        SopMemoryErrorCode::UnauthorizedInactiveAccess
+    );
+
+    // Query with secret is scrubbed before embedding & filter applied to every leg
+    let mut req = SearchRequest::new("error ORA-01017 -storepass TopSecret99", "user_kantor");
+    req.segment = Some(SopSegment::Ebis);
+    let _ = retriever.search(req).await.expect("search ok");
+    assert!(emb
+        .queries_seen
+        .lock()
+        .expect("lock")
+        .iter()
+        .all(|q| !q.contains("TopSecret99")));
+    let legs = transport.recorded_legs.lock().expect("lock").clone();
+    assert_eq!(
+        legs.len(),
+        3,
+        "Dense + BM25 + StrictVector legs expected for ORA-01017"
+    );
+    for leg in &legs {
+        let f = match leg {
+            QueryLeg::Dense { filter, .. }
+            | QueryLeg::Bm25 { filter, .. }
+            | QueryLeg::StrictVector { filter, .. } => filter,
+        };
+        assert_eq!(f.is_active, Some(true));
+        assert_eq!(f.role_acl_contains.as_deref(), Some("user_kantor"));
+        assert_eq!(
+            f.segments_in.as_deref(),
+            Some(&[SopSegment::Ebis, SopSegment::General][..])
+        );
+    }
+}
+
+#[tokio::test]
+async fn bm25_only_vector_cosine_strict_domain_vs_path_and_ood_nosopmatch_work() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(64));
+
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_ora01017", 1, "doc_ora01017:v1:0"),
+        SopSegment::Ebis,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Error ORA-01017 invalid username password logon denied Siebel Oracle 12c",
+    ));
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_chmod", 1, "doc_chmod:v1:0"),
+        SopSegment::General,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Atur permission skrip backup chmod 750 /opt/Siebel16/scripts/backup.sh dan cek /etc/hosts server produksi",
+    ));
+
+    let retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("retriever");
+
+    // 1. OOD Indonesian with stopwords -> NoSopMatch
+    let ood1 = retriever
+        .search(SearchRequest::new(
+            "bagaimana cara memasak nasi goreng di rumah untuk keluarga yang enak",
+            "user_kantor",
+        ))
+        .await
+        .expect("ood1");
+    assert_eq!(ood1.status, MatchStatus::NoSopMatch);
+    assert!(ood1.hits.is_empty());
+
+    // 2. OOD generic CLI ("chmod") -> NOT in strict_tokens & low cosine -> NoSopMatch
+    let ood2 = retriever
+        .search(SearchRequest::new(
+            "cara chmod file musik mp3 favorit di laptop pribadi rumah",
+            "user_kantor",
+        ))
+        .await
+        .expect("ood2");
+    assert_eq!(ood2.status, MatchStatus::NoSopMatch);
+
+    // 3. OOD generic OS path ("/etc/hosts") -> Priority 3 path requires dense_cosine >= 0.35 -> NoSopMatch
+    let ood3 = retriever
+        .search(SearchRequest::new(
+            "edit /etc/hosts untuk blokir iklan game online rumah tangga",
+            "user_kantor",
+        ))
+        .await
+        .expect("ood3");
+    assert_eq!(ood3.status, MatchStatus::NoSopMatch);
+
+    // 4. Bare lowercase Priority 1 domain ID ("ora-01017") -> unconditional strict_domain_id_hit -> Matched!
+    let bare = retriever
+        .search(SearchRequest::new("ora-01017", "user_kantor"))
+        .await
+        .expect("bare");
+    assert_eq!(bare.status, MatchStatus::Matched);
+    assert_eq!(bare.hits[0].doc_id, "doc_ora01017");
+    assert_eq!(bare.hits[0].score_kind, ScoreKind::Rrf);
+
+    // 5. Simulate BM25-only hit (Leg A Dense empty, Leg B returns dense vector via VectorsSelector)
+    *transport.force_dense_empty.lock().expect("lock") = true;
+    let bm25_only = retriever
+        .search(SearchRequest::new(
+            "invalid username password logon denied Siebel Oracle 12c",
+            "user_kantor",
+        ))
+        .await
+        .expect("bm25_only");
+    assert_eq!(
+        bm25_only.status,
+        MatchStatus::Matched,
+        "BM25-only hit must survive via Leg B dense vector cosine!"
+    );
+    assert_eq!(bm25_only.hits[0].doc_id, "doc_ora01017");
+}
+
+#[tokio::test]
+async fn composite_key_dedup_preserves_multiversion_for_admin_and_collapses_for_active_queries() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(64));
+
+    // Deliberately use NON-versioned chunk_id "c0" across v1 and v2 to verify composite key (doc_id, doc_version, chunk_id)
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_same", 1, "c0"),
+        SopSegment::Ebis,
+        false,
+        &["user_kantor", "admin_sop"],
+        "Error ORA-01017 prosedur lama v1",
+    ));
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_same", 2, "c0"),
+        SopSegment::Ebis,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Error ORA-01017 prosedur baru v2",
+    ));
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_same", 2, "c1"),
+        SopSegment::Ebis,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Error ORA-01017 verifikasi lanjutan v2",
+    ));
+
+    let retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("retriever");
+
+    // Admin with include_inactive = true gets BOTH v1 and v2 (no collision on "c0"!)
+    let mut admin_req = SearchRequest::new("ORA-01017", "admin_sop");
+    admin_req.include_inactive = true;
+    admin_req.top_k = 10;
+    let admin_res = retriever.search(admin_req).await.expect("admin res");
+    assert_eq!(admin_res.status, MatchStatus::Matched);
+    assert_eq!(admin_res.hits.len(), 3);
+    assert!(admin_res.hits.iter().any(|h| h.doc_version.get() == 1));
+    assert!(admin_res.hits.iter().any(|h| h.doc_version.get() == 2));
+
+    // If v1 is transiently active during step 5-6 window, include_inactive=false collapses to ALL chunks of v2 only
+    transport.points.lock().expect("lock")[0].payload.is_active = true;
+    let user_res = retriever
+        .search(SearchRequest::new("ORA-01017", "user_kantor"))
+        .await
+        .expect("user res");
+    assert_eq!(user_res.status, MatchStatus::Matched);
+    assert_eq!(
+        user_res.hits.len(),
+        2,
+        "must retain ALL chunks of max_doc_version (v2)"
+    );
+    assert!(user_res.hits.iter().all(|h| h.doc_version.get() == 2));
+}
+
+#[tokio::test]
+async fn active_reranker_reorders_filters_nan_and_similar_docs_groups_by_doc_id() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(64));
+
+    // Add 3 chunks for doc_a and 1 chunk for doc_b
+    for i in 0..3 {
+        let cid = format!("doc_a:v1:{i}");
+        transport.add_point(make_stored_point(
+            &emb,
+            ("doc_a", 1, &cid),
+            SopSegment::Ebis,
+            true,
+            &["admin_sop"],
+            "SOP Restart WfProcMgr Siebel 16 srvrmgr",
+        ));
+    }
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_b", 2, "doc_b:v2:0"),
+        SopSegment::General,
+        true,
+        &["admin_sop"],
+        "Panduan Restart WfProcMgr Enterprise Server",
+    ));
+
+    // NaN reranker rejected
+    let nan_rr = Arc::new(MockReranker {
+        enabled: true,
+        return_nan: true,
+        fixed_scores: None,
+    });
+    let cfg = SopMemoryConfig {
+        min_rerank_score: Some(0.5),
+        ..SopMemoryConfig::default()
+    };
+    let r_nan =
+        HybridRetriever::new(cfg.clone(), transport.clone(), emb.clone(), nan_rr).expect("r_nan");
+    assert_eq!(
+        r_nan
+            .search(SearchRequest::new("Restart WfProcMgr", "admin_sop"))
+            .await
+            .expect_err("nan rerank")
+            .code,
+        SopMemoryErrorCode::RerankFailed
+    );
+
+    // Valid reranker filters below min_rerank_score & emits ScoreKind::Reranker
+    let good_rr = Arc::new(MockReranker {
+        enabled: true,
+        return_nan: false,
+        fixed_scores: Some(vec![-0.2, 2.5, 0.1, 1.0]),
+    });
+    let r_good =
+        HybridRetriever::new(cfg, transport.clone(), emb.clone(), good_rr).expect("r_good");
+    let res = r_good
+        .search(SearchRequest::new("Restart WfProcMgr", "admin_sop"))
+        .await
+        .expect("reranked");
+    assert_eq!(res.status, MatchStatus::Matched);
+    assert_eq!(res.hits.len(), 2);
+    assert_eq!(res.hits[0].score_kind, ScoreKind::Reranker);
+    assert!((res.hits[0].score - 2.5).abs() < 1e-6);
+
+    // find_similar_active_documents: non-admin rejected, limit=0 empty, grouped by doc_id with segment
+    let r_noop = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport,
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("r_noop");
+    assert_eq!(
+        r_noop
+            .find_similar_active_documents("user_kantor", "Restart WfProcMgr", None, 5)
+            .await
+            .expect_err("non-admin")
+            .code,
+        SopMemoryErrorCode::Unauthorized
+    );
+    assert!(r_noop
+        .find_similar_active_documents("admin_sop", "Restart WfProcMgr", None, 0)
+        .await
+        .expect("limit 0")
+        .is_empty());
+    let sims = r_noop
+        .find_similar_active_documents("admin_sop", "Restart WfProcMgr", Some(SopSegment::Ebis), 5)
+        .await
+        .expect("similar");
+    assert_eq!(
+        sims.len(),
+        2,
+        "must group 3 chunks of doc_a into 1 doc + doc_b"
+    );
+    assert!(sims
+        .iter()
+        .any(|s| s.doc_id == "doc_a" && s.segment == SopSegment::Ebis));
+    assert!(sims
+        .iter()
+        .any(|s| s.doc_id == "doc_b" && s.segment == SopSegment::General));
+}
+
+#[tokio::test]
+async fn retrieval_recall_offline_meets_90_percent_at_5() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(128));
+
+    let corpus = [
+        ("ORA-01017", "Error ORA-01017 invalid username password logon denied Oracle 12c tnsnames"),
+        ("ORA-12154", "Error ORA-12154 TNS could not resolve connect identifier tnsnames sqlnet"),
+        ("ORA-12541", "Error ORA-12541 TNS no listener lsnrctl status firewall port 1521"),
+        ("S_ORDER_X", "Tabel S_ORDER_X menyimpan extension column ATTRIB_03 order kustom EBIS"),
+        ("S_ORDER", "Tabel S_ORDER header utama order NCX kolom ORDER_NUM STATUS_CD"),
+        ("CX_NCX_ORD", "Tabel CX_NCX_ORD staging provisioning WIBS indeks ROW_ID"),
+        ("SBL-EAI-04307", "Error SBL-EAI-04307 HTTP inbound transport gagal endpoint NCX EAIObjMgr"),
+        ("SBL-DAT-00225", "Error SBL-DAT-00225 object manager query BC compile SRF ulang"),
+        ("srvrmgr", "Restart komponen Workflow Process Manager srvrmgr restart comp WfProcMgr Running"),
+        ("keytool", "Import sertifikat TLS SSL keystore Tomcat keytool importcert /opt/Siebel16/certs/gw.crt"),
+        ("login_gagal", "User tidak bisa login Siebel Web Client akun belum aktif cek SCCObjMgr LDAP eapps.cfg"),
+        ("handover", "Format Handover Note shift MO NCX ringkasan insiden status tiket eskalasi PIC"),
+        ("ebis_onboard", "Prosedur onboarding pelanggan EBIS validasi NPWP buat Account Provisioning"),
+        ("retail_upgrade", "Prosedur upgrade paket RETAIL cek eligibility asset Modify order Completed"),
+        ("wibs_aktivasi", "Prosedur aktivasi layanan WIBS ketersediaan port workflow Activation sinyal"),
+    ];
+
+    for (id, text) in corpus {
+        let cid = format!("{id}:v1:0");
+        transport.add_point(make_stored_point(
+            &emb,
+            (id, 1, &cid),
+            SopSegment::General,
+            true,
+            &["user_kantor", "admin_sop"],
+            text,
+        ));
+    }
+
+    let retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport,
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("retriever");
+
+    let queries = [
+        ("ora-01017 logon denied", "ORA-01017"),
+        ("ORA-12154 tnsnames", "ORA-12154"),
+        ("ORA-12541 lsnrctl listener port 1521", "ORA-12541"),
+        ("tabel s_order_x kolom ATTRIB_03", "S_ORDER_X"),
+        ("header S_ORDER ORDER_NUM STATUS_CD", "S_ORDER"),
+        ("staging WIBS CX_NCX_ORD", "CX_NCX_ORD"),
+        ("SBL-EAI-04307 inbound HTTP EAIObjMgr", "SBL-EAI-04307"),
+        ("SBL-DAT-00225 compile SRF object manager", "SBL-DAT-00225"),
+        ("restart WfProcMgr pakai srvrmgr", "srvrmgr"),
+        (
+            "import sertifikat TLS keystore keytool /opt/Siebel16/certs/gw.crt",
+            "keytool",
+        ),
+        (
+            "tidak bisa login Siebel Web Client belum aktif",
+            "login_gagal",
+        ),
+        ("format Handover Note shift insiden eskalasi", "handover"),
+        ("onboarding pelanggan EBIS validasi NPWP", "ebis_onboard"),
+        (
+            "upgrade paket RETAIL eligibility asset Modify",
+            "retail_upgrade",
+        ),
+        ("aktivasi layanan WIBS ketersediaan port", "wibs_aktivasi"),
+    ];
+
+    let mut hits_at_5 = 0usize;
+    for (q, expected) in queries {
+        let res = retriever
+            .search(SearchRequest::new(q, "user_kantor"))
+            .await
+            .expect("search");
+        assert_eq!(res.status, MatchStatus::Matched, "expected match for '{q}'");
+        if res.hits.iter().take(5).any(|h| h.doc_id == expected) {
+            hits_at_5 += 1;
+        }
+    }
+    let recall = hits_at_5 as f64 / queries.len() as f64;
+    assert!(
+        recall >= 0.90,
+        "offline Recall@5 was {recall:.2} ({hits_at_5}/{}) < 0.90",
+        queries.len()
+    );
+}

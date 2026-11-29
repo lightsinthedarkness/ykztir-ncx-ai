@@ -1,4 +1,5 @@
 pub mod embedder;
+pub mod engine;
 pub mod error;
 pub mod models;
 pub mod reranker;
@@ -7,6 +8,7 @@ pub mod tokens;
 pub mod transport;
 
 pub use embedder::DenseEmbedder;
+pub use engine::{HybridRetriever, SopRetriever};
 pub use error::{PartialUpsertReport, SopMemoryError, SopMemoryErrorCode};
 pub use models::{
     LocalBgem3Config, LocalRerankerConfig, MatchStatus, RetrievedChunk, ScoreKind, SearchRequest,

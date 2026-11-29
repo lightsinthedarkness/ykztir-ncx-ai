@@ -1,0 +1,503 @@
+use crate::embedder::DenseEmbedder;
+use crate::error::{SopMemoryError, SopMemoryErrorCode};
+use crate::models::{
+    MatchStatus, RetrievedChunk, ScoreKind, SearchRequest, SearchResponse, SimilarDocCandidate,
+    SopMemoryConfig,
+};
+use crate::reranker::Reranker;
+use crate::tokens::{cosine_similarity, extract_strict_tokens, StrictTokens};
+use crate::transport::{ChunkPayload, PointFilter, QdrantTransport, QueryLeg};
+use sop_core::{scrub_secrets, SopSegment, SourceType};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+const ADMIN_ROLE: &str = "admin_sop";
+
+#[async_trait::async_trait]
+pub trait SopRetriever: Send + Sync {
+    async fn search(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError>;
+    async fn find_similar_active_documents(
+        &self,
+        caller_role: &str,
+        title_text: &str,
+        segment: Option<SopSegment>,
+        limit: usize,
+    ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError>;
+}
+
+pub struct HybridRetriever<T: QdrantTransport, E: DenseEmbedder, R: Reranker> {
+    config: SopMemoryConfig,
+    transport: Arc<T>,
+    embedder: Arc<E>,
+    reranker: Arc<R>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CompositePointKey {
+    doc_id: String,
+    doc_version: u32,
+    chunk_id: String,
+}
+
+impl CompositePointKey {
+    fn from_payload(p: &ChunkPayload) -> Self {
+        Self {
+            doc_id: p.doc_id.clone(),
+            doc_version: p.doc_version.get(),
+            chunk_id: p.chunk_id.clone(),
+        }
+    }
+}
+
+struct FusedCandidate {
+    payload: ChunkPayload,
+    rrf_score: f32,
+    dense_cosine: Option<f32>,
+    bm25_score: f32,
+    strict_domain_id_hit: bool,
+    strict_path_hit: bool,
+}
+
+impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R> {
+    pub fn new(
+        config: SopMemoryConfig,
+        transport: Arc<T>,
+        embedder: Arc<E>,
+        reranker: Arc<R>,
+    ) -> Result<Self, SopMemoryError> {
+        config.validate_for_reranker(reranker.is_enabled())?;
+        if embedder.dimension() == 0 || embedder.max_length() == 0 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "embedder dimension and max_length must be > 0",
+            ));
+        }
+        Ok(Self {
+            config,
+            transport,
+            embedder,
+            reranker,
+        })
+    }
+
+    async fn embed_query_checked(&self, clean_query: &str) -> Result<Vec<f32>, SopMemoryError> {
+        let timeout = Duration::from_millis(self.config.query_timeout_ms);
+        let inputs = vec![clean_query.to_string()];
+        let mut vecs = tokio::time::timeout(timeout, self.embedder.embed(&inputs))
+            .await
+            .map_err(|_| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::EmbeddingFailed,
+                    "query embedding timed out",
+                )
+            })??;
+        let expected_dim = self.embedder.dimension();
+        if vecs.len() != 1 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::EmbeddingFailed,
+                "query embedder did not return exactly 1 vector",
+            ));
+        }
+        let q_vec = vecs.remove(0);
+        if q_vec.len() != expected_dim || q_vec.iter().any(|x| !x.is_finite()) {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::EmbeddingFailed,
+                "query embedder returned wrong dimension or non-finite values",
+            ));
+        }
+        Ok(q_vec)
+    }
+
+    fn build_segments(
+        segment: Option<SopSegment>,
+        include_general: bool,
+    ) -> Option<Vec<SopSegment>> {
+        segment.map(|s| {
+            if include_general && s != SopSegment::General {
+                vec![s, SopSegment::General]
+            } else {
+                vec![s]
+            }
+        })
+    }
+
+    async fn execute_hybrid_pipeline(
+        &self,
+        clean_query: &str,
+        base_filter: PointFilter,
+        prefetch_limit: u64,
+        include_inactive: bool,
+    ) -> Result<Vec<FusedCandidate>, SopMemoryError> {
+        let strict: StrictTokens = extract_strict_tokens(clean_query);
+        let q_vec = self.embed_query_checked(clean_query).await?;
+
+        let mut legs = Vec::with_capacity(3);
+        // Leg A: Dense semantic search
+        legs.push(QueryLeg::Dense {
+            vector: q_vec.clone(),
+            filter: base_filter.clone(),
+            limit: prefetch_limit,
+        });
+        // Leg B: BM25 full-text search returning named "dense" vector for exact Rust cosine on BM25-only hits
+        legs.push(QueryLeg::Bm25 {
+            text: clean_query.to_string(),
+            filter: base_filter.clone(),
+            limit: prefetch_limit,
+            return_dense_vector: true,
+        });
+        // Leg C: Vector-ranked strict_tokens search (NEVER unranked UUID order!)
+        if !strict.is_empty() {
+            let mut strict_filter = base_filter;
+            strict_filter.strict_tokens_any = Some(strict.all_tokens());
+            legs.push(QueryLeg::StrictVector {
+                vector: q_vec.clone(),
+                filter: strict_filter,
+                limit: prefetch_limit,
+            });
+        }
+
+        let expected_legs = legs.len();
+        let timeout = Duration::from_millis(self.config.query_timeout_ms);
+        let batch = tokio::time::timeout(
+            timeout,
+            self.transport.query_batch(&self.config.collection, legs),
+        )
+        .await
+        .map_err(|_| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                "Qdrant query_batch timed out",
+            )
+        })??;
+
+        if batch.len() != expected_legs {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                "Qdrant query_batch returned unexpected leg count",
+            ));
+        }
+
+        let domain_set: HashSet<&str> = strict.domain_ids.iter().map(String::as_str).collect();
+        let path_set: HashSet<&str> = strict.paths.iter().map(String::as_str).collect();
+        let rrf_k = self.config.rrf_k;
+
+        let mut acc: HashMap<CompositePointKey, FusedCandidate> = HashMap::new();
+
+        for (leg_idx, leg_hits) in batch.into_iter().enumerate() {
+            for (rank, hit) in leg_hits.into_iter().enumerate() {
+                if !hit.score.is_finite() {
+                    continue;
+                }
+                let rrf_contrib = 1.0 / (rrf_k + (rank + 1) as f32);
+                let key = CompositePointKey::from_payload(&hit.payload);
+
+                let domain_hit = !domain_set.is_empty()
+                    && hit
+                        .payload
+                        .strict_tokens
+                        .iter()
+                        .any(|t| domain_set.contains(t.as_str()));
+                let path_hit = !path_set.is_empty()
+                    && hit
+                        .payload
+                        .strict_tokens
+                        .iter()
+                        .any(|t| path_set.contains(t.as_str()));
+
+                let entry = acc.entry(key).or_insert_with(|| FusedCandidate {
+                    payload: hit.payload,
+                    rrf_score: 0.0,
+                    dense_cosine: None,
+                    bm25_score: 0.0,
+                    strict_domain_id_hit: false,
+                    strict_path_hit: false,
+                });
+                entry.rrf_score += rrf_contrib;
+                entry.strict_domain_id_hit |= domain_hit;
+                entry.strict_path_hit |= path_hit;
+
+                match leg_idx {
+                    0 | 2 => {
+                        entry.dense_cosine = Some(match entry.dense_cosine {
+                            Some(prev) => prev.max(hit.score),
+                            None => hit.score,
+                        });
+                    }
+                    1 => {
+                        entry.bm25_score = entry.bm25_score.max(hit.score);
+                        if entry.dense_cosine.is_none() {
+                            if let Some(ref vec) = hit.dense_vector {
+                                let cos = cosine_similarity(&q_vec, vec);
+                                entry.dense_cosine = Some(cos);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Admission gate §4.3 (ALWAYS runs before optional reranker!)
+        let mut admitted: Vec<FusedCandidate> = acc
+            .into_values()
+            .filter(|c| {
+                let dense_cos = c.dense_cosine.unwrap_or(f32::NEG_INFINITY);
+                dense_cos >= self.config.min_dense_cosine
+                    || c.strict_domain_id_hit
+                    || ((c.bm25_score >= self.config.min_bm25_solo_score || c.strict_path_hit)
+                        && dense_cos >= self.config.min_lexical_floor_cosine)
+            })
+            .collect();
+
+        admitted.sort_by(|a, b| {
+            b.rrf_score
+                .total_cmp(&a.rrf_score)
+                .then_with(|| b.payload.doc_version.cmp(&a.payload.doc_version))
+                .then_with(|| a.payload.chunk_id.cmp(&b.payload.chunk_id))
+        });
+
+        // Highest-version collapse ONLY when include_inactive == false (retaining ALL chunks of max version)
+        if !include_inactive {
+            let mut max_ver_by_doc: HashMap<String, u32> = HashMap::new();
+            for c in &admitted {
+                let ver = c.payload.doc_version.get();
+                max_ver_by_doc
+                    .entry(c.payload.doc_id.clone())
+                    .and_modify(|m| {
+                        if ver > *m {
+                            *m = ver;
+                        }
+                    })
+                    .or_insert(ver);
+            }
+            admitted.retain(|c| {
+                max_ver_by_doc
+                    .get(&c.payload.doc_id)
+                    .map(|&m| c.payload.doc_version.get() == m)
+                    .unwrap_or(false)
+            });
+        }
+
+        Ok(admitted)
+    }
+
+    fn to_retrieved_chunk(p: ChunkPayload, score: f32, score_kind: ScoreKind) -> RetrievedChunk {
+        RetrievedChunk {
+            chunk_id: p.chunk_id,
+            chunk_index: p.chunk_index,
+            doc_id: p.doc_id,
+            source_filename: p.source_filename,
+            segment: p.segment,
+            source_type: p.source_type,
+            doc_version: p.doc_version,
+            is_active: p.is_active,
+            valid_from: p.valid_from,
+            valid_until: p.valid_until,
+            section_path: p.section_path,
+            section_heading: p.section_heading,
+            content: p.content,
+            content_sha256: p.content_sha256,
+            has_code_or_cli: p.has_code_or_cli,
+            asset_ids: p.asset_ids,
+            asset_captions: p.asset_captions,
+            score,
+            score_kind,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridRetriever<T, E, R> {
+    async fn search(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+        // Fail-closed runtime reranker guard
+        if self.reranker.is_enabled() && self.config.min_rerank_score.is_none() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "min_rerank_score must be Some(finite) when reranker is enabled",
+            ));
+        }
+
+        if req.query.trim().is_empty() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::EmptyQuery,
+                "search query must not be empty",
+            ));
+        }
+        if req.caller_role.is_empty() || req.caller_role != req.caller_role.trim() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidRoleAcl,
+                "caller_role must be non-empty and trimmed",
+            ));
+        }
+        if req.include_inactive && req.caller_role != ADMIN_ROLE {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::UnauthorizedInactiveAccess,
+                "only admin_sop may search inactive SOP versions",
+            ));
+        }
+
+        let clean_query = scrub_secrets(req.query.trim());
+        let top_k = req.top_k.clamp(1, 20);
+        let prefetch_limit = (top_k * 4).max(20) as u64;
+
+        let base_filter = PointFilter {
+            is_active: if req.include_inactive {
+                None
+            } else {
+                Some(true)
+            },
+            role_acl_contains: Some(req.caller_role),
+            segments_in: Self::build_segments(req.segment, req.include_general),
+            source_type: req.source_type,
+            ..Default::default()
+        };
+
+        let mut admitted = self
+            .execute_hybrid_pipeline(
+                &clean_query,
+                base_filter,
+                prefetch_limit,
+                req.include_inactive,
+            )
+            .await?;
+
+        if admitted.is_empty() {
+            return Ok(SearchResponse {
+                status: MatchStatus::NoSopMatch,
+                hits: vec![],
+            });
+        }
+
+        let hits: Vec<RetrievedChunk> = if self.reranker.is_enabled() {
+            let min_rerank = self.config.min_rerank_score.ok_or_else(|| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidArgument,
+                    "min_rerank_score missing for enabled reranker",
+                )
+            })?;
+            let max_cands = self.config.rerank_candidates.clamp(1, 20);
+            admitted.truncate(max_cands);
+            let docs: Vec<String> = admitted
+                .iter()
+                .map(|c| c.payload.lexical_text.clone())
+                .collect();
+            let timeout = Duration::from_millis(self.config.query_timeout_ms);
+            let scores = tokio::time::timeout(timeout, self.reranker.score(&clean_query, &docs))
+                .await
+                .map_err(|_| {
+                    SopMemoryError::new(SopMemoryErrorCode::RerankFailed, "reranker timed out")
+                })??;
+            if scores.len() != docs.len() || scores.iter().any(|s| !s.is_finite()) {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::RerankFailed,
+                    "reranker returned mismatched length or non-finite scores",
+                ));
+            }
+            let mut reranked: Vec<(ChunkPayload, f32)> = admitted
+                .into_iter()
+                .zip(scores)
+                .filter(|(_, s)| *s >= min_rerank)
+                .map(|(c, s)| (c.payload, s))
+                .collect();
+            reranked.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
+            });
+            reranked.truncate(top_k);
+            reranked
+                .into_iter()
+                .map(|(p, s)| Self::to_retrieved_chunk(p, s, ScoreKind::Reranker))
+                .collect()
+        } else {
+            admitted.truncate(top_k);
+            admitted
+                .into_iter()
+                .map(|c| Self::to_retrieved_chunk(c.payload, c.rrf_score, ScoreKind::Rrf))
+                .collect()
+        };
+
+        let status = if hits.is_empty() {
+            MatchStatus::NoSopMatch
+        } else {
+            MatchStatus::Matched
+        };
+        Ok(SearchResponse { status, hits })
+    }
+
+    async fn find_similar_active_documents(
+        &self,
+        caller_role: &str,
+        title_text: &str,
+        segment: Option<SopSegment>,
+        limit: usize,
+    ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+        if caller_role.is_empty() || caller_role != caller_role.trim() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidRoleAcl,
+                "caller_role must be non-empty and trimmed",
+            ));
+        }
+        if caller_role != ADMIN_ROLE {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::Unauthorized,
+                "only admin_sop may query similar active documents",
+            ));
+        }
+        if title_text.trim().is_empty() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::EmptyQuery,
+                "title_text must not be empty",
+            ));
+        }
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+
+        let clamped_limit = limit.min(20);
+        let prefetch_limit = (clamped_limit * 8).max(40) as u64;
+        let clean_title = scrub_secrets(title_text.trim());
+
+        let base_filter = PointFilter {
+            is_active: Some(true),
+            role_acl_contains: Some(ADMIN_ROLE.to_string()),
+            segments_in: Self::build_segments(segment, true),
+            source_type: Some(SourceType::Sop),
+            ..Default::default()
+        };
+
+        let admitted = self
+            .execute_hybrid_pipeline(&clean_title, base_filter, prefetch_limit, false)
+            .await?;
+
+        let mut best_by_doc: HashMap<String, SimilarDocCandidate> = HashMap::new();
+        for c in admitted {
+            let p = c.payload;
+            let cand = SimilarDocCandidate {
+                doc_id: p.doc_id.clone(),
+                source_filename: p.source_filename,
+                segment: p.segment,
+                doc_version: p.doc_version,
+                valid_from: p.valid_from,
+                score: c.rrf_score,
+            };
+            best_by_doc
+                .entry(p.doc_id)
+                .and_modify(|existing| {
+                    if cand.score > existing.score {
+                        *existing = cand.clone();
+                    }
+                })
+                .or_insert(cand);
+        }
+
+        let mut out: Vec<SimilarDocCandidate> = best_by_doc.into_values().collect();
+        out.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        out.truncate(clamped_limit);
+        Ok(out)
+    }
+}

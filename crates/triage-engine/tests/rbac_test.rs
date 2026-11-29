@@ -14,7 +14,9 @@ use triage_engine::auth::password::Argon2Config;
 use triage_engine::auth::ratelimit::RateLimiter;
 use triage_engine::db::{InMemoryUserRepository, UserRecord};
 use triage_engine::error::TriageErrorCode;
-use triage_engine::{ErrorEnvelope, Principal, RateLimitConfig, Role};
+use triage_engine::{
+    AuditEventKind, ErrorEnvelope, InMemoryAuditSink, Principal, RateLimitConfig, Role,
+};
 
 const SECRET: &str = "unit-test-jwt-secret-0123456789abcdef";
 const PASSWORD: &str = "Sop-Tr1age-Password";
@@ -32,6 +34,7 @@ struct Ctx {
     engineer: UserRecord,
     engineer_token: String,
     admin_token: String,
+    audit: Arc<InMemoryAuditSink>,
 }
 
 fn ctx(requests_per_minute: u32) -> Ctx {
@@ -61,6 +64,7 @@ fn ctx(requests_per_minute: u32) -> Ctx {
         })
         .expect("signer"),
     );
+    let audit = Arc::new(InMemoryAuditSink::new());
     let state = AppState::new(
         jwt.clone(),
         users,
@@ -70,6 +74,7 @@ fn ctx(requests_per_minute: u32) -> Ctx {
             login_per_minute: 10,
             max_open_sessions: 3,
         },
+        audit.clone(),
     );
     let app = Router::new()
         .route("/whoami", get(whoami))
@@ -86,6 +91,7 @@ fn ctx(requests_per_minute: u32) -> Ctx {
         engineer,
         engineer_token,
         admin_token,
+        audit,
     }
 }
 
@@ -237,6 +243,7 @@ async fn inactive_accounts_and_role_mismatches_are_rejected() {
             login_per_minute: 10,
             max_open_sessions: 3,
         },
+        Arc::new(InMemoryAuditSink::new()),
     );
     let app = Router::new()
         .route("/whoami", get(whoami))
@@ -272,4 +279,39 @@ async fn inactive_accounts_and_role_mismatches_are_rejected() {
     let (status, body) = send(&ctx.app, "/whoami", Some(&tampered_token)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(error_code(&body), TriageErrorCode::Unauthorized);
+}
+
+#[tokio::test]
+async fn require_admin_denial_is_audited() {
+    let ctx = ctx(30);
+    let (status, _) = send(&ctx.app, "/admin", Some(&ctx.engineer_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let events = ctx.audit.events().await;
+    assert!(events
+        .iter()
+        .any(|event| event.kind == AuditEventKind::AuthzDenied));
+    let denial = events
+        .iter()
+        .find(|event| event.kind == AuditEventKind::AuthzDenied)
+        .expect("denial must be audited");
+    assert_eq!(denial.actor_user_id, Some(ctx.engineer.user_id));
+    assert_eq!(denial.detail["reason"], "ADMIN_ROLE_REQUIRED");
+}
+
+#[tokio::test]
+async fn percent_encoded_and_plus_escaped_token_keys_are_rejected() {
+    let ctx = ctx(30);
+    for uri in [
+        "/whoami?%74oken=abc",
+        "/whoami?access%5Ftoken=abc",
+        "/whoami?%6AWT=abc",
+        "/whoami?a=1&%61ccess_token=abc",
+    ] {
+        let (status, body) = send(&ctx.app, uri, Some(&ctx.engineer_token)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(body.contains(TOKEN_IN_QUERY_REASON), "{uri}: {body}");
+    }
+    // A harmless parameter must still pass.
+    let (status, _) = send(&ctx.app, "/whoami?limit=10", Some(&ctx.engineer_token)).await;
+    assert_eq!(status, StatusCode::OK);
 }

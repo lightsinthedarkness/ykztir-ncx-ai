@@ -15,6 +15,8 @@ pub const P_COST: u32 = 1;
 pub const MIN_PASSWORD_LEN: usize = 8;
 pub const MAX_PASSWORD_LEN: usize = 1_024;
 const MIN_M_COST_KIB: u32 = 4_096;
+/// PHC algorithm identifier that must appear in every stored hash.
+pub const ARGON2ID_IDENT: &str = "argon2id";
 const MAX_M_COST_KIB: u32 = 262_144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +114,12 @@ impl Argon2Config {
                 format!("stored password hash is unreadable: {err}"),
             )
         })?;
+        if parsed.algorithm.as_str() != ARGON2ID_IDENT {
+            return Err(TriageError::new(
+                TriageErrorCode::Internal,
+                "stored password hash does not use argon2id",
+            ));
+        }
         match Argon2::default().verify_password(password.as_bytes(), &parsed) {
             Ok(()) => Ok(true),
             Err(argon2::password_hash::Error::PasswordInvalid) => Ok(false),

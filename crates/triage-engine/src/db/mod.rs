@@ -3,6 +3,8 @@
 //! Task 2 ships the traits plus in-memory fakes so auth logic is fully testable offline;
 //! Task 3 adds the thin sqlx adapters and the remaining repositories.
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -10,7 +12,7 @@ use uuid::Uuid;
 use crate::auth::rbac::Role;
 use crate::error::{TriageError, TriageErrorCode};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UserRecord {
     pub user_id: Uuid,
     pub username: String,
@@ -20,6 +22,21 @@ pub struct UserRecord {
     pub is_active: bool,
     pub failed_login_count: u32,
     pub locked_until: Option<DateTime<Utc>>,
+}
+
+/// Redacts the stored password hash so `{:?}` on a user cannot leak it.
+impl fmt::Debug for UserRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserRecord")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("password_hash", &"<REDACTED>")
+            .field("role", &self.role)
+            .field("is_active", &self.is_active)
+            .field("failed_login_count", &self.failed_login_count)
+            .field("locked_until", &self.locked_until)
+            .finish()
+    }
 }
 
 impl UserRecord {
@@ -83,6 +100,19 @@ pub trait RefreshTokenRepository: Send + Sync {
         revoked_at: DateTime<Utc>,
         replaced_by: Option<Uuid>,
     ) -> Result<(), TriageError>;
+
+    /// Atomically inserts `new_record` and revokes `old_token_id` in the same critical
+    /// section, returning `false` when the old token was already revoked.
+    ///
+    /// The insert happens first so the `replaced_by` foreign key is always satisfiable, and
+    /// the revocation is a compare-and-set (`revoked_at IS NULL`), which closes the
+    /// concurrent-refresh TOCTOU window.
+    async fn rotate(
+        &self,
+        old_token_id: Uuid,
+        new_record: RefreshTokenRecord,
+        now: DateTime<Utc>,
+    ) -> Result<bool, TriageError>;
     async fn revoke_family(
         &self,
         family_id: Uuid,
@@ -123,12 +153,14 @@ impl InMemoryUserRepository {
 #[async_trait::async_trait]
 impl UserRepository for InMemoryUserRepository {
     async fn find_by_username(&self, username: &str) -> Result<Option<UserRecord>, TriageError> {
+        // Mirrors `lower(username)` semantics of 0001_auth.sql so case variations cannot
+        // create shadow accounts or bypass per-username rate limiting.
         Ok(self
             .users
             .lock()
             .await
             .iter()
-            .find(|user| user.username == username)
+            .find(|user| user.username.eq_ignore_ascii_case(username))
             .cloned())
     }
 
@@ -234,6 +266,37 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         }
         token.replaced_by = replaced_by;
         Ok(())
+    }
+
+    async fn rotate(
+        &self,
+        old_token_id: Uuid,
+        new_record: RefreshTokenRecord,
+        now: DateTime<Utc>,
+    ) -> Result<bool, TriageError> {
+        let mut tokens = self.tokens.lock().await;
+        if tokens
+            .iter()
+            .any(|token| token.token_sha256 == new_record.token_sha256)
+        {
+            return Err(TriageError::new(
+                TriageErrorCode::Internal,
+                "refresh token hash collision detected",
+            ));
+        }
+        let index = tokens
+            .iter()
+            .position(|token| token.token_id == old_token_id)
+            .ok_or_else(|| not_found("refresh token disappeared during rotate"))?;
+        if tokens[index].revoked_at.is_some() {
+            return Ok(false);
+        }
+        let new_token_id = new_record.token_id;
+        tokens.push(new_record);
+        let old = &mut tokens[index];
+        old.revoked_at = Some(now);
+        old.replaced_by = Some(new_token_id);
+        Ok(true)
     }
 
     async fn revoke_family(

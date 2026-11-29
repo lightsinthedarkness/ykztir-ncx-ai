@@ -7,6 +7,7 @@ pub mod ratelimit;
 pub mod rbac;
 pub mod refresh;
 
+use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -26,6 +27,9 @@ use crate::error::{TriageError, TriageErrorCode};
 
 pub const MAX_USERNAME_LEN: usize = 64;
 const MIN_REFRESH_TTL_SECS: u64 = 300;
+/// Verified against on the unknown-username branch so login latency does not reveal
+/// whether an account exists.
+const DUMMY_PASSWORD: &str = "not-a-real-account-timing-equalizer";
 
 #[derive(Debug, Clone)]
 pub struct AuthServiceConfig {
@@ -64,12 +68,24 @@ impl AuthServiceConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenPair {
     pub access_token: String,
     pub claims: AccessClaims,
     pub refresh_token: String,
     pub refresh_expires_at: DateTime<Utc>,
+}
+
+/// Redacts both tokens so an accidental `{:?}` cannot leak a live credential.
+impl fmt::Debug for TokenPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenPair")
+            .field("access_token", &"<REDACTED>")
+            .field("refresh_token", &"<REDACTED>")
+            .field("claims", &self.claims)
+            .field("refresh_expires_at", &self.refresh_expires_at)
+            .finish()
+    }
 }
 
 pub struct AuthService {
@@ -79,6 +95,7 @@ pub struct AuthService {
     audit: Arc<dyn AuditSink>,
     limiter: Arc<RateLimiter>,
     config: AuthServiceConfig,
+    dummy_hash: String,
 }
 
 impl AuthService {
@@ -91,6 +108,7 @@ impl AuthService {
         config: AuthServiceConfig,
     ) -> Result<Self, TriageError> {
         config.validate()?;
+        let dummy_hash = config.password.hash_password(DUMMY_PASSWORD)?;
         Ok(Self {
             users,
             refresh_tokens,
@@ -98,11 +116,17 @@ impl AuthService {
             audit,
             limiter,
             config,
+            dummy_hash,
         })
     }
 
     pub fn config(&self) -> &AuthServiceConfig {
         &self.config
+    }
+
+    /// Timing-equalizer hash used when the username is unknown (test hook).
+    pub fn dummy_hash(&self) -> &str {
+        &self.dummy_hash
     }
 
     pub async fn login(
@@ -118,9 +142,10 @@ impl AuthService {
                 "username must be 1..=64 characters",
             ));
         }
+        // Case-normalised bucket: "Admin.SOP" and "admin.sop" share one budget.
         self.limiter
             .check(
-                &format!("login:{username}"),
+                &format!("login:{}", username.to_ascii_lowercase()),
                 self.config.login_per_minute,
                 tokio::time::Instant::now(),
             )
@@ -128,6 +153,11 @@ impl AuthService {
 
         let found = self.users.find_by_username(username).await?;
         let Some(user) = found else {
+            // Burn the same argon2 work as a real account so latency cannot enumerate users.
+            let _ = self
+                .config
+                .password
+                .verify_password(password, &self.dummy_hash)?;
             self.audit
                 .append(AuditEvent::new(
                     AuditEventKind::LoginFailed,
@@ -246,21 +276,46 @@ impl AuthService {
         let new_token_id = Uuid::new_v4();
         let expires_at = now + Duration::seconds(self.config.refresh_token_ttl_secs as i64);
 
-        self.refresh_tokens
-            .revoke(stored.token_id, now, Some(new_token_id))
+        // Single atomic compare-and-set: the insert and the revocation of the presented
+        // token happen in one critical section, so two concurrent refreshes cannot both win.
+        let rotated = self
+            .refresh_tokens
+            .rotate(
+                stored.token_id,
+                RefreshTokenRecord {
+                    token_id: new_token_id,
+                    family_id: stored.family_id,
+                    user_id: stored.user_id,
+                    token_sha256: new_digest,
+                    issued_at: now,
+                    expires_at,
+                    revoked_at: None,
+                    replaced_by: None,
+                },
+                now,
+            )
             .await?;
-        self.refresh_tokens
-            .insert(RefreshTokenRecord {
-                token_id: new_token_id,
-                family_id: stored.family_id,
-                user_id: stored.user_id,
-                token_sha256: new_digest,
-                issued_at: now,
-                expires_at,
-                revoked_at: None,
-                replaced_by: None,
-            })
-            .await?;
+        if !rotated {
+            let revoked = self
+                .refresh_tokens
+                .revoke_family(stored.family_id, now)
+                .await?;
+            self.audit
+                .append(AuditEvent::new(
+                    AuditEventKind::RefreshReuseDetected,
+                    Some(stored.user_id),
+                    serde_json::json!({
+                        "family_id": stored.family_id.to_string(),
+                        "revoked_tokens": revoked,
+                        "reason": "concurrent_or_replayed_refresh",
+                    }),
+                ))
+                .await?;
+            return Err(TriageError::new(
+                TriageErrorCode::RefreshReuseDetected,
+                "refresh token reuse detected; the token family has been revoked",
+            ));
+        }
 
         let (access_token, claims) = self.jwt.issue_access_token(&user, stored.family_id, now)?;
         self.audit
@@ -295,6 +350,21 @@ impl AuthService {
             if validate_refresh_token_shape(raw).is_ok() {
                 let digest = hash_refresh_token(raw.trim());
                 if let Some(stored) = self.refresh_tokens.find_by_hash(&digest).await? {
+                    // Ownership check: a caller must never be able to revoke another
+                    // account's session family by presenting its refresh token.
+                    if stored.user_id != principal.user_id {
+                        self.audit
+                            .append(AuditEvent::new(
+                                AuditEventKind::AuthzDenied,
+                                Some(principal.user_id),
+                                serde_json::json!({ "reason": "LOGOUT_FOREIGN_REFRESH_TOKEN" }),
+                            ))
+                            .await?;
+                        return Err(TriageError::new(
+                            TriageErrorCode::Forbidden,
+                            "refresh token does not belong to the authenticated account",
+                        ));
+                    }
                     family_id = stored.family_id;
                 }
             }

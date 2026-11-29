@@ -12,7 +12,7 @@ use axum::http::Uri;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::audit::AuditSink;
+use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::auth::jwt::{unauthorized, JwtSigner};
 use crate::auth::ratelimit::RateLimiter;
 use crate::auth::rbac::{Principal, Role};
@@ -29,6 +29,7 @@ pub struct AppState {
     pub users: Arc<dyn UserRepository>,
     pub limiter: Arc<RateLimiter>,
     pub rate_limit: RateLimitConfig,
+    pub audit: Arc<dyn AuditSink>,
 }
 
 impl AppState {
@@ -37,14 +38,50 @@ impl AppState {
         users: Arc<dyn UserRepository>,
         limiter: Arc<RateLimiter>,
         rate_limit: RateLimitConfig,
+        audit: Arc<dyn AuditSink>,
     ) -> Self {
         Self {
             jwt,
             users,
             limiter,
             rate_limit,
+            audit,
         }
     }
+}
+
+/// Decodes `%XX` escapes and `+` so `?%74oken=` cannot smuggle a token past the filter.
+pub fn percent_decode_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let high = (bytes[index + 1] as char).to_digit(16);
+                let low = (bytes[index + 2] as char).to_digit(16);
+                match (high, low) {
+                    (Some(high), Some(low)) => {
+                        out.push((high * 16 + low) as u8);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_ascii_lowercase()
 }
 
 pub fn reject_token_in_query(uri: &Uri) -> Result<(), TriageError> {
@@ -52,11 +89,7 @@ pub fn reject_token_in_query(uri: &Uri) -> Result<(), TriageError> {
         return Ok(());
     };
     for pair in query.split('&') {
-        let key = pair
-            .split('=')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let key = percent_decode_key(pair.split('=').next().unwrap_or_default());
         if FORBIDDEN_QUERY_KEYS.contains(&key.as_str()) {
             return Err(unauthorized(
                 "bearer tokens must be sent in the Authorization header, never in the query string",
@@ -138,7 +171,20 @@ impl FromRequestParts<AppState> for RequireAdmin {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let principal = authenticate(parts, state).await?;
-        principal.require_admin()?;
+        if let Err(err) = principal.require_admin() {
+            state
+                .audit
+                .append(AuditEvent::new(
+                    AuditEventKind::AuthzDenied,
+                    Some(principal.user_id),
+                    serde_json::json!({
+                        "reason": "ADMIN_ROLE_REQUIRED",
+                        "path": parts.uri.path(),
+                    }),
+                ))
+                .await?;
+            return Err(err);
+        }
         Ok(RequireAdmin(principal))
     }
 }

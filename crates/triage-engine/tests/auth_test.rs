@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use std::time::Duration as StdDuration;
 use triage_engine::auth::jwt::{JwtConfig, JwtSigner};
 use triage_engine::auth::password::{Argon2Config, MAX_PASSWORD_LEN};
-use triage_engine::auth::ratelimit::RateLimiter;
+
+use triage_engine::auth::ratelimit::{RateLimiter, MAX_TRACKED_BUCKETS};
 use triage_engine::auth::refresh::{
     generate_refresh_token, hash_refresh_token, REFRESH_TOKEN_BYTES,
 };
@@ -680,4 +682,164 @@ async fn service_constructor_rejects_invalid_config() {
     .err()
     .expect("invalid config must be rejected");
     assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
+}
+
+#[tokio::test]
+async fn concurrent_refresh_rotates_exactly_once() {
+    let harness = harness();
+    let at = now();
+    let pair = harness
+        .service
+        .login(ENGINEER, PASSWORD, at)
+        .await
+        .expect("login");
+    let (first, second) = tokio::join!(
+        harness.service.refresh(&pair.refresh_token, at),
+        harness.service.refresh(&pair.refresh_token, at)
+    );
+    let successes = usize::from(first.is_ok()) + usize::from(second.is_ok());
+    assert_eq!(successes, 1, "exactly one concurrent refresh may win");
+    let loser = if first.is_err() { first } else { second };
+    let loser = loser.expect_err("the losing refresh must fail");
+    assert_eq!(loser.code, TriageErrorCode::RefreshReuseDetected);
+    assert!(
+        harness
+            .audit
+            .contains_kind(AuditEventKind::RefreshReuseDetected)
+            .await
+    );
+    let tokens = harness.tokens.all().await;
+    assert!(tokens.iter().all(|token| token.revoked_at.is_some()));
+}
+
+#[tokio::test]
+async fn logout_cannot_revoke_another_accounts_family() {
+    let harness = harness();
+    let at = now();
+    let engineer_pair = harness
+        .service
+        .login(ENGINEER, PASSWORD, at)
+        .await
+        .expect("login");
+    let outsider =
+        triage_engine::Principal::new(harness.admin.user_id, ADMIN, Role::AdminSop, Uuid::new_v4());
+    let err = harness
+        .service
+        .logout(&outsider, Some(&engineer_pair.refresh_token), at)
+        .await
+        .expect_err("a foreign refresh token must be refused");
+    assert_eq!(err.code, TriageErrorCode::Forbidden);
+    assert!(
+        harness
+            .audit
+            .contains_kind(AuditEventKind::AuthzDenied)
+            .await
+    );
+    let refreshed = harness
+        .service
+        .refresh(&engineer_pair.refresh_token, at)
+        .await
+        .expect("the victim family must still work");
+    assert_eq!(refreshed.claims.sub, harness.engineer.user_id);
+}
+
+#[tokio::test]
+async fn login_rate_limit_bucket_is_case_insensitive() {
+    let harness = harness_with(
+        LockoutConfig {
+            max_failed_logins: 20,
+            lockout_secs: 900,
+        },
+        2,
+    );
+    assert_code(
+        harness
+            .service
+            .login("ENGINEER.EBIS", "wrong-password", now())
+            .await,
+        TriageErrorCode::InvalidCredentials,
+    );
+    assert_code(
+        harness
+            .service
+            .login("engineer.ebis", "wrong-password", now())
+            .await,
+        TriageErrorCode::InvalidCredentials,
+    );
+    assert_code(
+        harness
+            .service
+            .login("Engineer.Ebis", PASSWORD, now())
+            .await,
+        TriageErrorCode::RateLimited,
+    );
+}
+
+#[tokio::test]
+async fn unknown_username_runs_the_dummy_hash_path() {
+    let harness = harness();
+    assert!(harness.service.dummy_hash().starts_with("$argon2id$"));
+    assert_code(
+        harness
+            .service
+            .login("ghost.account", PASSWORD, now())
+            .await,
+        TriageErrorCode::InvalidCredentials,
+    );
+}
+
+#[tokio::test]
+async fn debug_output_redacts_secrets_hashes_and_tokens() {
+    let harness = harness();
+    let config_debug = format!(
+        "{:?}",
+        JwtConfig {
+            secret: SECRET.to_string(),
+            issuer: "ykztir-ncx-ai".to_string(),
+            audience: "triage-api".to_string(),
+            access_token_ttl_secs: 900,
+        }
+    );
+    assert!(!config_debug.contains(SECRET), "{config_debug}");
+    assert!(config_debug.contains("<REDACTED>"), "{config_debug}");
+
+    let user_debug = format!("{:?}", harness.engineer);
+    assert!(!user_debug.contains("$argon2id$"), "{user_debug}");
+    assert!(user_debug.contains("<REDACTED>"), "{user_debug}");
+
+    let pair = harness
+        .service
+        .login(ENGINEER, PASSWORD, now())
+        .await
+        .expect("login");
+    let pair_debug = format!("{pair:?}");
+    assert!(!pair_debug.contains(&pair.access_token), "{pair_debug}");
+    assert!(!pair_debug.contains(&pair.refresh_token), "{pair_debug}");
+    assert!(pair_debug.contains("<REDACTED>"), "{pair_debug}");
+}
+
+#[tokio::test]
+async fn rate_limiter_prunes_and_bounds_tracked_buckets() {
+    let limiter = RateLimiter::new();
+    let start = tokio::time::Instant::now();
+    for index in 0..(MAX_TRACKED_BUCKETS + 500) {
+        limiter
+            .check(&format!("spray:{index}"), 10, start)
+            .await
+            .expect("sprayed bucket must be tracked");
+    }
+    assert!(
+        limiter.tracked_buckets().await <= MAX_TRACKED_BUCKETS,
+        "rate limiter must stay bounded"
+    );
+
+    let later = start + StdDuration::from_secs(61);
+    limiter
+        .check("after-window", 10, later)
+        .await
+        .expect("check");
+    assert!(
+        limiter.tracked_buckets().await <= 2,
+        "expired buckets must be pruned"
+    );
 }

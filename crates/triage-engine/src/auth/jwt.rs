@@ -3,13 +3,15 @@
 //! `fid` (refresh-token family id) travels in the token so logout can revoke the whole
 //! family without a request body.
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::auth::rbac::Role;
-use crate::config::{TriageConfig, MIN_JWT_SECRET_BYTES};
+use crate::config::{TriageConfig, MAX_ACCESS_TOKEN_TTL_SECS, MIN_JWT_SECRET_BYTES};
 use crate::db::UserRecord;
 use crate::error::{TriageError, TriageErrorCode};
 
@@ -39,12 +41,24 @@ impl AccessClaims {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JwtConfig {
     pub secret: String,
     pub issuer: String,
     pub audience: String,
     pub access_token_ttl_secs: u64,
+}
+
+/// Redacts the signing secret so `{:?}` on a config cannot leak it.
+impl fmt::Debug for JwtConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JwtConfig")
+            .field("secret", &"<REDACTED>")
+            .field("issuer", &self.issuer)
+            .field("audience", &self.audience)
+            .field("access_token_ttl_secs", &self.access_token_ttl_secs)
+            .finish()
+    }
 }
 
 impl JwtConfig {
@@ -64,6 +78,12 @@ impl JwtConfig {
                 format!("JWT secret must be at least {MIN_JWT_SECRET_BYTES} bytes"),
             ));
         }
+        if self.secret != self.secret.trim() {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                "JWT secret must not have surrounding whitespace",
+            ));
+        }
         if self.issuer.trim().is_empty() || self.issuer != self.issuer.trim() {
             return Err(TriageError::new(
                 TriageErrorCode::ConfigInvalid,
@@ -76,10 +96,11 @@ impl JwtConfig {
                 "JWT audience must be non-empty and trimmed",
             ));
         }
-        if self.access_token_ttl_secs == 0 {
+        if self.access_token_ttl_secs == 0 || self.access_token_ttl_secs > MAX_ACCESS_TOKEN_TTL_SECS
+        {
             return Err(TriageError::new(
                 TriageErrorCode::ConfigInvalid,
-                "access_token_ttl_secs must be > 0",
+                format!("access_token_ttl_secs must be within 1..={MAX_ACCESS_TOKEN_TTL_SECS}"),
             ));
         }
         Ok(())

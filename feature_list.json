@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Module 1 (F1-sop-ingestion) Complete & Verified — Ready for Module 2 (F2-sop-memory-rag) Spec",
+  "active_phase": "Module 2 (F2-sop-memory-rag) Spec Approved & Hardened (Spike S2 + S2b Verified) — Ready for Phase 2 Plan & TDD",
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -24,11 +24,11 @@
     {
       "id": "F2-sop-memory-rag",
       "name": "Hybrid SOP Memory & Retrieval Engine (Rust + Qdrant + fastembed)",
-      "description": "Rust crates/sop-memory-rag (qdrant-client + rig-qdrant + fastembed-rs) Native Hybrid Search (Dense BAAI/bge-m3 + Sparse BM25) + Reranker + Temporal Versioning & ACL consuming sop-core IngestResult.",
+      "description": "Rust crates/sop-memory-rag (qdrant-client 1.20.0 + fastembed 7.8.0 offline local-disk, rustls-tls) 1x RPC query_batch Hybrid Search (Dense bge-m3 INT8 + BM25 Full-Text custom ID/EN stopwords + vector-ranked strict_tokens) + Rust RRF + calibrated NoSopMatch gate + optional Reranker (NoopReranker default CPU; GPU opt-in) + race-safe Temporal Versioning & ACL consuming sop-core IngestResult.",
       "module": "sop-memory-rag",
-      "status": "pending",
+      "status": "in_progress",
       "dependencies": ["F1-sop-ingestion"],
-      "verification": ""
+      "verification": "Spike S2 + S2b verified on lightvela-vm (embed+hybrid p95 28.6 ms; OOD max 0.494 vs in-domain min 0.552 -> min_dense_cosine=0.52; max_length=1024 4800-char chunk 1.53s / 1.24GB RSS); SPEC-sop-memory-rag.md approved & hardened after 2-pass adversarial audits."
     },
     {
       "id": "F3-triage-engine-api",

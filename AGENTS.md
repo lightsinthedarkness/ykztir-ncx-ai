@@ -36,8 +36,8 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
 ## Rust Workspace Crates (`ADR-003`)
 - **Shared Core & Fixtures:** `crates/sop-core` (`serde`, `schemars`, `chrono`, `sha2`, `thiserror`) + `crates/sop-test-support`
 - **Module 1 (`crates/sop-ingestion`):** `zip`, `quick-xml`, `calamine`, `oxidize-pdf`/`lopdf`, `image`, `encoding_rs`, `reqwest`, `clap`
-- **Module 2 (`crates/sop-memory-rag`):** `qdrant-client` (`1.20.0`), `rig-core` (`0.47.0`), `rig-qdrant` (`0.47.1`), `fastembed` (`7.8.0`)
-- **Module 3 (`crates/triage-engine`):** `axum`, `tokio`, `rig-core`, `rmcp` (`1.4.0`), `sqlx`, `jsonwebtoken`, `argon2`, `opentelemetry-otlp`
+- **Module 2 (`crates/sop-memory-rag`):** `qdrant-client` (`1.20.0`), `fastembed` (`7.8.0` `rustls-tls`, offline local-disk), `uuid`, `tracing` *(tanpa `rig-qdrant`; `SopRetriever` dibungkus langsung oleh `rig-core` di Modul #3)*
+- **Module 3 (`crates/triage-engine`):** `axum`, `tokio`, `rig-core` (`0.47.1`), `rmcp` (`1.4.0`), `sqlx`, `jsonwebtoken`, `argon2`, `opentelemetry-otlp`
 
 ## Verification Commands
 ```powershell

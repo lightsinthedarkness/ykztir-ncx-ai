@@ -39,7 +39,19 @@ Diukur 2026-11-29 pada VM dev (2 vCPU, 7.4 GB RAM, **tanpa GPU**), build `--rele
 2. **Muat model dari disk lokal (air-gapped):** ONNX + tokenizer dimuat dari direktori lokal lewat `Bgem3Embedding::try_new_from_path` dan `TextRerank::try_new_from_user_defined` (`OnnxSource::File`). Klien `hf-hub` **tidak dipakai** di runtime (terbukti gagal `Content-Range` pada mirror dan `429` pada akses langsung, serta tidak cocok untuk jaringan tertutup). Bobot di-*pre-stage* sekali ke `~/ykztir-services/models/{bge-m3-onnx-int8,bge-reranker-v2-m3}`.
 3. **Klarifikasi RAM:** target `< 256 MB` pada tabel layanan berlaku untuk proses logika Rust (API/orchestrator) **di luar bobot model ML**. Bila `bge-m3` dimuat *in-process*, alokasikan tambahan ≈ 1.1–1.2 GB RSS (≈ 1.8–2.2 GB bila reranker FP32 aktif di CPU); alternatifnya embedder/reranker dipisah ke proses/sidecar lokal agar proses API tetap `< 256 MB`.
 4. **Catatan kualitas:** korpus sintetik 30 chunk terlalu mudah (hit@1 = 15/15 untuk hybrid, dense-only, BM25-only, dan rerank), sehingga spike ini hanya membuktikan **kelayakan latensi/memori/API**, bukan keunggulan kualitas. `Recall@5 ≥ 90%` dan kalibrasi RRF/DBSF wajib diukur ulang pada korpus SOP NCX ter-anonymize nyata.
-5. **Keterbatasan build:** `fastembed` default menarik ONNX Runtime lewat `ort-download-binaries-native-tls` (unduh saat *build*); build air-gapped perlu *pre-stage* pustaka ONNX Runtime atau fitur `ort-load-dynamic`. Disk VM dev saat ini terpakai 91% (≈ 4.5 GB bebas) — sisakan ruang untuk bobot model (≈ 2.7 GiB).
+5. **Keterbatasan build:** `fastembed` dapat dikompilasi dengan fitur `ort-download-binaries-rustls-tls` (terverifikasi di Spike S2b, nol `libssl-dev`), namun tetap mengunduh biner ONNX Runtime saat *build*; build air-gapped perlu *pre-stage* `libonnxruntime.so` + fitur `ort-load-dynamic`.
+
+### 1c. Hasil Pengukuran Spike S2b (Kalibrasi OOD Indonesia, BM25 Stopwords & `max_length = 1024` vs `2048`)
+
+Diukur 2026-11-29 pada `lightvela-vm` (2 vCPU, disk bebas `7.1 GB` setelah pembersihan duplikat `fastembed_cache` & `bge-reranker-v2-m3`), `fastembed 7.8.0` (`default-features = false`, `["onnx", "ort-download-binaries-rustls-tls", "onig"]`), Qdrant `1.20.2` via 1× RPC `query_batch` (`with_vectors(true)` di Leg B):
+
+| Uji Empiris | Hasil Terukur | Keputusan untuk `SPEC-sop-memory-rag.md` |
+| :--- | :--- | :--- |
+| **10 Query OOD Indonesia** (`nasi goreng`, `cuti tahunan`, `BPJS`, `tiket kereta`, `chmod file musik`, dll.) | Dense cosine **`0.302 – 0.494`** (`cuti=0.416`, `BPJS=0.433`, `chmod=0.494`); BM25 `0 hits` pada 8/10 query, `2.38` (`tiket`) & `2.49` (`chmod`) pada 2/10 query | `0.40` terlalu rendah → kunci default **`min_dense_cosine = 0.52`**, **`min_bm25_solo_score = 3.0`**, **`min_lexical_floor_cosine = 0.35`**; `chmod`/`sqlplus` **tidak** masuk `strict_tokens` |
+| **10 Query In-Domain NCX** (incl. `"ora-01017"`, `"tidak bisa login ... belum aktif"`, `ORA-12154`, `S_ORDER_X`) | Dense cosine **`0.552 – 0.768`** (normal `0.703–0.768`, bare `ora-01017 = 0.552`); BM25 `Multilingual` sempat menempatkan `ORA-12154` #1 pada query `"ora-01017"` | Membuktikan perlunya **Leg C `strict_tokens`** (`(?i)` `ORA-*`/`SBL-*`/`S_*`/`CX_*`/path) yang di-rank dengan `Query::new_nearest(query_vec)` |
+| **All-stopword query** (`"bagaimana cara ini dan itu untuk yang di"`) | Qdrant `1.20.2` mengembalikan **`Ok(0 hits)`** (nol error gRPC); negasi (`tidak`, `belum`, `not`) tetap dipertahankan (`login_gagal` BM25 = `13.77`) | Aman memakai custom ID/EN `StopwordsSet` tanpa negasi + `disabled_stemmer()` |
+| **Chunk 4.800 char — `max_length = 1024`** | `batch=1`: **`1.53 s`** (`RSS 1.24 GB`); `batch=2`: **`3.08 s`** (`RSS 1.51 GB`); `cos(b1, b2) = 1.00000` | **Default `max_length = 1024`** + paksa `batch=1` untuk chunk `> 1500` char; pisah `query_timeout_ms = 5_000` vs `ingest_batch_timeout_ms = 60_000` |
+| **Chunk 4.800 char — `max_length = 2048`** | `batch=1`: **`4.44 s`** (`RSS 1.68 GB`); `batch=2`: **`9.22 s`** (`RSS 2.76 GB`) | Opsional untuk server GPU / RAM besar; terlalu berat untuk default CPU 2 vCPU |
 
 ## 2. Alokasi Layanan Self-Hosted (100% Intranet / LAN Kantor)
 
@@ -49,10 +61,10 @@ Seluruh komponen berjalan dalam jaringan internal kantor (`docker-compose.yml` d
 | :--- | :--- | :---: | :--- | :--- |
 | **Inference Engine** | **`mistral.rs` (`huggingface/candle`, Default Pure Rust)** *atau* sidecar Docker opsional `vLLM` / `Ollama` | `8000` | GPU VRAM (lihat tabel di atas) | `mistral.rs`: 1 binary Rust zero-Python (`response_format` via `llguidance`, kuantisasi ISQ/GGUF/UQFF); `vLLM` *(sidecar Python/PyTorch opsional)*: `guided_json`, AWQ/FP8 |
 | **LLM Gateway** *(Opsional)* | `LiteLLM` *(sidecar Docker opsional bila perlu quota isolation multi-model)* | `4000` | 1 vCPU, 512 MB RAM | Dapat dilewati langsung ke `mistral.rs` untuk deployment **100% zero-Python**; Jev (`E1`) off secara default di mode *air-gapped* |
-| **Vector Hybrid DB** | `Qdrant` (Dense `bge-m3` + Sparse BM25) | `6333` | 2–4 vCPU, 4–8 GB RAM | Volume persisten + snapshot backup harian; bila pakai `fastembed-rs`, pre-stage model & lib ONNX (`ort`) offline |
-| **Relational & Audit DB** | `PostgreSQL 16` | `5432` | 2 vCPU, 2–4 GB RAM | Menyimpan session state, user RBAC, SOP Gap log, & Immutable Audit Log |
+| **Vector Hybrid DB** | `Qdrant 1.20+` (Dense `bge-m3` + BM25 Full-Text `scoring` + `strict_tokens`) | `6333` (HTTP) / `6334` (gRPC) | 2–4 vCPU, 4–8 GB RAM | Volume persisten + snapshot backup harian; `crates/sop-memory-rag` memakai gRPC `6334` + model ONNX pre-staged lokal |
+| **Relational & Audit DB** | `PostgreSQL 16` | `5432` | 2 vCPU, 2–4 GB RAM | Menyimpan session state, user RBAC, daftar/inventaris SOP Panel Admin, SOP Gap log, & Immutable Audit Log |
 | **Screenshot Asset Store** | `MinIO` (S3-compatible) | `9000` | 1–2 vCPU, 1–2 GB RAM | Menyimpan *screenshot `before/after`* SOP |
-| **Triage API & Orchestrator** | **Rust** (`Axum` + `Rig` + `sqlx`) | `8080` | 2 vCPU, < 256 MB RAM | **Zero Oracle 12c DB driver / Zero SSH exec** |
+| **Triage API & Orchestrator** | **Rust** (`Axum` + `Rig` + `sqlx`) | `8080` | 2 vCPU, < 256 MB RAM *(logika API; +~1.2 GB RSS bila `bge-m3` INT8 in-process)* | **Zero Oracle 12c DB driver / Zero SSH exec** |
 | **Ingestion Worker** | **Rust** (`crates/sop-ingestion`: `zip`/`quick-xml`/`calamine`/`oxidize-pdf`/`lopdf`/`image`) | Internal job / CLI | 2 vCPU, < 128 MB RAM | Streaming asset persistence + decompression-bomb limits (nol runtime Python) |
 | **Web Portal UI** | **OpenDesign** Static Assets (`web/`, disajikan langsung oleh **Rust `Axum`**) | `443` (Reverse Proxy) | Static embedded/served | HTTPS internal kantor (nol server Node.js di produksi, terpisah penuh dari `ncxall.my.id/dashboard`) |
 | **Observability** | `Langfuse` (Self-Hosted) + OTel | `3000` | 4+ vCPU, 8–16 GB RAM (Langfuse v3 butuh ClickHouse + Redis + blob storage; ukur ulang saat deploy) | Trace 100% lokal di intranet kantor |

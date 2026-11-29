@@ -42,8 +42,8 @@ Tim operasional **MO NCX** (internal kantor berbasis **Siebel CRM 16 + Oracle Da
 * Ketika Admin mengunggah revisi SOP (`v1 → v2`), versi lama otomatis ditandai `is_active = false` (`valid_until = now`) di **Qdrant** sehingga aturan basi tidak pernah muncul lagi.
 
 ### FR-2: Hybrid SOP Memory & Grounded Retrieval (Fase 1 — Rust `crates/sop-memory-rag`)
-* Pencarian memori memakai **Rust (`qdrant-client` + `rig-qdrant` + `fastembed`)** terhadap **Qdrant Native Hybrid Search** (*Dense* `BAAI/bge-m3` + *Sparse* BM25) dilanjutkan **Cross-Encoder Reranker (`bge-reranker-v2-m3`)**.
-* Setiap potongan hasil retrieval wajib mengembalikan sitasi lengkap: nama file SOP, segmen, versi, judul bab/langkah, dan URL aset gambar *screenshot* terkait (bila ada).
+* Pencarian memori memakai **Rust (`qdrant-client 1.20.0` + `fastembed 7.8.0` offline local-disk)** terhadap **Qdrant 1.20+ Native Hybrid Search** (*Dense* `bge-m3` INT8 + BM25 Full-Text ber-stopword ID/EN + `strict_tokens` vector-ranked dalam 1× RPC `query_batch` + Rust RRF), dengan **Cross-Encoder Reranker (`bge-reranker-v2-m3`) bersifat opsional** (`NoopReranker` default di CPU/dev; aktif di server GPU yang lolos `≤ 800 ms` p95 per Spike S2).
+* Setiap potongan hasil retrieval wajib mengembalikan sitasi lengkap: `doc_id`, nama file SOP, segmen, versi, `valid_from`, `content_sha256`, `section_path`/judul bab, dan `asset_ids` + `asset_captions` ter-scrub. *(URL/byte gambar *screenshot* dilayani hanya oleh Modul #3 setelah lolos **Asset Review Gate** `review_status == Approved`.)*
 * Jika tidak ditemukan bukti SOP yang relevan di atas ambang skor, AI **wajib menyatakan tidak menemukan SOP terkait (`NO SOP MATCH`)**, dilarang mengarang langkah/command, dan otomatis mencatat laporan **SOP-Gap**.
 
 ### FR-3: Deterministic 4-Stage SOP Triage Loop (Fase 1 — Rust `crates/triage-engine`)
@@ -89,7 +89,7 @@ Tim operasional **MO NCX** (internal kantor berbasis **Siebel CRM 16 + Oracle Da
 | **Identitas & Audit** | 100% sesi chat & mutasi SOP terikat ke `user_id` kantor (RBAC 2-tier: `user_kantor` / `admin_sop`) dan tercatat di *Immutable Audit Log* PostgreSQL berupa tabel *append-only* (hak `UPDATE`/`DELETE` dicabut dari role aplikasi) dengan rantai hash (`prev_hash`) dan konten yang sudah ter-scrub. |
 | **Autentikasi & Sesi** | TLS 1.2+ (CA internal kantor) untuk seluruh akses portal/API; password di-hash `argon2id`; JWT access token ≤ 15 menit + refresh ≤ 8 jam; *lockout* setelah percobaan login gagal berulang; logout/rotasi token tercatat di audit log. |
 | **Ketahanan & Batas Beban** | Backup harian PostgreSQL/Qdrant/MinIO + *restore drill* per kuartal; rate limit per `user_id`, batas sesi serentak, dan batas ukuran paste log (nilai awal di [infra/HARDWARE-SIZING.md](infra/HARDWARE-SIZING.md) bagian 2b, disetel setelah pengukuran). |
-| **Performa & Jejak Memori** | Aplikasi backend Rust < **256 MB RAM** (Worker ingestion streaming < **128 MB RAM**, nol runtime Python untuk aplikasi inti); TTFT ≤ **3 detik** di GPU Server (`mistral.rs` / `vLLM` — lihat [infra/HARDWARE-SIZING.md](infra/HARDWARE-SIZING.md)); respons retrieval hybrid ≤ **800 ms**. |
+| **Performa & Jejak Memori** | Proses logika aplikasi backend Rust < **256 MB RAM** *(di luar bobot model ML in-process `bge-m3` INT8 ~1.2 GB RSS per Spike S2/S2b; Worker ingestion streaming < **128 MB RAM**, nol runtime Python untuk aplikasi inti)*; TTFT ≤ **3 detik** di GPU Server (`mistral.rs` / `vLLM` — lihat [infra/HARDWARE-SIZING.md](infra/HARDWARE-SIZING.md)); respons retrieval hybrid ≤ **800 ms** p95. |
 | **Aksesibilitas & Responsive** | **Standalone OpenDesign Web Portal** wajib bebas *overflow* di desktop dan mobile `390px`, mendukung navigasi keyboard (`Esc`, `Enter`) & kontras WCAG 2.2 AA. |
 
 ---
@@ -98,7 +98,7 @@ Tim operasional **MO NCX** (internal kantor berbasis **Siebel CRM 16 + Oracle Da
 
 * **Fase 1 — Core RAG, Advisory Triage, Domain Pack & Standalone Web Portal (Prioritas Utama)**
   1. `crates/sop-core` + `crates/sop-ingestion` *(Rust)*: Parser OOXML/XLSX/PDF/Scripts (`zip`, `quick-xml`, `calamine`, `lopdf`) + Vision Captioner (`reqwest`) + Command-Safe Chunker + `knowledge/domain-pack/` + LocalFS/MinIO → `IngestResult`.
-  2. `crates/sop-memory-rag` *(Rust)*: `qdrant-client` + `rig-qdrant` + `fastembed` Hybrid `bge-m3` + BM25 + Reranker + Temporal Versioning.
+  2. `crates/sop-memory-rag` *(Rust)*: `qdrant-client` + `fastembed` (offline local-disk) Hybrid `bge-m3` INT8 + BM25 Full-Text + `strict_tokens` + Reranker opsional GPU + Temporal Versioning.
   3. `crates/triage-engine` *(Rust)*: `Axum` + `Rig` + `rmcp` (`modelcontextprotocol/rust-sdk`) + `sqlx` 4-Stage Triage State Machine + Offline-First Local Router (+ Jev opsional `E1`) + Office RBAC & Immutable Audit Log + *Auto Handover Note* + *Auto SOP-Gap Detector* + **`mistral.rs` (`candle`)** / `vLLM` / `Ollama` + Langfuse OTel.
   4. `web/` (`opendesign-web-portal`): Web App Mandiri berbasis **OpenDesign** (intranet, terpisah penuh dari `ncxall.my.id/dashboard`) + Login Kantor + Paste Log + Handover Note + Panel Admin SOP/SOP-Gap + SSE Streaming.
 * **Fase 2 — Continuous Self-Evaluation & Bi-Temporal Memory (Self-Hosted)**

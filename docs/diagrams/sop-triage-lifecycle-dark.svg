@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg viewBox="0 0 1367 368" data-reader-fit="intrinsic-height" data-reader-fit-cards="" data-lifecycle-layout="main-path-v3" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="walk" style="--flow-cycle: 6.180s; width: 1367px; height: 368px; min-width: 0px;" width="1367" height="368" xmlns="http://www.w3.org/2000/svg" data-theme="dark"><style>
+<svg viewBox="0 0 1339 392" data-reader-fit="intrinsic-height" data-reader-fit-cards="" data-lifecycle-layout="main-path-v3" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="walk" style="--flow-cycle: 6.180s; width: 1339px; height: 392px; min-width: 0px;" width="1339" height="392" xmlns="http://www.w3.org/2000/svg" data-theme="dark"><style>
 /*
 JetBrains Mono variable WOFF2 subsets from Google Fonts service revision v24.
 These fixed bytes are shared by the viewer and its SVG/raster exports.
@@ -456,17 +456,6 @@ svg[data-preset="editorial"] { --flow-halo-peak: 0.07; --flow-glow-peak: 0.28; -
   6.796% { stroke-dashoffset: 0px; opacity: var(--flow-peak, 0.3); }
   21.359%, 100% { stroke-dashoffset: 0px; opacity: 0; }
 }
-@keyframes archify-relay-comet-1 { 
-  0% { stroke-dashoffset: calc(var(--flow-len, 0px) + var(--flow-shift, 0px)); opacity: 0; animation-timing-function: cubic-bezier(0.45, 0.05, 0.35, 1); }
-  1.359% { opacity: var(--flow-peak, 0.9); }
-  6.796% { stroke-dashoffset: var(--flow-shift, 0px); opacity: var(--flow-peak, 0.9); }
-  9.385%, 100% { stroke-dashoffset: var(--flow-shift, 0px); opacity: 0; }
-}
-@keyframes archify-relay-wake-1 { 
-  0% { stroke-dashoffset: var(--flow-len, 0px); opacity: var(--flow-peak, 0.3); animation-timing-function: cubic-bezier(0.45, 0.05, 0.35, 1); }
-  6.796% { stroke-dashoffset: 0px; opacity: var(--flow-peak, 0.3); }
-  21.359%, 100% { stroke-dashoffset: 0px; opacity: 0; }
-}
 @keyframes archify-relay-comet-2 { 
   0% { stroke-dashoffset: calc(var(--flow-len, 0px) + var(--flow-shift, 0px)); opacity: 0; animation-timing-function: cubic-bezier(0.45, 0.05, 0.35, 1); }
   1.359% { opacity: var(--flow-peak, 0.9); }
@@ -485,6 +474,17 @@ svg[data-preset="editorial"] { --flow-halo-peak: 0.07; --flow-glow-peak: 0.28; -
   9.385%, 100% { stroke-dashoffset: var(--flow-shift, 0px); opacity: 0; }
 }
 @keyframes archify-relay-wake-3 { 
+  0% { stroke-dashoffset: var(--flow-len, 0px); opacity: var(--flow-peak, 0.3); animation-timing-function: cubic-bezier(0.45, 0.05, 0.35, 1); }
+  6.796% { stroke-dashoffset: 0px; opacity: var(--flow-peak, 0.3); }
+  21.359%, 100% { stroke-dashoffset: 0px; opacity: 0; }
+}
+@keyframes archify-relay-comet-4 { 
+  0% { stroke-dashoffset: calc(var(--flow-len, 0px) + var(--flow-shift, 0px)); opacity: 0; animation-timing-function: cubic-bezier(0.45, 0.05, 0.35, 1); }
+  1.359% { opacity: var(--flow-peak, 0.9); }
+  6.796% { stroke-dashoffset: var(--flow-shift, 0px); opacity: var(--flow-peak, 0.9); }
+  9.385%, 100% { stroke-dashoffset: var(--flow-shift, 0px); opacity: 0; }
+}
+@keyframes archify-relay-wake-4 { 
   0%, 2.039% { opacity: 0; }
   6.796% { opacity: var(--flow-peak, 0.3); }
   21.359%, 100% { stroke-dashoffset: 0px; opacity: 0; }
@@ -520,7 +520,7 @@ svg[data-preset="editorial"] { --flow-halo-peak: 0.07; --flow-glow-peak: 0.28; -
   94.822% { filter: var(--ambient-node-base-filter, none); }
 }
 :root, svg { --bg: #020617; --grid: #1e293b; --canvas-dot: rgba(148, 163, 184, 0.16); --text: #ffffff; --text-muted: #94a3b8; --text-dim: #475569; --text-faint: #7d8da1; --panel: rgba(15, 23, 42, 0.5); --panel-border: #1e293b; --lane-fill: rgba(15, 23, 42, 0.22); --lane-stroke: #334155; --arrow: #94a3b8; --arrow-emphasis: #34d399; --arrow-security: #e28295; --arrow-dashed: #9d8df1; --edge-label: #94a3b8; --mask: #0f172a; --frontend-fill: rgba(8, 51, 68, 0.4); --frontend-stroke: #22d3ee; --backend-fill: rgba(6, 78, 59, 0.4); --backend-stroke: #34d399; --database-fill: rgba(76, 29, 149, 0.4); --database-stroke: #a78bfa; --cloud-fill: rgba(120, 53, 15, 0.3); --cloud-stroke: #fbbf24; --security-fill: rgba(136, 19, 55, 0.4); --security-stroke: #fb7185; --messagebus-fill: rgba(251, 146, 60, 0.3); --messagebus-stroke: #fb923c; --external-fill: rgba(30, 41, 59, 0.5); --external-stroke: #94a3b8; --toolbar-bg: rgba(15, 23, 42, 0.8); --toolbar-border: #334155; --toolbar-text: #e2e8f0; --toolbar-hover: rgba(15, 23, 42, 0.95); --toolbar-menu-bg: #0f172a; --reader-accent: ; --flow-cycle: ; --flow-halo-peak: ; --flow-glow-peak: ; --flow-tail-peak: ; --flow-head-peak: ; --flow-wake-peak: ; --flow-ripple-peak: ; --flow-peak: ; }
-</style><rect x="0" y="0" width="1367" height="368" fill="#020617"/><metadata id="archify-software-notices">NOTICE
+</style><rect x="0" y="0" width="1339" height="392" fill="#020617"/><metadata id="archify-software-notices">NOTICE
 Archify
 Copyright (c) 2026 tt-a1i (Archify)
 Copyright (c) 2025 Cocoon AI
@@ -886,7 +886,7 @@ The Atlas 3D view includes the unmodified minified build of
 License. It is embedded in the analysis page and runs only when Atlas 3D is
 opened. The complete license is preserved in
 `modules/code-analysis/overlay/vendor/THREE-LICENSE.txt` in the packaged Skill.</metadata>
-        <title id="archify-diagram-title">NCX 4-Stage SOP Triage State Machine (Rust Axum/Rig + Jev)</title>
+        <title id="archify-diagram-title">NCX 4-Stage SOP Triage State Machine (Rust Axum/Rig + Agent-Loop Hardening)</title>
         <desc id="archify-diagram-description">A lifecycle diagram generated by Archify.</desc>
         <!-- Definitions -->
         <defs>
@@ -915,166 +915,174 @@ opened. The complete license is preserved in
 
         <!-- Transition paths -->
         <g data-graph-role="automatic-crossover" style="--step:0">
-          <path data-graph-role="automatic-crossover-underlay" d="M 219 102 L 329 102" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="intake" data-edge-to="interview" data-edge-label="gali konteks" data-edge-key="0" data-edge-id="intake-interview" data-composition-points="219,102;329,102" data-composition-crossover="halo" data-composition-independent="true" d="M 219 102 L 329 102" class="a-emphasis" data-animate="edge" style="--step: 0;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 241 126 L 333 126" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="intake" data-edge-to="interview" data-edge-label="gali slot" data-edge-key="0" data-edge-id="intake-interview" data-composition-points="241,126;333,126" data-composition-crossover="halo" data-composition-independent="true" d="M 241 126 L 333 126" class="a-emphasis" data-animate="edge" style="--step: 0;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:1">
-          <path data-graph-role="automatic-crossover-underlay" d="M 508 102 L 612 102" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="interview" data-edge-to="analyze" data-edge-label="fakta cukup" data-edge-key="1" data-edge-id="interview-analyze" data-composition-points="508,102;612,102" data-composition-crossover="halo" data-composition-independent="true" d="M 508 102 L 612 102" class="a-emphasis" data-animate="edge" style="--step: 1;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 148.5 94 L 148.5 76 Q 148.5 64 160.5 64 L 664.5 64 Q 676.5 64 676.5 76 L 676.5 94" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="intake" data-edge-to="analyze" data-edge-label="Fast Path (slot lengkap)" data-edge-key="1" data-edge-id="intake-analyze" data-composition-points="148.5,94;148.5,64;676.5,64;676.5,94" data-composition-crossover="halo" data-composition-independent="true" d="M 148.5 94 L 148.5 76 Q 148.5 64 160.5 64 L 664.5 64 Q 676.5 64 676.5 76 L 676.5 94" class="a-dashed" data-animate="edge" style="--step: 1;" stroke-width="1.2" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:2">
-          <path data-graph-role="automatic-crossover-underlay" d="M 786 102 L 878 102" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="analyze" data-edge-to="confirm" data-edge-label="SOP cocok" data-edge-key="2" data-edge-id="analyze-confirm" data-composition-points="786,102;878,102" data-composition-crossover="halo" data-composition-independent="true" d="M 786 102 L 878 102" class="a-emphasis" data-animate="edge" style="--step: 2;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 512 126 L 584 126" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="interview" data-edge-to="analyze" data-edge-label="cukup" data-edge-key="2" data-edge-id="interview-analyze" data-composition-points="512,126;584,126" data-composition-crossover="halo" data-composition-independent="true" d="M 512 126 L 584 126" class="a-emphasis" data-animate="edge" style="--step: 2;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:3">
-          <path data-graph-role="automatic-crossover-underlay" d="M 1052 102 L 1126 102" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="confirm" data-edge-to="verdict" data-edge-label="sesuai" data-edge-key="3" data-edge-id="confirm-verdict" data-composition-points="1052,102;1126,102" data-composition-crossover="halo" data-composition-independent="true" d="M 1052 102 L 1126 102" class="a-security" data-animate="edge" style="--step: 3;" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 769 126 L 861 126" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="analyze" data-edge-to="confirm" data-edge-label="SOP cocok" data-edge-key="3" data-edge-id="analyze-confirm" data-composition-points="769,126;861,126" data-composition-crossover="halo" data-composition-independent="true" d="M 769 126 L 861 126" class="a-emphasis" data-animate="edge" style="--step: 3;" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:4">
-          <path data-graph-role="automatic-crossover-underlay" d="M 965 70 L 965 52 Q 965 40 953 40 L 430.5 40 Q 418.5 40 418.5 52 L 418.5 70" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="confirm" data-edge-to="interview" data-edge-label="Belum sesuai (kerucutkan)" data-edge-key="4" data-edge-id="confirm-interview" data-composition-points="965,70;965,40;418.5,40;418.5,70" data-composition-crossover="halo" data-composition-independent="true" d="M 965 70 L 965 52 Q 965 40 953 40 L 430.5 40 Q 418.5 40 418.5 52 L 418.5 70" class="a-dashed" data-animate="edge" style="--step: 4;" stroke-width="1.2" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1035 126 L 1109 126" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="confirm" data-edge-to="verdict" data-edge-label="sesuai" data-edge-key="4" data-edge-id="confirm-verdict" data-composition-points="1035,126;1109,126" data-composition-crossover="halo" data-composition-independent="true" d="M 1035 126 L 1109 126" class="a-security" data-animate="edge" style="--step: 4;" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:5">
-          <path data-graph-role="automatic-crossover-underlay" d="M 699 134 L 699 226" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="analyze" data-edge-to="no_sop" data-edge-label="skor di bawah ambang" data-edge-key="5" data-edge-id="analyze-nosop" data-composition-points="699,134;699,226" data-composition-crossover="halo" data-composition-independent="true" d="M 699 134 L 699 226" class="a-security" data-animate="edge" style="--step: 5;" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 948 94 L 948 52 Q 948 40 936 40 L 434.5 40 Q 422.5 40 422.5 52 L 422.5 94" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="confirm" data-edge-to="interview" data-edge-label="Belum sesuai (kerucutkan)" data-edge-key="5" data-edge-id="confirm-interview" data-composition-points="948,94;948,40;422.5,40;422.5,94" data-composition-crossover="halo" data-composition-independent="true" d="M 948 94 L 948 52 Q 948 40 936 40 L 434.5 40 Q 422.5 40 422.5 52 L 422.5 94" class="a-dashed" data-animate="edge" style="--step: 5;" stroke-width="1.2" marker-end="url(#arrowhead-dashed)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:6">
+          <path data-graph-role="automatic-crossover-underlay" d="M 676.5 158 L 676.5 250" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="analyze" data-edge-to="no_sop" data-edge-label="skor rendah / no-progress 3x" data-edge-key="6" data-edge-id="analyze-nosop" data-composition-points="676.5,158;676.5,250" data-composition-crossover="halo" data-composition-independent="true" d="M 676.5 158 L 676.5 250" class="a-security" data-animate="edge" style="--step: 6;" stroke-width="1.2" marker-end="url(#arrowhead-security)"/>
         </g>
 
 
         <!-- States -->
-        <g id="node-intake" data-node-id="intake" data-node-label="INTAKE" tabindex="0" role="button" aria-label="Focus INTAKE, Kendala &amp; segmen masuk, Lifecycle state" aria-pressed="false" data-node-kind="start" data-node-sublabel="Kendala &amp; segmen masuk" data-node-tag="start" data-node-context="Lifecycle state">
-          <title>INTAKE · Kendala &amp; segmen masuk · Lifecycle state · start</title>
-          <rect x="56" y="70" width="163" height="64" rx="8" class="c-mask"/>
-          <rect x="56" y="70" width="163" height="64" rx="8" class="c-frontend" data-animate="node" style="--step: 0; --flow-node-name: archify-relay-node-0;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-lifecycle-initial-marker=""><circle cx="30" cy="102" r="4.5" style="fill: var(--arrow-emphasis)"/><path d="M 34.5 102 L 49 102" class="a-emphasis" stroke-width="1.4"/><path d="M 48 98.5 L 55 102 L 48 105.5 Z" style="fill: var(--arrow-emphasis)"/></g>
+        <g id="node-intake" data-node-id="intake" data-node-label="INTAKE" tabindex="0" role="button" aria-label="Focus INTAKE, Scrub log + cek slot wajib, Lifecycle state" aria-pressed="false" data-node-kind="start" data-node-sublabel="Scrub log + cek slot wajib" data-node-tag="scrubbed" data-node-context="Lifecycle state">
+          <title>INTAKE · Scrub log + cek slot wajib · Lifecycle state · scrubbed</title>
+          <rect x="56" y="94" width="185" height="64" rx="8" class="c-mask"/>
+          <rect x="56" y="94" width="185" height="64" rx="8" class="c-frontend" data-animate="node" style="--step: 0; --flow-node-name: archify-relay-node-0;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-lifecycle-initial-marker=""><circle cx="30" cy="126" r="4.5" style="fill: var(--arrow-emphasis)"/><path d="M 34.5 126 L 49 126" class="a-emphasis" stroke-width="1.4"/><path d="M 48 122.5 L 55 126 L 48 129.5 Z" style="fill: var(--arrow-emphasis)"/></g>
           
-          <text x="79" y="84" class="t-frontend" font-size="8" font-weight="700">01</text>
-          <text data-node-label="" x="137.5" y="93" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">INTAKE</text>
-          <text x="137.5" y="110" class="t-muted" font-size="9" text-anchor="middle">Kendala &amp; segmen masuk</text>
-          <text x="137.5" y="125" class="t-frontend" font-size="8" text-anchor="middle">start</text>
+          <text x="79" y="108" class="t-frontend" font-size="8" font-weight="700">01</text>
+          <text data-node-label="" x="148.5" y="117" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">INTAKE</text>
+          <text x="148.5" y="134" class="t-muted" font-size="9" text-anchor="middle">Scrub log + cek slot wajib</text>
+          <text x="148.5" y="149" class="t-frontend" font-size="8" text-anchor="middle">scrubbed</text>
         </g>
 
-        <g id="node-interview" data-node-id="interview" data-node-label="INTERVIEW" tabindex="0" role="button" aria-label="Focus INTERVIEW, Gali segmen, env &amp; gejala, Lifecycle state" aria-pressed="false" data-node-kind="waiting" data-node-sublabel="Gali segmen, env &amp; gejala" data-node-tag="mandatory" data-node-context="Lifecycle state">
-          <title>INTERVIEW · Gali segmen, env &amp; gejala · Lifecycle state · mandatory</title>
-          <rect x="329" y="70" width="179" height="64" rx="8" class="c-mask"/>
-          <rect x="329" y="70" width="179" height="64" rx="8" class="c-cloud" data-animate="node" style="--step: 1; --flow-node-name: archify-relay-node-1;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="waiting" class="semantic-sigil s-cloud" transform="translate(335 76) scale(0.6875)">
+        <g id="node-interview" data-node-id="interview" data-node-label="INTERVIEW" tabindex="0" role="button" aria-label="Focus INTERVIEW, Gali segmen, env &amp; gejala, Lifecycle state" aria-pressed="false" data-node-kind="waiting" data-node-sublabel="Gali segmen, env &amp; gejala" data-node-tag="stop-cap" data-node-context="Lifecycle state">
+          <title>INTERVIEW · Gali segmen, env &amp; gejala · Lifecycle state · stop-cap</title>
+          <rect x="333" y="94" width="179" height="64" rx="8" class="c-mask"/>
+          <rect x="333" y="94" width="179" height="64" rx="8" class="c-cloud" data-animate="node" style="--step: 1; --flow-node-name: archify-relay-node-1;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="waiting" class="semantic-sigil s-cloud" transform="translate(339 100) scale(0.6875)">
             <path d="M4 2.5h8M4 13.5h8M5 3c0 2.8 2 3.2 3 5-1 1.8-3 2.2-3 5M11 3c0 2.8-2 3.2-3 5 1 1.8 3 2.2 3 5"/>
           </g>
-          <text x="352" y="84" class="t-cloud" font-size="8" font-weight="700">02</text>
-          <text data-node-label="" x="418.5" y="93" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">INTERVIEW</text>
-          <text x="418.5" y="110" class="t-muted" font-size="9" text-anchor="middle">Gali segmen, env &amp; gejala</text>
-          <text x="418.5" y="125" class="t-cloud" font-size="8" text-anchor="middle">mandatory</text>
+          <text x="356" y="108" class="t-cloud" font-size="8" font-weight="700">02</text>
+          <text data-node-label="" x="422.5" y="117" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">INTERVIEW</text>
+          <text x="422.5" y="134" class="t-muted" font-size="9" text-anchor="middle">Gali segmen, env &amp; gejala</text>
+          <text x="422.5" y="149" class="t-cloud" font-size="8" text-anchor="middle">stop-cap</text>
         </g>
 
-        <g id="node-analyze" data-node-id="analyze" data-node-label="ANALYZE" tabindex="0" role="button" aria-label="Focus ANALYZE, Qdrant Hybrid + Reranker, Lifecycle state" aria-pressed="false" data-node-kind="active" data-node-sublabel="Qdrant Hybrid + Reranker" data-node-tag="rag" data-node-context="Lifecycle state">
-          <title>ANALYZE · Qdrant Hybrid + Reranker · Lifecycle state · rag</title>
-          <rect x="612" y="70" width="174" height="64" rx="8" class="c-mask"/>
-          <rect x="612" y="70" width="174" height="64" rx="8" class="c-frontend" data-animate="node" style="--step: 2; --flow-node-name: archify-relay-node-2;" stroke-width="1.5"/>
+        <g id="node-analyze" data-node-id="analyze" data-node-label="ANALYZE" tabindex="0" role="button" aria-label="Focus ANALYZE, Qdrant Hybrid + rmcp Tools, Lifecycle state" aria-pressed="false" data-node-kind="active" data-node-sublabel="Qdrant Hybrid + rmcp Tools" data-node-tag="compact-75%" data-node-context="Lifecycle state">
+          <title>ANALYZE · Qdrant Hybrid + rmcp Tools · Lifecycle state · compact-75%</title>
+          <rect x="584" y="94" width="185" height="64" rx="8" class="c-mask"/>
+          <rect x="584" y="94" width="185" height="64" rx="8" class="c-frontend" data-animate="node" style="--step: 2; --flow-node-name: archify-relay-node-2;" stroke-width="1.5"/>
           
-          <text x="635" y="84" class="t-frontend" font-size="8" font-weight="700">03</text>
-          <text data-node-label="" x="699" y="93" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">ANALYZE</text>
-          <text x="699" y="110" class="t-muted" font-size="9" text-anchor="middle">Qdrant Hybrid + Reranker</text>
-          <text x="699" y="125" class="t-frontend" font-size="8" text-anchor="middle">rag</text>
+          <text x="607" y="108" class="t-frontend" font-size="8" font-weight="700">03</text>
+          <text data-node-label="" x="676.5" y="117" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">ANALYZE</text>
+          <text x="676.5" y="134" class="t-muted" font-size="9" text-anchor="middle">Qdrant Hybrid + rmcp Tools</text>
+          <text x="676.5" y="149" class="t-frontend" font-size="8" text-anchor="middle">compact-75%</text>
         </g>
 
-        <g id="node-confirm" data-node-id="confirm" data-node-label="CONFIRM" tabindex="0" role="button" aria-label="Focus CONFIRM, Validasi analisa ke user, Lifecycle state" aria-pressed="false" data-node-kind="decision" data-node-sublabel="Validasi analisa ke user" data-node-tag="gate" data-node-context="Lifecycle state">
-          <title>CONFIRM · Validasi analisa ke user · Lifecycle state · gate</title>
-          <rect x="878" y="70" width="174" height="64" rx="8" class="c-mask"/>
-          <rect x="878" y="70" width="174" height="64" rx="8" class="c-database" data-animate="node" style="--step: 3; --flow-node-name: archify-relay-node-3;" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="decision" class="semantic-sigil s-database" transform="translate(884 76) scale(0.6875)">
+        <g id="node-confirm" data-node-id="confirm" data-node-label="CONFIRM" tabindex="0" role="button" aria-label="Focus CONFIRM, Validasi analisa ke user, Lifecycle state" aria-pressed="false" data-node-kind="decision" data-node-sublabel="Validasi analisa ke user" data-node-tag="mandatory-gate" data-node-context="Lifecycle state">
+          <title>CONFIRM · Validasi analisa ke user · Lifecycle state · mandatory-gate</title>
+          <rect x="861" y="94" width="174" height="64" rx="8" class="c-mask"/>
+          <rect x="861" y="94" width="174" height="64" rx="8" class="c-database" data-animate="node" style="--step: 3; --flow-node-name: archify-relay-node-3;" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="decision" class="semantic-sigil s-database" transform="translate(867 100) scale(0.6875)">
             <path d="M8 2.2 13.8 8 8 13.8 2.2 8Z"/>
           </g>
-          <text x="901" y="84" class="t-database" font-size="8" font-weight="700">04</text>
-          <text data-node-label="" x="965" y="93" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">CONFIRM</text>
-          <text x="965" y="110" class="t-muted" font-size="9" text-anchor="middle">Validasi analisa ke user</text>
-          <text x="965" y="125" class="t-database" font-size="8" text-anchor="middle">gate</text>
+          <text x="884" y="108" class="t-database" font-size="8" font-weight="700">04</text>
+          <text data-node-label="" x="948" y="117" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">CONFIRM</text>
+          <text x="948" y="134" class="t-muted" font-size="9" text-anchor="middle">Validasi analisa ke user</text>
+          <text x="948" y="149" class="t-database" font-size="8" text-anchor="middle">mandatory-gate</text>
         </g>
 
-        <g id="node-verdict" data-node-id="verdict" data-node-label="VERDICT" tabindex="0" role="button" aria-label="Focus VERDICT, Langkah SOP + CLI + gambar, Lifecycle state" aria-pressed="false" data-node-kind="success" data-node-sublabel="Langkah SOP + CLI + gambar" data-node-tag="grounded" data-node-context="Lifecycle state">
-          <title>VERDICT · Langkah SOP + CLI + gambar · Lifecycle state · grounded</title>
-          <rect x="1126" y="70" width="185" height="64" rx="8" class="c-mask"/>
-          <rect x="1126" y="70" width="185" height="64" rx="8" class="c-backend" data-animate="node" style="--step: 4; --flow-node-name: archify-relay-node-4;" stroke-width="1.5"/>
-          <rect x="1129" y="73" width="179" height="58" rx="5" class="c-backend" style="fill: none" stroke-width="1"/>
-          <g aria-hidden="true" data-semantic-sigil="success" class="semantic-sigil s-backend" transform="translate(1132 76) scale(0.6875)">
+        <g id="node-verdict" data-node-id="verdict" data-node-label="VERDICT" tabindex="0" role="button" aria-label="Focus VERDICT, SOP + CLI + Approved img, Lifecycle state" aria-pressed="false" data-node-kind="success" data-node-sublabel="SOP + CLI + Approved img" data-node-tag="tool-receipt" data-node-context="Lifecycle state">
+          <title>VERDICT · SOP + CLI + Approved img · Lifecycle state · tool-receipt</title>
+          <rect x="1109" y="94" width="174" height="64" rx="8" class="c-mask"/>
+          <rect x="1109" y="94" width="174" height="64" rx="8" class="c-backend" data-animate="node" style="--step: 4; --flow-node-name: archify-relay-node-4;" stroke-width="1.5"/>
+          <rect x="1112" y="97" width="168" height="58" rx="5" class="c-backend" style="fill: none" stroke-width="1"/>
+          <g aria-hidden="true" data-semantic-sigil="success" class="semantic-sigil s-backend" transform="translate(1115 100) scale(0.6875)">
             <circle cx="8" cy="8" r="5.3"/>
             <path d="m5.2 8 1.8 1.8 3.8-4"/>
           </g>
-          <text x="1149" y="84" class="t-backend" font-size="8" font-weight="700">05</text>
-          <text data-node-label="" x="1218.5" y="93" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">VERDICT</text>
-          <text x="1218.5" y="110" class="t-muted" font-size="9" text-anchor="middle">Langkah SOP + CLI + gambar</text>
-          <text x="1218.5" y="125" class="t-backend" font-size="8" text-anchor="middle">grounded</text>
+          <text x="1132" y="108" class="t-backend" font-size="8" font-weight="700">05</text>
+          <text data-node-label="" x="1196" y="117" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">VERDICT</text>
+          <text x="1196" y="134" class="t-muted" font-size="9" text-anchor="middle">SOP + CLI + Approved img</text>
+          <text x="1196" y="149" class="t-backend" font-size="8" text-anchor="middle">tool-receipt</text>
         </g>
 
-        <g id="node-no_sop" data-node-id="no_sop" data-node-label="NO SOP MATCH" tabindex="0" role="button" aria-label="Focus NO SOP MATCH, Tolak mengarang solusi, Lifecycle state" aria-pressed="false" data-node-kind="neutral" data-node-sublabel="Tolak mengarang solusi" data-node-tag="safe-exit" data-node-context="Lifecycle state">
-          <title>NO SOP MATCH · Tolak mengarang solusi · Lifecycle state · safe-exit</title>
-          <rect x="617.5" y="226" width="163" height="64" rx="8" class="c-mask"/>
-          <rect x="617.5" y="226" width="163" height="64" rx="8" class="c-external" data-animate="node" style="--step: 6;" stroke-width="1.5"/>
-          <rect x="620.5" y="229" width="157" height="58" rx="5" class="c-external" style="fill: none" stroke-width="1"/>
-          <g aria-hidden="true" data-semantic-sigil="stop" class="semantic-sigil s-external" transform="translate(623.5 232) scale(0.6875)">
+        <g id="node-no_sop" data-node-id="no_sop" data-node-label="NO SOP MATCH" tabindex="0" role="button" aria-label="Focus NO SOP MATCH, Catat SOP-Gap · tolak tebak, Lifecycle state" aria-pressed="false" data-node-kind="neutral" data-node-sublabel="Catat SOP-Gap · tolak tebak" data-node-tag="safe-exit" data-node-context="Lifecycle state">
+          <title>NO SOP MATCH · Catat SOP-Gap · tolak tebak · Lifecycle state · safe-exit</title>
+          <rect x="581.5" y="250" width="190" height="64" rx="8" class="c-mask"/>
+          <rect x="581.5" y="250" width="190" height="64" rx="8" class="c-external" data-animate="node" style="--step: 7;" stroke-width="1.5"/>
+          <rect x="584.5" y="253" width="184" height="58" rx="5" class="c-external" style="fill: none" stroke-width="1"/>
+          <g aria-hidden="true" data-semantic-sigil="stop" class="semantic-sigil s-external" transform="translate(587.5 256) scale(0.6875)">
             <circle cx="8" cy="8" r="5.3"/>
             <rect x="6.1" y="6.1" width="3.8" height="3.8" rx=".5" class="sigil-fill"/>
           </g>
-          <text data-node-label="" x="699" y="249" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">NO SOP MATCH</text>
-          <text x="699" y="266" class="t-muted" font-size="9" text-anchor="middle">Tolak mengarang solusi</text>
-          <text x="699" y="281" class="t-muted" font-size="8" text-anchor="middle">safe-exit</text>
+          <text data-node-label="" x="676.5" y="273" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">NO SOP MATCH</text>
+          <text x="676.5" y="290" class="t-muted" font-size="9" text-anchor="middle">Catat SOP-Gap · tolak tebak</text>
+          <text x="676.5" y="305" class="t-muted" font-size="8" text-anchor="middle">safe-exit</text>
         </g>
 
         <!-- Transition labels -->
-        <g data-edge-from="intake" data-edge-to="interview" data-edge-label="gali konteks" data-edge-key="0" data-edge-id="intake-interview">
-          <rect x="232" y="80" width="84" height="16" rx="4" class="c-mask"/>
-          <text x="274" y="91.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">gali konteks</text>
+        <g data-edge-from="intake" data-edge-to="interview" data-edge-label="gali slot" data-edge-key="0" data-edge-id="intake-interview">
+          <rect x="254" y="104" width="66" height="16" rx="4" class="c-mask"/>
+          <text x="287" y="115.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">gali slot</text>
         </g>
-        <g data-edge-from="interview" data-edge-to="analyze" data-edge-label="fakta cukup" data-edge-key="1" data-edge-id="interview-analyze">
-          <rect x="521" y="80" width="78" height="16" rx="4" class="c-mask"/>
-          <text x="560" y="91.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">fakta cukup</text>
+        <g data-edge-from="intake" data-edge-to="analyze" data-edge-label="Fast Path (slot lengkap)" data-edge-key="1" data-edge-id="intake-analyze">
+          <rect x="255.29999999999995" y="56" width="156" height="16" rx="4" class="c-mask"/>
+          <text x="333.29999999999995" y="67.5" class="t-edge-dashed" font-size="10" text-anchor="middle">Fast Path (slot lengkap)</text>
         </g>
-        <g data-edge-from="analyze" data-edge-to="confirm" data-edge-label="SOP cocok" data-edge-key="2" data-edge-id="analyze-confirm">
-          <rect x="799" y="80" width="66" height="16" rx="4" class="c-mask"/>
-          <text x="832" y="91.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">SOP cocok</text>
+        <g data-edge-from="interview" data-edge-to="analyze" data-edge-label="cukup" data-edge-key="2" data-edge-id="interview-analyze">
+          <rect x="527" y="104" width="42" height="16" rx="4" class="c-mask"/>
+          <text x="548" y="115.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">cukup</text>
         </g>
-        <g data-edge-from="confirm" data-edge-to="verdict" data-edge-label="sesuai" data-edge-key="3" data-edge-id="confirm-verdict">
-          <rect x="1065" y="80" width="48" height="16" rx="4" class="c-mask"/>
-          <text x="1089" y="91.5" class="t-edge-security" font-size="10" text-anchor="middle">sesuai</text>
+        <g data-edge-from="analyze" data-edge-to="confirm" data-edge-label="SOP cocok" data-edge-key="3" data-edge-id="analyze-confirm">
+          <rect x="782" y="104" width="66" height="16" rx="4" class="c-mask"/>
+          <text x="815" y="115.5" class="t-edge-emphasis" font-size="10" text-anchor="middle">SOP cocok</text>
         </g>
-        <g data-edge-from="confirm" data-edge-to="interview" data-edge-label="Belum sesuai (kerucutkan)" data-edge-key="4" data-edge-id="confirm-interview">
-          <rect x="610.75" y="32" width="162" height="16" rx="4" class="c-mask"/>
-          <text x="691.75" y="43.5" class="t-edge-dashed" font-size="10" text-anchor="middle">Belum sesuai (kerucutkan)</text>
+        <g data-edge-from="confirm" data-edge-to="verdict" data-edge-label="sesuai" data-edge-key="4" data-edge-id="confirm-verdict">
+          <rect x="1048" y="104" width="48" height="16" rx="4" class="c-mask"/>
+          <text x="1072" y="115.5" class="t-edge-security" font-size="10" text-anchor="middle">sesuai</text>
         </g>
-        <g data-edge-from="analyze" data-edge-to="no_sop" data-edge-label="skor di bawah ambang" data-edge-key="5" data-edge-id="analyze-nosop">
-          <rect x="561" y="172" width="132" height="16" rx="4" class="c-mask"/>
-          <text x="627" y="183.5" class="t-edge-security" font-size="10" text-anchor="middle">skor di bawah ambang</text>
+        <g data-edge-from="confirm" data-edge-to="interview" data-edge-label="Belum sesuai (kerucutkan)" data-edge-key="5" data-edge-id="confirm-interview">
+          <rect x="604.25" y="32" width="162" height="16" rx="4" class="c-mask"/>
+          <text x="685.25" y="43.5" class="t-edge-dashed" font-size="10" text-anchor="middle">Belum sesuai (kerucutkan)</text>
+        </g>
+        <g data-edge-from="analyze" data-edge-to="no_sop" data-edge-label="skor rendah / no-progress 3x" data-edge-key="6" data-edge-id="analyze-nosop">
+          <rect x="490.5" y="196" width="180" height="16" rx="4" class="c-mask"/>
+          <text x="580.5" y="207.5" class="t-edge-security" font-size="10" text-anchor="middle">skor rendah / no-progress 3x</text>
         </g>
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="316" class="t-primary" font-size="12" font-weight="650">Legend</text>
-          <g data-legend-semantic-kind="start" data-legend-x="40" data-legend-baseline="336" data-legend-width="136">
-            <circle cx="44.5" cy="332.5" r="4.5" style="fill: var(--arrow-emphasis)"/><path d="M 49 332.5 L 58 332.5" class="a-emphasis" stroke-width="1.4"/><path d="M 57 329 L 64 332.5 L 57 336 Z" style="fill: var(--arrow-emphasis)"/>
-            <text x="74" y="336" class="t-muted" font-size="10" font-weight="500">initial state</text>
+          <text x="40" y="340" class="t-primary" font-size="12" font-weight="650">Legend</text>
+          <g data-legend-semantic-kind="start" data-legend-x="40" data-legend-baseline="360" data-legend-width="136">
+            <circle cx="44.5" cy="356.5" r="4.5" style="fill: var(--arrow-emphasis)"/><path d="M 49 356.5 L 58 356.5" class="a-emphasis" stroke-width="1.4"/><path d="M 57 353 L 64 356.5 L 57 360 Z" style="fill: var(--arrow-emphasis)"/>
+            <text x="74" y="360" class="t-muted" font-size="10" font-weight="500">initial state</text>
           </g>
-          <g data-legend-semantic-kind="active" data-legend-x="198" data-legend-baseline="336" data-legend-width="81">
-            <rect x="198" y="328" width="14" height="9" rx="2" class="c-frontend" stroke-width="1"/>
-            <text x="220" y="336" class="t-muted" font-size="10" font-weight="500">active</text>
+          <g data-legend-semantic-kind="active" data-legend-x="198" data-legend-baseline="360" data-legend-width="81">
+            <rect x="198" y="352" width="14" height="9" rx="2" class="c-frontend" stroke-width="1"/>
+            <text x="220" y="360" class="t-muted" font-size="10" font-weight="500">active</text>
           </g>
-          <g data-legend-semantic-kind="waiting" data-legend-x="301" data-legend-baseline="336" data-legend-width="87">
-            <rect x="301" y="328" width="14" height="9" rx="2" class="c-cloud" stroke-width="1"/>
-            <text x="323" y="336" class="t-muted" font-size="10" font-weight="500">waiting</text>
+          <g data-legend-semantic-kind="waiting" data-legend-x="301" data-legend-baseline="360" data-legend-width="87">
+            <rect x="301" y="352" width="14" height="9" rx="2" class="c-cloud" stroke-width="1"/>
+            <text x="323" y="360" class="t-muted" font-size="10" font-weight="500">waiting</text>
           </g>
-          <g data-legend-semantic-kind="decision" data-legend-x="410" data-legend-baseline="336" data-legend-width="93">
-            <rect x="410" y="328" width="14" height="9" rx="2" class="c-database" stroke-width="1"/>
-            <text x="432" y="336" class="t-muted" font-size="10" font-weight="500">decision</text>
+          <g data-legend-semantic-kind="decision" data-legend-x="410" data-legend-baseline="360" data-legend-width="93">
+            <rect x="410" y="352" width="14" height="9" rx="2" class="c-database" stroke-width="1"/>
+            <text x="432" y="360" class="t-muted" font-size="10" font-weight="500">decision</text>
           </g>
-          <g data-legend-semantic-kind="success" data-legend-x="525" data-legend-baseline="336" data-legend-width="87">
-            <rect x="525" y="328" width="14" height="9" rx="2" class="c-backend" stroke-width="1"/>
-            <text x="547" y="336" class="t-muted" font-size="10" font-weight="500">success</text>
+          <g data-legend-semantic-kind="success" data-legend-x="525" data-legend-baseline="360" data-legend-width="87">
+            <rect x="525" y="352" width="14" height="9" rx="2" class="c-backend" stroke-width="1"/>
+            <text x="547" y="360" class="t-muted" font-size="10" font-weight="500">success</text>
           </g>
-          <g data-legend-semantic-kind="neutral" data-legend-x="634" data-legend-baseline="336" data-legend-width="87">
-            <rect x="634" y="328" width="14" height="9" rx="2" class="c-external" stroke-width="1"/>
-            <text x="656" y="336" class="t-muted" font-size="10" font-weight="500">neutral</text>
+          <g data-legend-semantic-kind="neutral" data-legend-x="634" data-legend-baseline="360" data-legend-width="87">
+            <rect x="634" y="352" width="14" height="9" rx="2" class="c-external" stroke-width="1"/>
+            <text x="656" y="360" class="t-muted" font-size="10" font-weight="500">neutral</text>
           </g>
-          <g data-legend-semantic-kind="final" data-legend-x="743" data-legend-baseline="336" data-legend-width="93">
-            <rect x="743" y="328" width="14" height="9" rx="2" class="c-external" stroke-width="1"/><rect x="745.5" y="330.5" width="9" height="4" rx="1" class="c-external" style="fill: none" stroke-width="0.8"/>
-            <text x="767" y="336" class="t-muted" font-size="10" font-weight="500">final state</text>
+          <g data-legend-semantic-kind="final" data-legend-x="743" data-legend-baseline="360" data-legend-width="93">
+            <rect x="743" y="352" width="14" height="9" rx="2" class="c-external" stroke-width="1"/><rect x="745.5" y="354.5" width="9" height="4" rx="1" class="c-external" style="fill: none" stroke-width="0.8"/>
+            <text x="767" y="360" class="t-muted" font-size="10" font-weight="500">final state</text>
           </g>
         </g>
       </svg>

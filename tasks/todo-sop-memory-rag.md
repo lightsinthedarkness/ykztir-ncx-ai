@@ -5,7 +5,7 @@ Source plan: [tasks/plan-sop-memory-rag.md](plan-sop-memory-rag.md)
 
 ## Phase 1: Foundation, Tokens & Transport Boundary (Tasks 1–3)
 
-- [ ] **Task 1: Workspace Member, Error/DTO Models, Config Validation & `zero_db_policy`** *(Size: S — 4 files)*
+- [x] **Task 1: Workspace Member, Error/DTO Models, Config Validation & `zero_db_policy`** *(Size: S — 4 files)*
   - Acceptance: `crates/sop-memory-rag` added to workspace with verified deps (`qdrant-client 1.20.0`, `fastembed 7.8.0` `rustls-tls`, `uuid`, `tracing`); all public DTOs derive `Serialize/Deserialize/JsonSchema`; `SopMemoryConfig` redacts `api_key` in `Debug` & validates finite thresholds/timeouts/URL; `validate_for_reranker(true)` rejects `None`; `zero_db_policy` PASS.
   - Verify: `cargo test -p sop-memory-rag --test validation_test && cargo test zero_db_policy && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: None

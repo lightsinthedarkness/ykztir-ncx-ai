@@ -15,13 +15,13 @@ Source plan: [tasks/plan-sop-memory-rag.md](plan-sop-memory-rag.md)
   - Verify: `cargo test -p sop-memory-rag --test validation_test && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Task 1
 
-- [ ] **Task 3: `transport.rs` — Thin `QdrantTransport` Trait, `QdrantGrpcTransport` & Reranker/Embedder Traits** *(Size: M — 4 files)*
+- [x] **Task 3: `transport.rs` — Thin `QdrantTransport` Trait, `QdrantGrpcTransport` & Reranker/Embedder Traits** *(Size: M — 4 files)*
   - Acceptance: Narrow `QdrantTransport` trait covers all Qdrant 1.20 RPCs (`query_batch` with `VectorsSelector(["dense"])`, `scroll` with `OrderBy` `Desc`, `count(exact=true)`, `set_payload`, `delete_points`); `QdrantGrpcTransport` extracts named `"dense"` vectors from `VectorsOptions::Vectors` without `.unwrap()`; `DenseEmbedder`, `Reranker` (`is_enabled()`), & `NoopReranker` compile cleanly.
   - Verify: `cargo test -p sop-memory-rag && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Tasks 1–2
 
 ### Checkpoint 1 (After Tasks 1–3)
-- [ ] `crates/sop-memory-rag` compiles cleanly on `lightvela-vm` with `fastembed` `rustls-tls` + `qdrant-client 1.20.0`, `zero_db_policy` PASS, 0 fmt/clippy warnings.
+- [x] `crates/sop-memory-rag` compiles cleanly on `lightvela-vm` with `fastembed` `rustls-tls` + `qdrant-client 1.20.0`, `zero_db_policy` PASS, 0 fmt/clippy warnings.
 
 ## Phase 2: Core Production Store & Hybrid Retrieval Engine (Tasks 4–5)
 

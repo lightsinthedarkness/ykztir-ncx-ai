@@ -1,0 +1,907 @@
+use crate::error::{SopMemoryError, SopMemoryErrorCode};
+use crate::models::SopMemoryConfig;
+use crate::tokens::custom_stopwords;
+use chrono::{DateTime, Utc};
+use qdrant_client::qdrant::{
+    condition::ConditionOneOf, payload_index_params::IndexParams, r#match::MatchValue,
+    vector_output::Vector as OutputVector, vectors_config::Config as VectorsConfigOneOf,
+    vectors_output::VectorsOptions, Condition, CountPointsBuilder, CreateCollectionBuilder,
+    CreateFieldIndexCollectionBuilder, DeletePointsBuilder, Direction, Distance, FieldCondition,
+    FieldType, Filter, Match, NamedVectors, OrderByBuilder, PayloadSchemaInfo, PayloadSchemaType,
+    PointStruct, Query, QueryBatchPointsBuilder, QueryPoints, QueryPointsBuilder, Range,
+    ScrollPointsBuilder, SetPayloadPointsBuilder, StopwordsSet, TextIndexParamsBuilder,
+    TextQueryBuilder, TextScoringType, TokenizerType, UpsertPointsBuilder, Value,
+    VectorParamsBuilder, VectorsConfigBuilder, VectorsOutput, VectorsSelector,
+};
+use qdrant_client::{Payload, Qdrant};
+use serde::{Deserialize, Serialize};
+use sop_core::{SopSegment, SourceType};
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+use std::time::Duration;
+use uuid::Uuid;
+
+pub const DENSE_VECTOR_NAME: &str = "dense";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadIndexKind {
+    Keyword,
+    Integer,
+    Bool,
+    Datetime,
+    TextBm25,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayloadIndexSpec {
+    pub field_name: &'static str,
+    pub kind: PayloadIndexKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionSchemaInfo {
+    pub dense_dim: u64,
+    pub is_cosine: bool,
+    pub payload_indexes: HashMap<String, PayloadIndexKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkPayload {
+    pub chunk_id: String,
+    pub chunk_index: usize,
+    pub doc_id: String,
+    pub source_filename: String,
+    pub source_file_sha256: String,
+    pub segment: SopSegment,
+    pub source_type: SourceType,
+    pub doc_version: NonZeroU32,
+    pub is_active: bool,
+    pub valid_from: DateTime<Utc>,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub role_acl: Vec<String>,
+    pub section_path: Vec<String>,
+    pub section_heading: String,
+    pub content: String,
+    pub has_code_or_cli: bool,
+    pub oversized_atomic_split: bool,
+    pub asset_ids: Vec<String>,
+    pub asset_captions: Vec<String>,
+    pub content_sha256: String,
+    pub lexical_text: String,
+    pub strict_tokens: Vec<String>,
+    pub ingest_run_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredPoint {
+    pub point_id: Uuid,
+    pub dense_vector: Vec<f32>,
+    pub payload: ChunkPayload,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PointFilter {
+    pub doc_id: Option<String>,
+    pub is_active: Option<bool>,
+    pub doc_version_lt: Option<u32>,
+    pub doc_version_eq: Option<u32>,
+    pub doc_version_ne: Option<u32>,
+    pub ingest_run_id_ne: Option<String>,
+    pub role_acl_contains: Option<String>,
+    pub segments_in: Option<Vec<SopSegment>>,
+    pub source_type: Option<SourceType>,
+    pub strict_tokens_any: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PayloadUpdate {
+    pub is_active: bool,
+    pub valid_until: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub enum QueryLeg {
+    Dense {
+        vector: Vec<f32>,
+        filter: PointFilter,
+        limit: u64,
+    },
+    Bm25 {
+        text: String,
+        filter: PointFilter,
+        limit: u64,
+        return_dense_vector: bool,
+    },
+    StrictVector {
+        vector: Vec<f32>,
+        filter: PointFilter,
+        limit: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ScoredChunkHit {
+    pub payload: ChunkPayload,
+    pub score: f32,
+    pub dense_vector: Option<Vec<f32>>,
+}
+
+#[async_trait::async_trait]
+pub trait QdrantTransport: Send + Sync {
+    async fn health_check(&self, collection: &str) -> Result<(), SopMemoryError>;
+    async fn collection_schema(
+        &self,
+        collection: &str,
+    ) -> Result<Option<CollectionSchemaInfo>, SopMemoryError>;
+    async fn create_collection(
+        &self,
+        collection: &str,
+        dense_dim: u64,
+    ) -> Result<(), SopMemoryError>;
+    async fn create_payload_index(
+        &self,
+        collection: &str,
+        spec: PayloadIndexSpec,
+    ) -> Result<(), SopMemoryError>;
+    async fn max_doc_version(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        active_only: bool,
+    ) -> Result<Option<NonZeroU32>, SopMemoryError>;
+    async fn upsert_points(
+        &self,
+        collection: &str,
+        points: Vec<StoredPoint>,
+    ) -> Result<(), SopMemoryError>;
+    async fn count_points(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+    ) -> Result<u64, SopMemoryError>;
+    async fn set_payload(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+        update: &PayloadUpdate,
+    ) -> Result<(), SopMemoryError>;
+    async fn delete_points(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+    ) -> Result<(), SopMemoryError>;
+    async fn query_batch(
+        &self,
+        collection: &str,
+        legs: Vec<QueryLeg>,
+    ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError>;
+}
+
+pub fn segment_as_keyword(seg: SopSegment) -> &'static str {
+    match seg {
+        SopSegment::Ebis => "EBIS",
+        SopSegment::Retail => "RETAIL",
+        SopSegment::Wibs => "WIBS",
+        SopSegment::General => "GENERAL",
+    }
+}
+
+pub fn source_type_as_keyword(st: SourceType) -> &'static str {
+    match st {
+        SourceType::Sop => "sop",
+        SourceType::DomainPack => "domain_pack",
+    }
+}
+
+fn match_keyword(field: &str, value: impl Into<String>) -> Condition {
+    Condition {
+        condition_one_of: Some(ConditionOneOf::Field(FieldCondition {
+            key: field.to_string(),
+            r#match: Some(Match {
+                match_value: Some(MatchValue::Keyword(value.into())),
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+fn match_keywords(field: &str, values: Vec<String>) -> Condition {
+    Condition {
+        condition_one_of: Some(ConditionOneOf::Field(FieldCondition {
+            key: field.to_string(),
+            r#match: Some(Match {
+                match_value: Some(MatchValue::Keywords(
+                    qdrant_client::qdrant::RepeatedStrings { strings: values },
+                )),
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+fn match_bool(field: &str, value: bool) -> Condition {
+    Condition {
+        condition_one_of: Some(ConditionOneOf::Field(FieldCondition {
+            key: field.to_string(),
+            r#match: Some(Match {
+                match_value: Some(MatchValue::Boolean(value)),
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+fn match_integer(field: &str, value: u32) -> Condition {
+    Condition {
+        condition_one_of: Some(ConditionOneOf::Field(FieldCondition {
+            key: field.to_string(),
+            r#match: Some(Match {
+                match_value: Some(MatchValue::Integer(i64::from(value))),
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+fn range_lt(field: &str, upper_exclusive: u32) -> Condition {
+    Condition {
+        condition_one_of: Some(ConditionOneOf::Field(FieldCondition {
+            key: field.to_string(),
+            range: Some(Range {
+                lt: Some(f64::from(upper_exclusive)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
+pub fn build_qdrant_filter(filter: &PointFilter) -> Filter {
+    let mut must = Vec::new();
+    let mut must_not = Vec::new();
+
+    if let Some(doc_id) = &filter.doc_id {
+        must.push(match_keyword("doc_id", doc_id.clone()));
+    }
+    if let Some(is_active) = filter.is_active {
+        must.push(match_bool("is_active", is_active));
+    }
+    if let Some(lt) = filter.doc_version_lt {
+        must.push(range_lt("doc_version", lt));
+    }
+    if let Some(eq) = filter.doc_version_eq {
+        must.push(match_integer("doc_version", eq));
+    }
+    if let Some(ne) = filter.doc_version_ne {
+        must_not.push(match_integer("doc_version", ne));
+    }
+    if let Some(run_id_ne) = &filter.ingest_run_id_ne {
+        must_not.push(match_keyword("ingest_run_id", run_id_ne.clone()));
+    }
+    if let Some(role) = &filter.role_acl_contains {
+        must.push(match_keyword("role_acl", role.clone()));
+    }
+    if let Some(segs) = &filter.segments_in {
+        let vals: Vec<String> = segs
+            .iter()
+            .map(|s| segment_as_keyword(*s).to_string())
+            .collect();
+        must.push(match_keywords("segment", vals));
+    }
+    if let Some(st) = filter.source_type {
+        must.push(match_keyword("source_type", source_type_as_keyword(st)));
+    }
+    if let Some(tokens) = &filter.strict_tokens_any {
+        must.push(match_keywords("strict_tokens", tokens.clone()));
+    }
+
+    Filter {
+        must,
+        must_not,
+        ..Default::default()
+    }
+}
+
+pub fn build_qdrant_query_leg(collection: &str, leg: QueryLeg) -> QueryPoints {
+    match leg {
+        QueryLeg::Dense {
+            vector,
+            filter,
+            limit,
+        }
+        | QueryLeg::StrictVector {
+            vector,
+            filter,
+            limit,
+        } => QueryPointsBuilder::new(collection)
+            .query(Query::new_nearest(vector))
+            .using(DENSE_VECTOR_NAME)
+            .filter(build_qdrant_filter(&filter))
+            .with_payload(true)
+            .limit(limit)
+            .build(),
+        QueryLeg::Bm25 {
+            text,
+            filter,
+            limit,
+            return_dense_vector,
+        } => {
+            let builder = QueryPointsBuilder::new(collection)
+                .query(Query::new_text(TextQueryBuilder::new(text).build()))
+                .using("lexical_text")
+                .filter(build_qdrant_filter(&filter))
+                .with_payload(true)
+                .limit(limit);
+            if return_dense_vector {
+                builder
+                    .with_vectors(VectorsSelector {
+                        names: vec![DENSE_VECTOR_NAME.to_string()],
+                    })
+                    .build()
+            } else {
+                builder.build()
+            }
+        }
+    }
+}
+
+pub fn chunk_payload_to_qdrant(payload: &ChunkPayload) -> Result<Payload, SopMemoryError> {
+    let val = serde_json::to_value(payload).map_err(|e| {
+        SopMemoryError::new(
+            SopMemoryErrorCode::InvalidChunk,
+            format!("failed to serialize chunk payload: {e}"),
+        )
+    })?;
+    Payload::try_from(val).map_err(|e| {
+        SopMemoryError::new(
+            SopMemoryErrorCode::InvalidChunk,
+            format!("failed to convert payload for Qdrant: {e:?}"),
+        )
+    })
+}
+
+pub fn qdrant_to_chunk_payload(
+    map: HashMap<String, Value>,
+) -> Result<ChunkPayload, SopMemoryError> {
+    let json_map: serde_json::Map<String, serde_json::Value> = map
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::from(v)))
+        .collect();
+    serde_json::from_value(serde_json::Value::Object(json_map)).map_err(|e| {
+        SopMemoryError::new(
+            SopMemoryErrorCode::SchemaMismatch,
+            format!("failed to decode chunk payload from Qdrant: {e}"),
+        )
+    })
+}
+
+pub fn extract_named_dense_vector(vectors: Option<VectorsOutput>) -> Option<Vec<f32>> {
+    let opts = vectors?.vectors_options?;
+    let vec_out = match opts {
+        VectorsOptions::Vectors(mut named) => named.vectors.remove(DENSE_VECTOR_NAME)?,
+        VectorsOptions::Vector(single) => single,
+    };
+    match vec_out.into_vector() {
+        OutputVector::Dense(dense) => Some(dense.data),
+        _ => None,
+    }
+}
+
+fn classify_payload_schema(info: &PayloadSchemaInfo) -> Option<PayloadIndexKind> {
+    let dt = PayloadSchemaType::try_from(info.data_type).ok()?;
+    match dt {
+        PayloadSchemaType::Keyword => Some(PayloadIndexKind::Keyword),
+        PayloadSchemaType::Integer => Some(PayloadIndexKind::Integer),
+        PayloadSchemaType::Bool => Some(PayloadIndexKind::Bool),
+        PayloadSchemaType::Datetime => Some(PayloadIndexKind::Datetime),
+        PayloadSchemaType::Text => {
+            let has_bm25 = info
+                .params
+                .as_ref()
+                .and_then(|p| p.index_params.as_ref())
+                .and_then(|ip| match ip {
+                    IndexParams::TextIndexParams(t) => t.scoring,
+                    _ => None,
+                })
+                .and_then(|s| TextScoringType::try_from(s.r#type).ok())
+                == Some(TextScoringType::Bm25);
+            if has_bm25 {
+                Some(PayloadIndexKind::TextBm25)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub struct QdrantGrpcTransport {
+    client: Qdrant,
+}
+
+impl QdrantGrpcTransport {
+    pub fn connect(config: &SopMemoryConfig) -> Result<Self, SopMemoryError> {
+        config.validate()?;
+        let mut builder = Qdrant::from_url(&config.qdrant_url)
+            .timeout(Duration::from_millis(config.query_timeout_ms));
+        if let Some(key) = &config.api_key {
+            builder = builder.api_key(key.clone());
+        }
+        let client = builder.build().map_err(|e| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                format!("failed to initialize Qdrant gRPC client: {e}"),
+            )
+        })?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait::async_trait]
+impl QdrantTransport for QdrantGrpcTransport {
+    async fn health_check(&self, collection: &str) -> Result<(), SopMemoryError> {
+        let exists = self
+            .client
+            .collection_exists(collection)
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant health check failed: {e}"),
+                )
+            })?;
+        if !exists {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::SchemaMismatch,
+                format!("Qdrant collection '{collection}' does not exist"),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn collection_schema(
+        &self,
+        collection: &str,
+    ) -> Result<Option<CollectionSchemaInfo>, SopMemoryError> {
+        let exists = self
+            .client
+            .collection_exists(collection)
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant collection_exists failed: {e}"),
+                )
+            })?;
+        if !exists {
+            return Ok(None);
+        }
+
+        let info = self.client.collection_info(collection).await.map_err(|e| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                format!("Qdrant collection_info failed: {e}"),
+            )
+        })?;
+        let Some(ci) = info.result else {
+            return Ok(None);
+        };
+
+        let (dense_dim, is_cosine) = ci
+            .config
+            .as_ref()
+            .and_then(|c| c.params.as_ref())
+            .and_then(|p| p.vectors_config.as_ref())
+            .and_then(|vc| vc.config.as_ref())
+            .and_then(|cfg| match cfg {
+                VectorsConfigOneOf::ParamsMap(map) => map.map.get(DENSE_VECTOR_NAME),
+                VectorsConfigOneOf::Params(_) => None,
+            })
+            .map(|vp| {
+                let dist = Distance::try_from(vp.distance).ok() == Some(Distance::Cosine);
+                (vp.size, dist)
+            })
+            .unwrap_or((0, false));
+
+        let mut payload_indexes = HashMap::new();
+        for (field, schema_info) in &ci.payload_schema {
+            if let Some(kind) = classify_payload_schema(schema_info) {
+                payload_indexes.insert(field.clone(), kind);
+            }
+        }
+
+        Ok(Some(CollectionSchemaInfo {
+            dense_dim,
+            is_cosine,
+            payload_indexes,
+        }))
+    }
+
+    async fn create_collection(
+        &self,
+        collection: &str,
+        dense_dim: u64,
+    ) -> Result<(), SopMemoryError> {
+        let mut vectors = VectorsConfigBuilder::default();
+        vectors.add_named_vector_params(
+            DENSE_VECTOR_NAME,
+            VectorParamsBuilder::new(dense_dim, Distance::Cosine),
+        );
+        self.client
+            .create_collection(CreateCollectionBuilder::new(collection).vectors_config(vectors))
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant create_collection failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn create_payload_index(
+        &self,
+        collection: &str,
+        spec: PayloadIndexSpec,
+    ) -> Result<(), SopMemoryError> {
+        let builder = match spec.kind {
+            PayloadIndexKind::Keyword => CreateFieldIndexCollectionBuilder::new(
+                collection,
+                spec.field_name,
+                FieldType::Keyword,
+            ),
+            PayloadIndexKind::Integer => CreateFieldIndexCollectionBuilder::new(
+                collection,
+                spec.field_name,
+                FieldType::Integer,
+            ),
+            PayloadIndexKind::Bool => {
+                CreateFieldIndexCollectionBuilder::new(collection, spec.field_name, FieldType::Bool)
+            }
+            PayloadIndexKind::Datetime => CreateFieldIndexCollectionBuilder::new(
+                collection,
+                spec.field_name,
+                FieldType::Datetime,
+            ),
+            PayloadIndexKind::TextBm25 => {
+                let sw = StopwordsSet {
+                    languages: vec![],
+                    custom: custom_stopwords()
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                };
+                CreateFieldIndexCollectionBuilder::new(collection, spec.field_name, FieldType::Text)
+                    .field_index_params(
+                        TextIndexParamsBuilder::new(TokenizerType::Multilingual)
+                            .lowercase(true)
+                            .stopwords(sw)
+                            .disabled_stemmer()
+                            .bm25_scoring()
+                            .build(),
+                    )
+            }
+        };
+        self.client
+            .create_field_index(builder.wait(true))
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!(
+                        "Qdrant create_field_index('{}') failed: {e}",
+                        spec.field_name
+                    ),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn max_doc_version(
+        &self,
+        collection: &str,
+        doc_id: &str,
+        active_only: bool,
+    ) -> Result<Option<NonZeroU32>, SopMemoryError> {
+        let filter = PointFilter {
+            doc_id: Some(doc_id.to_string()),
+            is_active: if active_only { Some(true) } else { None },
+            ..Default::default()
+        };
+        let resp = self
+            .client
+            .scroll(
+                ScrollPointsBuilder::new(collection)
+                    .filter(build_qdrant_filter(&filter))
+                    .order_by(OrderByBuilder::new("doc_version").direction(Direction::Desc.into()))
+                    .limit(1u32)
+                    .with_payload(true),
+            )
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant scroll max_doc_version failed: {e}"),
+                )
+            })?;
+
+        let Some(point) = resp.result.into_iter().next() else {
+            return Ok(None);
+        };
+        let ver_i64 = point
+            .payload
+            .get("doc_version")
+            .and_then(|v| v.as_integer())
+            .ok_or_else(|| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::SchemaMismatch,
+                    "stored point missing integer doc_version field",
+                )
+            })?;
+        let ver_u32 = u32::try_from(ver_i64).map_err(|_| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::SchemaMismatch,
+                "stored doc_version out of u32 bounds",
+            )
+        })?;
+        let nz = NonZeroU32::new(ver_u32).ok_or_else(|| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::SchemaMismatch,
+                "stored doc_version must be >= 1",
+            )
+        })?;
+        Ok(Some(nz))
+    }
+
+    async fn upsert_points(
+        &self,
+        collection: &str,
+        points: Vec<StoredPoint>,
+    ) -> Result<(), SopMemoryError> {
+        let mut qpoints = Vec::with_capacity(points.len());
+        for pt in points {
+            let payload = chunk_payload_to_qdrant(&pt.payload)?;
+            qpoints.push(PointStruct::new(
+                pt.point_id.to_string(),
+                NamedVectors::default().add_vector(DENSE_VECTOR_NAME, pt.dense_vector),
+                payload,
+            ));
+        }
+        self.client
+            .upsert_points(UpsertPointsBuilder::new(collection, qpoints).wait(true))
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant upsert_points failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn count_points(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+    ) -> Result<u64, SopMemoryError> {
+        let resp = self
+            .client
+            .count(
+                CountPointsBuilder::new(collection)
+                    .filter(build_qdrant_filter(filter))
+                    .exact(true),
+            )
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant count_points failed: {e}"),
+                )
+            })?;
+        Ok(resp.result.map(|r| r.count).unwrap_or(0))
+    }
+
+    async fn set_payload(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+        update: &PayloadUpdate,
+    ) -> Result<(), SopMemoryError> {
+        let payload = Payload::try_from(serde_json::json!({
+            "is_active": update.is_active,
+            "valid_until": update.valid_until.to_rfc3339(),
+        }))
+        .map_err(|e| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                format!("failed to build set_payload body: {e:?}"),
+            )
+        })?;
+        self.client
+            .set_payload(
+                SetPayloadPointsBuilder::new(collection, payload)
+                    .points_selector(build_qdrant_filter(filter))
+                    .wait(true),
+            )
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant set_payload failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn delete_points(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+    ) -> Result<(), SopMemoryError> {
+        self.client
+            .delete_points(
+                DeletePointsBuilder::new(collection)
+                    .points(build_qdrant_filter(filter))
+                    .wait(true),
+            )
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant delete_points failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    async fn query_batch(
+        &self,
+        collection: &str,
+        legs: Vec<QueryLeg>,
+    ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError> {
+        let q_legs: Vec<QueryPoints> = legs
+            .into_iter()
+            .map(|leg| build_qdrant_query_leg(collection, leg))
+            .collect();
+        let resp = self
+            .client
+            .query_batch(QueryBatchPointsBuilder::new(collection, q_legs))
+            .await
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant query_batch failed: {e}"),
+                )
+            })?;
+
+        let mut out = Vec::with_capacity(resp.result.len());
+        for batch in resp.result {
+            let mut hits = Vec::with_capacity(batch.result.len());
+            for pt in batch.result {
+                let dense_vector = extract_named_dense_vector(pt.vectors);
+                let payload = qdrant_to_chunk_payload(pt.payload)?;
+                hits.push(ScoredChunkHit {
+                    payload,
+                    score: pt.score,
+                    dense_vector,
+                });
+            }
+            out.push(hits);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qdrant_client::qdrant::{DenseVector, NamedVectorsOutput, VectorOutput};
+
+    fn sample_payload() -> ChunkPayload {
+        ChunkPayload {
+            chunk_id: "doc:v1:0".to_string(),
+            chunk_index: 0,
+            doc_id: "ebis_sop_a1b2c3".to_string(),
+            source_filename: "sop.docx".to_string(),
+            source_file_sha256: "f00d".to_string(),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            doc_version: NonZeroU32::new(1).expect("nz"),
+            is_active: true,
+            valid_from: Utc::now(),
+            valid_until: None,
+            role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
+            section_path: vec!["BAB 1".to_string()],
+            section_heading: "BAB 1".to_string(),
+            content: "ORA-01017 troubleshooting".to_string(),
+            has_code_or_cli: true,
+            oversized_atomic_split: false,
+            asset_ids: vec![],
+            asset_captions: vec![],
+            content_sha256: "beef".to_string(),
+            lexical_text: "BAB 1\nORA-01017 troubleshooting".to_string(),
+            strict_tokens: vec!["ora-01017".to_string()],
+            ingest_run_id: "run-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn chunk_payload_qdrant_roundtrip_preserves_all_fields() {
+        let orig = sample_payload();
+        let qp = chunk_payload_to_qdrant(&orig).expect("to qdrant");
+        let back = qdrant_to_chunk_payload(qp.into()).expect("from qdrant");
+        assert_eq!(back, orig);
+    }
+
+    #[test]
+    fn extract_named_dense_vector_reads_named_and_single_outputs() {
+        let mut map = HashMap::new();
+        map.insert(
+            DENSE_VECTOR_NAME.to_string(),
+            VectorOutput {
+                vector: Some(OutputVector::Dense(DenseVector {
+                    data: vec![0.25, 0.75],
+                })),
+                ..Default::default()
+            },
+        );
+        let named = VectorsOutput {
+            vectors_options: Some(VectorsOptions::Vectors(NamedVectorsOutput { vectors: map })),
+        };
+        assert_eq!(
+            extract_named_dense_vector(Some(named)),
+            Some(vec![0.25, 0.75])
+        );
+
+        let single = VectorsOutput {
+            vectors_options: Some(VectorsOptions::Vector(VectorOutput {
+                vector: Some(OutputVector::Dense(DenseVector { data: vec![1.0] })),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(extract_named_dense_vector(Some(single)), Some(vec![1.0]));
+        assert_eq!(extract_named_dense_vector(None), None);
+    }
+
+    #[test]
+    fn build_qdrant_filter_and_query_legs_wire_all_security_conditions() {
+        let filter = PointFilter {
+            doc_id: Some("d1".to_string()),
+            is_active: Some(true),
+            doc_version_lt: Some(3),
+            doc_version_eq: None,
+            doc_version_ne: Some(2),
+            ingest_run_id_ne: Some("r1".to_string()),
+            role_acl_contains: Some("user_kantor".to_string()),
+            segments_in: Some(vec![SopSegment::Ebis, SopSegment::General]),
+            source_type: Some(SourceType::Sop),
+            strict_tokens_any: Some(vec!["ora-01017".to_string()]),
+        };
+        let qf = build_qdrant_filter(&filter);
+        assert_eq!(qf.must.len(), 7);
+        assert_eq!(qf.must_not.len(), 2);
+
+        let bm25 = build_qdrant_query_leg(
+            "sop_chunks_v1",
+            QueryLeg::Bm25 {
+                text: "ora-01017".to_string(),
+                filter: filter.clone(),
+                limit: 20,
+                return_dense_vector: true,
+            },
+        );
+        assert_eq!(bm25.using.as_deref(), Some("lexical_text"));
+        assert!(bm25.with_vectors.is_some());
+
+        let strict = build_qdrant_query_leg(
+            "sop_chunks_v1",
+            QueryLeg::StrictVector {
+                vector: vec![0.1; 4],
+                filter,
+                limit: 20,
+            },
+        );
+        assert_eq!(strict.using.as_deref(), Some(DENSE_VECTOR_NAME));
+        assert!(strict.query.is_some());
+    }
+}

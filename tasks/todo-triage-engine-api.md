@@ -2,7 +2,7 @@
 
 Source spec: [spec/SPEC-triage-engine-api.md](../spec/SPEC-triage-engine-api.md) (v2 — temuan audit AGY ditutup)  
 Source plan: [tasks/plan-triage-engine-api.md](plan-triage-engine-api.md)  
-Status: **Phase 4 TDD berjalan.** Task 1 **lulus audit AGY** (`2925cd9`: 106/106 tests, 0 Critical, 1 Important + 4 Minor → lihat commit perbaikan). Task 2 (Auth/RBAC) sedang dikerjakan; Task 3–8 belum disentuh.
+Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan (`f1c79d7`). Task 2 (Auth/RBAC) selesai, menunggu review; Task 3–8 belum disentuh.
 
 ## Phase 1: Fondasi, Auth & Lapisan Data (Tasks 1–3)
 
@@ -11,7 +11,7 @@ Status: **Phase 4 TDD berjalan.** Task 1 **lulus audit AGY** (`2925cd9`: 106/106
   - Verify: `cargo test -p triage-engine --test config_test --test http_client_test --test error_mapping_test && cargo test zero_db_policy && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: —
 
-- [ ] **Task 2: Auth, RBAC, `fid`, Refresh Rotation, Lockout & Rate Limit** *(Size: M — 6 files)*
+- [x] **Task 2: Auth, RBAC, `fid`, Refresh Rotation, Lockout & Rate Limit** *(Size: M — 6 files)*
   - Acceptance: `argon2id` (`m=19_456`, `t=2`, `p=1`); access token memuat `fid`; logout tanpa body mencabut family via `fid` dan idempoten `204`; rotasi refresh + `REFRESH_REUSE_DETECTED`; lockout 5 gagal/15 menit; rate limit 30/menit & 10/menit login; **`?token=` di query ditolak `401 TOKEN_IN_QUERY_FORBIDDEN`** pada semua rute termasuk SSE & assets; `AuthUser`/`RequireAdmin` menolak tanpa bearer/role salah.
   - Verify: `cargo test -p triage-engine --test auth_test --test rbac_test && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Task 1

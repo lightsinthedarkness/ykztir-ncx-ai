@@ -65,13 +65,13 @@ Membangun crate **Rust 2021** `crates/triage-engine` yang:
 | Async runtime | `tokio = "1"` (+ fitur `signal`, `fs`; sudah ada `rt-multi-thread`, `net`, `sync`, `time`) | workspace |
 | PostgreSQL | `sqlx = "0.9.1"`, `default-features = false`, features `["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid", "json", "migrate"]` | docs.rs feature list 0.9.1: **tidak ada** `runtime-tokio-rustls` (dihapus) — benar sesuai temuan AGY |
 | JWT | `jsonwebtoken = "12.0.0"`, `default-features = false`, features `["rust_crypto"]` | docs.rs 12.0.0: fitur kripto = `aws_lc_rs` **atau** `rust_crypto`; deklarasi crate di **Task 2** |
-| Password hashing | `argon2 = "0.6.0"`; salt dari `argon2::password_hash::rand_core::OsRng` (**tanpa** `rand` tambahan) | directive audit I3; deklarasi crate di **Task 2** (cargo `unused_dependencies` melarang deklarasi dini) |
+| Password hashing | `argon2 = "0.6.0"`; salt 16 B otomatis dari backend `getrandom` OS pada `password_hash::PasswordHasher::hash_password` (**tanpa** dep `rand`/`OsRng` eksplisit; sumber entropi OS yang sama) | `password-hash 0.6.1` API; deklarasi crate di **Task 2** |
 | LLM orchestration | `rig-core = "0.47.1"` (sesuai ADR-003) | `cargo search rig-core` |
 | MCP server | `rmcp = "1.4.0"` (**D1 DECIDED**: tetapkan 1.4.0; kesesuaian API dibuktikan Spike S4) | ADR-003 + `cargo search rmcp` (terkini 3.12.0, **tidak** dipakai) |
 | OTel | `opentelemetry = "0.33.1"`; `opentelemetry-otlp = "0.33.1"`, `default-features = false`, features `["trace", "http-proto", "reqwest-client", "reqwest-rustls", "tls-ring"]` (nol OpenSSL); **deklarasi ditunda ke Task 7c** | docs.rs 0.33.1: tersedia `reqwest-rustls`, `tls-ring`, `http-proto` |
 | SSE stream | `async-stream = "0.3.6"`, `tokio-stream = "0.1.19"`, `futures-util = "0.3.34"`, `axum::response::sse` | `cargo search` |
 | Logging | `tracing = "0.1"`, `tracing-subscriber = "0.3.23"` (`json`, `EnvFilter`) | `cargo search` |
-| Domain types | `sop-core` (path), `sop-memory-rag` (path), `serde`, `serde_json`, `schemars 0.8`, `thiserror`, `chrono`, `sha2`, `hex = "0.4.3"`, `uuid` | workspace + `cargo search hex` |
+| Domain types | `sop-core` (path), `sop-memory-rag` (path), `serde`, `serde_json`, `schemars 0.8`, `thiserror`, `chrono`, `sha2`, `hex = "0.4.3"`, `uuid` (fitur `v4`,`v5`,`serde`) | workspace + `cargo search hex` |
 | HTTP client (LLM/OTLP/Jev) | `reqwest = "0.12"` `default-features = false`, features `["json", "rustls-tls"]` | sudah ada di workspace (dipakai Modul #1) |
 | Test dev-deps | `wiremock = "0.6.5"`, `tower` (`ServiceExt::oneshot`), `sop-test-support` (path), `tempfile` | `cargo search` |
 

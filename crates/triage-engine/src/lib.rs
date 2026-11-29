@@ -4,15 +4,29 @@
 //! Task 1 surface: validated configuration, error taxonomy with a single HTTP mapping,
 //! transport DTOs, the hardened outbound HTTP client and the embedded SQL migrations.
 
+pub mod audit;
+pub mod auth;
 pub mod config;
+pub mod db;
 pub mod error;
 pub mod http_client;
 pub mod models;
 
+pub use audit::{AuditEvent, AuditEventKind, AuditSink, InMemoryAuditSink};
+pub use auth::jwt::{AccessClaims, JwtConfig, JwtSigner};
+pub use auth::middleware::{AppState, AuthUser, RequireAdmin};
+pub use auth::password::Argon2Config;
+pub use auth::ratelimit::RateLimiter;
+pub use auth::rbac::{Principal, Role};
+pub use auth::AuthService;
 pub use config::{
     AgentLoopConfig, LockoutConfig, RateLimitConfig, TriageConfig, DEFAULT_JWT_AUDIENCE,
     DEFAULT_JWT_ISSUER, MAX_ACCESS_TOKEN_TTL_SECS, MAX_REFRESH_TOKEN_TTL_SECS,
     MIN_JWT_SECRET_BYTES,
+};
+pub use db::{
+    InMemoryRefreshTokenRepository, InMemoryUserRepository, RefreshTokenRecord,
+    RefreshTokenRepository, UserRecord, UserRepository,
 };
 pub use error::{TriageError, TriageErrorCode};
 pub use http_client::{build_outbound_client, OutboundClientConfig};

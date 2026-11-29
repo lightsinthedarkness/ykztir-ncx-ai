@@ -1,0 +1,374 @@
+//! Authentication, refresh-token rotation, lockout and RBAC (spec §7).
+
+pub mod jwt;
+pub mod middleware;
+pub mod password;
+pub mod ratelimit;
+pub mod rbac;
+pub mod refresh;
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use uuid::Uuid;
+
+use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
+use crate::auth::jwt::{AccessClaims, JwtSigner};
+use crate::auth::password::Argon2Config;
+use crate::auth::ratelimit::RateLimiter;
+use crate::auth::rbac::{Principal, Role};
+use crate::auth::refresh::{
+    generate_refresh_token, hash_refresh_token, validate_refresh_token_shape,
+};
+use crate::config::{LockoutConfig, TriageConfig};
+use crate::db::{RefreshTokenRecord, RefreshTokenRepository, UserRecord, UserRepository};
+use crate::error::{TriageError, TriageErrorCode};
+
+pub const MAX_USERNAME_LEN: usize = 64;
+const MIN_REFRESH_TTL_SECS: u64 = 300;
+
+#[derive(Debug, Clone)]
+pub struct AuthServiceConfig {
+    pub password: Argon2Config,
+    pub lockout: LockoutConfig,
+    pub login_per_minute: u32,
+    pub refresh_token_ttl_secs: u64,
+}
+
+impl AuthServiceConfig {
+    pub fn from_triage_config(config: &TriageConfig) -> Self {
+        Self {
+            password: Argon2Config::production(),
+            lockout: config.lockout.clone(),
+            login_per_minute: config.rate_limit.login_per_minute,
+            refresh_token_ttl_secs: config.refresh_token_ttl_secs,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), TriageError> {
+        self.password.validate()?;
+        self.lockout.validate()?;
+        if self.login_per_minute == 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                "login_per_minute must be greater than zero",
+            ));
+        }
+        if self.refresh_token_ttl_secs < MIN_REFRESH_TTL_SECS {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                format!("refresh_token_ttl_secs must be at least {MIN_REFRESH_TTL_SECS}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenPair {
+    pub access_token: String,
+    pub claims: AccessClaims,
+    pub refresh_token: String,
+    pub refresh_expires_at: DateTime<Utc>,
+}
+
+pub struct AuthService {
+    users: Arc<dyn UserRepository>,
+    refresh_tokens: Arc<dyn RefreshTokenRepository>,
+    jwt: Arc<JwtSigner>,
+    audit: Arc<dyn AuditSink>,
+    limiter: Arc<RateLimiter>,
+    config: AuthServiceConfig,
+}
+
+impl AuthService {
+    pub fn new(
+        users: Arc<dyn UserRepository>,
+        refresh_tokens: Arc<dyn RefreshTokenRepository>,
+        jwt: Arc<JwtSigner>,
+        audit: Arc<dyn AuditSink>,
+        limiter: Arc<RateLimiter>,
+        config: AuthServiceConfig,
+    ) -> Result<Self, TriageError> {
+        config.validate()?;
+        Ok(Self {
+            users,
+            refresh_tokens,
+            jwt,
+            audit,
+            limiter,
+            config,
+        })
+    }
+
+    pub fn config(&self) -> &AuthServiceConfig {
+        &self.config
+    }
+
+    pub async fn login(
+        &self,
+        username: &str,
+        password: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TokenPair, TriageError> {
+        let username = username.trim();
+        if username.is_empty() || username.len() > MAX_USERNAME_LEN {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "username must be 1..=64 characters",
+            ));
+        }
+        self.limiter
+            .check(
+                &format!("login:{username}"),
+                self.config.login_per_minute,
+                tokio::time::Instant::now(),
+            )
+            .await?;
+
+        let found = self.users.find_by_username(username).await?;
+        let Some(user) = found else {
+            self.audit
+                .append(AuditEvent::new(
+                    AuditEventKind::LoginFailed,
+                    None,
+                    serde_json::json!({ "reason": "unknown_user" }),
+                ))
+                .await?;
+            return Err(invalid_credentials());
+        };
+
+        if user.is_locked(now) {
+            self.audit
+                .append(AuditEvent::new(
+                    AuditEventKind::LoginLocked,
+                    Some(user.user_id),
+                    serde_json::json!({ "reason": "lockout_active" }),
+                ))
+                .await?;
+            return Err(account_locked(user.locked_until, now));
+        }
+
+        // Verify before the is_active check so a disabled account costs the same time.
+        let verified = self
+            .config
+            .password
+            .verify_password(password, &user.password_hash)?;
+        if !verified || !user.is_active {
+            let attempts = user.failed_login_count.saturating_add(1);
+            let locked_until = if attempts >= self.config.lockout.max_failed_logins {
+                Some(now + Duration::seconds(self.config.lockout.lockout_secs as i64))
+            } else {
+                None
+            };
+            self.users
+                .record_failed_login(user.user_id, attempts, locked_until)
+                .await?;
+            self.audit
+                .append(AuditEvent::new(
+                    AuditEventKind::LoginFailed,
+                    Some(user.user_id),
+                    serde_json::json!({
+                        "reason": if verified { "inactive_account" } else { "bad_password" },
+                        "attempts": attempts,
+                    }),
+                ))
+                .await?;
+            if let Some(until) = locked_until {
+                self.audit
+                    .append(AuditEvent::new(
+                        AuditEventKind::LoginLocked,
+                        Some(user.user_id),
+                        serde_json::json!({ "locked_until": until.to_rfc3339() }),
+                    ))
+                    .await?;
+                return Err(account_locked(locked_until, now));
+            }
+            return Err(invalid_credentials());
+        }
+
+        self.users.reset_failures(user.user_id).await?;
+        self.audit
+            .append(AuditEvent::new(
+                AuditEventKind::LoginSuccess,
+                Some(user.user_id),
+                serde_json::json!({ "role": user.role.as_str() }),
+            ))
+            .await?;
+        self.issue_pair(&user, Uuid::new_v4(), now).await
+    }
+
+    pub async fn refresh(
+        &self,
+        raw_refresh_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TokenPair, TriageError> {
+        validate_refresh_token_shape(raw_refresh_token)?;
+        let digest = hash_refresh_token(raw_refresh_token.trim());
+        let Some(stored) = self.refresh_tokens.find_by_hash(&digest).await? else {
+            return Err(invalid_refresh_token());
+        };
+
+        if stored.revoked_at.is_some() {
+            let revoked = self
+                .refresh_tokens
+                .revoke_family(stored.family_id, now)
+                .await?;
+            self.audit
+                .append(AuditEvent::new(
+                    AuditEventKind::RefreshReuseDetected,
+                    Some(stored.user_id),
+                    serde_json::json!({
+                        "family_id": stored.family_id.to_string(),
+                        "revoked_tokens": revoked,
+                    }),
+                ))
+                .await?;
+            return Err(TriageError::new(
+                TriageErrorCode::RefreshReuseDetected,
+                "refresh token reuse detected; the token family has been revoked",
+            ));
+        }
+
+        if stored.expires_at <= now {
+            return Err(invalid_refresh_token());
+        }
+
+        let Some(user) = self.users.find_by_id(stored.user_id).await? else {
+            return Err(invalid_refresh_token());
+        };
+        if !user.is_active {
+            return Err(invalid_refresh_token());
+        }
+
+        let new_raw = generate_refresh_token();
+        let new_digest = hash_refresh_token(&new_raw);
+        let new_token_id = Uuid::new_v4();
+        let expires_at = now + Duration::seconds(self.config.refresh_token_ttl_secs as i64);
+
+        self.refresh_tokens
+            .revoke(stored.token_id, now, Some(new_token_id))
+            .await?;
+        self.refresh_tokens
+            .insert(RefreshTokenRecord {
+                token_id: new_token_id,
+                family_id: stored.family_id,
+                user_id: stored.user_id,
+                token_sha256: new_digest,
+                issued_at: now,
+                expires_at,
+                revoked_at: None,
+                replaced_by: None,
+            })
+            .await?;
+
+        let (access_token, claims) = self.jwt.issue_access_token(&user, stored.family_id, now)?;
+        self.audit
+            .append(AuditEvent::new(
+                AuditEventKind::RefreshRotated,
+                Some(stored.user_id),
+                serde_json::json!({
+                    "family_id": stored.family_id.to_string(),
+                    "replaced_token_id": stored.token_id.to_string(),
+                }),
+            ))
+            .await?;
+
+        Ok(TokenPair {
+            access_token,
+            claims,
+            refresh_token: new_raw,
+            refresh_expires_at: expires_at,
+        })
+    }
+
+    /// Idempotent logout: revokes the refresh-token family derived from the body token when
+    /// it is well formed, otherwise from the access-token claim `fid`.
+    pub async fn logout(
+        &self,
+        principal: &Principal,
+        raw_refresh_token: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, TriageError> {
+        let mut family_id = principal.family_id;
+        if let Some(raw) = raw_refresh_token {
+            if validate_refresh_token_shape(raw).is_ok() {
+                let digest = hash_refresh_token(raw.trim());
+                if let Some(stored) = self.refresh_tokens.find_by_hash(&digest).await? {
+                    family_id = stored.family_id;
+                }
+            }
+        }
+        let revoked = self.refresh_tokens.revoke_family(family_id, now).await?;
+        self.audit
+            .append(AuditEvent::new(
+                AuditEventKind::Logout,
+                Some(principal.user_id),
+                serde_json::json!({
+                    "family_id": family_id.to_string(),
+                    "revoked_tokens": revoked,
+                }),
+            ))
+            .await?;
+        Ok(revoked)
+    }
+
+    async fn issue_pair(
+        &self,
+        user: &UserRecord,
+        family_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<TokenPair, TriageError> {
+        let raw = generate_refresh_token();
+        let digest = hash_refresh_token(&raw);
+        let token_id = Uuid::new_v4();
+        let expires_at = now + Duration::seconds(self.config.refresh_token_ttl_secs as i64);
+        self.refresh_tokens
+            .insert(RefreshTokenRecord {
+                token_id,
+                family_id,
+                user_id: user.user_id,
+                token_sha256: digest,
+                issued_at: now,
+                expires_at,
+                revoked_at: None,
+                replaced_by: None,
+            })
+            .await?;
+        let (access_token, claims) = self.jwt.issue_access_token(user, family_id, now)?;
+        Ok(TokenPair {
+            access_token,
+            claims,
+            refresh_token: raw,
+            refresh_expires_at: expires_at,
+        })
+    }
+}
+
+pub fn invalid_credentials() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::InvalidCredentials,
+        "invalid username or password",
+    )
+}
+
+pub fn invalid_refresh_token() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::InvalidRefreshToken,
+        "refresh token is invalid or expired",
+    )
+}
+
+fn account_locked(locked_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> TriageError {
+    let until = locked_until.unwrap_or(now);
+    TriageError::new(
+        TriageErrorCode::AccountLocked,
+        "account is temporarily locked after repeated failed logins",
+    )
+    .with_details(serde_json::json!({ "locked_until": until.to_rfc3339() }))
+}
+
+/// Role of an already-verified principal (helper for handlers and tests).
+pub fn principal_role(principal: &Principal) -> Role {
+    principal.role
+}

@@ -4,14 +4,16 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
-# NOTE: argon2 = "0.6.0" and jsonwebtoken = { version = "12.0.0", default-features = false,
-# features = ["rust_crypto"] } land in Task 2, the task that first uses them. Declaring an
-# unused dependency in Task 1 trips cargo's unused_dependencies / unused_workspace_dependencies
-# lints, and silencing those would need an #[allow]-style suppression (forbidden by CONSTRAINTS.md).
 [dependencies]
+argon2.workspace = true
+async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
+jsonwebtoken.workspace = true
 reqwest.workspace = true
+sha2.workspace = true
+tokio.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,3 +24,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+tower.workspace = true

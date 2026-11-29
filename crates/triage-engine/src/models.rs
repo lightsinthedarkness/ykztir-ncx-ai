@@ -37,14 +37,31 @@ pub struct ErrorBody {
     pub details: Option<serde_json::Value>,
 }
 
+/// Wire message used for every 500-class code so internal details never leave the process.
+pub const INTERNAL_ERROR_MESSAGE: &str = "internal server error";
+
 impl From<&TriageError> for ErrorEnvelope {
     fn from(err: &TriageError) -> Self {
+        // 500-class codes may carry DSNs, file paths or provider payloads in `message`/`details`.
+        // Keep them in the struct for server-side logging, but never serialize them.
+        let expose_verbatim = !matches!(
+            err.code,
+            TriageErrorCode::Internal | TriageErrorCode::ConfigInvalid
+        );
         Self {
             error: ErrorBody {
                 code: err.code,
-                message: err.message.clone(),
+                message: if expose_verbatim {
+                    err.message.clone()
+                } else {
+                    INTERNAL_ERROR_MESSAGE.to_string()
+                },
                 request_id: err.request_id.clone(),
-                details: err.details.clone(),
+                details: if expose_verbatim {
+                    err.details.clone()
+                } else {
+                    None
+                },
             },
         }
     }

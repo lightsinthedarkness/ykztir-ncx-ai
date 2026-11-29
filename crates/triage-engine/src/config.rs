@@ -31,6 +31,35 @@ fn invalid_config(message: impl Into<String>) -> TriageError {
     TriageError::new(TriageErrorCode::ConfigInvalid, message)
 }
 
+fn has_whitespace(value: &str) -> bool {
+    value.chars().any(char::is_whitespace)
+}
+
+/// Rejects bare schemes (`"postgres://"`), whitespace and missing hosts.
+fn validate_url(name: &str, value: &str, schemes: &[&str]) -> Result<(), TriageError> {
+    if value != value.trim() || has_whitespace(value) {
+        return Err(invalid_config(format!(
+            "{name} must not contain whitespace or newlines"
+        )));
+    }
+    let scheme = schemes
+        .iter()
+        .find(|scheme| value.starts_with(**scheme))
+        .ok_or_else(|| {
+            invalid_config(format!(
+                "{name} must start with one of {}",
+                schemes.join(" or ")
+            ))
+        })?;
+    let remainder = value[scheme.len()..].trim_start_matches('/');
+    if remainder.is_empty() {
+        return Err(invalid_config(format!(
+            "{name} must name a host (bare scheme {scheme} is not allowed)"
+        )));
+    }
+    Ok(())
+}
+
 /// Agent-loop caps (spec §6.1). Every field has a validated range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentLoopConfig {
@@ -456,14 +485,11 @@ impl TriageConfig {
     }
 
     pub fn validate(&self) -> Result<(), TriageError> {
-        if self.database_url != self.database_url.trim()
-            || !(self.database_url.starts_with("postgres://")
-                || self.database_url.starts_with("postgresql://"))
-        {
-            return Err(invalid_config(
-                "TRIAGE_DATABASE_URL must be a trimmed postgres:// or postgresql:// URL",
-            ));
-        }
+        validate_url(
+            "TRIAGE_DATABASE_URL",
+            &self.database_url,
+            &["postgres://", "postgresql://"],
+        )?;
         if self.jwt_secret.len() < MIN_JWT_SECRET_BYTES || self.jwt_secret.trim() != self.jwt_secret
         {
             return Err(invalid_config(format!(
@@ -490,6 +516,11 @@ impl TriageConfig {
                 "refresh_token_ttl_secs must be within 300..=28_800",
             ));
         }
+        if self.refresh_token_ttl_secs <= self.access_token_ttl_secs {
+            return Err(invalid_config(
+                "refresh_token_ttl_secs must be greater than access_token_ttl_secs",
+            ));
+        }
         if self.assets_root.as_os_str().is_empty() || !self.assets_root.is_absolute() {
             return Err(invalid_config("assets_root must be an absolute path"));
         }
@@ -508,13 +539,7 @@ impl TriageConfig {
             ("TRIAGE_LANGFUSE_HOST", self.langfuse_host.as_deref()),
         ] {
             if let Some(value) = endpoint {
-                if value != value.trim()
-                    || !(value.starts_with("http://") || value.starts_with("https://"))
-                {
-                    return Err(invalid_config(format!(
-                        "{name} must be a trimmed http:// or https:// URL"
-                    )));
-                }
+                validate_url(name, value, &["http://", "https://"])?;
             }
         }
         self.agent.validate()?;

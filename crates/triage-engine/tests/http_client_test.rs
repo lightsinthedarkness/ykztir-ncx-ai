@@ -72,4 +72,12 @@ fn outbound_client_source_keeps_proxy_and_redirect_hardening() {
         compact.contains("redirect(reqwest::redirect::Policy::none())"),
         "outbound client must refuse redirects"
     );
+    assert!(
+        !compact.contains("danger_accept_invalid_certs(true)"),
+        "outbound client must never accept invalid certificates"
+    );
+    assert!(
+        !compact.contains("cookie_store(true)"),
+        "outbound client must never persist cookies"
+    );
 }

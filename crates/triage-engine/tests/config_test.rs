@@ -131,6 +131,7 @@ fn debug_output_redacts_every_secret_bearing_field() {
     assert!(!rendered.contains("sup3rsecret"), "{rendered}");
     assert!(!rendered.contains(JWT_SECRET), "{rendered}");
     assert!(!rendered.contains("abc123"), "{rendered}");
+    assert!(!rendered.contains("langfuse.local"), "{rendered}");
     assert!(rendered.contains("<REDACTED>"), "{rendered}");
     assert!(rendered.contains("127.0.0.1:8080"), "{rendered}");
 }
@@ -279,4 +280,53 @@ fn nested_sections_reject_out_of_range_values_directly() {
         lockout.validate().expect_err("logins must be <= 20").code,
         TriageErrorCode::ConfigInvalid
     );
+}
+
+#[test]
+fn e1_flag_accepts_legacy_env_name_and_triage_prefix_wins() {
+    let legacy = build_with(&[("E1_ENABLED", "true")]).expect("legacy E1 flag must be honoured");
+    assert!(legacy.e1_enabled);
+
+    let both = build_with(&[("E1_ENABLED", "true"), ("TRIAGE_E1_ENABLED", "false")])
+        .expect("both keys must parse");
+    assert!(!both.e1_enabled, "TRIAGE_E1_ENABLED must take precedence");
+
+    let default_off = build_with(&[]).expect("default must parse");
+    assert!(!default_off.e1_enabled);
+}
+
+#[test]
+fn refresh_ttl_must_exceed_access_ttl() {
+    let err = build_with(&[
+        ("TRIAGE_ACCESS_TTL_SECS", "900"),
+        ("TRIAGE_REFRESH_TTL_SECS", "900"),
+    ])
+    .expect_err("equal TTLs must be rejected");
+    assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
+    assert!(
+        err.message.contains("refresh_token_ttl_secs"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn bare_scheme_and_whitespace_urls_are_rejected() {
+    for (key, value) in [
+        ("TRIAGE_DATABASE_URL", "postgres://"),
+        ("TRIAGE_DATABASE_URL", "postgresql://"),
+        ("TRIAGE_DATABASE_URL", "postgres://user name@127.0.0.1/db"),
+        ("TRIAGE_OTLP_ENDPOINT", "http://"),
+        ("TRIAGE_LANGFUSE_HOST", "https://"),
+        ("TRIAGE_LANGFUSE_HOST", "http://lang fuse.local:3000"),
+    ] {
+        let err = build_with(&[(key, value)])
+            .err()
+            .unwrap_or_else(|| panic!("{key}={value} must be rejected"));
+        assert_eq!(
+            err.code,
+            TriageErrorCode::ConfigInvalid,
+            "{key}={value}: {err}"
+        );
+    }
 }

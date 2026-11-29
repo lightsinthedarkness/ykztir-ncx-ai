@@ -2,7 +2,7 @@
 
 Source spec: [spec/SPEC-triage-engine-api.md](../spec/SPEC-triage-engine-api.md) (v2 — temuan audit AGY ditutup)  
 Source plan: [tasks/plan-triage-engine-api.md](plan-triage-engine-api.md)  
-Status: **belum dieksekusi** — menunggu re-audit AGY atas Spec v2 + Plan v2. Gate harness: tidak ada kode Rust sebelum dokumen ini disetujui.
+Status: **Phase 4 TDD berjalan.** Task 1 **lulus audit AGY** (`2925cd9`: 106/106 tests, 0 Critical, 1 Important + 4 Minor → lihat commit perbaikan). Task 2 (Auth/RBAC) sedang dikerjakan; Task 3–8 belum disentuh.
 
 ## Phase 1: Fondasi, Auth & Lapisan Data (Tasks 1–3)
 
@@ -18,7 +18,7 @@ Status: **belum dieksekusi** — menunggu re-audit AGY atas Spec v2 + Plan v2. G
 
 - [ ] **Task 3: Pool, 5 Trait Repository + Fake In-Memory, Migrasi `0002–0004`, `AuditChain`** *(Size: L — 12 files)*
   - **Binding note AGY (2026-11-30):** `0002_triage.sql` memakai **partial unique index** `UNIQUE (session_id, turn_index) WHERE role = 'user'` — bukan `UNIQUE (session_id, turn_index, role)` — agar assistant/tool message pada giliran yang sama tidak bertabrakan; error pelanggaran tetap dipetakan ke `409 STAGE_CONFLICT {details.reason = TURN_IN_FLIGHT}`.
-  - Acceptance: `UserRepository`/`SessionRepository`/`DocumentRepository`/`AssetRepository`/`GapRepository` ada dengan adapter sqlx tipis + fake in-memory; migrasi memuat `UNIQUE (session_id, turn_index, role)`, `sop_assets.content_sha256`, partial index sesi terbuka; `recorded_at` milidetik dari Rust dipakai untuk hash **dan** `INSERT`; `verify(from_seq > 1)` memakai anchor `record_hash` baris `from_seq-1`; trigger menolak `UPDATE/DELETE`; 2 append konkuren tetap valid.
+  - Acceptance: `UserRepository`/`SessionRepository`/`DocumentRepository`/`AssetRepository`/`GapRepository` ada dengan adapter sqlx tipis + fake in-memory; migrasi memuat partial unique index `UNIQUE (session_id, turn_index) WHERE role = 'user'` (lihat binding note), `sop_assets.content_sha256`, partial index sesi terbuka; `recorded_at` milidetik dari Rust dipakai untuk hash **dan** `INSERT`; `verify(from_seq > 1)` memakai anchor `record_hash` baris `from_seq-1`; trigger menolak `UPDATE/DELETE`; 2 append konkuren tetap valid.
   - Verify: `cargo test -p triage-engine` + `TRIAGE_TEST_DATABASE_URL=postgres://triage_test@127.0.0.1/triage_test cargo test -p triage-engine --test postgres_live_test` + fmt/clippy
   - Dependencies: Tasks 1–2
 
@@ -56,6 +56,7 @@ Status: **belum dieksekusi** — menunggu re-audit AGY atas Spec v2 + Plan v2. G
   - Dependencies: Task 7a
 
 - [ ] **Task 7c: SSE Streaming, Handover Endpoint, Telemetry & Wiring `triage-api`** *(Size: M — 6 files)*
+  - Reminder gate: `cargo tree -i openssl-sys` **wajib kosong** setelah `opentelemetry-otlp [reqwest-rustls]` masuk manifest.
   - Acceptance: urutan event `stage→token→citations→done`; `done` tepat sekali termasuk jalur error; timeout SSE → `event: error` + `done {partial:true}` sedangkan `?stream=false` → `504 TURN_TIMEOUT`; `POST /handover` hanya pada `VERDICT` (selain itu 409) dan memuat sitasi approved; `telemetry_redaction` PASS (tanpa token/URL/kredensial, `db.query` hanya `statement_name`); `triage-api` < 25 baris.
   - Verify: `cargo test -p triage-engine --test sse_test --test telemetry_redaction_test && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Tasks 7a–7b

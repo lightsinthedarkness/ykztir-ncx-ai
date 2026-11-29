@@ -278,6 +278,7 @@ fn zero_db_policy_forbids_oracle_and_ssh_crates_and_subprocesses() {
                     assert!(
                         !(trimmed.starts_with(&dep_key)
                             || trimmed.starts_with(&dep_eq)
+                            || trimmed.starts_with(&format!("{banned}."))
                             || trimmed == lock_name),
                         "Forbidden Oracle/SSH crate '{banned}' found in {}: {trimmed}",
                         file.display()
@@ -328,10 +329,13 @@ fn zero_db_policy_covers_the_triage_engine_crate() {
     ] {
         let dep_key = format!("{banned} ");
         let dep_eq = format!("{banned}=");
+        let dep_dotted = format!("{banned}.");
         for line in triage_manifest.lines() {
             let trimmed = line.trim();
             assert!(
-                !(trimmed.starts_with(&dep_key) || trimmed.starts_with(&dep_eq)),
+                !(trimmed.starts_with(&dep_key)
+                    || trimmed.starts_with(&dep_eq)
+                    || trimmed.starts_with(&dep_dotted)),
                 "Forbidden crate {banned} in triage-engine manifest: {trimmed}"
             );
         }

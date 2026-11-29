@@ -1,9 +1,13 @@
+use axum::body::to_bytes;
 use axum::response::IntoResponse;
 use schemars::schema_for;
+use triage_engine::models::INTERNAL_ERROR_MESSAGE;
 use triage_engine::{
     AgentLoopConfig, ErrorBody, ErrorEnvelope, HealthResponse, IngestRegisterRequest,
     LockoutConfig, OutboundClientConfig, RateLimitConfig, TriageError, TriageErrorCode,
 };
+
+const DSN: &str = "postgres://triage:sup3rsecret@10.0.0.5:5432/triage";
 
 const EXPECTED_STATUS: [(TriageErrorCode, u16); 33] = [
     (TriageErrorCode::InvalidArgument, 400),
@@ -152,4 +156,49 @@ fn every_public_dto_generates_a_json_schema() {
         code_schema.get("enum").is_some(),
         "code enum schema must list variants"
     );
+}
+
+async fn body_string(response: axum::response::Response) -> String {
+    let bytes = to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("response body must be readable");
+    String::from_utf8(bytes.to_vec()).expect("response body must be utf8")
+}
+
+#[tokio::test]
+async fn wire_envelope_sanitizes_internal_and_config_errors() {
+    for code in [TriageErrorCode::Internal, TriageErrorCode::ConfigInvalid] {
+        let err = TriageError::new(code, format!("connect failed for {DSN}"))
+            .with_details(serde_json::json!({ "dsn": DSN, "hint": "check pg_hba" }))
+            .with_request_id("req-500");
+        let response = err.into_response();
+        assert_eq!(response.status().as_u16(), 500);
+        let body = body_string(response).await;
+        assert!(
+            !body.contains("postgres://"),
+            "wire body leaked the DSN: {body}"
+        );
+        assert!(
+            !body.contains("sup3rsecret"),
+            "wire body leaked a credential: {body}"
+        );
+        assert!(!body.contains("pg_hba"), "wire body leaked details: {body}");
+        let parsed: ErrorEnvelope = serde_json::from_str(&body).expect("envelope must parse");
+        assert_eq!(parsed.error.code, code);
+        assert_eq!(parsed.error.message, INTERNAL_ERROR_MESSAGE);
+        assert_eq!(parsed.error.details, None);
+        assert_eq!(parsed.error.request_id.as_deref(), Some("req-500"));
+    }
+}
+
+#[tokio::test]
+async fn wire_envelope_keeps_actionable_client_errors_verbatim() {
+    let err = TriageError::new(TriageErrorCode::InvalidArgument, "limit must be <= 100");
+    let body = body_string(err.into_response()).await;
+    assert!(body.contains("limit must be <= 100"), "{body}");
+
+    let err = TriageError::new(TriageErrorCode::StageConflict, "turn already in flight")
+        .with_details(serde_json::json!({ "reason": "TURN_IN_FLIGHT" }));
+    let body = body_string(err.into_response()).await;
+    assert!(body.contains("TURN_IN_FLIGHT"), "{body}");
 }

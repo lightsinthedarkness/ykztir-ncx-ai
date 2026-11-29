@@ -4,6 +4,10 @@ set -euo pipefail
 [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
 [[ -d "$HOME/.local/bin" ]] && export PATH="$HOME/.local/bin:$PATH"
 
+# line-tables-only debuginfo: keeps llvm-cov identical while cutting target/ size (~60%),
+# which previously exhausted the 50 GB dev VM during the chained coverage gate.
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-1}"
+
 echo "=== NCX Triage & Internal Autonomous AI (ykztir-ncx-ai — Pure Rust): Baseline Check ==="
 
 required_docs=(

@@ -1,4 +1,6 @@
 pub mod docx;
+pub mod pptx;
+pub mod xlsx;
 
 use image::ImageFormat;
 use quick_xml::events::Event;
@@ -301,6 +303,8 @@ pub fn parse_document(
 
     match ext.as_str() {
         "docx" => docx::parse_docx(&bytes, &source_filename, &sha, limits),
+        "pptx" => pptx::parse_pptx(&bytes, &source_filename, &sha, limits),
+        "xlsx" => xlsx::parse_xlsx(&bytes, &source_filename, &sha, limits),
         _ => Err(SopIngestionError::new(
             SopIngestionErrorCode::UnsupportedFormat,
             format!("unsupported format '.{ext}'"),

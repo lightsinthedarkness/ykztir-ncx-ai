@@ -1,6 +1,9 @@
 use sop_core::{BlockType, SopIngestionErrorCode};
 use sop_ingestion::parser::{parse_document, ResourceLimits};
-use sop_test_support::{make_synthetic_docx, make_valid_png_bytes, make_zip_bomb_docx};
+use sop_test_support::{
+    make_synthetic_docx, make_synthetic_pptx, make_synthetic_xlsx, make_valid_png_bytes,
+    make_zip_bomb_docx,
+};
 use std::fs;
 use tempfile::tempdir;
 
@@ -136,5 +139,121 @@ fn enforces_zip_bomb_and_error_codes() {
         ..Default::default()
     };
     let err = parse_document(&bomb, &tight).expect_err("bomb must fail");
+    assert_eq!(err.code, SopIngestionErrorCode::ResourceLimitExceeded);
+}
+
+#[test]
+fn parses_pptx_using_sldidlst_order_and_resolves_relative_media() {
+    let dir = tempdir().expect("tempdir");
+    let png_first = make_valid_png_bytes(11, 22, 33);
+    let png_second = make_valid_png_bytes(44, 55, 66);
+
+    // Note: slide10.xml is listed FIRST in <p:sldIdLst>, slide2.xml SECOND (proving non-lexical ordering!)
+    let presentation_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rIdSlideA"/>
+    <p:sldId id="257" r:id="rIdSlideB"/>
+  </p:sldIdLst>
+</p:presentation>"#;
+
+    let pres_rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdSlideA" Target="slides/slide10.xml"/>
+  <Relationship Id="rIdSlideB" Target="slides/slide2.xml"/>
+</Relationships>"#;
+
+    let slide10_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody><a:p><a:r><a:t>Step Pertama: Cek OHS</a:t></a:r></a:p></p:txBody></p:sp>
+    <p:pic><p:blipFill><a:blip r:embed="rIdImg1"/></p:blipFill></p:pic>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    let slide10_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Target="../media/imageA.png"/>
+</Relationships>"#;
+
+    let slide2_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody><a:p><a:r><a:t>Step Kedua: Restart Service</a:t></a:r></a:p></p:txBody></p:sp>
+    <p:pic><p:blipFill><a:blip r:embed="rIdImg2"/></p:blipFill></p:pic>
+  </p:spTree></p:cSld>
+</p:sld>"#;
+
+    let slide2_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg2" Target="../media/imageB.png"/>
+</Relationships>"#;
+
+    let pptx = make_synthetic_pptx(
+        presentation_xml,
+        pres_rels_xml,
+        &[
+            ("ppt/slides/slide10.xml", slide10_xml),
+            ("ppt/slides/_rels/slide10.xml.rels", slide10_rels),
+            ("ppt/slides/slide2.xml", slide2_xml),
+            ("ppt/slides/_rels/slide2.xml.rels", slide2_rels),
+            ("ppt/media/imageA.png", &png_first),
+            ("ppt/media/imageB.png", &png_second),
+        ],
+    );
+
+    let path = dir.path().join("runbook.pptx");
+    fs::write(&path, pptx).expect("write pptx");
+
+    let doc = parse_document(&path, &ResourceLimits::default()).expect("parse pptx");
+    let texts: Vec<&str> = doc.blocks.iter().map(|b| b.text.as_str()).collect();
+    let idx_first = texts
+        .iter()
+        .position(|t| t.contains("Step Pertama"))
+        .expect("slide10 text");
+    let idx_second = texts
+        .iter()
+        .position(|t| t.contains("Step Kedua"))
+        .expect("slide2 text");
+    assert!(
+        idx_first < idx_second,
+        "slide10 must appear before slide2 per <p:sldIdLst> order"
+    );
+    assert_eq!(doc.images.len(), 2);
+    assert_eq!(doc.images[0].data, png_first);
+    assert_eq!(doc.images[1].data, png_second);
+}
+
+#[test]
+fn parses_xlsx_sheets_media_and_enforces_cell_limit() {
+    let dir = tempdir().expect("tempdir");
+    let png = make_valid_png_bytes(77, 88, 99);
+    let xlsx = make_synthetic_xlsx(
+        &[
+            vec!["Segment", "Component", "Action"],
+            vec!["EBIS", "EAIObjMgr_enu", "Check log"],
+            vec!["WIBS", "WfProcMgr", "Verify queue"],
+        ],
+        &[("xl/media/chart1.png", &png)],
+    );
+    let path = dir.path().join("matrix.xlsx");
+    fs::write(&path, xlsx).expect("write xlsx");
+
+    let doc = parse_document(&path, &ResourceLimits::default()).expect("parse xlsx");
+    assert!(doc.blocks.iter().any(|b| b.block_type == BlockType::Table
+        && b.text.contains("| EBIS | EAIObjMgr_enu | Check log |")));
+    assert_eq!(doc.images.len(), 1);
+    assert_eq!(doc.images[0].data, png);
+
+    let tight = ResourceLimits {
+        max_xlsx_cells: 4,
+        ..Default::default()
+    };
+    let err = parse_document(&path, &tight).expect_err("must enforce max_xlsx_cells");
     assert_eq!(err.code, SopIngestionErrorCode::ResourceLimitExceeded);
 }

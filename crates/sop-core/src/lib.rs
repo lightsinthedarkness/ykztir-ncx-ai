@@ -1,11 +1,13 @@
 pub mod error;
 pub mod models;
+pub mod scrubber;
 
 pub use error::{SopIngestionError, SopIngestionErrorCode};
 pub use models::{
     AssetReviewStatus, BlockType, CaptionStatus, ExtractedAsset, IngestResult, ParsedBlock,
     ParsedDocument, ParsedImage, SopChunk, SopMetadata, SopSegment, SourceType,
 };
+pub use scrubber::{scrub_secrets, REDACTED_SECRET};
 
 use sha2::{Digest, Sha256};
 use std::fmt::Write;

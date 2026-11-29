@@ -1,8 +1,8 @@
 use sop_core::{BlockType, SopIngestionErrorCode};
 use sop_ingestion::parser::{parse_document, ResourceLimits};
 use sop_test_support::{
-    make_synthetic_docx, make_synthetic_pptx, make_synthetic_xlsx, make_valid_png_bytes,
-    make_zip_bomb_docx,
+    make_synthetic_docx, make_synthetic_pdf, make_synthetic_pptx, make_synthetic_xlsx,
+    make_valid_png_bytes, make_zip_bomb_docx,
 };
 use std::fs;
 use tempfile::tempdir;
@@ -256,4 +256,51 @@ fn parses_xlsx_sheets_media_and_enforces_cell_limit() {
     };
     let err = parse_document(&path, &tight).expect_err("must enforce max_xlsx_cells");
     assert_eq!(err.code, SopIngestionErrorCode::ResourceLimitExceeded);
+}
+
+#[test]
+fn parses_born_digital_pdf_and_reencodes_raw_flatedecode_xobject_to_png() {
+    let dir = tempdir().expect("tempdir");
+    let pdf = make_synthetic_pdf(
+        &["SOP Siebel 16 OHS Restart", "/opt/Siebel16/opmnctl status"],
+        true,
+    );
+    let path = dir.path().join("ohs_restart.pdf");
+    fs::write(&path, pdf).expect("write pdf");
+
+    let doc = parse_document(&path, &ResourceLimits::default()).expect("parse pdf");
+    let full_text: String = doc
+        .blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(full_text.contains("SOP Siebel 16 OHS Restart"));
+    assert!(full_text.contains("/opt/Siebel16/opmnctl status"));
+
+    assert_eq!(doc.images.len(), 1);
+    assert_eq!(doc.images[0].mime_type, "image/png");
+    assert!(
+        doc.images[0].data.starts_with(&[0x89, b'P', b'N', b'G']),
+        "raw RGB XObject must be re-encoded to valid PNG"
+    );
+}
+
+#[test]
+fn parses_scanned_zero_text_pdf_as_image_backed_and_rejects_corrupt_pdf() {
+    let dir = tempdir().expect("tempdir");
+    let scanned = make_synthetic_pdf(&[], true);
+    let scan_path = dir.path().join("scanned_sop.pdf");
+    fs::write(&scan_path, scanned).expect("write scanned pdf");
+
+    let doc = parse_document(&scan_path, &ResourceLimits::default())
+        .expect("0-text scanned PDF must succeed as image-backed document");
+    assert!(doc.blocks.is_empty());
+    assert_eq!(doc.images.len(), 1);
+    assert!(doc.images[0].data.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    let corrupt_path = dir.path().join("broken.pdf");
+    fs::write(&corrupt_path, b"not a valid pdf file").expect("write corrupt pdf");
+    let err = parse_document(&corrupt_path, &ResourceLimits::default()).expect_err("corrupt pdf");
+    assert_eq!(err.code, SopIngestionErrorCode::CorruptFile);
 }

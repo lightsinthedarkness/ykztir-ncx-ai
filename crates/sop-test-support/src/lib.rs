@@ -224,3 +224,91 @@ pub fn make_utf16le_bytes(text: &str) -> Vec<u8> {
 pub fn make_binary_blob() -> Vec<u8> {
     vec![0x7F, b'E', b'L', b'F', 0x00, 0x01, 0x02, 0x00, 0xFF]
 }
+
+/// Build a synthetic valid PDF using `lopdf` containing optional born-digital text and/or
+/// a raw RGB `/FlateDecode` image XObject (2x2 pixels).
+pub fn make_synthetic_pdf(text_lines: &[&str], include_raw_rgb_image: bool) -> Vec<u8> {
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+
+    let mut xobjects = lopdf::Dictionary::new();
+    let mut ops = Vec::new();
+
+    if !text_lines.is_empty() {
+        ops.push(Operation::new("BT", vec![]));
+        ops.push(Operation::new("Tf", vec!["F1".into(), 12.into()]));
+        ops.push(Operation::new("Td", vec![50.into(), 750.into()]));
+        for (i, line) in text_lines.iter().enumerate() {
+            if i > 0 {
+                ops.push(Operation::new("Td", vec![0.into(), (-16).into()]));
+            }
+            ops.push(Operation::new("Tj", vec![Object::string_literal(*line)]));
+        }
+        ops.push(Operation::new("ET", vec![]));
+    }
+
+    if include_raw_rgb_image {
+        // Raw 2x2 RGB pixels (12 bytes) compressed with FlateDecode — NOT a PNG file!
+        let raw_rgb: Vec<u8> = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let mut img_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            raw_rgb,
+        );
+        let _ = img_stream.compress();
+        let img_id = doc.add_object(img_stream);
+        xobjects.set("Im0", img_id);
+        ops.push(Operation::new("Do", vec!["Im0".into()]));
+    }
+
+    let content = Content { operations: ops };
+    let content_id = doc.add_object(Stream::new(
+        dictionary! {},
+        content.encode().expect("encode pdf content"),
+    ));
+
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+        "XObject" => xobjects,
+    });
+
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+    });
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save synthetic PDF");
+    out
+}

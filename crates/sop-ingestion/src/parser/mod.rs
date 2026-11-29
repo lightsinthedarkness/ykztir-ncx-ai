@@ -1,4 +1,5 @@
 pub mod docx;
+pub mod pdf;
 pub mod pptx;
 pub mod xlsx;
 
@@ -303,6 +304,7 @@ pub fn parse_document(
 
     match ext.as_str() {
         "docx" => docx::parse_docx(&bytes, &source_filename, &sha, limits),
+        "pdf" => pdf::parse_pdf(&bytes, &source_filename, &sha, limits),
         "pptx" => pptx::parse_pptx(&bytes, &source_filename, &sha, limits),
         "xlsx" => xlsx::parse_xlsx(&bytes, &source_filename, &sha, limits),
         _ => Err(SopIngestionError::new(

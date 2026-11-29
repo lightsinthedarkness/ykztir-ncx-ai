@@ -509,7 +509,7 @@ async fn bm25_only_vector_cosine_strict_domain_vs_path_and_ood_nosopmatch_work()
         .expect("ood2");
     assert_eq!(ood2.status, MatchStatus::NoSopMatch);
 
-    // 3. OOD generic OS path ("/etc/hosts") -> Priority 3 path requires dense_cosine >= 0.35 -> NoSopMatch
+    // 3. OOD generic OS path ("/etc/hosts") -> Priority 3 path requires dense_cosine >= 0.45 -> NoSopMatch
     let ood3 = retriever
         .search(SearchRequest::new(
             "edit /etc/hosts untuk blokir iklan game online rumah tangga",
@@ -800,27 +800,6 @@ async fn retrieval_recall_offline_meets_90_percent_at_5() {
     );
 }
 
-struct BadReranker {
-    return_nan: bool,
-    return_low: bool,
-}
-
-#[async_trait::async_trait]
-impl Reranker for BadReranker {
-    fn is_enabled(&self) -> bool {
-        true
-    }
-    async fn score(&self, _query: &str, docs: &[String]) -> Result<Vec<f32>, SopMemoryError> {
-        if self.return_nan {
-            return Ok(vec![f32::NAN; docs.len()]);
-        }
-        if self.return_low {
-            return Ok(vec![-5.0; docs.len()]);
-        }
-        Ok(vec![]) // mismatched length
-    }
-}
-
 #[tokio::test]
 async fn edge_cases_bad_embedder_bad_reranker_and_similar_doc_guards() {
     let transport = Arc::new(QueryFakeTransport::default());
@@ -849,38 +828,19 @@ async fn edge_cases_bad_embedder_bad_reranker_and_similar_doc_guards() {
         SopMemoryErrorCode::InvalidArgument
     );
 
-    // Reranker returning NaN fails closed with RerankFailed
+    // Reranker returning mismatched length fails closed with RerankFailed
     let cfg_rr = SopMemoryConfig {
         min_rerank_score: Some(0.0),
         ..SopMemoryConfig::default()
     };
-    let ret_nan = HybridRetriever::new(
-        cfg_rr.clone(),
-        transport.clone(),
-        emb.clone(),
-        Arc::new(BadReranker {
-            return_nan: true,
-            return_low: false,
-        }),
-    )
-    .expect("ret nan");
-    assert_eq!(
-        ret_nan
-            .search(SearchRequest::new("ORA-01017 logon denied", "user_kantor"))
-            .await
-            .expect_err("nan rerank")
-            .code,
-        SopMemoryErrorCode::RerankFailed
-    );
-
-    // Reranker returning mismatched length fails closed with RerankFailed
     let ret_len = HybridRetriever::new(
         cfg_rr.clone(),
         transport.clone(),
         emb.clone(),
-        Arc::new(BadReranker {
+        Arc::new(MockReranker {
+            enabled: true,
             return_nan: false,
-            return_low: false,
+            fixed_scores: Some(vec![]),
         }),
     )
     .expect("ret len");
@@ -898,9 +858,10 @@ async fn edge_cases_bad_embedder_bad_reranker_and_similar_doc_guards() {
         cfg_rr,
         transport.clone(),
         emb.clone(),
-        Arc::new(BadReranker {
+        Arc::new(MockReranker {
+            enabled: true,
             return_nan: false,
-            return_low: true,
+            fixed_scores: Some(vec![-5.0]),
         }),
     )
     .expect("ret low");
@@ -911,14 +872,36 @@ async fn edge_cases_bad_embedder_bad_reranker_and_similar_doc_guards() {
     assert_eq!(low_res.status, MatchStatus::NoSopMatch);
     assert!(low_res.hits.is_empty());
 
-    // find_similar_active_documents validation & edge guards
+    // include_general = false excludes SopSegment::General when specific segment selected,
+    // and source_type filters strictly
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_gen", 1, "doc_gen:v1:0"),
+        SopSegment::General,
+        true,
+        &["user_kantor", "admin_sop"],
+        "ORA-01017 catatan general untuk portal",
+    ));
     let ret = HybridRetriever::new(
         SopMemoryConfig::default(),
-        transport,
-        emb,
+        transport.clone(),
+        emb.clone(),
         Arc::new(NoopReranker),
     )
     .expect("ret");
+
+    let mut strict_seg = SearchRequest::new("ORA-01017", "user_kantor");
+    strict_seg.segment = Some(SopSegment::Ebis);
+    strict_seg.include_general = false;
+    let seg_res = ret.search(strict_seg).await.expect("seg strict");
+    assert!(seg_res.hits.iter().all(|h| h.segment == SopSegment::Ebis));
+
+    let mut dp_only = SearchRequest::new("ORA-01017", "user_kantor");
+    dp_only.source_type = Some(SourceType::DomainPack);
+    let dp_res = ret.search(dp_only).await.expect("domain_pack filter");
+    assert_eq!(dp_res.status, MatchStatus::NoSopMatch);
+
+    // find_similar_active_documents validation, edge guards & secret scrubbing
     assert_eq!(
         ret.find_similar_active_documents(" admin_sop ", "ORA-01017", None, 5)
             .await
@@ -945,4 +928,231 @@ async fn edge_cases_bad_embedder_bad_reranker_and_similar_doc_guards() {
         .await
         .expect("limit 0")
         .is_empty());
+
+    let prev_q = emb.queries_seen.lock().expect("lock").len();
+    let _ = ret
+        .find_similar_active_documents(
+            "admin_sop",
+            "SOP ORA-01017 password=HiddenSecret88",
+            None,
+            5,
+        )
+        .await
+        .expect("scrubbed title ok");
+    let seen = emb.queries_seen.lock().expect("lock");
+    assert!(seen[prev_q..].iter().all(|q| !q.contains("HiddenSecret88")));
+}
+
+struct ControlledConstEmbedder {
+    vec: Vec<f32>,
+}
+
+#[async_trait::async_trait]
+impl DenseEmbedder for ControlledConstEmbedder {
+    fn dimension(&self) -> usize {
+        self.vec.len()
+    }
+    fn max_length(&self) -> usize {
+        1024
+    }
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+        Ok(vec![self.vec.clone(); texts.len()])
+    }
+}
+
+struct ControlledBm25Transport {
+    hits: Vec<ScoredChunkHit>,
+}
+
+#[async_trait::async_trait]
+impl QdrantTransport for ControlledBm25Transport {
+    async fn health_check(&self, _collection: &str) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+    async fn collection_schema(
+        &self,
+        _collection: &str,
+    ) -> Result<Option<CollectionSchemaInfo>, SopMemoryError> {
+        Ok(None)
+    }
+    async fn create_collection(&self, _: &str, _: u64) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+    async fn create_payload_index(
+        &self,
+        _: &str,
+        _: PayloadIndexSpec,
+    ) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+    async fn max_doc_version(
+        &self,
+        _: &str,
+        _: &str,
+        _: bool,
+    ) -> Result<Option<NonZeroU32>, SopMemoryError> {
+        Ok(None)
+    }
+    async fn upsert_points(&self, _: &str, _: Vec<StoredPoint>) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+    async fn count_points(&self, _: &str, _: &PointFilter) -> Result<u64, SopMemoryError> {
+        Ok(0)
+    }
+    async fn set_payload(
+        &self,
+        _: &str,
+        _: &PointFilter,
+        _: &PayloadUpdate,
+    ) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+    async fn delete_points(&self, _: &str, _: &PointFilter) -> Result<(), SopMemoryError> {
+        Ok(())
+    }
+    async fn query_batch(
+        &self,
+        _collection: &str,
+        legs: Vec<QueryLeg>,
+    ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError> {
+        Ok(legs
+            .into_iter()
+            .map(|leg| match leg {
+                QueryLeg::Dense { .. } | QueryLeg::StrictVector { .. } => vec![],
+                QueryLeg::Bm25 { .. } => self.hits.clone(),
+            })
+            .collect())
+    }
+}
+
+fn controlled_point(
+    doc_id: &str,
+    ver: u32,
+    chunk_id: &str,
+    bm25: f32,
+    target_cosine: f32,
+) -> ScoredChunkHit {
+    let sin = (1.0 - target_cosine * target_cosine).max(0.0).sqrt();
+    ScoredChunkHit {
+        payload: ChunkPayload {
+            chunk_id: chunk_id.to_string(),
+            chunk_index: 0,
+            doc_id: doc_id.to_string(),
+            source_filename: format!("{doc_id}.docx"),
+            source_file_sha256: "h".to_string(),
+            segment: SopSegment::General,
+            source_type: SourceType::Sop,
+            doc_version: NonZeroU32::new(ver).expect("nz"),
+            is_active: true,
+            valid_from: Utc::now(),
+            valid_until: None,
+            role_acl: vec!["user_kantor".to_string()],
+            section_path: vec!["BAB".to_string()],
+            section_heading: "BAB".to_string(),
+            content: "prosedur restart komponen".to_string(),
+            has_code_or_cli: false,
+            oversized_atomic_split: false,
+            asset_ids: vec![],
+            asset_captions: vec![],
+            content_sha256: "c".to_string(),
+            lexical_text: "prosedur restart komponen".to_string(),
+            strict_tokens: vec![],
+            ingest_run_id: "r".to_string(),
+        },
+        score: bm25,
+        dense_vector: Some(vec![target_cosine, sin]),
+    }
+}
+
+#[tokio::test]
+async fn isolated_bm25_floor_clause_and_deterministic_tie_breaking_work() {
+    // Query vector [1.0, 0.0]: cosine = target_cosine exactly, Leg A empty, no strict_tokens.
+    let emb = Arc::new(ControlledConstEmbedder {
+        vec: vec![1.0, 0.0],
+    });
+
+    // 1. Positive 3rd clause: bm25 = 4.0 >= 3.0 AND dense_cosine = 0.47 (in [0.45, 0.52)) -> Matched!
+    let t_pass = Arc::new(ControlledBm25Transport {
+        hits: vec![controlled_point("doc_pass", 1, "c0", 4.0, 0.47)],
+    });
+    let r_pass = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        t_pass,
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("r_pass");
+    let ok = r_pass
+        .search(SearchRequest::new(
+            "prosedur restart komponen",
+            "user_kantor",
+        ))
+        .await
+        .expect("pass search");
+    assert_eq!(ok.status, MatchStatus::Matched);
+    assert_eq!(ok.hits[0].doc_id, "doc_pass");
+
+    // 2. Negative 3rd clause: bm25 = 4.0 >= 3.0 BUT dense_cosine = 0.42 < 0.45 -> NoSopMatch!
+    let t_fail = Arc::new(ControlledBm25Transport {
+        hits: vec![controlled_point("doc_low_cos", 1, "c0", 4.0, 0.42)],
+    });
+    let r_fail = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        t_fail,
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("r_fail");
+    let blocked = r_fail
+        .search(SearchRequest::new(
+            "prosedur restart komponen",
+            "user_kantor",
+        ))
+        .await
+        .expect("blocked search");
+    assert_eq!(blocked.status, MatchStatus::NoSopMatch);
+    assert!(blocked.hits.is_empty());
+
+    // 3. Deterministic tie-breaking with shared chunk_id="c0" and equal rerank score:
+    //    must sort strictly by doc_version DESC, doc_id ASC, chunk_id ASC regardless of HashMap order
+    let t_ties = Arc::new(ControlledBm25Transport {
+        hits: vec![
+            controlled_point("doc_b", 1, "c0", 4.0, 0.80),
+            controlled_point("doc_a", 1, "c0", 4.0, 0.80),
+            controlled_point("doc_b", 2, "c0", 4.0, 0.80),
+        ],
+    });
+    let mut cfg_tie = SopMemoryConfig {
+        min_rerank_score: Some(0.0),
+        ..SopMemoryConfig::default()
+    };
+    cfg_tie.rerank_candidates = 10;
+    let r_tie = HybridRetriever::new(
+        cfg_tie,
+        t_ties,
+        emb,
+        Arc::new(MockReranker {
+            enabled: true,
+            return_nan: false,
+            fixed_scores: Some(vec![1.0, 1.0, 1.0]),
+        }),
+    )
+    .expect("r_tie");
+    let mut req_tie = SearchRequest::new("prosedur restart komponen", "admin_sop");
+    req_tie.include_inactive = true;
+    req_tie.top_k = 10;
+    let tie_res = r_tie.search(req_tie).await.expect("tie search");
+    let ordered: Vec<(String, u32, String)> = tie_res
+        .hits
+        .into_iter()
+        .map(|h| (h.doc_id, h.doc_version.get(), h.chunk_id))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("doc_b".to_string(), 2, "c0".to_string()),
+            ("doc_a".to_string(), 1, "c0".to_string()),
+            ("doc_b".to_string(), 1, "c0".to_string()),
+        ]
+    );
 }

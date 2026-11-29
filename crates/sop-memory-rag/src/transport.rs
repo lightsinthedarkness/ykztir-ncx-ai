@@ -4,14 +4,15 @@ use crate::tokens::custom_stopwords;
 use chrono::{DateTime, Utc};
 use qdrant_client::qdrant::{
     condition::ConditionOneOf, payload_index_params::IndexParams, r#match::MatchValue,
-    vector_output::Vector as OutputVector, vectors_config::Config as VectorsConfigOneOf,
-    vectors_output::VectorsOptions, Condition, CountPointsBuilder, CreateCollectionBuilder,
-    CreateFieldIndexCollectionBuilder, DeletePointsBuilder, Direction, Distance, FieldCondition,
-    FieldType, Filter, Match, NamedVectors, OrderByBuilder, PayloadSchemaInfo, PayloadSchemaType,
-    PointStruct, Query, QueryBatchPointsBuilder, QueryPoints, QueryPointsBuilder, Range,
-    ScrollPointsBuilder, SetPayloadPointsBuilder, StopwordsSet, TextIndexParamsBuilder,
-    TextQueryBuilder, TextScoringType, TokenizerType, UpsertPointsBuilder, Value,
-    VectorParamsBuilder, VectorsConfigBuilder, VectorsOutput, VectorsSelector,
+    stemming_algorithm::StemmingParams, vector_output::Vector as OutputVector,
+    vectors_config::Config as VectorsConfigOneOf, vectors_output::VectorsOptions, Condition,
+    CountPointsBuilder, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
+    DeletePointsBuilder, Direction, Distance, FieldCondition, FieldType, Filter, Match,
+    NamedVectors, OrderByBuilder, PayloadSchemaInfo, PayloadSchemaType, PointStruct, Query,
+    QueryBatchPointsBuilder, QueryPoints, QueryPointsBuilder, Range, ScrollPointsBuilder,
+    SetPayloadPointsBuilder, StopwordsSet, TextIndexParamsBuilder, TextQueryBuilder,
+    TextScoringType, TokenizerType, UpsertPointsBuilder, Value, VectorParamsBuilder,
+    VectorsConfigBuilder, VectorsOutput, VectorsSelector,
 };
 use qdrant_client::{Payload, Qdrant};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,9 @@ pub enum PayloadIndexKind {
     Bool,
     Datetime,
     TextBm25,
+    /// Existing payload index with an unsupported or mismatched type/configuration.
+    /// Never dropped so `ensure_collection()` always fails closed with `SCHEMA_MISMATCH`.
+    Incompatible,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,43 +391,59 @@ pub fn extract_named_dense_vector(vectors: Option<VectorsOutput>) -> Option<Vec<
     }
 }
 
-fn classify_payload_schema(info: &PayloadSchemaInfo) -> Option<PayloadIndexKind> {
-    let dt = PayloadSchemaType::try_from(info.data_type).ok()?;
+fn classify_payload_schema(info: &PayloadSchemaInfo) -> PayloadIndexKind {
+    let Ok(dt) = PayloadSchemaType::try_from(info.data_type) else {
+        return PayloadIndexKind::Incompatible;
+    };
     match dt {
-        PayloadSchemaType::Keyword => Some(PayloadIndexKind::Keyword),
-        PayloadSchemaType::Integer => Some(PayloadIndexKind::Integer),
-        PayloadSchemaType::Bool => Some(PayloadIndexKind::Bool),
-        PayloadSchemaType::Datetime => Some(PayloadIndexKind::Datetime),
+        PayloadSchemaType::Keyword => PayloadIndexKind::Keyword,
+        PayloadSchemaType::Integer => PayloadIndexKind::Integer,
+        PayloadSchemaType::Bool => PayloadIndexKind::Bool,
+        PayloadSchemaType::Datetime => PayloadIndexKind::Datetime,
         PayloadSchemaType::Text => {
-            let has_bm25 = info
+            let is_valid_bm25 = info
                 .params
                 .as_ref()
                 .and_then(|p| p.index_params.as_ref())
-                .and_then(|ip| match ip {
-                    IndexParams::TextIndexParams(t) => t.scoring,
-                    _ => None,
+                .map(|ip| match ip {
+                    IndexParams::TextIndexParams(t) => {
+                        let tok_ok = TokenizerType::try_from(t.tokenizer).ok()
+                            == Some(TokenizerType::Multilingual);
+                        let lower_ok = t.lowercase == Some(true);
+                        let stemmer_disabled = !matches!(
+                            t.stemmer.as_ref().and_then(|s| s.stemming_params.as_ref()),
+                            Some(StemmingParams::Snowball(_))
+                        );
+                        let bm25_ok = t
+                            .scoring
+                            .and_then(|s| TextScoringType::try_from(s.r#type).ok())
+                            == Some(TextScoringType::Bm25);
+                        tok_ok && lower_ok && stemmer_disabled && bm25_ok
+                    }
+                    _ => false,
                 })
-                .and_then(|s| TextScoringType::try_from(s.r#type).ok())
-                == Some(TextScoringType::Bm25);
-            if has_bm25 {
-                Some(PayloadIndexKind::TextBm25)
+                .unwrap_or(false);
+            if is_valid_bm25 {
+                PayloadIndexKind::TextBm25
             } else {
-                None
+                PayloadIndexKind::Incompatible
             }
         }
-        _ => None,
+        _ => PayloadIndexKind::Incompatible,
     }
 }
 
 pub struct QdrantGrpcTransport {
     client: Qdrant,
+    query_timeout: Duration,
 }
 
 impl QdrantGrpcTransport {
     pub fn connect(config: &SopMemoryConfig) -> Result<Self, SopMemoryError> {
         config.validate()?;
-        let mut builder = Qdrant::from_url(&config.qdrant_url)
-            .timeout(Duration::from_millis(config.query_timeout_ms));
+        let base_timeout_ms = config.ingest_batch_timeout_ms.max(config.query_timeout_ms);
+        let mut builder =
+            Qdrant::from_url(&config.qdrant_url).timeout(Duration::from_millis(base_timeout_ms));
         if let Some(key) = &config.api_key {
             builder = builder.api_key(key.clone());
         }
@@ -433,23 +453,33 @@ impl QdrantGrpcTransport {
                 format!("failed to initialize Qdrant gRPC client: {e}"),
             )
         })?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            query_timeout: Duration::from_millis(config.query_timeout_ms),
+        })
     }
 }
 
 #[async_trait::async_trait]
 impl QdrantTransport for QdrantGrpcTransport {
     async fn health_check(&self, collection: &str) -> Result<(), SopMemoryError> {
-        let exists = self
-            .client
-            .collection_exists(collection)
-            .await
-            .map_err(|e| {
-                SopMemoryError::new(
-                    SopMemoryErrorCode::QdrantUnavailable,
-                    format!("Qdrant health check failed: {e}"),
-                )
-            })?;
+        let exists = tokio::time::timeout(
+            self.query_timeout,
+            self.client.collection_exists(collection),
+        )
+        .await
+        .map_err(|_| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                "Qdrant health check timed out",
+            )
+        })?
+        .map_err(|e| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                format!("Qdrant health check failed: {e}"),
+            )
+        })?;
         if !exists {
             return Err(SopMemoryError::new(
                 SopMemoryErrorCode::SchemaMismatch,
@@ -505,9 +535,7 @@ impl QdrantTransport for QdrantGrpcTransport {
 
         let mut payload_indexes = HashMap::new();
         for (field, schema_info) in &ci.payload_schema {
-            if let Some(kind) = classify_payload_schema(schema_info) {
-                payload_indexes.insert(field.clone(), kind);
-            }
+            payload_indexes.insert(field.clone(), classify_payload_schema(schema_info));
         }
 
         Ok(Some(CollectionSchemaInfo {
@@ -580,6 +608,15 @@ impl QdrantTransport for QdrantGrpcTransport {
                             .bm25_scoring()
                             .build(),
                     )
+            }
+            PayloadIndexKind::Incompatible => {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidArgument,
+                    format!(
+                        "cannot create incompatible payload index for '{}'",
+                        spec.field_name
+                    ),
+                ));
             }
         };
         self.client
@@ -763,16 +800,24 @@ impl QdrantTransport for QdrantGrpcTransport {
             .into_iter()
             .map(|leg| build_qdrant_query_leg(collection, leg))
             .collect();
-        let resp = self
-            .client
-            .query_batch(QueryBatchPointsBuilder::new(collection, q_legs))
-            .await
-            .map_err(|e| {
-                SopMemoryError::new(
-                    SopMemoryErrorCode::QdrantUnavailable,
-                    format!("Qdrant query_batch failed: {e}"),
-                )
-            })?;
+        let resp = tokio::time::timeout(
+            self.query_timeout,
+            self.client
+                .query_batch(QueryBatchPointsBuilder::new(collection, q_legs)),
+        )
+        .await
+        .map_err(|_| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                "Qdrant query_batch timed out",
+            )
+        })?
+        .map_err(|e| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                format!("Qdrant query_batch failed: {e}"),
+            )
+        })?;
 
         let mut out = Vec::with_capacity(resp.result.len());
         for batch in resp.result {
@@ -945,43 +990,64 @@ mod tests {
             data_type: PayloadSchemaType::Keyword as i32,
             ..Default::default()
         };
-        assert_eq!(
-            classify_payload_schema(&kw),
-            Some(PayloadIndexKind::Keyword)
-        );
+        assert_eq!(classify_payload_schema(&kw), PayloadIndexKind::Keyword);
 
         let int_s = PayloadSchemaInfo {
             data_type: PayloadSchemaType::Integer as i32,
             ..Default::default()
         };
-        assert_eq!(
-            classify_payload_schema(&int_s),
-            Some(PayloadIndexKind::Integer)
-        );
+        assert_eq!(classify_payload_schema(&int_s), PayloadIndexKind::Integer);
 
         let bool_s = PayloadSchemaInfo {
             data_type: PayloadSchemaType::Bool as i32,
             ..Default::default()
         };
-        assert_eq!(
-            classify_payload_schema(&bool_s),
-            Some(PayloadIndexKind::Bool)
-        );
+        assert_eq!(classify_payload_schema(&bool_s), PayloadIndexKind::Bool);
 
         let dt_s = PayloadSchemaInfo {
             data_type: PayloadSchemaType::Datetime as i32,
             ..Default::default()
         };
-        assert_eq!(
-            classify_payload_schema(&dt_s),
-            Some(PayloadIndexKind::Datetime)
-        );
+        assert_eq!(classify_payload_schema(&dt_s), PayloadIndexKind::Datetime);
 
         let bm25_s = PayloadSchemaInfo {
             data_type: PayloadSchemaType::Text as i32,
             params: Some(PayloadIndexParams {
                 index_params: Some(IndexParams::TextIndexParams(
                     TextIndexParamsBuilder::new(TokenizerType::Multilingual)
+                        .lowercase(true)
+                        .disabled_stemmer()
+                        .bm25_scoring()
+                        .build(),
+                )),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(classify_payload_schema(&bm25_s), PayloadIndexKind::TextBm25);
+
+        // Plain text without BM25, wrong tokenizer, lowercase=false, Snowball stemmer, or Float -> Incompatible
+        let plain_text_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Text as i32,
+            params: Some(PayloadIndexParams {
+                index_params: Some(IndexParams::TextIndexParams(
+                    TextIndexParamsBuilder::new(TokenizerType::Multilingual)
+                        .lowercase(true)
+                        .build(),
+                )),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&plain_text_s),
+            PayloadIndexKind::Incompatible
+        );
+
+        let wrong_tok_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Text as i32,
+            params: Some(PayloadIndexParams {
+                index_params: Some(IndexParams::TextIndexParams(
+                    TextIndexParamsBuilder::new(TokenizerType::Whitespace)
+                        .lowercase(true)
                         .bm25_scoring()
                         .build(),
                 )),
@@ -989,26 +1055,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            classify_payload_schema(&bm25_s),
-            Some(PayloadIndexKind::TextBm25)
+            classify_payload_schema(&wrong_tok_s),
+            PayloadIndexKind::Incompatible
         );
 
-        let plain_text_s = PayloadSchemaInfo {
+        let no_lower_s = PayloadSchemaInfo {
             data_type: PayloadSchemaType::Text as i32,
             params: Some(PayloadIndexParams {
                 index_params: Some(IndexParams::TextIndexParams(
-                    TextIndexParamsBuilder::new(TokenizerType::Multilingual).build(),
+                    TextIndexParamsBuilder::new(TokenizerType::Multilingual)
+                        .lowercase(false)
+                        .bm25_scoring()
+                        .build(),
                 )),
             }),
             ..Default::default()
         };
-        assert_eq!(classify_payload_schema(&plain_text_s), None);
+        assert_eq!(
+            classify_payload_schema(&no_lower_s),
+            PayloadIndexKind::Incompatible
+        );
 
         let unknown_s = PayloadSchemaInfo {
             data_type: PayloadSchemaType::Float as i32,
             ..Default::default()
         };
-        assert_eq!(classify_payload_schema(&unknown_s), None);
+        assert_eq!(
+            classify_payload_schema(&unknown_s),
+            PayloadIndexKind::Incompatible
+        );
 
         // Invalid payload map returns SchemaMismatch
         let bad = qdrant_to_chunk_payload(HashMap::new()).expect_err("empty map must fail");

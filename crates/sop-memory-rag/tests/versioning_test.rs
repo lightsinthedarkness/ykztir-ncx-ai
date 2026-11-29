@@ -16,6 +16,8 @@ struct FakeState {
     schema: Option<CollectionSchemaInfo>,
     points: HashMap<Uuid, StoredPoint>,
     ops: Vec<String>,
+    fail_on_upsert_after: Option<usize>,
+    upsert_calls: usize,
     fail_on_set_payload: bool,
     fail_on_delete_points: bool,
     upsert_delay_ms: u64,
@@ -160,6 +162,15 @@ impl QdrantTransport for FakeTransport {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         let mut st = self.state.lock().expect("lock");
+        st.upsert_calls += 1;
+        if let Some(limit) = st.fail_on_upsert_after {
+            if st.upsert_calls > limit {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    "injected upsert_points failure",
+                ));
+            }
+        }
         st.ops.push(format!("upsert:{}", points.len()));
         for pt in points {
             st.points.insert(pt.point_id, pt);
@@ -395,7 +406,31 @@ async fn new_validates_config_and_ensure_collection_is_idempotent_with_schema_mi
         .payload_indexes
         .contains_key("strict_tokens"));
 
-    // Incompatible index kind triggers SchemaMismatch
+    // Incompatible index kind (including PayloadIndexKind::Incompatible from plain Text/Float) triggers SchemaMismatch
+    transport
+        .state
+        .lock()
+        .expect("lock")
+        .schema
+        .as_mut()
+        .expect("schema")
+        .payload_indexes
+        .insert("lexical_text".to_string(), PayloadIndexKind::Incompatible);
+    let plain_text_mismatch = store
+        .ensure_collection()
+        .await
+        .expect_err("incompatible plain text must fail closed");
+    assert_eq!(plain_text_mismatch.code, SopMemoryErrorCode::SchemaMismatch);
+
+    transport
+        .state
+        .lock()
+        .expect("lock")
+        .schema
+        .as_mut()
+        .expect("schema")
+        .payload_indexes
+        .insert("lexical_text".to_string(), PayloadIndexKind::TextBm25);
     transport
         .state
         .lock()
@@ -685,15 +720,30 @@ async fn partial_upsert_returns_err_with_partial_report_and_concurrent_upserts_s
         s1.upsert_ingest_result(&v3, UpsertOptions::default()),
         s2.upsert_ingest_result(&v4, UpsertOptions::default()),
     );
-    // At least v4 succeeds, and active version is NEVER 0 (always >= 3, and v4 wins if v4 ran second or v3 rejected if v4 ran first)
-    assert!(res4.is_ok());
-    let _ = res3;
+    // Concurrent execution guarantees zero partial/unexpected errors AND zero stale active versions
+    assert!(res4.is_ok(), "res4 failed: {res4:?}");
+    match &res3 {
+        Ok(_) => {}
+        Err(e) => assert_eq!(
+            e.code,
+            SopMemoryErrorCode::StaleVersionRejected,
+            "res3 unexpected error: {e:?}"
+        ),
+    }
     let active_v = store
         .active_version("doc_race")
         .await
         .expect("active")
         .expect("must have active version");
     assert_eq!(active_v.get(), 4);
+    let st = transport.state.lock().expect("lock");
+    let active_versions: Vec<u32> = st
+        .points
+        .values()
+        .filter(|pt| pt.payload.doc_id == "doc_race" && pt.payload.is_active)
+        .map(|pt| pt.payload.doc_version.get())
+        .collect();
+    assert_eq!(active_versions, vec![4]);
 }
 
 #[tokio::test]
@@ -785,4 +835,61 @@ async fn long_chunks_force_batch_size_one_and_nan_embedding_fails() {
     let report = err_prune.partial_report.expect("partial report");
     assert_eq!(report.failed_step, "prune_stale_chunks");
     assert_eq!(report.points_upserted, 1);
+}
+
+#[tokio::test]
+async fn step5_upsert_batches_at_64_points_and_mid_upsert_failure_returns_partial_upsert() {
+    let transport = Arc::new(FakeTransport::default());
+    let emb = Arc::new(MockEmbedder::new(1024));
+    let store =
+        QdrantSopStore::new(SopMemoryConfig::default(), transport.clone(), emb).expect("store");
+    store.ensure_collection().await.expect("ensure");
+
+    let texts: Vec<String> = (0..130).map(|i| format!("chunk body {i}")).collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let doc = make_ingest("doc_big", 1, Utc::now(), &refs);
+
+    let rep = store
+        .upsert_ingest_result(&doc, UpsertOptions::default())
+        .await
+        .expect("batched upsert ok");
+    assert_eq!(rep.points_upserted, 130);
+    let upsert_ops: Vec<String> = transport
+        .state
+        .lock()
+        .expect("lock")
+        .ops
+        .iter()
+        .filter(|o| o.starts_with("upsert:"))
+        .cloned()
+        .collect();
+    assert_eq!(upsert_ops, vec!["upsert:64", "upsert:64", "upsert:2"]);
+
+    // Inject failure on 2nd upsert batch -> Err(PartialUpsert) reporting 64 upserted
+    {
+        let mut st = transport.state.lock().expect("lock");
+        st.upsert_calls = 0;
+        st.fail_on_upsert_after = Some(1);
+    }
+    let doc_v2 = make_ingest("doc_big", 2, Utc::now(), &refs);
+    let err = store
+        .upsert_ingest_result(&doc_v2, UpsertOptions::default())
+        .await
+        .expect_err("mid-batch upsert failure must yield PartialUpsert");
+    assert_eq!(err.code, SopMemoryErrorCode::PartialUpsert);
+    let pr = err.partial_report.expect("partial_report");
+    assert_eq!(pr.failed_step, "upsert_points");
+    assert_eq!(pr.points_upserted, 64);
+
+    // Clear failure & retry idempotently -> succeeds cleanly
+    {
+        let mut st = transport.state.lock().expect("lock");
+        st.fail_on_upsert_after = None;
+    }
+    let retry_rep = store
+        .upsert_ingest_result(&doc_v2, UpsertOptions::default())
+        .await
+        .expect("idempotent retry ok");
+    assert_eq!(retry_rep.points_upserted, 130);
+    assert_eq!(retry_rep.points_deactivated, 130);
 }

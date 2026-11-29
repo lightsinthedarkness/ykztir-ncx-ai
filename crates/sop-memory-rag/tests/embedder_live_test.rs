@@ -52,7 +52,7 @@ async fn local_bgem3_embedder_produces_1024_dims_handles_4800_chars_and_batch_st
         "INT8 cross-batch cosine drift too large: {cos_batch:.6}"
     );
 
-    // 2. Standalone 4800-char atomic chunk (batch=1, as enforced by QdrantSopStore for >1500 chars)
+    // 3. Standalone 4800-char atomic chunk (batch=1, as enforced by QdrantSopStore for >1500 chars)
     let v_long = emb.embed(&[long]).await.expect("long chunk");
     assert_eq!(v_long.len(), 1);
     assert_eq!(v_long[0].len(), DEFAULT_BGE_M3_DIM);

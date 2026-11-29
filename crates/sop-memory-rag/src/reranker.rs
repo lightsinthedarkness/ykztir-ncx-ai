@@ -44,6 +44,12 @@ pub(crate) fn align_rerank_scores(
                 "reranker returned out-of-bounds index or non-finite score",
             ));
         }
+        if aligned[idx].is_some() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::RerankFailed,
+                "reranker returned duplicate document index",
+            ));
+        }
         aligned[idx] = Some(score);
     }
     aligned
@@ -159,6 +165,12 @@ mod tests {
         assert_eq!(
             align_rerank_scores(2, [(0, 0.1)])
                 .expect_err("missing")
+                .code,
+            SopMemoryErrorCode::RerankFailed
+        );
+        assert_eq!(
+            align_rerank_scores(2, [(0, 0.1), (0, 0.9), (1, 0.5)])
+                .expect_err("duplicate index")
                 .code,
             SopMemoryErrorCode::RerankFailed
         );

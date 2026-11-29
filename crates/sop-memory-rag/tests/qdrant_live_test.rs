@@ -24,7 +24,10 @@ impl CollectionCleanup {
             return;
         }
         self.cleaned = true;
-        if let Ok(client) = Qdrant::from_url(&self.url).build() {
+        if let Ok(client) = Qdrant::from_url(&self.url)
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        {
             let _ = client.delete_collection(&self.collection).await;
         }
     }
@@ -43,7 +46,10 @@ impl Drop for CollectionCleanup {
                 .build()
             {
                 rt.block_on(async {
-                    if let Ok(client) = Qdrant::from_url(&url).build() {
+                    if let Ok(client) = Qdrant::from_url(&url)
+                        .timeout(std::time::Duration::from_secs(5))
+                        .build()
+                    {
                         let _ = client.delete_collection(&col).await;
                     }
                 });
@@ -383,6 +389,14 @@ async fn live_qdrant_1_20_hybrid_versioning_acl_ood_and_recall() {
         .search(SearchRequest::new("ORA-01017", "user_kantor"))
         .await
         .expect("after v2");
+    assert_eq!(after_v2.status, MatchStatus::Matched);
+    assert!(
+        after_v2
+            .hits
+            .iter()
+            .any(|h| h.doc_id == "doc_ora01017" && h.doc_version.get() == 2),
+        "doc_ora01017 v2 must appear in active results"
+    );
     assert!(after_v2
         .hits
         .iter()

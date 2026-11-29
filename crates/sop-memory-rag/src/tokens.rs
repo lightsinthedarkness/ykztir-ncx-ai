@@ -137,7 +137,8 @@ fn strict_regexes() -> &'static StrictRegexes {
     RE.get_or_init(|| StrictRegexes {
         error_codes: Regex::new(r"(?i)\b(?:ORA-\d{4,5}|SBL-[A-Z]{3}-\d{5})\b").ok(),
         table_names: Regex::new(r"(?i)\b(?:S|CX|EIM)_[A-Z0-9_]{2,}\b").ok(),
-        server_paths: Regex::new(r#"(?:^|[\s"'(\[=])(/(?:opt|etc|var|usr)/[a-zA-Z0-9_./-]+)"#).ok(),
+        server_paths: Regex::new(r#"(?i)(?:^|[\s"'(\[=`])(/(?:opt|etc|var|usr)/[a-zA-Z0-9_./-]+)"#)
+            .ok(),
     })
 }
 
@@ -208,35 +209,45 @@ pub fn custom_stopwords() -> &'static [&'static str] {
     CUSTOM_STOPWORDS
 }
 
+/// Join pre-scrubbed `section_path`, `content`, and `asset_captions` into `lexical_text`.
+pub(crate) fn join_lexical_text(
+    section_path: &[String],
+    content: &str,
+    asset_captions: &[String],
+) -> String {
+    let mut parts = Vec::with_capacity(3);
+    let non_empty_path: Vec<&str> = section_path
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if !non_empty_path.is_empty() {
+        parts.push(non_empty_path.join(" > "));
+    }
+    if !content.trim().is_empty() {
+        parts.push(content.to_string());
+    }
+    let non_empty_captions: Vec<&str> = asset_captions
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if !non_empty_captions.is_empty() {
+        parts.push(non_empty_captions.join("\n"));
+    }
+    parts.join("\n")
+}
+
 /// Build scrubbed `lexical_text` combining `section_path.join(" > ")`, `content`, and `asset_captions`.
 pub fn build_lexical_text(
     section_path: &[String],
     content: &str,
     asset_captions: &[String],
 ) -> String {
-    let scrubbed_path: Vec<String> = section_path
-        .iter()
-        .map(|s| scrub_secrets(s))
-        .filter(|s| !s.trim().is_empty())
-        .collect();
+    let scrubbed_path: Vec<String> = section_path.iter().map(|s| scrub_secrets(s)).collect();
     let scrubbed_content = scrub_secrets(content);
-    let scrubbed_captions: Vec<String> = asset_captions
-        .iter()
-        .map(|s| scrub_secrets(s))
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-
-    let mut parts = Vec::with_capacity(3);
-    if !scrubbed_path.is_empty() {
-        parts.push(scrubbed_path.join(" > "));
-    }
-    if !scrubbed_content.trim().is_empty() {
-        parts.push(scrubbed_content);
-    }
-    if !scrubbed_captions.is_empty() {
-        parts.push(scrubbed_captions.join("\n"));
-    }
-    parts.join("\n")
+    let scrubbed_captions: Vec<String> = asset_captions.iter().map(|s| scrub_secrets(s)).collect();
+    join_lexical_text(&scrubbed_path, &scrubbed_content, &scrubbed_captions)
 }
 
 /// Deterministic UUIDv5 scoped by `(doc_id, doc_version, chunk_id)` so points never collide across

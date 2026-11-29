@@ -1,7 +1,7 @@
 use crate::embedder::DenseEmbedder;
 use crate::error::{PartialUpsertReport, SopMemoryError, SopMemoryErrorCode};
 use crate::models::{SopMemoryConfig, UpsertOptions, UpsertReport};
-use crate::tokens::{build_lexical_text, chunk_point_id, extract_strict_tokens};
+use crate::tokens::{chunk_point_id, extract_strict_tokens, join_lexical_text};
 use crate::transport::{
     ChunkPayload, PayloadIndexKind, PayloadIndexSpec, PayloadUpdate, PointFilter, QdrantTransport,
     StoredPoint,
@@ -16,6 +16,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 const LONG_CHUNK_CHAR_THRESHOLD: usize = 1500;
+const UPSERT_POINTS_BATCH_SIZE: usize = 64;
 
 pub const REQUIRED_PAYLOAD_INDEXES: &[PayloadIndexSpec] = &[
     PayloadIndexSpec {
@@ -331,6 +332,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
         let run_id = Uuid::new_v4().to_string();
         let warn_char_limit = self.embedder.max_length().saturating_mul(3);
         let mut prepared_payloads = Vec::with_capacity(result.chunks.len());
+        let mut char_lens = Vec::with_capacity(result.chunks.len());
         for chunk in &result.chunks {
             let scrubbed_path: Vec<String> = chunk
                 .section_path
@@ -346,7 +348,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
                 .collect();
             let content_sha256 = sha256_text(&scrubbed_content);
             let lexical_text =
-                build_lexical_text(&scrubbed_path, &scrubbed_content, &scrubbed_captions);
+                join_lexical_text(&scrubbed_path, &scrubbed_content, &scrubbed_captions);
             let char_len = lexical_text.chars().count();
             if char_len > warn_char_limit {
                 tracing::warn!(
@@ -357,6 +359,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
                 );
             }
             let strict_tokens = extract_strict_tokens(&lexical_text).all_tokens();
+            char_lens.push(char_len);
             prepared_payloads.push(ChunkPayload {
                 chunk_id: chunk.chunk_id.clone(),
                 chunk_index: chunk.chunk_index,
@@ -384,17 +387,14 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
             });
         }
 
-        // Sort indices by char length; short chunks batched up to opts.batch_size, >1500 chars forced batch=1
+        // Sort indices by precomputed char length; short chunks batched up to opts.batch_size, >1500 chars forced batch=1
         let mut order: Vec<usize> = (0..prepared_payloads.len()).collect();
-        order.sort_by_key(|&i| prepared_payloads[i].lexical_text.chars().count());
+        order.sort_by_key(|&i| char_lens[i]);
 
         let mut embeddings: Vec<Option<Vec<f32>>> = vec![None; prepared_payloads.len()];
         let mut cursor = 0usize;
         while cursor < order.len() {
-            let first_len = prepared_payloads[order[cursor]]
-                .lexical_text
-                .chars()
-                .count();
+            let first_len = char_lens[order[cursor]];
             let batch_indices: Vec<usize> = if first_len > LONG_CHUNK_CHAR_THRESHOLD {
                 let slice = vec![order[cursor]];
                 cursor += 1;
@@ -402,11 +402,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
             } else {
                 let mut batch = Vec::with_capacity(opts.batch_size);
                 while cursor < order.len() && batch.len() < opts.batch_size {
-                    let len = prepared_payloads[order[cursor]]
-                        .lexical_text
-                        .chars()
-                        .count();
-                    if len > LONG_CHUNK_CHAR_THRESHOLD {
+                    if char_lens[order[cursor]] > LONG_CHUNK_CHAR_THRESHOLD {
                         break;
                     }
                     batch.push(order[cursor]);
@@ -425,7 +421,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
             }
         }
 
-        // Step 5: upsert new version points (wait = true)
+        // Step 5: upsert new version points in bounded gRPC batches (wait = true)
         let mut points = Vec::with_capacity(prepared_payloads.len());
         for (payload, maybe_vec) in prepared_payloads.into_iter().zip(embeddings) {
             let dense_vector = maybe_vec.ok_or_else(|| {
@@ -441,10 +437,33 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
                 payload,
             });
         }
-        let points_upserted = points.len();
-        self.transport
-            .upsert_points(&self.config.collection, points)
-            .await?;
+        let mut points_upserted = 0usize;
+        let mut pending = points;
+        while !pending.is_empty() {
+            let split_at = pending.len().min(UPSERT_POINTS_BATCH_SIZE);
+            let rest = pending.split_off(split_at);
+            let batch_len = pending.len();
+            if let Err(e) = self
+                .transport
+                .upsert_points(&self.config.collection, pending)
+                .await
+            {
+                if points_upserted == 0 {
+                    return Err(e);
+                }
+                return Err(SopMemoryError::partial_upsert(
+                    format!("step 5 upsert batch failed mid-document: {}", e.message),
+                    PartialUpsertReport {
+                        failed_step: "upsert_points".to_string(),
+                        points_upserted,
+                        points_deactivated: 0,
+                        points_pruned: 0,
+                    },
+                ));
+            }
+            points_upserted += batch_len;
+            pending = rest;
+        }
 
         // Step 6: count & deactivate older/other active versions (wait = true)
         let deactivate_filter = if opts.allow_version_rollback {

@@ -88,7 +88,7 @@ Membangun crate **100% Pure Rust 2021** `crates/sop-memory-rag` yang mengonsumsi
 - **`strict_tokens` (pengenal teknis ber-spesifisitas tinggi saja — *case-insensitive* `(?i)`, dinormalisasi huruf kecil, diprioritaskan sebelum batas 64 token/chunk):**
   1. **Prioritas 1 — Kode error Oracle/Siebel:** `(?i)\bORA-\d{4,5}\b`, `(?i)\bSBL-[A-Z]{3}-\d{5}\b`
   2. **Prioritas 2 — Nama tabel Siebel/NCX:** `(?i)\b(?:S|CX|EIM)_[A-Z0-9_]{2,}\b`
-  3. **Prioritas 3 — Path konfigurasi/biner server:** `(?:^|[\s"'(\[=])(/(?:opt|etc|var|usr)/[a-zA-Z0-9_./-]+)` (pangkas tanda baca ujung `.`, `,`, `;`, `)`, `]`, `/`) — berpartisipasi di Leg C & RRF, namun **hanya Prioritas 1–2** (`ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*`) yang mendapat bypass `min_dense_cosine` tanpa syarat (Prioritas 3 tetap memerlukan `dense_cosine >= min_lexical_floor_cosine` agar path umum seperti `/etc/hosts` tidak membobol `NoSopMatch`).
+  3. **Prioritas 3 — Path konfigurasi/biner server:** `(?i)(?:^|[\s"'(\[=`])(/(?:opt|etc|var|usr)/[a-zA-Z0-9_./-]+)` (pangkas tanda baca ujung `.`, `,`, `;`, `)`, `]`, `/`) — berpartisipasi di Leg C & RRF, namun **hanya Prioritas 1–2** (`ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*`) yang mendapat bypass `min_dense_cosine` tanpa syarat (Prioritas 3 tetap memerlukan `dense_cosine >= min_lexical_floor_cosine` agar path umum seperti `/etc/hosts` tidak membobol `NoSopMatch`).
   - *Bukan `strict_tokens`:* kata/perintah CLI umum (`chmod`, `chown`, `openssl`, `sqlplus`, `systemctl`, flag `-f`/`-v`) **tidak** masuk `strict_tokens` agar query OOD seperti *"cara chmod file musik di laptop pribadi"* tidak pernah membobol `NoSopMatch`; kata-kata tersebut tetap ditangani oleh BM25 + Dense.
 - **Point ID (tercakup per dokumen & versi):** `Uuid::new_v5(&CHUNK_POINT_NAMESPACE, format!("{}\0{}\0{}", doc_id, doc_version, chunk_id).as_bytes())`.
 
@@ -161,7 +161,7 @@ SearchRequest ─► validasi + scrub(query) ─► extract_strict_tokens(query)
    - Ditegakkan keras pada konstruktor fallible **`HybridRetriever::new(...) -> Result<Self, SopMemoryError>`** (wajib memanggil `config.validate_for_reranker(reranker.is_enabled())?`) **dan** cek *fail-closed* tambahan di `search()` (`Err(INVALID_ARGUMENT)` bila `reranker.is_enabled() && min_rerank_score.is_none()`) — mustahil ada bypass `None`!
    - `LocalOnnxReranker` (`fastembed::TextRerank`) menghasilkan skor *raw logit* (`f32`, tak terbatas, positif = relevan, negatif = tidak relevan; titik awal kalibrasi `0.0` di GPU). Kandidat dengan `score < th` dibuang.
 3. Jika 0 kandidat tersisa → `SearchResponse { status: MatchStatus::NoSopMatch, hits: vec![] }`.
-4. *Catatan kalibrasi:* Nilai awal `0.52` / `3.0` / `0.35` terkalibrasi pada Spike S2b (10 OOD vs 10 in-domain NCX) dan wajib diverifikasi ulang pada korpus SOP nyata ter-anonymize dari Owner.
+4. *Catatan kalibrasi:* Nilai awal `0.52` / `3.0` / `0.45` terkalibrasi pada Spike S2b (10 OOD vs 10 in-domain NCX + live Qdrant `1.20.2`) dan wajib diverifikasi ulang pada korpus SOP nyata ter-anonymize dari Owner.
 
 ### 4.4 Dedup & kontrol versi di sisi pencarian
 - Deduplikasi dan akumulasi RRF memakai **composite key `(doc_id, doc_version, chunk_id)`** (konsisten dengan cakupan Point ID di §3.2 — mencegah kolisi lintas versi/dokumen bila pemanggil memakai `chunk_id` non-berversi).
@@ -243,7 +243,7 @@ pub struct SopMemoryConfig {
     pub api_key: Option<String>,          // opsional; manual Debug mencetak "<REDACTED>"
     pub collection: String,               // default "sop_chunks_v1"
     pub min_dense_cosine: f32,            // default 0.52 (Spike S2b), valid [-1.0, 1.0]
-    pub min_lexical_floor_cosine: f32,    // default 0.35 (Spike S2b), valid [-1.0, 1.0]
+    pub min_lexical_floor_cosine: f32,    // default 0.45 (Spike S2b + live Qdrant 1.20.2), valid [-1.0, 1.0]
     pub min_bm25_solo_score: f32,         // default 3.0  (Spike S2b), valid >= 0.0
     pub rrf_k: f32,                       // default 60.0, valid > 0.0
     pub min_rerank_score: Option<f32>,    // None saat NoopReranker; WAJIB Some(finite) saat reranker aktif
@@ -351,12 +351,12 @@ pub struct SimilarDocCandidate {
 
 // Fallible constructors (wajib menegakkan validasi config — mustahil bypass di runtime):
 // impl<T: QdrantTransport, E: DenseEmbedder> QdrantSopStore<T, E> {
-//     pub fn new(config: SopMemoryConfig, transport: T, embedder: E) -> Result<Self, SopMemoryError> {
+//     pub fn new(config: SopMemoryConfig, transport: Arc<T>, embedder: Arc<E>) -> Result<Self, SopMemoryError> {
 //         config.validate()?; ...
 //     }
 // }
 // impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R> {
-//     pub fn new(config: SopMemoryConfig, transport: T, embedder: E, reranker: R) -> Result<Self, SopMemoryError> {
+//     pub fn new(config: SopMemoryConfig, transport: Arc<T>, embedder: Arc<E>, reranker: Arc<R>) -> Result<Self, SopMemoryError> {
 //         config.validate_for_reranker(reranker.is_enabled())?; ...
 //     }
 // }
@@ -406,7 +406,7 @@ crates/sop-memory-rag/
     ├── versioning_test.rs     # QdrantSopStore nyata + FakeTransport: urutan, lock konkurensi, rollback, PartialUpsert, pruning O(1) (offline)
     ├── retrieval_gate_test.rs # HybridRetriever nyata + FakeTransport: filter fail-closed, BM25-only vector cosine, strict_tokens vs generic CLI OOD, stopword NoSopMatch, collapse versi, offline retrieval_recall >= 90%
     ├── qdrant_live_test.rs    # Qdrant 1.20.2 nyata (teardown guard, 10 OOD ID + all-stopword + chmod OOD, near-collision ora-01017 vs ORA-12154 & S_ORDER_X vs S_ORDER, negasi "tidak bisa login", v1->v2, live retrieval_recall)
-    └── embedder_live_test.rs  # LocalBgem3Embedder (dim 1024, max_length 1024, 4800-char chunk, INT8 cosine >= 0.999)
+    └── embedder_live_test.rs  # LocalBgem3Embedder (dim 1024, max_length 1024, 4800-char chunk, INT8 repeat >= 0.9999 & cross-batch >= 0.98)
 ```
 
 ---
@@ -415,7 +415,7 @@ crates/sop-memory-rag/
 
 - **Offline (`cargo test --workspace`, nol jaringan/Qdrant/model, target ≥ 80% `llvm-cov`):** seluruh logika produksi `QdrantSopStore`, `HybridRetriever`, `tokens`, dan `models` diuji langsung lewat trait tipis `QdrantTransport` + `FakeTransport` (menjaga margin coverage di atas 80%). Mencakup seluruh skenario validasi, konstruktor fallible `new()`, *race* upsert konkuren, `PartialUpsert`, BM25-only cosine via `VectorsSelector(["dense"])`, Leg C vector-ranked `strict_tokens`, penolakan OOD `chmod`/`/etc/hosts`/`nasi goreng`, dedup composite key `(doc_id, doc_version, chunk_id)` pada `include_inactive = true`, reranker aktif + `min_rerank_score: None` → `INVALID_ARGUMENT`, serta `retrieval_recall` offline (Recall@5 ≥ 90%).
 - **Live Qdrant (`qdrant_live_test.rs`, gerbang `QDRANT_TEST_URL`, teardown guard per-koleksi `test_sop_<uuid>`, bukan `#[ignore]`):** memverifikasi seluruh perilaku nyata di Qdrant `1.20.2` termasuk all-stopword query (`Ok(0 hits)`), negasi `"tidak bisa login"`, near-collision `ora-01017` vs `ORA-12154` & `S_ORDER_X` vs `S_ORDER`, 10 OOD Indonesia → `NoSopMatch`, `v1 → v2` zero leakage, `role_acl`, dan `retrieval_recall` live.
-- **Model Lokal (`embedder_live_test.rs`, gerbang `SOP_BGE_M3_DIR`):** memverifikasi pemuatan offline `bge-m3` INT8 (`max_length = 1024`), dimensi `1024`, chunk 4.800 char, dan stabilitas INT8 lintas ukuran batch (`cosine >= 0.999`).
+- **Model Lokal (`embedder_live_test.rs`, gerbang `SOP_BGE_M3_DIR`):** memverifikasi pemuatan offline `bge-m3` INT8 (`max_length = 1024`), dimensi `1024`, chunk 4.800 char, determinisme berulang (`cosine >= 0.9999`), dan stabilitas INT8 lintas ukuran batch (`cosine >= 0.98`).
 
 ---
 

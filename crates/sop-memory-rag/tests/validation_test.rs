@@ -267,6 +267,25 @@ fn strict_tokens_extracts_case_insensitive_prioritized_domain_ids_and_anchored_p
         .paths
         .contains(&"/opt/siebel16/bin/backup.sh".to_string()));
     assert!(tok.paths.contains(&"/etc/hosts".to_string()));
+
+    // Case-insensitive (?i) server path & Markdown inline-code backticks
+    let tok_md = extract_strict_tokens(
+        "Cek (/OPT/Siebel16/Certs/GW.CRT) dan `/var/log/siebel/eai.log` pada node backup.",
+    );
+    assert!(
+        tok_md
+            .paths
+            .contains(&"/opt/siebel16/certs/gw.crt".to_string()),
+        "uppercase anchored path must match case-insensitively: {:?}",
+        tok_md.paths
+    );
+    assert!(
+        tok_md
+            .paths
+            .contains(&"/var/log/siebel/eai.log".to_string()),
+        "Markdown backtick path must match: {:?}",
+        tok_md.paths
+    );
     // URL path must NOT be extracted; generic OS path must NOT be in domain_ids; CLI words excluded
     assert!(!tok.paths.iter().any(|p| p.contains("fake")));
     assert!(!tok.domain_ids.iter().any(|p| p.contains("/etc/hosts")));

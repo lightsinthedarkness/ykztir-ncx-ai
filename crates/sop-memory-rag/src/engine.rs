@@ -244,6 +244,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
             b.rrf_score
                 .total_cmp(&a.rrf_score)
                 .then_with(|| b.payload.doc_version.cmp(&a.payload.doc_version))
+                .then_with(|| a.payload.doc_id.cmp(&b.payload.doc_id))
                 .then_with(|| a.payload.chunk_id.cmp(&b.payload.chunk_id))
         });
 
@@ -392,6 +393,8 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
                 .collect();
             reranked.sort_by(|a, b| {
                 b.1.total_cmp(&a.1)
+                    .then_with(|| b.0.doc_version.cmp(&a.0.doc_version))
+                    .then_with(|| a.0.doc_id.cmp(&b.0.doc_id))
                     .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
             });
             reranked.truncate(top_k);

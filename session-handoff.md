@@ -29,3 +29,7 @@
 - Last Updated: 2026-11-28. Objective: doc phase hardening selesai; menunggu go-ahead Coding Gate.
 - Blockers: Rust belum terpasang; push GitHub sebelumnya gagal (connection reset).
 - Recommended Next Step: Step 0 rustup, lalu Task 1 (sop-core + scrubber); jalankan Spike S1 sebelum Task 4c.
+
+## Update 2026-11-28 (VM lightvela-vm siap)
+- Seluruh stack dev/smoke-test Pure Rust terpasang & aktif di lightvela-vm (100.76.73.71): Rust 1.100.1 + cargo-llvm-cov + gitleaks, mistral.rs v0.9.5 (Qwen3-1.7B-Q8_0.gguf, port 8000), Qdrant (6333/6334), PostgreSQL 18.6.
+- Recommended Next Step: Buka Coding Gate & mulai Phase 4 TDD (Task 1: crates/sop-core + sop-test-support + sop-ingestion) langsung di lightvela-vm (Linux gcc native, tanpa masalah MSVC Windows).

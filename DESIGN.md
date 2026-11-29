@@ -143,7 +143,7 @@ flowchart TD
 | **Document Ingestion (Mod 1)** | `crates/sop-ingestion` (`zip`, `quick-xml`, `calamine`, `oxidize-pdf`/`lopdf`, `image`, `encoding_rs`, `reqwest`, `clap`) | `zip-rs/zip2`, `tafia/quick-xml`, `tafia/calamine`, `bzsanti/oxidize-pdf`, `J-F-Liu/lopdf`, `image-rs/image` | Parse `.docx`/`.pptx`/`.xlsx`/`.pdf`/skrip & `.yaml`/`.md` `domain-pack/`, **Secret Scrubber** kredensial SOP, jaga blok CLI/XML/SQL utuh, ekstrak berurutan *screenshot* `before/after` + panggil lokal `Qwen2.5-VL`. |
 | **Hybrid Memory & RAG (Mod 2)** | `crates/sop-memory-rag` (`qdrant-client` `1.20.0`, `rig-qdrant` `0.47.1`, `fastembed` `7.8.0`) → **Qdrant** | `qdrant/rust-client`, `0xPlaygrounds/rig`, `Anush008/fastembed-rs`, `qdrant/qdrant` | Pencarian hibrida (`BAAI/bge-m3` + BM25 + `bge-reranker-v2-m3`) + metadata temporal (`is_active`, `source_type`, `role_acl`). *(Catatan air-gapped: bobot & lib C++ ONNX `fastembed` di-pre-stage offline atau pakai HTTP embedding lokal).* |
 | **State, Auth & Assets** | **PostgreSQL 16** (`sqlx`) + **MinIO** | `launchbadge/sqlx`, `minio/minio` | Checkpointer sesi Rust, Office 2-Tier RBAC (`user_kantor`/`admin_sop` via `jsonwebtoken` + `argon2`), *SOP-Gap* log, *Immutable Audit Log*, & penyimpanan gambar SOP. |
-| **Triage Engine & Non-DB Auto (Mod 3)** | `crates/triage-engine` (`axum`, `tokio`, `rig-core` `0.47.0`, `rmcp` `1.4.0`, `tower-http`) + Local Structured Router (+ **Jev** opsional `E1`) | `tokio-rs/axum`, `tokio-rs/tokio`, `0xPlaygrounds/rig`, `modelcontextprotocol/rust-sdk` (`rmcp`) | State machine 4-tahap, analisa log paste user, *Auto Handover Note*, *Auto SOP-Gap Detector*, Non-DB Knowledge MCP Tools (`rmcp`), Static Serving Portal `web/`, & SSE Streaming API. |
+| **Triage Engine & Non-DB Auto (Mod 3)** | `crates/triage-engine` (`axum`, `tokio`, `rig-core` `0.47.0`, `rmcp` `1.4.0`, `tower-http`) + Local Structured Router (+ **Jev** opsional `E1`) | `tokio-rs/axum`, `tokio-rs/tokio`, `0xPlaygrounds/rig`, `modelcontextprotocol/rust-sdk` (`rmcp`) | State machine 4-tahap, *Agent Loop Hardening* (stop conditions, context compaction 75%, tool error-as-observation, cryptographic tool receipts, provider fallback chain, tolerant tool-call parser), analisa log paste user, *Auto Handover Note*, *Auto SOP-Gap Detector*, Non-DB Knowledge MCP Tools (`rmcp`), Static Serving Portal `web/`, & SSE Streaming API. |
 | **Private LLM & Vision Inference** | **`mistral.rs` (`candle`)** *(Default Pure Rust: `response_format` via `llguidance`, ISQ/GGUF)* · atau sidecar Docker opsional **vLLM** (`guided_json`, AWQ/FP8) / **Ollama** (+ **LiteLLM** opsional) | `EricLBuehler/mistral.rs`, `huggingface/candle`, `vllm-project/vllm`, `BerriAI/litellm` | Model Hugging Face privat (`Qwen3-14B/32B` + `Qwen2.5-VL-7B` — lihat [infra/HARDWARE-SIZING.md](infra/HARDWARE-SIZING.md)); opsi `mistral.rs` menjaga **100% zero-Python hingga inference engine**. |
 | **Observability** | **Langfuse** (Self-Hosted) + `opentelemetry-otlp` | `langfuse/langfuse`, `open-telemetry/opentelemetry-rust` | Trace *end-to-end* tiap sesi *triage* & latensi retrieval di intranet kantor. |
 | **Frontend UI (Mod 4)** | **OpenDesign** Standalone Web Portal (`web/`) | Standalone di repo ini | Portal Web AI intranet mandiri (terpisah dari `ncxall.my.id/dashboard`): Login Kantor, Chat Triage, Paste Log, Handover Note, & Panel Admin SOP/SOP-Gap. |
@@ -159,7 +159,7 @@ flowchart TD
 
 ---
 
-## 5. Mitigasi 7 Celah Kritis (Design 2.5)
+## 5. Mitigasi 8 Celah Kritis (Design 2.5)
 
 1. **Zero Direct DB / Prod Execution (`ADR-002`):** Nol crate driver Oracle 12c & nol SSH runner di `Cargo.toml`; AI hanya memberi referensi query/command siap salin lengkap dengan peringatan verifikasi manual.
 2. **Split-Brain Context (SOP Basi):** Satu *ingestion pipeline* Rust (`crates/sop-ingestion`); semua chunk Qdrant wajib membawa `doc_version`, `valid_from`, `valid_until`, `is_active`, `segment`, `role_acl`. Upload revisi otomatis menandai versi lama `is_active=false`.
@@ -168,6 +168,13 @@ flowchart TD
 5. **Auto-Merge & Judge Gaming (Loop Hermes):** `soul.md` *immutable*; perubahan `skills/*.md` wajib via Git PR + *Golden Benchmark* + *Admin Approval*.
 6. **On-Prem Privacy & Optional Cloud Boundary (`E1`):** Default 100% offline/intranet; panggilan Jev opsional dibatasi keras oleh `CONSTRAINTS.md` Exception `E1` (hanya *redacted slot state / synthetic eval*, nol SOP mentah/IP/kredensial).
 7. **Indirect Prompt Injection & Blind Observability:** Potongan log yang di-paste user diperlakukan sebagai *untrusted data*, di-scrub (Secret Scrubber `sop-core`) sebelum masuk LLM/audit log/trace; semua sesi & `NO SOP MATCH` tercatat di *Immutable Audit Log* PostgreSQL + `trace_id` OTel ke Langfuse lokal.
+8. **Production Agent-Loop Hardening (Modul #3 — Pola Praktik Terbaik & ZeroClaw):**
+   - **Stop Conditions Eksplisit:** Batas keras `max_steps` per giliran (default `6–8`), *wall-clock timeout* (`60s` chat), batas token per sesi, dan deteksi *no-progress* (pemanggilan tool + argumen identik `3×` berturut-turut → berhenti & eskalasi ke user).
+   - **Context Compaction (75%) & Tool-Result Clearing:** Saat riwayat percakapan mencapai ~75% jendela konteks, ringkas giliran lama (pertahankan 6–8 giliran terakhir *verbatim*) dan ganti hasil tool lama menjadi stub 1 baris untuk mencegah *context rot* pada LLM lokal.
+   - **Tool Error-as-Observation & Output Shaping:** Hasil tool MCP (`rmcp`) dipaginasi/ringkas; kegagalan tool dikembalikan ke model sebagai observasi terstruktur (`is_error: true` + pesan aksi), bukan memicu crash sesi.
+   - **Cryptographic Tool Receipts:** Setiap eksekusi tool MCP menghasilkan *receipt* ter-hash yang dirantai ke `prev_hash` di *Immutable Audit Log* PostgreSQL.
+   - **Provider Fallback Chain:** Rantai fallback deterministik (`mistral.rs` lokal *primary* → *fallback* lokal / Jev `E1` opsional) agar sesi tidak putus saat satu endpoint terganggu.
+   - **Tolerant Tool-Call Parser:** Parser + validasi JSON Schema ketat untuk menangani variasi format *tool call* dari model lokal (`Qwen3` GGUF/ISQ).
 
 ---
 

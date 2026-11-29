@@ -55,6 +55,12 @@ Tim operasional **MO NCX** (internal kantor berbasis **Siebel CRM 16 + Oracle Da
 
 * **Fast Path:** Bila pesan pertama sudah memuat semua slot wajib (segmen, environment, gejala/log), tahap `INTERVIEW` boleh dilewati, tetapi `ANALYZE` → `CONFIRM` tetap wajib; `VERDICT` tidak pernah dicapai sebelum konfirmasi "Ya/Sesuai". `CONFIRM` pada fast path berupa satu pertanyaan ringkas.
 * **Input Scrub:** Teks chat dan log yang di-paste/upload di-scrub (Secret Scrubber `sop-core`) sebelum masuk LLM, *Immutable Audit Log*, dan trace OTel/Langfuse.
+* **Agent-Loop Hardening (Wajib di Modul #3):**
+  1. **Stop Conditions:** Batas keras `max_steps` (`6–8`/giliran), *wall-clock timeout* (`60s`), batas token sesi, dan deteksi *no-progress* (tool + argumen sama `3×` berturut-turut → hentikan loop & minta klarifikasi user).
+  2. **Context Compaction (75%) & Tool-Result Clearing:** Ringkas turn lama saat konteks mencapai ~75% (pertahankan 6–8 turn terakhir *verbatim*) dan pangkas hasil tool lama menjadi stub 1 baris agar bebas *context rot*.
+  3. **Tool Error-as-Observation & Response Shaping:** Output tool MCP (`rmcp`) ringkas/berpaginasi; kegagalan tool dikembalikan sebagai `is_error: true` dengan pesan yang dapat ditindaklanjuti model tanpa membuat sesi crash.
+  4. **Cryptographic Tool Receipts:** Setiap pemanggilan tool MCP menghasilkan *receipt* ter-hash yang masuk ke rantai `prev_hash` *Immutable Audit Log* PostgreSQL.
+  5. **Provider Fallback Chain & Tolerant Tool-Call Parser:** Fallback deterministik (`mistral.rs` lokal *primary* → *fallback* lokal / Jev `E1` opsional) ditambah parser *tool call* toleran dengan validasi JSON Schema ketat untuk output model lokal (`Qwen3` GGUF/ISQ).
 
 ### FR-4: Non-DB Knowledge Automation & Standalone OpenDesign Web Portal (`web/` — Fase 1 / 1.5)
 * Antarmuka dibangun sebagai **Web App Mandiri berbasis OpenDesign** di intranet kantor (mis. `ai.ncxall.my.id` / VPS — **terpisah penuh dan tidak menyentuh `https://ncxall.my.id/dashboard`**).

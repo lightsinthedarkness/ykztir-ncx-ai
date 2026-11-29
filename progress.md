@@ -26,3 +26,8 @@
 - Review isi penuh semua dokumen inti; perbaikan diterapkan (commit 6496142 + lanjutan): Asset Review Gate, doc_id eksplisit, scrubber shared di sop-core (+input_scrub guard), Task 4 dipecah 4a-4d, perintah cargo -p, penyeragaman mistral.rs, audit log append-only, TLS/JWT, backup & rate limit, Spike S1-S3.
 - Lisensi crate PDF terverifikasi via crates.io API: oxidize-pdf 5.6.1 MIT, pdf-extract 0.12.1 MIT, lopdf 0.47.0 MIT.
 - Masih terbuka (butuh pengukuran, bukan dokumen): Spike S1 (PDF), S2 (latensi reranker), S3 (VRAM/TTFT). Coding Gate tetap tertutup.
+
+## 2026-11-28 — Dev/Smoke-Test Stack terpasang di lightvela-vm (Tailscale 100.76.73.71)
+- Terpasang & terverifikasi di VM Ubuntu 26.04.1 (2 vCPU, 7.4 GB RAM, tanpa GPU): rustc 1.100.1, cargo 1.100.1, rustfmt, clippy, llvm-tools-preview, cargo-llvm-cov 0.9.2, gitleaks 8.30.1, repo ~/ykztir-ncx-ai (feat/sop-ingestion c153011).
+- Layanan aktif (systemd, Tailscale-only 100.76.73.71): ykztir-mistralrs (mistral.rs v0.9.5 Pure Rust + lokal Qwen3-1.7B-Q8_0.gguf, port 8000), ykztir-qdrant (Qdrant Pure Rust, port 6333/6334), postgresql 18.6.
+- Bukti verifikasi: bash ./init.sh di VM PASS ([OK] Rust detected); tes dari PC Windows via Tailscale PASS (Qdrant readyz OK, /v1/models loaded, /v1/chat/completions 3.1s). Sisa resource VM: 15 GB disk, 2.2 GB RAM available. Coding Gate tetap tertutup.

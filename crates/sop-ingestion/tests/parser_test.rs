@@ -1,8 +1,8 @@
 use sop_core::{BlockType, SopIngestionErrorCode};
 use sop_ingestion::parser::{parse_document, ResourceLimits};
 use sop_test_support::{
-    make_synthetic_docx, make_synthetic_pdf, make_synthetic_pptx, make_synthetic_xlsx,
-    make_valid_png_bytes, make_zip_bomb_docx,
+    make_binary_blob, make_synthetic_docx, make_synthetic_pdf, make_synthetic_pptx,
+    make_synthetic_xlsx, make_utf16le_bytes, make_valid_png_bytes, make_zip_bomb_docx,
 };
 use std::fs;
 use tempfile::tempdir;
@@ -302,5 +302,82 @@ fn parses_scanned_zero_text_pdf_as_image_backed_and_rejects_corrupt_pdf() {
     let corrupt_path = dir.path().join("broken.pdf");
     fs::write(&corrupt_path, b"not a valid pdf file").expect("write corrupt pdf");
     let err = parse_document(&corrupt_path, &ResourceLimits::default()).expect_err("corrupt pdf");
+    assert_eq!(err.code, SopIngestionErrorCode::CorruptFile);
+}
+
+#[test]
+fn parses_markdown_yaml_sql_xml_and_scripts_with_utf16_cp1252_and_binary_rejection() {
+    let dir = tempdir().expect("tempdir");
+
+    // 1. Markdown with headings, fenced CLI, table
+    let md_path = dir.path().join("oracle12c-catalog.md");
+    fs::write(
+        &md_path,
+        "# Oracle 12c Tables\n\n## S_ORDER\n\nPrimary order header table.\n\n```sql\nSELECT ROW_ID, ORDER_NUM FROM SIEBEL.S_ORDER;\n```\n\n| Col | Desc |\n| --- | --- |\n| ROW_ID | PK |\n",
+    )
+    .expect("write md");
+    let md_doc = parse_document(&md_path, &ResourceLimits::default()).expect("parse md");
+    assert!(md_doc
+        .blocks
+        .iter()
+        .any(|b| b.block_type == BlockType::Heading && b.text == "S_ORDER"));
+    assert!(md_doc
+        .blocks
+        .iter()
+        .any(|b| b.block_type == BlockType::CodeCli && b.text.contains("SELECT ROW_ID")));
+    assert!(md_doc
+        .blocks
+        .iter()
+        .any(|b| b.block_type == BlockType::Table && b.text.contains("| ROW_ID | PK |")));
+
+    // 2. YAML / YML domain pack
+    let yml_path = dir.path().join("siebel-components.yml");
+    fs::write(
+        &yml_path,
+        "components:\n  - name: EAIObjMgr_enu\n    role: EAI integration\n",
+    )
+    .expect("write yml");
+    let yml_doc = parse_document(&yml_path, &ResourceLimits::default()).expect("parse yml");
+    assert!(yml_doc
+        .blocks
+        .iter()
+        .any(|b| b.block_type == BlockType::CodeCli && b.text.contains("EAIObjMgr_enu")));
+
+    // 3. UTF-16LE BOM shell script
+    let utf16_path = dir.path().join("restart.sh");
+    fs::write(
+        &utf16_path,
+        make_utf16le_bytes("#!/bin/bash\n/opt/Siebel16/opmnctl restartproc ias-component=ohs1\n"),
+    )
+    .expect("write utf16");
+    let u16_doc = parse_document(&utf16_path, &ResourceLimits::default()).expect("parse utf16 sh");
+    assert!(u16_doc
+        .blocks
+        .iter()
+        .any(|b| b.block_type == BlockType::CodeCli && b.text.contains("opmnctl restartproc")));
+
+    // 4. Windows-1252 encoded SQL with curly quote (0x93 / 0x94)
+    let cp1252_path = dir.path().join("check.sql");
+    let mut cp_bytes = b"-- Check \x93order\x94 status\nSELECT * FROM S_ORDER;\n".to_vec();
+    cp_bytes.push(b'\n');
+    fs::write(&cp1252_path, cp_bytes).expect("write cp1252");
+    let cp_doc = parse_document(&cp1252_path, &ResourceLimits::default()).expect("parse cp1252");
+    assert!(cp_doc
+        .blocks
+        .iter()
+        .any(|b| b.text.contains("SELECT * FROM S_ORDER;")));
+
+    // 5. XML config
+    let xml_path = dir.path().join("server.xml");
+    fs::write(&xml_path, "<Server><Connector port=\"8443\"/></Server>").expect("write xml");
+    let xml_doc = parse_document(&xml_path, &ResourceLimits::default()).expect("parse xml");
+    assert!(xml_doc.blocks.iter().any(
+        |b| b.block_type == BlockType::CodeCli && b.text.contains("<Connector port=\"8443\"/>")
+    ));
+
+    // 6. Binary file masquerading as .sh MUST be rejected as CorruptFile
+    let bin_path = dir.path().join("fake.sh");
+    fs::write(&bin_path, make_binary_blob()).expect("write binary");
+    let err = parse_document(&bin_path, &ResourceLimits::default()).expect_err("binary as .sh");
     assert_eq!(err.code, SopIngestionErrorCode::CorruptFile);
 }

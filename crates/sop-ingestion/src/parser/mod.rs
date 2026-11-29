@@ -1,6 +1,7 @@
 pub mod docx;
 pub mod pdf;
 pub mod pptx;
+pub mod script;
 pub mod xlsx;
 
 use image::ImageFormat;
@@ -307,6 +308,9 @@ pub fn parse_document(
         "pdf" => pdf::parse_pdf(&bytes, &source_filename, &sha, limits),
         "pptx" => pptx::parse_pptx(&bytes, &source_filename, &sha, limits),
         "xlsx" => xlsx::parse_xlsx(&bytes, &source_filename, &sha, limits),
+        "md" | "yaml" | "yml" | "sh" | "sql" | "xml" => {
+            script::parse_script_or_markdown(&bytes, &ext, &source_filename, &sha)
+        }
         _ => Err(SopIngestionError::new(
             SopIngestionErrorCode::UnsupportedFormat,
             format!("unsupported format '.{ext}'"),

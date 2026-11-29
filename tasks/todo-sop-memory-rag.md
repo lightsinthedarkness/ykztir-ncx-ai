@@ -37,7 +37,7 @@ Source plan: [tasks/plan-sop-memory-rag.md](plan-sop-memory-rag.md)
 
 ## Phase 3: Local ONNX Models, Live Qdrant Integration & Final Gate (Task 6)
 
-- [ ] **Task 6: `LocalBgem3Embedder`, `LocalOnnxReranker`, Live Qdrant `1.20.2` & Model Tests + Final Audit Gate** *(Size: M — 4 files)*
+- [x] **Task 6: `LocalBgem3Embedder`, `LocalOnnxReranker`, Live Qdrant `1.20.2` & Model Tests + Final Audit Gate** *(Size: M — 4 files)*
   - Acceptance: Offline local-disk `LocalBgem3Embedder` (`max_length=1024`) & `LocalOnnxReranker` wrapped in `Arc<tokio::sync::Mutex<_>>` + `lock_owned()` before `spawn_blocking` under separate query/ingest timeouts; `qdrant_live_test.rs` (with teardown guard) passes all real Qdrant `1.20.2` tests (all-stopword `0 hits`, 10 OOD ID → `NoSopMatch`, near-collision `ora-01017`/`s_order_x` #1, negation `"tidak bisa login"`, `v1→v2` zero leakage, `role_acl`, live `retrieval_recall >= 90%`, 3-leg p95 ≤ 800 ms); `embedder_live_test.rs` passes on `~/ykztir-services/models/bge-m3-onnx-int8`; offline `cargo llvm-cov --workspace --fail-under-lines 80` PASS; fresh-context adversarial code review clean.
   - Verify: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo llvm-cov --workspace --fail-under-lines 80 && gitleaks detect --source . --redact --no-banner && bash ./init.sh` (+ live `qdrant_live_test` & `embedder_live_test` on `lightvela-vm`)
   - Dependencies: Tasks 1–5

@@ -732,11 +732,57 @@ async fn long_chunks_force_batch_size_one_and_nan_embedding_fails() {
     // NaN embedding rejected
     let mut nan_emb = MockEmbedder::new(1024);
     nan_emb.return_nan = true;
-    let store_nan = QdrantSopStore::new(SopMemoryConfig::default(), transport, Arc::new(nan_emb))
-        .expect("store nan");
+    let store_nan = QdrantSopStore::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        Arc::new(nan_emb),
+    )
+    .expect("store nan");
     let err = store_nan
         .upsert_ingest_result(&doc, UpsertOptions::default())
         .await
         .expect_err("nan embedding must fail");
     assert_eq!(err.code, SopMemoryErrorCode::EmbeddingFailed);
+
+    // Zero-dimension embedder rejected by constructor
+    let zero_emb = MockEmbedder::new(0);
+    let err_zero = QdrantSopStore::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        Arc::new(zero_emb),
+    )
+    .err()
+    .expect("zero dim embedder must fail");
+    assert_eq!(err_zero.code, SopMemoryErrorCode::InvalidArgument);
+
+    // Invalid doc_id rejected by active_version & archive_document
+    assert_eq!(
+        store
+            .active_version(" doc_long ")
+            .await
+            .expect_err("untrimmed active_version")
+            .code,
+        SopMemoryErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        store
+            .archive_document("", Utc::now())
+            .await
+            .expect_err("empty archive_document")
+            .code,
+        SopMemoryErrorCode::InvalidArgument
+    );
+
+    // Trigger conservative char-heuristic warn (> 3 * max_length) and Step 7 delete failure -> PartialUpsert
+    let huge = "z".repeat(4000);
+    let doc_huge = make_ingest("doc_long", 1, Utc::now(), &[huge.as_str()]);
+    transport.state.lock().expect("lock").fail_on_delete_points = true;
+    let err_prune = store
+        .upsert_ingest_result(&doc_huge, UpsertOptions::default())
+        .await
+        .expect_err("prune delete failure must yield PartialUpsert");
+    assert_eq!(err_prune.code, SopMemoryErrorCode::PartialUpsert);
+    let report = err_prune.partial_report.expect("partial report");
+    assert_eq!(report.failed_step, "prune_stale_chunks");
+    assert_eq!(report.points_upserted, 1);
 }

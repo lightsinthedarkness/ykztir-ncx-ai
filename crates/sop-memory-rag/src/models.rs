@@ -32,7 +32,7 @@ impl Default for SopMemoryConfig {
             api_key: None,
             collection: "sop_chunks_v1".to_string(),
             min_dense_cosine: 0.52,
-            min_lexical_floor_cosine: 0.35,
+            min_lexical_floor_cosine: 0.45,
             min_bm25_solo_score: 3.0,
             rrf_k: 60.0,
             min_rerank_score: None,

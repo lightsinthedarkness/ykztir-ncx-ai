@@ -56,7 +56,6 @@ struct FusedCandidate {
     dense_cosine: Option<f32>,
     bm25_score: f32,
     strict_domain_id_hit: bool,
-    strict_path_hit: bool,
 }
 
 impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R> {
@@ -179,7 +178,6 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
         }
 
         let domain_set: HashSet<&str> = strict.domain_ids.iter().map(String::as_str).collect();
-        let path_set: HashSet<&str> = strict.paths.iter().map(String::as_str).collect();
         let rrf_k = self.config.rrf_k;
 
         let mut acc: HashMap<CompositePointKey, FusedCandidate> = HashMap::new();
@@ -198,12 +196,6 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                         .strict_tokens
                         .iter()
                         .any(|t| domain_set.contains(t.as_str()));
-                let path_hit = !path_set.is_empty()
-                    && hit
-                        .payload
-                        .strict_tokens
-                        .iter()
-                        .any(|t| path_set.contains(t.as_str()));
 
                 let entry = acc.entry(key).or_insert_with(|| FusedCandidate {
                     payload: hit.payload,
@@ -211,11 +203,9 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                     dense_cosine: None,
                     bm25_score: 0.0,
                     strict_domain_id_hit: false,
-                    strict_path_hit: false,
                 });
                 entry.rrf_score += rrf_contrib;
                 entry.strict_domain_id_hit |= domain_hit;
-                entry.strict_path_hit |= path_hit;
 
                 match leg_idx {
                     0 | 2 => {
@@ -245,7 +235,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                 let dense_cos = c.dense_cosine.unwrap_or(f32::NEG_INFINITY);
                 dense_cos >= self.config.min_dense_cosine
                     || c.strict_domain_id_hit
-                    || ((c.bm25_score >= self.config.min_bm25_solo_score || c.strict_path_hit)
+                    || (c.bm25_score >= self.config.min_bm25_solo_score
                         && dense_cos >= self.config.min_lexical_floor_cosine)
             })
             .collect();

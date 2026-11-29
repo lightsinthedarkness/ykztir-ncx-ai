@@ -799,3 +799,150 @@ async fn retrieval_recall_offline_meets_90_percent_at_5() {
         queries.len()
     );
 }
+
+struct BadReranker {
+    return_nan: bool,
+    return_low: bool,
+}
+
+#[async_trait::async_trait]
+impl Reranker for BadReranker {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    async fn score(&self, _query: &str, docs: &[String]) -> Result<Vec<f32>, SopMemoryError> {
+        if self.return_nan {
+            return Ok(vec![f32::NAN; docs.len()]);
+        }
+        if self.return_low {
+            return Ok(vec![-5.0; docs.len()]);
+        }
+        Ok(vec![]) // mismatched length
+    }
+}
+
+#[tokio::test]
+async fn edge_cases_bad_embedder_bad_reranker_and_similar_doc_guards() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(64));
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_ora", 1, "doc_ora:v1:0"),
+        SopSegment::Ebis,
+        true,
+        &["user_kantor", "admin_sop"],
+        "ORA-01017 invalid username password logon denied",
+    ));
+
+    // Zero-dimension embedder rejected
+    let zero_emb = Arc::new(HashEmbedder::new(0));
+    assert_eq!(
+        HybridRetriever::new(
+            SopMemoryConfig::default(),
+            transport.clone(),
+            zero_emb,
+            Arc::new(NoopReranker),
+        )
+        .err()
+        .expect("zero dim")
+        .code,
+        SopMemoryErrorCode::InvalidArgument
+    );
+
+    // Reranker returning NaN fails closed with RerankFailed
+    let cfg_rr = SopMemoryConfig {
+        min_rerank_score: Some(0.0),
+        ..SopMemoryConfig::default()
+    };
+    let ret_nan = HybridRetriever::new(
+        cfg_rr.clone(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(BadReranker {
+            return_nan: true,
+            return_low: false,
+        }),
+    )
+    .expect("ret nan");
+    assert_eq!(
+        ret_nan
+            .search(SearchRequest::new("ORA-01017 logon denied", "user_kantor"))
+            .await
+            .expect_err("nan rerank")
+            .code,
+        SopMemoryErrorCode::RerankFailed
+    );
+
+    // Reranker returning mismatched length fails closed with RerankFailed
+    let ret_len = HybridRetriever::new(
+        cfg_rr.clone(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(BadReranker {
+            return_nan: false,
+            return_low: false,
+        }),
+    )
+    .expect("ret len");
+    assert_eq!(
+        ret_len
+            .search(SearchRequest::new("ORA-01017 logon denied", "user_kantor"))
+            .await
+            .expect_err("len rerank")
+            .code,
+        SopMemoryErrorCode::RerankFailed
+    );
+
+    // Reranker filtering all candidates below min_rerank_score yields NoSopMatch
+    let ret_low = HybridRetriever::new(
+        cfg_rr,
+        transport.clone(),
+        emb.clone(),
+        Arc::new(BadReranker {
+            return_nan: false,
+            return_low: true,
+        }),
+    )
+    .expect("ret low");
+    let low_res = ret_low
+        .search(SearchRequest::new("ORA-01017 logon denied", "user_kantor"))
+        .await
+        .expect("low rerank ok");
+    assert_eq!(low_res.status, MatchStatus::NoSopMatch);
+    assert!(low_res.hits.is_empty());
+
+    // find_similar_active_documents validation & edge guards
+    let ret = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport,
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("ret");
+    assert_eq!(
+        ret.find_similar_active_documents(" admin_sop ", "ORA-01017", None, 5)
+            .await
+            .expect_err("untrimmed role")
+            .code,
+        SopMemoryErrorCode::InvalidRoleAcl
+    );
+    assert_eq!(
+        ret.find_similar_active_documents("user_kantor", "ORA-01017", None, 5)
+            .await
+            .expect_err("non-admin")
+            .code,
+        SopMemoryErrorCode::Unauthorized
+    );
+    assert_eq!(
+        ret.find_similar_active_documents("admin_sop", "   ", None, 5)
+            .await
+            .expect_err("empty title")
+            .code,
+        SopMemoryErrorCode::EmptyQuery
+    );
+    assert!(ret
+        .find_similar_active_documents("admin_sop", "ORA-01017", None, 0)
+        .await
+        .expect("limit 0")
+        .is_empty());
+}

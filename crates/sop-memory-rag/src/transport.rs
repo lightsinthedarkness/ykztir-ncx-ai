@@ -897,11 +897,139 @@ mod tests {
             "sop_chunks_v1",
             QueryLeg::StrictVector {
                 vector: vec![0.1; 4],
-                filter,
+                filter: filter.clone(),
                 limit: 20,
             },
         );
         assert_eq!(strict.using.as_deref(), Some(DENSE_VECTOR_NAME));
         assert!(strict.query.is_some());
+
+        let dense = build_qdrant_query_leg(
+            "sop_chunks_v1",
+            QueryLeg::Dense {
+                vector: vec![0.2; 4],
+                filter: PointFilter {
+                    doc_version_eq: Some(2),
+                    ..filter.clone()
+                },
+                limit: 10,
+            },
+        );
+        assert_eq!(dense.using.as_deref(), Some(DENSE_VECTOR_NAME));
+        assert_eq!(dense.limit, Some(10));
+
+        let bm25_no_vec = build_qdrant_query_leg(
+            "sop_chunks_v1",
+            QueryLeg::Bm25 {
+                text: "siebel".to_string(),
+                filter,
+                limit: 5,
+                return_dense_vector: false,
+            },
+        );
+        assert!(bm25_no_vec.with_vectors.is_none());
+    }
+
+    #[test]
+    fn classify_payload_schema_keywords_errors_and_connect_work() {
+        use qdrant_client::qdrant::PayloadIndexParams;
+
+        assert_eq!(segment_as_keyword(SopSegment::Retail), "RETAIL");
+        assert_eq!(segment_as_keyword(SopSegment::Wibs), "WIBS");
+        assert_eq!(
+            source_type_as_keyword(SourceType::DomainPack),
+            "domain_pack"
+        );
+
+        let kw = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Keyword as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&kw),
+            Some(PayloadIndexKind::Keyword)
+        );
+
+        let int_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Integer as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&int_s),
+            Some(PayloadIndexKind::Integer)
+        );
+
+        let bool_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Bool as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&bool_s),
+            Some(PayloadIndexKind::Bool)
+        );
+
+        let dt_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Datetime as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&dt_s),
+            Some(PayloadIndexKind::Datetime)
+        );
+
+        let bm25_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Text as i32,
+            params: Some(PayloadIndexParams {
+                index_params: Some(IndexParams::TextIndexParams(
+                    TextIndexParamsBuilder::new(TokenizerType::Multilingual)
+                        .bm25_scoring()
+                        .build(),
+                )),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&bm25_s),
+            Some(PayloadIndexKind::TextBm25)
+        );
+
+        let plain_text_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Text as i32,
+            params: Some(PayloadIndexParams {
+                index_params: Some(IndexParams::TextIndexParams(
+                    TextIndexParamsBuilder::new(TokenizerType::Multilingual).build(),
+                )),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(classify_payload_schema(&plain_text_s), None);
+
+        let unknown_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Float as i32,
+            ..Default::default()
+        };
+        assert_eq!(classify_payload_schema(&unknown_s), None);
+
+        // Invalid payload map returns SchemaMismatch
+        let bad = qdrant_to_chunk_payload(HashMap::new()).expect_err("empty map must fail");
+        assert_eq!(bad.code, SopMemoryErrorCode::SchemaMismatch);
+
+        // QdrantGrpcTransport::connect validates config and builds lazy client (no network I/O)
+        let bad_cfg = SopMemoryConfig {
+            qdrant_url: "".to_string(),
+            ..SopMemoryConfig::default()
+        };
+        assert_eq!(
+            QdrantGrpcTransport::connect(&bad_cfg)
+                .err()
+                .expect("empty url")
+                .code,
+            SopMemoryErrorCode::InvalidArgument
+        );
+        let ok_cfg = SopMemoryConfig {
+            api_key: Some("dummy-local-key".to_string()),
+            ..SopMemoryConfig::default()
+        };
+        assert!(QdrantGrpcTransport::connect(&ok_cfg).is_ok());
     }
 }

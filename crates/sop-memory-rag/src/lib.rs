@@ -7,7 +7,7 @@ pub mod store;
 pub mod tokens;
 pub mod transport;
 
-pub use embedder::DenseEmbedder;
+pub use embedder::{DenseEmbedder, LocalBgem3Embedder};
 pub use engine::{HybridRetriever, SopRetriever};
 pub use error::{PartialUpsertReport, SopMemoryError, SopMemoryErrorCode};
 pub use models::{
@@ -15,7 +15,7 @@ pub use models::{
     SearchResponse, SimilarDocCandidate, SopMemoryConfig, UpsertOptions, UpsertReport,
     DEFAULT_BGE_M3_DIM, MAX_MODEL_CONTEXT_LENGTH,
 };
-pub use reranker::{NoopReranker, Reranker};
+pub use reranker::{LocalOnnxReranker, NoopReranker, Reranker};
 pub use store::{QdrantSopStore, SopVectorStore, REQUIRED_PAYLOAD_INDEXES};
 pub use tokens::{
     build_lexical_text, chunk_point_id, cosine_similarity, custom_stopwords, extract_strict_tokens,

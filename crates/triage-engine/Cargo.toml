@@ -1,0 +1,24 @@
+[package]
+name = "triage-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# NOTE: argon2 = "0.6.0" and jsonwebtoken = { version = "12.0.0", default-features = false,
+# features = ["rust_crypto"] } land in Task 2, the task that first uses them. Declaring an
+# unused dependency in Task 1 trips cargo's unused_dependencies / unused_workspace_dependencies
+# lints, and silencing those would need an #[allow]-style suppression (forbidden by CONSTRAINTS.md).
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sop-core = { path = "../sop-core" }
+sqlx.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

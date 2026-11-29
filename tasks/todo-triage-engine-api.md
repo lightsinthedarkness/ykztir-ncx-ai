@@ -6,7 +6,7 @@ Status: **belum dieksekusi** — menunggu re-audit AGY atas Spec v2 + Plan v2. G
 
 ## Phase 1: Fondasi, Auth & Lapisan Data (Tasks 1–3)
 
-- [ ] **Task 1: Workspace Member, Dependensi Terverifikasi, Config/Error/DTO, HTTP Client & Migrasi `0001`** *(Size: S — 7 files)*
+- [x] **Task 1: Workspace Member, Dependensi Terverifikasi, Config/Error/DTO, HTTP Client & Migrasi `0001`** *(Size: S — 7 files)*
   - Acceptance: crate terdaftar dengan `sqlx [runtime-tokio, tls-rustls]`, `jsonwebtoken [rust_crypto]`, `argon2` via `password_hash::rand_core::OsRng`, `opentelemetry-otlp [reqwest-rustls]`; `cargo tree -i openssl-sys` kosong; `build_outbound_client()` memakai `.no_proxy()` + `redirect::Policy::none()` (diuji tanpa jaringan); `TriageConfig::validate()` menolak konfigurasi tidak sah; setiap `TriageErrorCode` terpetakan ke satu status HTTP; `IngestRegisterRequest` memakai `deny_unknown_fields`; `init.sh` diperbaiki untuk `PATH=$HOME/.local/bin:$PATH` (D7).
   - Verify: `cargo test -p triage-engine --test config_test --test http_client_test --test error_mapping_test && cargo test zero_db_policy && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: —
@@ -17,6 +17,7 @@ Status: **belum dieksekusi** — menunggu re-audit AGY atas Spec v2 + Plan v2. G
   - Dependencies: Task 1
 
 - [ ] **Task 3: Pool, 5 Trait Repository + Fake In-Memory, Migrasi `0002–0004`, `AuditChain`** *(Size: L — 12 files)*
+  - **Binding note AGY (2026-11-30):** `0002_triage.sql` memakai **partial unique index** `UNIQUE (session_id, turn_index) WHERE role = 'user'` — bukan `UNIQUE (session_id, turn_index, role)` — agar assistant/tool message pada giliran yang sama tidak bertabrakan; error pelanggaran tetap dipetakan ke `409 STAGE_CONFLICT {details.reason = TURN_IN_FLIGHT}`.
   - Acceptance: `UserRepository`/`SessionRepository`/`DocumentRepository`/`AssetRepository`/`GapRepository` ada dengan adapter sqlx tipis + fake in-memory; migrasi memuat `UNIQUE (session_id, turn_index, role)`, `sop_assets.content_sha256`, partial index sesi terbuka; `recorded_at` milidetik dari Rust dipakai untuk hash **dan** `INSERT`; `verify(from_seq > 1)` memakai anchor `record_hash` baris `from_seq-1`; trigger menolak `UPDATE/DELETE`; 2 append konkuren tetap valid.
   - Verify: `cargo test -p triage-engine` + `TRIAGE_TEST_DATABASE_URL=postgres://triage_test@127.0.0.1/triage_test cargo test -p triage-engine --test postgres_live_test` + fmt/clippy
   - Dependencies: Tasks 1–2
@@ -32,6 +33,7 @@ Status: **belum dieksekusi** — menunggu re-audit AGY atas Spec v2 + Plan v2. G
   - Dependencies: Tasks 1–3
 
 - [ ] **Task 5: Retrieval, Filter `asset_ids` Approved, Gap, Registrasi Berurutan, Listing & Similar Docs** *(Size: L — 7 files)*
+  - **Binding note AGY (2026-11-30):** sebelum Qdrant upsert di `POST /admin/ingest-results`, validasi **keberadaan file aset lokal** (`local://` di dalam `assets_root`) **dan** hitung `content_sha256` lebih dulu; file hilang → `500 INTERNAL` tanpa mempromosikan `active_version`.
   - Acceptance: `citations` hanya memuat `asset_ids` yang `approved` (versi aktif + ACL); `NoSopMatch` mencatat `RecordedGap` sekali per giliran; `/admin/ingest-results` memakai `IngestRegisterRequest` dan urutan §8.4 — **vektor dulu** (retry 2× `PartialUpsert`, gagal → 503 tanpa mengubah registry), kunci `pg_advisory_xact_lock(hashtext(doc_id))`, promosi `active_version` + audit `DOCUMENT_REGISTERED` sesudahnya; `content_sha256` dihitung dari byte file lokal; status `approved` dipertahankan hanya bila `(storage_uri, mime_type, content_sha256)` identik; `/admin/documents/similar` memanggil `find_similar_active_documents` (title kosong → 400); guard turn paralel → `409 TURN_IN_FLIGHT`.
   - Verify: `cargo test -p triage-engine --test documents_api_test --test gaps_test --test ingest_register_test --test similar_docs_test --test session_api_test && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Tasks 1–4
@@ -68,6 +70,6 @@ Status: **belum dieksekusi** — menunggu re-audit AGY atas Spec v2 + Plan v2. G
 
 ## Gate Non-Kode (sebelum Task 1)
 
-- [ ] Spec v2 + Plan v2 + checklist ini **disetujui AGY** (semua D1–D10 sudah **DECIDED** di spec §14).
+- [x] Spec v2 + Plan v2 + checklist ini **disetujui AGY** (`APPROVED_WITH_MINOR_NOTES`, 2026-11-30) (semua D1–D10 sudah **DECIDED** di spec §14).
 - [ ] Role/DB uji disiapkan di `lightvela-vm` (`CREATE ROLE triage_test` + `CREATE DATABASE triage_test OWNER triage_test`) dan `TRIAGE_TEST_DATABASE_URL` tersedia.
 - [ ] Rebase ke `main` dijadwalkan **setelah** AGY merge `feat/sop-memory-rag` (D10), sebelum PR Modul #3.

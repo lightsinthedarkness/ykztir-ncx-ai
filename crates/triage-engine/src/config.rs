@@ -1,0 +1,526 @@
+//! Runtime configuration (spec §2, §6.1, §7, §14).
+//!
+//! `TriageConfig::from_env` accepts an injected lookup function, so tests never mutate the
+//! process environment while other tests run in parallel (CONSTRAINTS.md floor).
+//! `Debug` redacts every secret-bearing field.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{TriageError, TriageErrorCode};
+use crate::http_client::{OutboundClientConfig, DEFAULT_OUTBOUND_TIMEOUT_MS, DEFAULT_USER_AGENT};
+
+pub const MIN_JWT_SECRET_BYTES: usize = 32;
+pub const MIN_ACCESS_TOKEN_TTL_SECS: u64 = 60;
+pub const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 900;
+pub const MIN_REFRESH_TOKEN_TTL_SECS: u64 = 300;
+pub const MAX_REFRESH_TOKEN_TTL_SECS: u64 = 28_800;
+
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+pub const DEFAULT_JWT_ISSUER: &str = "ykztir-ncx-ai";
+pub const DEFAULT_JWT_AUDIENCE: &str = "triage-api";
+pub const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 900;
+pub const DEFAULT_REFRESH_TOKEN_TTL_SECS: u64 = 28_800;
+pub const DEFAULT_SAMPLE_RATIO: f32 = 1.0;
+
+fn invalid_config(message: impl Into<String>) -> TriageError {
+    TriageError::new(TriageErrorCode::ConfigInvalid, message)
+}
+
+/// Agent-loop caps (spec §6.1). Every field has a validated range.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentLoopConfig {
+    pub max_steps_per_turn: u8,
+    pub wall_clock_ms: u64,
+    pub max_session_tokens: u32,
+    pub no_progress_repeat: u8,
+    pub compaction_ratio: f32,
+    pub keep_recent_turns: u8,
+    pub tool_result_stub_bytes: usize,
+    pub max_tool_result_bytes: usize,
+    pub context_window_tokens: u32,
+}
+
+impl Default for AgentLoopConfig {
+    fn default() -> Self {
+        Self {
+            max_steps_per_turn: 6,
+            wall_clock_ms: 60_000,
+            max_session_tokens: 32_768,
+            no_progress_repeat: 3,
+            compaction_ratio: 0.75,
+            keep_recent_turns: 6,
+            tool_result_stub_bytes: 240,
+            max_tool_result_bytes: 8_192,
+            context_window_tokens: 8_192,
+        }
+    }
+}
+
+impl AgentLoopConfig {
+    pub fn validate(&self) -> Result<(), TriageError> {
+        if !(1..=8).contains(&self.max_steps_per_turn) {
+            return Err(invalid_config("max_steps_per_turn must be within 1..=8"));
+        }
+        if !(1_000..=120_000).contains(&self.wall_clock_ms) {
+            return Err(invalid_config(
+                "wall_clock_ms must be within 1_000..=120_000",
+            ));
+        }
+        if !(1_024..=262_144).contains(&self.max_session_tokens) {
+            return Err(invalid_config(
+                "max_session_tokens must be within 1_024..=262_144",
+            ));
+        }
+        if !(2..=5).contains(&self.no_progress_repeat) {
+            return Err(invalid_config("no_progress_repeat must be within 2..=5"));
+        }
+        if !self.compaction_ratio.is_finite() || !(0.5..=0.9).contains(&self.compaction_ratio) {
+            return Err(invalid_config(
+                "compaction_ratio must be finite and within 0.5..=0.9",
+            ));
+        }
+        if !(6..=8).contains(&self.keep_recent_turns) {
+            return Err(invalid_config("keep_recent_turns must be within 6..=8"));
+        }
+        if !(64..=1_024).contains(&self.tool_result_stub_bytes) {
+            return Err(invalid_config(
+                "tool_result_stub_bytes must be within 64..=1_024",
+            ));
+        }
+        if !(1_024..=65_536).contains(&self.max_tool_result_bytes) {
+            return Err(invalid_config(
+                "max_tool_result_bytes must be within 1_024..=65_536",
+            ));
+        }
+        if !(2_048..=131_072).contains(&self.context_window_tokens) {
+            return Err(invalid_config(
+                "context_window_tokens must be within 2_048..=131_072",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// In-memory rate limits (spec §3.3, infra §2b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RateLimitConfig {
+    pub requests_per_minute: u32,
+    pub login_per_minute: u32,
+    pub max_open_sessions: u32,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_minute: 30,
+            login_per_minute: 10,
+            max_open_sessions: 3,
+        }
+    }
+}
+
+impl RateLimitConfig {
+    pub fn validate(&self) -> Result<(), TriageError> {
+        if !(1..=600).contains(&self.requests_per_minute) {
+            return Err(invalid_config("requests_per_minute must be within 1..=600"));
+        }
+        if !(1..=60).contains(&self.login_per_minute) {
+            return Err(invalid_config("login_per_minute must be within 1..=60"));
+        }
+        if !(1..=20).contains(&self.max_open_sessions) {
+            return Err(invalid_config("max_open_sessions must be within 1..=20"));
+        }
+        Ok(())
+    }
+}
+
+/// Login lockout policy (spec §7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LockoutConfig {
+    pub max_failed_logins: u32,
+    pub lockout_secs: u64,
+}
+
+impl Default for LockoutConfig {
+    fn default() -> Self {
+        Self {
+            max_failed_logins: 5,
+            lockout_secs: 900,
+        }
+    }
+}
+
+impl LockoutConfig {
+    pub fn validate(&self) -> Result<(), TriageError> {
+        if !(1..=20).contains(&self.max_failed_logins) {
+            return Err(invalid_config("max_failed_logins must be within 1..=20"));
+        }
+        if !(60..=86_400).contains(&self.lockout_secs) {
+            return Err(invalid_config("lockout_secs must be within 60..=86_400"));
+        }
+        Ok(())
+    }
+}
+
+/// Validated runtime configuration.
+pub struct TriageConfig {
+    pub bind_addr: SocketAddr,
+    pub database_url: String,
+    pub jwt_secret: String,
+    pub jwt_issuer: String,
+    pub jwt_audience: String,
+    pub access_token_ttl_secs: u64,
+    pub refresh_token_ttl_secs: u64,
+    pub assets_root: PathBuf,
+    pub portal_static_dir: Option<PathBuf>,
+    pub sample_ratio: f32,
+    pub otlp_endpoint: Option<String>,
+    pub langfuse_host: Option<String>,
+    pub redact_content: bool,
+    pub e1_enabled: bool,
+    pub agent: AgentLoopConfig,
+    pub rate_limit: RateLimitConfig,
+    pub lockout: LockoutConfig,
+    pub http: OutboundClientConfig,
+}
+
+impl fmt::Debug for TriageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TriageConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("database_url", &"<REDACTED>")
+            .field("jwt_secret", &"<REDACTED>")
+            .field("jwt_issuer", &self.jwt_issuer)
+            .field("jwt_audience", &self.jwt_audience)
+            .field("access_token_ttl_secs", &self.access_token_ttl_secs)
+            .field("refresh_token_ttl_secs", &self.refresh_token_ttl_secs)
+            .field("assets_root", &self.assets_root)
+            .field("portal_static_dir", &self.portal_static_dir)
+            .field("sample_ratio", &self.sample_ratio)
+            .field(
+                "otlp_endpoint",
+                &self.otlp_endpoint.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field(
+                "langfuse_host",
+                &self.langfuse_host.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("redact_content", &self.redact_content)
+            .field("e1_enabled", &self.e1_enabled)
+            .field("agent", &self.agent)
+            .field("rate_limit", &self.rate_limit)
+            .field("lockout", &self.lockout)
+            .field("http", &self.http)
+            .finish()
+    }
+}
+
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn raw_value(lookup: Lookup<'_>, key: &str) -> Option<String> {
+    lookup(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn required(lookup: Lookup<'_>, key: &str) -> Result<String, TriageError> {
+    raw_value(lookup, key)
+        .ok_or_else(|| invalid_config(format!("missing required environment variable {key}")))
+}
+
+fn required_any(lookup: Lookup<'_>, keys: &[&str]) -> Result<String, TriageError> {
+    keys.iter()
+        .find_map(|key| raw_value(lookup, key))
+        .ok_or_else(|| {
+            invalid_config(format!(
+                "missing required environment variable {}",
+                keys.join(" or ")
+            ))
+        })
+}
+
+fn u64_value(lookup: Lookup<'_>, key: &str, default: u64) -> Result<u64, TriageError> {
+    match raw_value(lookup, key) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| invalid_config(format!("{key} must be a non-negative integer"))),
+    }
+}
+
+fn u32_value(lookup: Lookup<'_>, key: &str, default: u32) -> Result<u32, TriageError> {
+    match raw_value(lookup, key) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u32>()
+            .map_err(|_| invalid_config(format!("{key} must be a non-negative integer"))),
+    }
+}
+
+fn u8_value(lookup: Lookup<'_>, key: &str, default: u8) -> Result<u8, TriageError> {
+    match raw_value(lookup, key) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<u8>()
+            .map_err(|_| invalid_config(format!("{key} must be within 0..=255"))),
+    }
+}
+
+fn usize_value(lookup: Lookup<'_>, key: &str, default: usize) -> Result<usize, TriageError> {
+    match raw_value(lookup, key) {
+        None => Ok(default),
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| invalid_config(format!("{key} must be a non-negative integer"))),
+    }
+}
+
+fn f32_value(lookup: Lookup<'_>, key: &str, default: f32) -> Result<f32, TriageError> {
+    match raw_value(lookup, key) {
+        None => Ok(default),
+        Some(value) => {
+            let parsed = value
+                .parse::<f32>()
+                .map_err(|_| invalid_config(format!("{key} must be a decimal number")))?;
+            if parsed.is_finite() {
+                Ok(parsed)
+            } else {
+                Err(invalid_config(format!("{key} must be finite")))
+            }
+        }
+    }
+}
+
+fn bool_value_any(lookup: Lookup<'_>, keys: &[&str], default: bool) -> Result<bool, TriageError> {
+    for key in keys {
+        if raw_value(lookup, key).is_some() {
+            return bool_value(lookup, key, default);
+        }
+    }
+    Ok(default)
+}
+
+fn bool_value(lookup: Lookup<'_>, key: &str, default: bool) -> Result<bool, TriageError> {
+    match raw_value(lookup, key) {
+        None => Ok(default),
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(invalid_config(format!(
+                "{key} must be one of 1/0/true/false/yes/no/on/off"
+            ))),
+        },
+    }
+}
+
+impl TriageConfig {
+    /// Builds the configuration from an injected environment lookup.
+    pub fn from_env<F>(lookup: F) -> Result<Self, TriageError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let lk: Lookup<'_> = &lookup;
+
+        let bind_raw =
+            raw_value(lk, "TRIAGE_BIND_ADDR").unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
+        let bind_addr = bind_raw.parse::<SocketAddr>().map_err(|_| {
+            invalid_config("TRIAGE_BIND_ADDR must be a valid socket address such as 127.0.0.1:8080")
+        })?;
+
+        let default_agent = AgentLoopConfig::default();
+        let agent = AgentLoopConfig {
+            max_steps_per_turn: u8_value(
+                lk,
+                "TRIAGE_MAX_STEPS_PER_TURN",
+                default_agent.max_steps_per_turn,
+            )?,
+            wall_clock_ms: u64_value(lk, "TRIAGE_WALL_CLOCK_MS", default_agent.wall_clock_ms)?,
+            max_session_tokens: u32_value(
+                lk,
+                "TRIAGE_MAX_SESSION_TOKENS",
+                default_agent.max_session_tokens,
+            )?,
+            no_progress_repeat: u8_value(
+                lk,
+                "TRIAGE_NO_PROGRESS_REPEAT",
+                default_agent.no_progress_repeat,
+            )?,
+            compaction_ratio: f32_value(
+                lk,
+                "TRIAGE_COMPACTION_RATIO",
+                default_agent.compaction_ratio,
+            )?,
+            keep_recent_turns: u8_value(
+                lk,
+                "TRIAGE_KEEP_RECENT_TURNS",
+                default_agent.keep_recent_turns,
+            )?,
+            tool_result_stub_bytes: usize_value(
+                lk,
+                "TRIAGE_TOOL_RESULT_STUB_BYTES",
+                default_agent.tool_result_stub_bytes,
+            )?,
+            max_tool_result_bytes: usize_value(
+                lk,
+                "TRIAGE_MAX_TOOL_RESULT_BYTES",
+                default_agent.max_tool_result_bytes,
+            )?,
+            context_window_tokens: u32_value(
+                lk,
+                "TRIAGE_CONTEXT_WINDOW_TOKENS",
+                default_agent.context_window_tokens,
+            )?,
+        };
+
+        let default_rate = RateLimitConfig::default();
+        let rate_limit = RateLimitConfig {
+            requests_per_minute: u32_value(
+                lk,
+                "TRIAGE_RATE_LIMIT_PER_MINUTE",
+                default_rate.requests_per_minute,
+            )?,
+            login_per_minute: u32_value(
+                lk,
+                "TRIAGE_LOGIN_PER_MINUTE",
+                default_rate.login_per_minute,
+            )?,
+            max_open_sessions: u32_value(
+                lk,
+                "TRIAGE_MAX_OPEN_SESSIONS",
+                default_rate.max_open_sessions,
+            )?,
+        };
+
+        let default_lockout = LockoutConfig::default();
+        let lockout = LockoutConfig {
+            max_failed_logins: u32_value(
+                lk,
+                "TRIAGE_MAX_FAILED_LOGINS",
+                default_lockout.max_failed_logins,
+            )?,
+            lockout_secs: u64_value(lk, "TRIAGE_LOCKOUT_SECS", default_lockout.lockout_secs)?,
+        };
+
+        let http = OutboundClientConfig {
+            timeout_ms: u64_value(
+                lk,
+                "TRIAGE_OUTBOUND_TIMEOUT_MS",
+                DEFAULT_OUTBOUND_TIMEOUT_MS,
+            )?,
+            user_agent: raw_value(lk, "TRIAGE_HTTP_USER_AGENT")
+                .unwrap_or_else(|| DEFAULT_USER_AGENT.to_string()),
+        };
+
+        let config = Self {
+            bind_addr,
+            database_url: required_any(lk, &["TRIAGE_DATABASE_URL", "DATABASE_URL"])?,
+            jwt_secret: required(lk, "TRIAGE_JWT_SECRET")?,
+            jwt_issuer: raw_value(lk, "TRIAGE_JWT_ISSUER")
+                .unwrap_or_else(|| DEFAULT_JWT_ISSUER.to_string()),
+            jwt_audience: raw_value(lk, "TRIAGE_JWT_AUDIENCE")
+                .unwrap_or_else(|| DEFAULT_JWT_AUDIENCE.to_string()),
+            access_token_ttl_secs: u64_value(
+                lk,
+                "TRIAGE_ACCESS_TTL_SECS",
+                DEFAULT_ACCESS_TOKEN_TTL_SECS,
+            )?,
+            refresh_token_ttl_secs: u64_value(
+                lk,
+                "TRIAGE_REFRESH_TTL_SECS",
+                DEFAULT_REFRESH_TOKEN_TTL_SECS,
+            )?,
+            assets_root: PathBuf::from(required(lk, "TRIAGE_ASSETS_ROOT")?),
+            portal_static_dir: raw_value(lk, "TRIAGE_PORTAL_STATIC_DIR").map(PathBuf::from),
+            sample_ratio: f32_value(lk, "TRIAGE_SAMPLE_RATIO", DEFAULT_SAMPLE_RATIO)?,
+            otlp_endpoint: raw_value(lk, "TRIAGE_OTLP_ENDPOINT"),
+            langfuse_host: raw_value(lk, "TRIAGE_LANGFUSE_HOST"),
+            redact_content: bool_value(lk, "TRIAGE_REDACT_CONTENT", true)?,
+            e1_enabled: bool_value_any(lk, &["TRIAGE_E1_ENABLED", "E1_ENABLED"], false)?,
+            agent,
+            rate_limit,
+            lockout,
+            http,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Convenience wrapper over the real process environment (read-only).
+    pub fn from_process_env() -> Result<Self, TriageError> {
+        Self::from_env(|key| std::env::var(key).ok())
+    }
+
+    pub fn validate(&self) -> Result<(), TriageError> {
+        if self.database_url != self.database_url.trim()
+            || !(self.database_url.starts_with("postgres://")
+                || self.database_url.starts_with("postgresql://"))
+        {
+            return Err(invalid_config(
+                "TRIAGE_DATABASE_URL must be a trimmed postgres:// or postgresql:// URL",
+            ));
+        }
+        if self.jwt_secret.len() < MIN_JWT_SECRET_BYTES || self.jwt_secret.trim() != self.jwt_secret
+        {
+            return Err(invalid_config(format!(
+                "TRIAGE_JWT_SECRET must be at least {MIN_JWT_SECRET_BYTES} bytes and have no surrounding whitespace"
+            )));
+        }
+        if self.jwt_issuer.is_empty() || self.jwt_issuer != self.jwt_issuer.trim() {
+            return Err(invalid_config("jwt_issuer must be non-empty and trimmed"));
+        }
+        if self.jwt_audience.is_empty() || self.jwt_audience != self.jwt_audience.trim() {
+            return Err(invalid_config("jwt_audience must be non-empty and trimmed"));
+        }
+        if !(MIN_ACCESS_TOKEN_TTL_SECS..=MAX_ACCESS_TOKEN_TTL_SECS)
+            .contains(&self.access_token_ttl_secs)
+        {
+            return Err(invalid_config(
+                "access_token_ttl_secs must be within 60..=900",
+            ));
+        }
+        if !(MIN_REFRESH_TOKEN_TTL_SECS..=MAX_REFRESH_TOKEN_TTL_SECS)
+            .contains(&self.refresh_token_ttl_secs)
+        {
+            return Err(invalid_config(
+                "refresh_token_ttl_secs must be within 300..=28_800",
+            ));
+        }
+        if self.assets_root.as_os_str().is_empty() || !self.assets_root.is_absolute() {
+            return Err(invalid_config("assets_root must be an absolute path"));
+        }
+        if let Some(portal) = &self.portal_static_dir {
+            if !portal.is_absolute() {
+                return Err(invalid_config("portal_static_dir must be an absolute path"));
+            }
+        }
+        if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {
+            return Err(invalid_config(
+                "sample_ratio must be finite and within 0.0..=1.0",
+            ));
+        }
+        for (name, endpoint) in [
+            ("TRIAGE_OTLP_ENDPOINT", self.otlp_endpoint.as_deref()),
+            ("TRIAGE_LANGFUSE_HOST", self.langfuse_host.as_deref()),
+        ] {
+            if let Some(value) = endpoint {
+                if value != value.trim()
+                    || !(value.starts_with("http://") || value.starts_with("https://"))
+                {
+                    return Err(invalid_config(format!(
+                        "{name} must be a trimmed http:// or https:// URL"
+                    )));
+                }
+            }
+        }
+        self.agent.validate()?;
+        self.rate_limit.validate()?;
+        self.lockout.validate()?;
+        self.http.validate()?;
+        Ok(())
+    }
+}

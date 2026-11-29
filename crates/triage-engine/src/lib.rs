@@ -1,0 +1,25 @@
+//! `triage-engine` — on-prem 4-stage SOP triage API, non-DB knowledge automation
+//! and Office 2-tier RBAC (Module #3, Design 2.5 / ADR-002 / ADR-003).
+//!
+//! Task 1 surface: validated configuration, error taxonomy with a single HTTP mapping,
+//! transport DTOs, the hardened outbound HTTP client and the embedded SQL migrations.
+
+pub mod config;
+pub mod error;
+pub mod http_client;
+pub mod models;
+
+pub use config::{
+    AgentLoopConfig, LockoutConfig, RateLimitConfig, TriageConfig, DEFAULT_JWT_AUDIENCE,
+    DEFAULT_JWT_ISSUER, MAX_ACCESS_TOKEN_TTL_SECS, MAX_REFRESH_TOKEN_TTL_SECS,
+    MIN_JWT_SECRET_BYTES,
+};
+pub use error::{TriageError, TriageErrorCode};
+pub use http_client::{build_outbound_client, OutboundClientConfig};
+pub use models::{ErrorBody, ErrorEnvelope, HealthResponse, IngestRegisterRequest};
+
+/// Crate/binary identity used in logs, traces and the health payload.
+pub const APP_NAME: &str = "triage-engine";
+
+/// Embedded migrations. Task 1 ships `0001_auth.sql`; Task 3 adds 0002–0004.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

@@ -304,3 +304,61 @@ fn zero_db_policy_forbids_oracle_and_ssh_crates_and_subprocesses() {
         }
     }
 }
+
+#[test]
+fn zero_db_policy_covers_the_triage_engine_crate() {
+    let root = workspace_root();
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read root manifest");
+    assert!(
+        manifest.contains("\"crates/triage-engine\""),
+        "triage-engine must stay a workspace member"
+    );
+
+    let triage_manifest = fs::read_to_string(root.join("crates/triage-engine/Cargo.toml"))
+        .expect("read triage-engine manifest");
+    for banned in [
+        "oracle",
+        "sibyl",
+        "oci",
+        "odpi",
+        "russh",
+        "ssh2",
+        "openssh",
+        "async-ssh2-tokio",
+    ] {
+        let dep_key = format!("{banned} ");
+        let dep_eq = format!("{banned}=");
+        for line in triage_manifest.lines() {
+            let trimmed = line.trim();
+            assert!(
+                !(trimmed.starts_with(&dep_key) || trimmed.starts_with(&dep_eq)),
+                "Forbidden crate {banned} in triage-engine manifest: {trimmed}"
+            );
+        }
+    }
+
+    let src_dir = root.join("crates/triage-engine/src");
+    let mut files = Vec::new();
+    collect_files(&src_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "crates/triage-engine/src must not be empty"
+    );
+    for file in files {
+        if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let content = fs::read_to_string(&file).expect("read triage-engine src");
+        let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            !compact.contains("Command::new("),
+            "triage-engine must never spawn a process: {}",
+            file.display()
+        );
+        assert!(
+            !compact.contains("process::Command"),
+            "triage-engine must never reference process::Command: {}",
+            file.display()
+        );
+    }
+}

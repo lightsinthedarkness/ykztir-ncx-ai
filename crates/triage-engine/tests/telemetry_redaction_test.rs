@@ -50,6 +50,9 @@ fn telemetry_redaction_drops_forbidden_keys_and_scrubs_values() {
         "api_key",
         "private_key",
         "endpoint_url",
+        "log_paste",
+        "prompt",
+        "chat",
     ] {
         assert!(is_forbidden_attribute(key), "{key} must be forbidden");
     }

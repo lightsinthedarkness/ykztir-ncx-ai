@@ -368,22 +368,22 @@ async fn run_turn(
     let previous_stage = triage.stage;
     let turn_index = triage.turn_count;
     let now = Utc::now();
-    let trace_id = if state.telemetry_active {
+    // Hold the span open for the whole turn. Ending it here would report a near-zero
+    // duration and hide router/retrieval/model latency from the trace.
+    let mut turn_span = if state.telemetry_active {
         let tracer = opentelemetry::global::tracer("triage-engine");
-        let mut span = tracer.start("triage.turn");
-        let id = {
-            let context = span.span_context();
-            if context.is_valid() {
-                Some(context.trace_id().to_string())
-            } else {
-                None
-            }
-        };
-        span.end();
-        id
+        Some(tracer.start("triage.turn"))
     } else {
         None
     };
+    let trace_id = turn_span.as_ref().and_then(|span| {
+        let context = span.span_context();
+        if context.is_valid() {
+            Some(context.trace_id().to_string())
+        } else {
+            None
+        }
+    });
     let mut content = scrub_secrets(&request.content);
     if let Some(paste) = log_paste {
         content.push('\n');
@@ -518,7 +518,9 @@ async fn run_turn(
             }
         }
     }
-    if let Some(model) = state.model() {
+    // A refusal is a deterministic answer: the hostile/execution prompt must never reach
+    // the provider, which would otherwise overwrite it with model text.
+    if let (None, Some(model)) = (decision.refusal, state.model()) {
         let system = format!(
             "You are the on-prem SOP triage engine. Stage: {}. Segment: {:?}. \
              Answer only from SOP citations; never execute SQL or connect to Oracle/Siebel.",
@@ -680,6 +682,9 @@ async fn run_turn(
         verdict_kind,
         done: true,
     };
+    if let Some(span) = turn_span.as_mut() {
+        span.end();
+    }
     Ok((events, response))
 }
 
@@ -759,6 +764,22 @@ pub async fn post_message(
                 )
                 .await?;
         }
+    }
+    // The primary content is scrubbed on the way in too, not only the log paste: the audit
+    // trail must explain a redacted message exactly as it explains a redacted paste.
+    if scrub_secrets(&request.content) != request.content {
+        state
+            .auth
+            .audit
+            .append(
+                AuditEvent::new(
+                    AuditEventKind::InputScrubbed,
+                    Some(principal.user_id),
+                    json!({ "session_id": session_id, "field": "content" }),
+                )
+                .with_request_id(&request_id),
+            )
+            .await?;
     }
     let timeout = state.turn_timeout();
     let stream = query.stream.unwrap_or(true);

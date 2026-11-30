@@ -127,6 +127,11 @@ Task 1 (workspace + deps terverifikasi + config/error/DTO + http_client + migras
 
 **Steps (RED → GREEN):**
 1. **Spike S4** (`rmcp 1.4.0`: macro/trait, schema tool, stdio tanpa socket) — catat hasilnya; bila 1.4.0 tidak memadai, hentikan dan ajukan amandemen ADR.
+   **Hasil Spike S4 (2026-11-30, `lightvela-vm`):**
+   - `rmcp = "=1.4.0"` (pin exact; resolver sempat memilih 1.8.0 sebelum dipin) dengan `default-features = false, features = ["server", "transport-io"]` → `cargo check` **PASS**.
+   - Tidak ada fitur HTTP/reqwest yang diaktifkan; `cargo tree -i openssl-sys` → `did not match any packages` (pohon kosong).
+   - API terverifikasi: `ServerHandler` (`get_info`/`list_tools`/`call_tool`), `CallToolResult` non-exhaustive lewat `success`/`error`, `ListToolsResult { tools, ..Default::default() }`, `ServerCapabilities::builder().enable_tools()`, dan `transport::stdio()`. Stdio saja, tanpa socket/process.
+   - *Deviasi tercatat:* principal berada di `src/mcp/mod.rs` (bukan `principal.rs`), test bernama `tests/mcp_tools_test.rs` sesuai inbox, dan `run_mcp()` memakai `StaticRetriever` offline sampai wiring Qdrant di Task 7c/8.
 2. Test gagal: principal default `user_kantor` (tidak pernah `admin_sop` default); `document_list` → `FORBIDDEN` untuk `user_kantor`; `handover_note_generate` sesi orang lain → `FORBIDDEN`; tool di luar whitelist → `TOOL_NOT_ALLOWED`; respons > batas → `truncated`; setiap panggilan menulis `TOOL_RECEIPT`.
 3. Implement + `run_mcp()` untuk binari tipis.
 4. Verify: `cargo test -p triage-engine --test mcp_principal_test && cargo clippy --workspace --all-targets -- -D warnings`.

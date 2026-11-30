@@ -1,0 +1,312 @@
+//! Static MCP tool whitelist, argument validation, receipts and truncation (spec §9).
+//!
+//! The same registry is used by the stdio server and, later, by the in-process agent loop.
+//! Every invocation writes a TOOL_RECEIPT; unknown names and invalid arguments are returned
+//! as tool observations, never as a protocol panic.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use rmcp::model::{JsonObject, Tool};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+use crate::agent::receipts::{ReceiptChain, ReceiptInput};
+use crate::agent::ToolObservation;
+use crate::audit::AuditSink;
+use crate::db::repositories::assets::AssetRepository;
+use crate::db::repositories::documents::DocumentRepository;
+use crate::db::repositories::gaps::GapRepository;
+use crate::db::repositories::sessions::SessionRepository;
+use crate::error::{TriageError, TriageErrorCode};
+use crate::mcp::tools::{
+    asset_metadata, document_list, handover_note_generate, sop_gap_record, sop_search,
+    AssetMetadataArgs, DocumentListArgs, HandoverArgs, SopGapArgs, SopSearchArgs,
+};
+use crate::mcp::McpPrincipal;
+use crate::retrieval::RetrievalService;
+
+pub const TOOL_SOP_SEARCH: &str = "sop_search";
+pub const TOOL_SOP_GAP_RECORD: &str = "sop_gap_record";
+pub const TOOL_HANDOVER_NOTE_GENERATE: &str = "handover_note_generate";
+pub const TOOL_DOCUMENT_LIST: &str = "document_list";
+pub const TOOL_ASSET_METADATA: &str = "asset_metadata";
+
+/// Exactly five non-DB tools; there is no shell, Oracle or SSH tool (ADR-002).
+pub const TOOL_WHITELIST: [&str; 5] = [
+    TOOL_SOP_SEARCH,
+    TOOL_SOP_GAP_RECORD,
+    TOOL_HANDOVER_NOTE_GENERATE,
+    TOOL_DOCUMENT_LIST,
+    TOOL_ASSET_METADATA,
+];
+
+pub const MIN_RESULT_BYTES: usize = 1_024;
+pub const MAX_RESULT_BYTES: usize = 65_536;
+
+pub fn is_allowed_tool(name: &str) -> bool {
+    TOOL_WHITELIST.contains(&name)
+}
+
+/// Dependencies one tool call may use. Free functions keep each tool file small and testable.
+pub struct ToolContext<'a> {
+    pub principal: &'a McpPrincipal,
+    pub retrieval: &'a RetrievalService,
+    pub gaps: &'a Arc<dyn GapRepository>,
+    pub sessions: &'a Arc<dyn SessionRepository>,
+    pub documents: &'a Arc<dyn DocumentRepository>,
+    pub assets: &'a Arc<dyn AssetRepository>,
+    pub now: DateTime<Utc>,
+}
+
+/// What the MCP layer receives for one invocation.
+#[derive(Debug, Clone)]
+pub struct ToolCallResult {
+    pub observation: ToolObservation,
+    pub text: String,
+    pub structured: Option<Value>,
+}
+
+pub struct ToolRegistry {
+    retrieval: RetrievalService,
+    gaps: Arc<dyn GapRepository>,
+    sessions: Arc<dyn SessionRepository>,
+    documents: Arc<dyn DocumentRepository>,
+    assets: Arc<dyn AssetRepository>,
+    receipts: Mutex<ReceiptChain>,
+    max_result_bytes: usize,
+}
+
+impl ToolRegistry {
+    pub fn new(
+        retrieval: RetrievalService,
+        gaps: Arc<dyn GapRepository>,
+        sessions: Arc<dyn SessionRepository>,
+        documents: Arc<dyn DocumentRepository>,
+        assets: Arc<dyn AssetRepository>,
+        audit: Arc<dyn AuditSink>,
+        max_result_bytes: usize,
+    ) -> Result<Self, TriageError> {
+        if !(MIN_RESULT_BYTES..=MAX_RESULT_BYTES).contains(&max_result_bytes) {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                "max_tool_result_bytes is outside the supported range",
+            ));
+        }
+        Ok(Self {
+            retrieval,
+            gaps,
+            sessions,
+            documents,
+            assets,
+            receipts: Mutex::new(ReceiptChain::new(audit)),
+            max_result_bytes,
+        })
+    }
+
+    pub fn max_result_bytes(&self) -> usize {
+        self.max_result_bytes
+    }
+
+    /// MCP-facing definitions, one per whitelisted tool.
+    pub fn tool_definitions(&self) -> Vec<Tool> {
+        vec![
+            tool_definition(
+                TOOL_SOP_SEARCH,
+                "Search approved SOP chunks for the caller role; returns citations and records a gap on a miss.",
+                schema_object(serde_json::to_value(schemars::schema_for!(SopSearchArgs)).unwrap_or(Value::Null)),
+            ),
+            tool_definition(
+                TOOL_SOP_GAP_RECORD,
+                "Record a scrubbed SOP gap for a segment, optionally linked to a session the caller owns.",
+                schema_object(serde_json::to_value(schemars::schema_for!(SopGapArgs)).unwrap_or(Value::Null)),
+            ),
+            tool_definition(
+                TOOL_HANDOVER_NOTE_GENERATE,
+                "Generate and store the deterministic handover note for an owned VERDICT session.",
+                schema_object(serde_json::to_value(schemars::schema_for!(HandoverArgs)).unwrap_or(Value::Null)),
+            ),
+            tool_definition(
+                TOOL_DOCUMENT_LIST,
+                "List the internal SOP document registry (admin_sop only).",
+                schema_object(serde_json::to_value(schemars::schema_for!(DocumentListArgs)).unwrap_or(Value::Null)),
+            ),
+            tool_definition(
+                TOOL_ASSET_METADATA,
+                "Return caption, review status and content hash for one asset (never bytes or a storage URI).",
+                schema_object(serde_json::to_value(schemars::schema_for!(AssetMetadataArgs)).unwrap_or(Value::Null)),
+            ),
+        ]
+    }
+
+    pub async fn call_now(
+        &self,
+        name: &str,
+        arguments: &Value,
+        principal: &McpPrincipal,
+    ) -> ToolCallResult {
+        self.call(name, arguments, principal, Utc::now()).await
+    }
+
+    /// One invocation: validate, dispatch, scrub, truncate, receipt. Always returns a result.
+    pub async fn call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        principal: &McpPrincipal,
+        now: DateTime<Utc>,
+    ) -> ToolCallResult {
+        let started = Instant::now();
+        let outcome = self.dispatch(name, arguments, principal, now).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (payload, failure) = match outcome {
+            Ok(value) => (value, None),
+            Err(error) => (
+                serde_json::json!({
+                    "error": {
+                        "code": error.code.as_str(),
+                        "message": crate::agent::sanitized_message(&error.message),
+                    }
+                }),
+                Some(error),
+            ),
+        };
+        let full_text = sop_core::scrub_secrets(&payload.to_string());
+        let (text, truncated) = crate::agent::truncate_utf8(&full_text, self.max_result_bytes);
+        let receipt = {
+            let mut chain = self.receipts.lock().await;
+            chain
+                .record(ReceiptInput {
+                    tool_name: name,
+                    step: 1,
+                    arguments,
+                    observed_result: &text,
+                    full_result: &full_text,
+                    duration_ms,
+                    is_error: failure.is_some(),
+                    truncated,
+                })
+                .await
+        };
+        match receipt {
+            Ok(receipt) => {
+                let observation = match failure {
+                    Some(error) => {
+                        let mut observation = ToolObservation::failure(
+                            name,
+                            error.code,
+                            &error.message,
+                            retryable(error.code),
+                        );
+                        observation.receipt_seq = receipt.receipt_seq;
+                        observation.full_result_sha256 = receipt.full_result_sha256;
+                        observation
+                    }
+                    None => ToolObservation::success(
+                        name,
+                        &text,
+                        receipt.full_result_sha256,
+                        receipt.receipt_seq,
+                        truncated,
+                    ),
+                };
+                let structured = if truncated || observation.is_error() {
+                    None
+                } else {
+                    Some(payload)
+                };
+                ToolCallResult {
+                    observation,
+                    text,
+                    structured,
+                }
+            }
+            Err(error) => {
+                let message = format!(
+                    "tool receipt could not be written: {}",
+                    crate::agent::sanitized_message(&error.message)
+                );
+                let text = serde_json::json!({
+                    "error": { "code": "INTERNAL", "message": message }
+                })
+                .to_string();
+                ToolCallResult {
+                    observation: ToolObservation::failure(
+                        name,
+                        TriageErrorCode::Internal,
+                        &message,
+                        false,
+                    ),
+                    text,
+                    structured: None,
+                }
+            }
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        name: &str,
+        arguments: &Value,
+        principal: &McpPrincipal,
+        now: DateTime<Utc>,
+    ) -> Result<Value, TriageError> {
+        let context = ToolContext {
+            principal,
+            retrieval: &self.retrieval,
+            gaps: &self.gaps,
+            sessions: &self.sessions,
+            documents: &self.documents,
+            assets: &self.assets,
+            now,
+        };
+        match name {
+            TOOL_SOP_SEARCH => sop_search(&context, parse_arguments(arguments)?).await,
+            TOOL_SOP_GAP_RECORD => sop_gap_record(&context, parse_arguments(arguments)?).await,
+            TOOL_HANDOVER_NOTE_GENERATE => {
+                handover_note_generate(&context, parse_arguments(arguments)?).await
+            }
+            TOOL_DOCUMENT_LIST => document_list(&context, parse_arguments(arguments)?).await,
+            TOOL_ASSET_METADATA => asset_metadata(&context, parse_arguments(arguments)?).await,
+            _ => Err(TriageError::new(
+                TriageErrorCode::ToolNotAllowed,
+                format!("tool {name} is not in the allow-list"),
+            )),
+        }
+    }
+}
+
+fn parse_arguments<T: DeserializeOwned>(arguments: &Value) -> Result<T, TriageError> {
+    serde_json::from_value(arguments.clone()).map_err(|_| {
+        TriageError::new(
+            TriageErrorCode::ToolValidationFailed,
+            "tool arguments do not match the declared schema",
+        )
+    })
+}
+
+fn tool_definition(name: &'static str, description: &'static str, schema: Arc<JsonObject>) -> Tool {
+    let mut tool = Tool::default();
+    tool.name = std::borrow::Cow::Borrowed(name);
+    tool.description = Some(std::borrow::Cow::Borrowed(description));
+    tool.input_schema = schema;
+    tool
+}
+
+fn schema_object(value: Value) -> Arc<JsonObject> {
+    match value {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+fn retryable(code: TriageErrorCode) -> bool {
+    matches!(
+        code,
+        TriageErrorCode::DependencyUnavailable
+            | TriageErrorCode::ModelUnavailable
+            | TriageErrorCode::TurnTimeout
+    )
+}

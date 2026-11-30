@@ -13,6 +13,7 @@ chrono.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
 rig-core.workspace = true
+rmcp.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 schemars.workspace = true

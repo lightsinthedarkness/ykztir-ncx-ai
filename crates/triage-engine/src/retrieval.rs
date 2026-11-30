@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use sop_core::SourceType;
 use sop_core::{scrub_secrets, sha256_text, SopSegment};
 use sop_memory_rag::{
     MatchStatus, RetrievedChunk, SearchRequest, SearchResponse, SimilarDocCandidate,
@@ -34,6 +35,7 @@ pub struct TurnQuery<'a> {
     pub principal: &'a Principal,
     pub query: &'a str,
     pub segment: Option<SopSegment>,
+    pub source_type: Option<SourceType>,
     pub include_inactive: bool,
     pub top_k: usize,
     pub session_id: Option<Uuid>,
@@ -125,6 +127,7 @@ impl RetrievalService {
             principal,
             query,
             segment,
+            source_type,
             include_inactive,
             top_k,
             session_id,
@@ -146,6 +149,7 @@ impl RetrievalService {
         let role = principal.role.as_str().to_string();
         let mut request = SearchRequest::new(scrubbed.clone(), role.clone());
         request.segment = segment;
+        request.source_type = source_type;
         request.include_general = true;
         request.include_inactive = include_inactive;
         request.top_k = top_k.clamp(MIN_TOP_K, MAX_TOP_K);

@@ -16,6 +16,7 @@ pub mod db;
 pub mod error;
 pub mod http_client;
 pub mod jev;
+pub mod mcp;
 pub mod models;
 pub mod retrieval;
 pub mod state;
@@ -77,6 +78,7 @@ pub use db::{
 pub use error::{TriageError, TriageErrorCode};
 pub use http_client::{build_outbound_client, OutboundClientConfig};
 pub use jev::{JevAnswer, JevClient, JevConfig, JevPayload, QuestionType, SlotPresenceFlags};
+pub use mcp::{run_mcp, McpPrincipal, ToolRegistry, TriageMcpServer, TOOL_WHITELIST};
 pub use models::{ErrorBody, ErrorEnvelope, HealthResponse, IngestRegisterRequest};
 pub use retrieval::{
     gap_query_hash, map_memory_error, RetrievalService, StaticRetriever, TurnRetrieval,

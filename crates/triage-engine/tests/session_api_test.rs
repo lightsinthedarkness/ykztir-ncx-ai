@@ -93,6 +93,7 @@ fn query<'a>(principal: &'a Principal, text: &'a str) -> TurnQuery<'a> {
         principal,
         query: text,
         segment: Some(SopSegment::Ebis),
+        source_type: None,
         include_inactive: false,
         top_k: 5,
         session_id: Some(Uuid::new_v4()),

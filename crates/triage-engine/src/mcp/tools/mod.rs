@@ -1,0 +1,33 @@
+//! The five non-DB MCP tools (spec §9). No tool spawns a process or reaches a database
+//! other than the engine's own repositories.
+
+pub mod assets;
+pub mod documents;
+pub mod gap;
+pub mod handover;
+pub mod search;
+
+pub use assets::{asset_metadata, AssetMetadataArgs};
+pub use documents::{document_list, DocumentListArgs};
+pub use gap::{sop_gap_record, SopGapArgs};
+pub use handover::{handover_note_generate, HandoverArgs};
+pub use search::{sop_search, SopSearchArgs};
+
+use crate::db::repositories::sessions::SessionRecord;
+use crate::error::{TriageError, TriageErrorCode};
+use crate::mcp::McpPrincipal;
+
+/// Handover and gap mutations are owner-scoped; admin_sop is the only override.
+pub(crate) fn require_session_owner(
+    session: &SessionRecord,
+    principal: &McpPrincipal,
+) -> Result<(), TriageError> {
+    if session.user_id == principal.user_id || principal.role.is_admin() {
+        Ok(())
+    } else {
+        Err(TriageError::new(
+            TriageErrorCode::Forbidden,
+            "this session does not belong to the caller",
+        ))
+    }
+}

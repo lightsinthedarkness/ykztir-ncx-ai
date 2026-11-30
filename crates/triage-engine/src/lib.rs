@@ -20,8 +20,8 @@ pub mod state;
 
 pub use api::ApiState;
 pub use assets::{
-    read_local_asset, resolve_local_asset_path, resolve_within_root, validate_mime_type,
-    LocalAsset, MAX_ASSET_BYTES, SUPPORTED_MIME_TYPES,
+    read_local_asset, resolve_local_asset_path, resolve_within_root, validate_mime_type, AssetGate,
+    AuthorizedAsset, LocalAsset, LocalAssetGate, MAX_ASSET_BYTES, SUPPORTED_MIME_TYPES,
 };
 pub use audit::chain::{
     build_record, compute_record_hash, genesis_hash, truncate_to_millis, verify_records,

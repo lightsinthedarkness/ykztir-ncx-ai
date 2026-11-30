@@ -5,11 +5,15 @@
 //! memory. Nothing here touches the network or the vector store.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use sop_core::sha256_bytes;
+use sop_core::{sha256_bytes, AssetReviewStatus};
 use tokio::io::AsyncReadExt;
 
+use crate::auth::rbac::Principal;
+use crate::db::repositories::assets::{AssetRecord, AssetRepository};
+use crate::db::repositories::documents::DocumentRepository;
 use crate::error::{TriageError, TriageErrorCode};
 
 /// Hard cap for one local asset file (screenshots are far smaller).
@@ -180,4 +184,118 @@ pub async fn read_local_asset(
         content_sha256: sha256_bytes(&bytes),
         bytes,
     })
+}
+
+/// One asset that passed the review gate, ready to be streamed.
+#[derive(Debug)]
+pub struct AuthorizedAsset {
+    pub asset: AssetRecord,
+    pub bytes: Vec<u8>,
+}
+
+#[async_trait::async_trait]
+pub trait AssetGate: Send + Sync {
+    /// User endpoint: every failure mode collapses into `404 ASSET_NOT_FOUND`.
+    async fn authorize_user(
+        &self,
+        principal: &Principal,
+        asset_id: &str,
+    ) -> Result<AuthorizedAsset, TriageError>;
+
+    /// Admin preview: any review status, same containment/read hardening as the user path.
+    async fn preview_admin(&self, asset_id: &str) -> Result<AuthorizedAsset, TriageError>;
+}
+
+/// Filesystem-backed implementation of the spec §8.2 gate.
+pub struct LocalAssetGate {
+    assets: Arc<dyn AssetRepository>,
+    documents: Arc<dyn DocumentRepository>,
+    assets_root: PathBuf,
+}
+
+impl LocalAssetGate {
+    pub fn new(
+        assets: Arc<dyn AssetRepository>,
+        documents: Arc<dyn DocumentRepository>,
+        assets_root: PathBuf,
+    ) -> Self {
+        Self {
+            assets,
+            documents,
+            assets_root,
+        }
+    }
+
+    fn hide(err: TriageError) -> TriageError {
+        // Any path/mime/containment problem is indistinguishable from "no such asset".
+        if err.code == TriageErrorCode::PayloadTooLarge {
+            err
+        } else {
+            not_found("asset is not available")
+        }
+    }
+
+    async fn load(&self, asset: &AssetRecord) -> Result<Vec<u8>, TriageError> {
+        validate_mime_type(&asset.mime_type).map_err(Self::hide)?;
+        read_local_asset(&self.assets_root, &asset.storage_uri)
+            .await
+            .map(|local| local.bytes)
+            .map_err(Self::hide)
+    }
+}
+
+#[async_trait::async_trait]
+impl AssetGate for LocalAssetGate {
+    async fn authorize_user(
+        &self,
+        principal: &Principal,
+        asset_id: &str,
+    ) -> Result<AuthorizedAsset, TriageError> {
+        let asset = self
+            .assets
+            .get(asset_id)
+            .await?
+            .ok_or_else(|| not_found("asset is not available"))?;
+        if asset.review_status != AssetReviewStatus::Approved {
+            return Err(not_found("asset is not available"));
+        }
+        let document = self
+            .documents
+            .get(&asset.doc_id)
+            .await?
+            .ok_or_else(|| not_found("asset is not available"))?;
+        if document.is_archived || asset.doc_version != document.active_version {
+            return Err(not_found("asset is not available"));
+        }
+        if !document
+            .role_acl
+            .iter()
+            .any(|role| role == principal.role.as_str())
+        {
+            return Err(not_found("asset is not available"));
+        }
+        let bytes = self.load(&asset).await?;
+        Ok(AuthorizedAsset { asset, bytes })
+    }
+
+    async fn preview_admin(&self, asset_id: &str) -> Result<AuthorizedAsset, TriageError> {
+        let asset = self
+            .assets
+            .get(asset_id)
+            .await?
+            .ok_or_else(|| not_found("asset is not available"))?;
+        let _document = self
+            .documents
+            .get(&asset.doc_id)
+            .await?
+            .ok_or_else(|| not_found("asset is not available"))?;
+        // Admin preview is transparent about path/mime problems (no review-status leak there,
+        // because the row already had to exist).
+        validate_mime_type(&asset.mime_type)?;
+        let local = read_local_asset(&self.assets_root, &asset.storage_uri).await?;
+        Ok(AuthorizedAsset {
+            asset,
+            bytes: local.bytes,
+        })
+    }
 }

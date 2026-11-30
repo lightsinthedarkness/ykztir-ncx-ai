@@ -65,6 +65,14 @@ impl ApiState {
         self
     }
 
+    pub fn asset_gate(&self) -> crate::assets::LocalAssetGate {
+        crate::assets::LocalAssetGate::new(
+            self.assets.clone(),
+            self.documents.clone(),
+            self.assets_root.clone(),
+        )
+    }
+
     pub fn retrieval_service(&self) -> RetrievalService {
         RetrievalService::new(
             self.retriever.clone(),

@@ -14,15 +14,16 @@ use sop_core::ExtractedAsset;
 use sop_memory_rag::{SopMemoryErrorCode, UpsertOptions};
 
 use crate::api::models::{
-    ArchiveDocumentResponse, ConsistencyResponse, DocumentListQuery, DocumentListResponse,
-    DocumentSummaryDto, RegisterIngestResponse, SimilarDocumentDto, SimilarDocumentQuery,
-    SimilarDocumentResponse,
+    review_status_label, ArchiveDocumentResponse, AssetListQuery, AssetListResponse,
+    AssetSummaryDto, ConsistencyResponse, DocumentListQuery, DocumentListResponse,
+    DocumentSummaryDto, RegisterIngestResponse, ReviewAssetRequest, ReviewAssetResponse,
+    SimilarDocumentDto, SimilarDocumentQuery, SimilarDocumentResponse,
 };
 use crate::api::state::ApiState;
 use crate::assets::{read_local_asset, validate_mime_type};
 use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::RequireAdmin;
-use crate::db::repositories::assets::AssetUpsert;
+use crate::db::repositories::assets::{AssetUpsert, ReviewDecision, ReviewOutcome};
 use crate::db::repositories::documents::DocumentPromotion;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::models::IngestRegisterRequest;
@@ -335,5 +336,80 @@ pub async fn archive_document(
         doc_id,
         archived,
         points_deactivated,
+    }))
+}
+
+fn parse_review_decision(raw: &str) -> Result<ReviewDecision, TriageError> {
+    match raw {
+        "approved" => Ok(ReviewDecision::Approve),
+        "rejected" => Ok(ReviewDecision::Reject),
+        _ => Err(invalid("decision must be 'approved' or 'rejected'")),
+    }
+}
+
+pub async fn list_assets(
+    State(state): State<ApiState>,
+    RequireAdmin(_principal): RequireAdmin,
+    Query(query): Query<AssetListQuery>,
+) -> Result<Json<AssetListResponse>, TriageError> {
+    let filter = query.filter()?;
+    let cursor = query.cursor()?;
+    let page = state.assets.list(&filter, query.limit, cursor).await?;
+    Ok(Json(AssetListResponse {
+        items: page.items.into_iter().map(AssetSummaryDto::from).collect(),
+        next_cursor: page.next_cursor,
+    }))
+}
+
+pub async fn review_asset(
+    State(state): State<ApiState>,
+    RequireAdmin(principal): RequireAdmin,
+    UrlPath(asset_id): UrlPath<String>,
+    Json(request): Json<ReviewAssetRequest>,
+) -> Result<Json<ReviewAssetResponse>, TriageError> {
+    let decision = parse_review_decision(&request.decision)?;
+    let reviewed_at = Utc::now();
+    let outcome = state
+        .assets
+        .decide_review(&asset_id, decision, principal.user_id, reviewed_at)
+        .await?;
+    match outcome {
+        ReviewOutcome::Conflict => {
+            return Err(TriageError::new(
+                TriageErrorCode::ReviewConflict,
+                "this asset was already reviewed with a different decision",
+            ));
+        }
+        ReviewOutcome::Applied => {
+            let kind = match decision {
+                ReviewDecision::Approve => AuditEventKind::AssetApproved,
+                ReviewDecision::Reject => AuditEventKind::AssetRejected,
+            };
+            state
+                .auth
+                .audit
+                .append(
+                    AuditEvent::new(
+                        kind,
+                        Some(principal.user_id),
+                        json!({
+                            "asset_id": asset_id,
+                            "note_present": request.note.is_some(),
+                        }),
+                    )
+                    .with_request_id(format!("review-{asset_id}")),
+                )
+                .await?;
+        }
+        ReviewOutcome::Unchanged => {}
+    }
+    let stored =
+        state.assets.get(&asset_id).await?.ok_or_else(|| {
+            TriageError::new(TriageErrorCode::AssetNotFound, "asset does not exist")
+        })?;
+    Ok(Json(ReviewAssetResponse {
+        asset_id,
+        review_status: review_status_label(stored.review_status).to_string(),
+        reviewed_at: stored.reviewed_at,
     }))
 }

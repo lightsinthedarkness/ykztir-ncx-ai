@@ -29,6 +29,10 @@ pub enum AuditEventKind {
     AuthzDenied,
     DocumentRegistered,
     DocumentArchived,
+    AssetServed,
+    AdminAssetPreviewed,
+    AssetApproved,
+    AssetRejected,
 }
 
 impl AuditEventKind {
@@ -43,6 +47,10 @@ impl AuditEventKind {
             AuditEventKind::AuthzDenied => "AUTHZ_DENIED",
             AuditEventKind::DocumentRegistered => "DOCUMENT_REGISTERED",
             AuditEventKind::DocumentArchived => "DOCUMENT_ARCHIVED",
+            AuditEventKind::AssetServed => "ASSET_SERVED",
+            AuditEventKind::AdminAssetPreviewed => "ADMIN_ASSET_PREVIEWED",
+            AuditEventKind::AssetApproved => "ASSET_APPROVED",
+            AuditEventKind::AssetRejected => "ASSET_REJECTED",
         }
     }
 }

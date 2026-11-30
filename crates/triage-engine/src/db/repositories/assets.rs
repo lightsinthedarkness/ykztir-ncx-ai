@@ -401,6 +401,12 @@ impl InMemoryAssetRepository {
     pub async fn all(&self) -> Vec<AssetRecord> {
         self.assets.lock().await.clone()
     }
+
+    /// Test-only seeding of a raw row (lets the gate be exercised with payloads the
+    /// validating upsert would refuse, e.g. a non-whitelisted mime type).
+    pub async fn seed(&self, record: AssetRecord) {
+        self.assets.lock().await.push(record);
+    }
 }
 
 #[async_trait]

@@ -10,7 +10,7 @@ use crate::db::repositories::assets::AssetSummary;
 use crate::db::repositories::documents::{DocumentFilter, DocumentSummary};
 use crate::db::PageCursor;
 
-fn default_limit() -> i64 {
+pub fn default_limit() -> i64 {
     25
 }
 
@@ -152,7 +152,7 @@ pub struct AssetSummaryDto {
     pub review_status: String,
 }
 
-fn review_status_label(status: sop_core::AssetReviewStatus) -> &'static str {
+pub fn review_status_label(status: sop_core::AssetReviewStatus) -> &'static str {
     match status {
         sop_core::AssetReviewStatus::PendingReview => "pending_review",
         sop_core::AssetReviewStatus::Approved => "approved",
@@ -173,4 +173,70 @@ impl From<AssetSummary> for AssetSummaryDto {
             review_status: review_status_label(summary.review_status).to_string(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssetListQuery {
+    pub review_status: Option<String>,
+    pub doc_id: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+impl AssetListQuery {
+    pub fn filter(
+        &self,
+    ) -> Result<crate::db::repositories::assets::AssetFilter, crate::error::TriageError> {
+        let review_status = match self.review_status.as_deref() {
+            Some(raw) => Some(parse_review_status_query(raw)?),
+            None => None,
+        };
+        Ok(crate::db::repositories::assets::AssetFilter {
+            review_status,
+            doc_id: self.doc_id.clone(),
+        })
+    }
+
+    pub fn cursor(&self) -> Result<Option<PageCursor>, crate::error::TriageError> {
+        match self.cursor.as_deref() {
+            Some(raw) => PageCursor::decode(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+pub fn parse_review_status_query(
+    raw: &str,
+) -> Result<sop_core::AssetReviewStatus, crate::error::TriageError> {
+    match raw {
+        "pending_review" => Ok(sop_core::AssetReviewStatus::PendingReview),
+        "approved" => Ok(sop_core::AssetReviewStatus::Approved),
+        "rejected" => Ok(sop_core::AssetReviewStatus::Rejected),
+        _ => Err(crate::error::TriageError::new(
+            crate::error::TriageErrorCode::InvalidArgument,
+            "review_status must be pending_review, approved or rejected",
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewAssetRequest {
+    pub decision: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AssetListResponse {
+    pub items: Vec<AssetSummaryDto>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ReviewAssetResponse {
+    pub asset_id: String,
+    pub review_status: String,
+    pub reviewed_at: Option<DateTime<Utc>>,
 }

@@ -49,9 +49,11 @@ Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan
   - **Verifikasi (2026-11-30):** workspace **237 test PASS** (38 blok ok, 0 FAILED); live PostgreSQL **9/9 PASS**; `llvm-cov` **81.37% lines** (api/handlers/admin 81.85%, retrieval 82.90%, api/state 84.62%); `gitleaks` 0 leaks; `bash ./init.sh` → `=== Verification Complete ===`.
   - Dependencies: Tasks 1–4
 
-- [ ] **Task 6: Asset Review Gate, Preview Admin & Review Queue** *(Size: M — 4 files)*
+- [x] **Task 6: Asset Review Gate, Preview Admin & Review Queue** *(Size: M — 4 files)*
   - Acceptance: `asset_review_gate` PASS (pending/rejected/tidak aktif/role salah → 404; approved+aktif+ACL → 200 + `ETag = content_sha256`, `no-store`, `nosniff`); `GET /admin/assets/{id}/preview` menyajikan pending/rejected **hanya** untuk admin + audit `ADMIN_ASSET_PREVIEWED`; endpoint user tetap approved-only; `local://` di dalam `assets_root`; traversal & `s3://` ditolak; keputusan review idempoten, konflik → `REVIEW_CONFLICT`.
   - Verify: `cargo test -p triage-engine --test assets_gate_test --test admin_preview_test && cargo clippy --workspace --all-targets -- -D warnings`
+  - **Delivered (2026-11-30):** `src/assets.rs` (helper `resolve_local_asset_path`/`resolve_within_root`/`read_local_asset` + `AssetGate` trait + `LocalAssetGate`), `src/api/handlers/assets.rs` (`GET /api/v1/assets/{id}`, `GET /api/v1/admin/assets/{id}/preview`), dan di `admin.rs` (`GET /api/v1/admin/assets`, `POST /api/v1/admin/assets/{id}/review`). User path: pending/rejected/archived/versi bukan aktif/role tidak cocok/`s3://`/mime di luar whitelist/traversal/reserved name/symlink → `404 ASSET_NOT_FOUND`; sukses → `200` + `ETag: "<content_sha256>"` + `X-Content-Type-Options: nosniff` + `Cache-Control: private, no-store`. Preview admin → semua status + header `X-Review-Status` + audit `ADMIN_ASSET_PREVIEWED`. Review idempoten (`200`), konflik → `409 REVIEW_CONFLICT`, audit `ASSET_APPROVED`/`ASSET_REJECTED`.
+  - **Verifikasi (2026-11-30):** workspace **249 test PASS** (39 blok ok, 0 FAILED); `cargo test -p triage-engine asset_review_gate` → 2 test gate + `asset_review_gate_rules` PASS; live PostgreSQL **9/9 PASS**; `llvm-cov` **81.89% lines**; `gitleaks` 0 leaks; `bash ./init.sh` → `=== Verification Complete ===` (exit 0).
   - Dependencies: Tasks 1–5
 
 ## Phase 3: Agent Loop, MCP, Observability & Final Gate (Tasks 7a–8)

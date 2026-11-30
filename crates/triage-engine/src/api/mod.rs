@@ -32,5 +32,19 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/admin/documents/{doc_id}/archive",
             post(handlers::admin::archive_document),
         )
+        // Task 6: asset review gate, admin preview and review queue.
+        .route(
+            "/api/v1/assets/{asset_id}",
+            get(handlers::assets::user_asset),
+        )
+        .route("/api/v1/admin/assets", get(handlers::admin::list_assets))
+        .route(
+            "/api/v1/admin/assets/{asset_id}/preview",
+            get(handlers::assets::admin_preview),
+        )
+        .route(
+            "/api/v1/admin/assets/{asset_id}/review",
+            post(handlers::admin::review_asset),
+        )
         .with_state(state)
 }

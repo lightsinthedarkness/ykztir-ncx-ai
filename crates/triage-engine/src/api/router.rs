@@ -4,16 +4,17 @@ use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::HeaderValue;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::Router;
 use uuid::Uuid;
 
-use crate::api::handlers::{admin, assets, auth, health, sessions};
+use crate::api::handlers::{admin, assets, audit, auth, gaps, health, sessions};
 use crate::api::state::ApiState;
 
 /// Global JSON body cap; the session handler narrows `content`/`log_paste` further.
 pub const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
 
 pub fn router(state: ApiState) -> Router {
     Router::new()
@@ -22,6 +23,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/refresh", post(auth::refresh))
         .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/api/v1/auth/me", get(auth::me))
         .route(
             "/api/v1/sessions",
             get(sessions::list_sessions).post(sessions::create_session),
@@ -64,6 +66,10 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/admin/assets/{asset_id}/review",
             post(admin::review_asset),
         )
+        .route("/api/v1/admin/gaps", get(gaps::list_gaps))
+        .route("/api/v1/admin/gaps/{gap_id}", patch(gaps::update_gap))
+        .route("/api/v1/admin/audit", get(audit::list_audit))
+        .route("/api/v1/admin/audit/verify", get(audit::verify_audit))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .with_state(state)
@@ -76,7 +82,13 @@ async fn request_id_middleware(mut request: Request, next: Next) -> Response {
         .get(REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
-        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= MAX_REQUEST_ID_BYTES
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        })
         .map(str::to_string)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     if let Ok(value) = HeaderValue::from_str(&request_id) {

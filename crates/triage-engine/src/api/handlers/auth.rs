@@ -3,11 +3,13 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 
-use crate::api::models::{LoginRequest, LogoutRequest, RefreshRequest, TokenResponse, UserDto};
+use crate::api::models::{
+    LoginRequest, LogoutRequest, MeResponse, RefreshRequest, TokenResponse, UserDto,
+};
 use crate::api::state::ApiState;
-use crate::auth::middleware::{AuthContext, AuthUser};
+use crate::auth::middleware::{AuthContext, AuthSession, AuthUser};
 use crate::auth::TokenPair;
 use crate::error::{TriageError, TriageErrorCode};
 
@@ -59,6 +61,24 @@ pub async fn refresh(
         user.username,
         user.role.as_str(),
     )))
+}
+
+/// `GET /api/v1/auth/me` — verified principal plus the access-token expiry.
+pub async fn me(
+    AuthSession { principal, claims }: AuthSession,
+) -> Result<Json<MeResponse>, TriageError> {
+    let expires_at = Utc.timestamp_opt(claims.exp, 0).single().ok_or_else(|| {
+        TriageError::new(
+            TriageErrorCode::Unauthorized,
+            "token expiry is out of range",
+        )
+    })?;
+    Ok(Json(MeResponse {
+        user_id: principal.user_id,
+        username: principal.username,
+        role: principal.role.as_str().to_string(),
+        expires_at,
+    }))
 }
 
 pub async fn logout(

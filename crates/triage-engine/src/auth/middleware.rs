@@ -155,6 +155,13 @@ async fn authenticate<S: AuthContext>(
     parts: &mut Parts,
     state: &S,
 ) -> Result<Principal, TriageError> {
+    Ok(authenticate_session(parts, state).await?.0)
+}
+
+async fn authenticate_session<S: AuthContext>(
+    parts: &mut Parts,
+    state: &S,
+) -> Result<(Principal, crate::auth::jwt::AccessClaims), TriageError> {
     reject_token_in_query(&parts.uri)?;
     let token = bearer_token(parts)?;
     let claims = state.jwt().verify_access_token(&token, Utc::now())?;
@@ -175,11 +182,9 @@ async fn authenticate<S: AuthContext>(
             tokio::time::Instant::now(),
         )
         .await?;
-    Ok(Principal::new(
-        user.user_id,
-        user.username,
-        role,
-        claims.fid,
+    Ok((
+        Principal::new(user.user_id, user.username, role, claims.fid),
+        claims,
     ))
 }
 
@@ -190,6 +195,21 @@ impl<S: AuthContext> FromRequestParts<S> for AuthUser {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         Ok(AuthUser(authenticate(parts, state).await?))
+    }
+}
+
+/// Bearer extractor that also exposes the verified access claims (used by `/auth/me`).
+pub struct AuthSession {
+    pub principal: Principal,
+    pub claims: crate::auth::jwt::AccessClaims,
+}
+
+impl<S: AuthContext> FromRequestParts<S> for AuthSession {
+    type Rejection = TriageError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let (principal, claims) = authenticate_session(parts, state).await?;
+        Ok(AuthSession { principal, claims })
     }
 }
 

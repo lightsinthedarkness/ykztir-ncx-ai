@@ -31,7 +31,7 @@ use crate::db::repositories::sessions::SqlxSessionRepository;
 use crate::db::repositories::users::SqlxUserRepository;
 use crate::db::UserRepository;
 use crate::error::{TriageError, TriageErrorCode};
-use crate::retrieval::{RetrievalService, StaticRetriever};
+use crate::retrieval::RetrievalService;
 
 pub use registry::{
     ToolCallResult, ToolContext, ToolRegistry, TOOL_ASSET_METADATA, TOOL_DOCUMENT_LIST,
@@ -212,11 +212,10 @@ pub async fn run_mcp() -> Result<(), TriageError> {
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(Arc::new(
         PostgresAuditStore::new(pool),
     )));
-    let retrieval = RetrievalService::new(
-        Arc::new(StaticRetriever::default()),
-        assets.clone(),
-        gaps.clone(),
-    );
+    // Same Qdrant/BGE stack as the HTTP API; absent env keeps the offline static retriever,
+    // a partial trio fails closed inside build_retrieval_stack().
+    let (retriever, _vector_store) = crate::api::build_retrieval_stack()?;
+    let retrieval = RetrievalService::new(retriever, assets.clone(), gaps.clone());
     let registry = ToolRegistry::new(
         retrieval,
         gaps,

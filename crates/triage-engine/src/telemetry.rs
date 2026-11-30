@@ -7,19 +7,59 @@
 
 use std::time::Duration;
 
-use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_http::{Bytes, HttpClient, Request, Response};
+use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sop_core::scrub_secrets;
 
 use crate::error::{TriageError, TriageErrorCode};
+use crate::http_client::{build_outbound_client, OutboundClientConfig};
+
+/// OTLP 0.33 uses reqwest 0.13 while the engine's shared client is 0.12, so the hardened
+/// client is adapted to the `HttpClient` port instead of opening a second, unhardened one.
+#[derive(Debug, Clone)]
+struct HardenedOtlpClient {
+    client: reqwest::Client,
+}
+
+impl HardenedOtlpClient {
+    fn new(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpClient for HardenedOtlpClient {
+    async fn send_bytes(
+        &self,
+        request: Request<Bytes>,
+    ) -> Result<Response<Bytes>, opentelemetry_http::HttpError> {
+        let (parts, body) = request.into_parts();
+        let url = reqwest::Url::parse(&parts.uri.to_string())?;
+        let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())?;
+        let mut builder = self.client.request(method, url);
+        for (name, value) in parts.headers.iter() {
+            builder = builder.header(name, value);
+        }
+        let response = builder.body(body.to_vec()).send().await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.bytes().await?;
+        let mut out = Response::builder().status(status);
+        for (name, value) in headers.iter() {
+            out = out.header(name, value);
+        }
+        Ok(out.body(bytes)?)
+    }
+}
 
 pub const MAX_ATTRIBUTE_BYTES: usize = 2 * 1024;
 pub const DEFAULT_SERVICE_NAME: &str = "triage-engine";
 pub const OTLP_TIMEOUT_SECS: u64 = 5;
 
 /// Keys whose values must never leave the process.
-pub const FORBIDDEN_ATTRIBUTE_MARKERS: [&str; 10] = [
+pub const FORBIDDEN_ATTRIBUTE_MARKERS: [&str; 13] = [
     "authorization",
     "cookie",
     "password",
@@ -30,6 +70,9 @@ pub const FORBIDDEN_ATTRIBUTE_MARKERS: [&str; 10] = [
     "apikey",
     "private_key",
     "credential",
+    "log_paste",
+    "prompt",
+    "chat",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -113,8 +156,10 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<TelemetryGuard, Triage
     let Some(endpoint) = config.otlp_endpoint.clone() else {
         return Ok(TelemetryGuard { provider: None });
     };
+    let otlp_http = build_outbound_client(&OutboundClientConfig::default())?;
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
+        .with_http_client(HardenedOtlpClient::new(otlp_http))
         .with_endpoint(endpoint)
         .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
         .with_timeout(Duration::from_secs(OTLP_TIMEOUT_SECS))
@@ -129,6 +174,9 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<TelemetryGuard, Triage
         .with_service_name(config.service_name.clone())
         .build();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_sampler(opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(
+            f64::from(config.sample_ratio),
+        ))
         .with_batch_exporter(exporter)
         .with_resource(resource)
         .build();

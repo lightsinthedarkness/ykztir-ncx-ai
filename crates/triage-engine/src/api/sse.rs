@@ -203,7 +203,7 @@ pub fn error_and_done(
     vec![
         SseEvent::Error(ErrorEvent {
             code: error.code,
-            message: error.message.clone(),
+            message: sop_core::scrub_secrets(&error.message),
             request_id: request_id.to_string(),
         }),
         SseEvent::Done(DoneEvent {

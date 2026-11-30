@@ -15,6 +15,7 @@ use sop_memory_rag::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use triage_engine::agent::provider::{CompletionRequest, CompletionResponse, TriageModelClient};
 use triage_engine::api::state::NoopVectorStore;
 use triage_engine::api::{router, ApiState};
 use triage_engine::auth::jwt::{JwtConfig, JwtSigner};
@@ -28,9 +29,10 @@ use triage_engine::db::repositories::sessions::{NewSession, StageAdvance};
 use triage_engine::db::InMemoryUserRepository;
 use triage_engine::retrieval::StaticRetriever;
 use triage_engine::{
-    AuditEventKind, DocumentRepository, InMemoryAssetRepository, InMemoryAuditSink,
-    InMemoryDocumentRepository, InMemoryGapRepository, InMemoryRefreshTokenRepository,
-    InMemorySessionRepository, LockoutConfig, RateLimitConfig, Role, SessionRepository, UserRecord,
+    AuditAppend, AuditChain, AuditEventKind, DocumentRepository, GapRepository,
+    InMemoryAssetRepository, InMemoryAuditSink, InMemoryAuditStore, InMemoryDocumentRepository,
+    InMemoryGapRepository, InMemoryRefreshTokenRepository, InMemorySessionRepository,
+    LockoutConfig, RateLimitConfig, Role, SessionRepository, TriageError, UserRecord,
 };
 
 const SECRET: &str = "unit-test-jwt-secret-0123456789abcdef";
@@ -43,8 +45,12 @@ struct Harness {
     state: ApiState,
     engineer_token: String,
     engineer_id: Uuid,
+    other_token: String,
+    admin_token: String,
     session_repo: Arc<InMemorySessionRepository>,
+    gap_repo: Arc<InMemoryGapRepository>,
     audit: Arc<InMemoryAuditSink>,
+    audit_store: Arc<InMemoryAuditStore>,
     _assets_root: tempfile::TempDir,
 }
 
@@ -114,7 +120,11 @@ async fn seed_asset(assets: &InMemoryAssetRepository) {
         .await;
 }
 
-async fn harness_with(retriever: Arc<dyn SopRetriever>, turn_timeout_ms: u64) -> Harness {
+async fn harness_with(
+    retriever: Arc<dyn SopRetriever>,
+    turn_timeout_ms: u64,
+    model: Option<Arc<dyn TriageModelClient>>,
+) -> Harness {
     let password = Argon2Config::fast();
     let engineer = UserRecord::new(
         Uuid::new_v4(),
@@ -122,7 +132,23 @@ async fn harness_with(retriever: Arc<dyn SopRetriever>, turn_timeout_ms: u64) ->
         password.hash_password(PASSWORD).expect("hash"),
         Role::UserKantor,
     );
-    let users = Arc::new(InMemoryUserRepository::new(vec![engineer.clone()]));
+    let other = UserRecord::new(
+        Uuid::new_v4(),
+        "other.sse",
+        password.hash_password(PASSWORD).expect("hash"),
+        Role::UserKantor,
+    );
+    let admin = UserRecord::new(
+        Uuid::new_v4(),
+        "admin.sse",
+        password.hash_password(PASSWORD).expect("hash"),
+        Role::AdminSop,
+    );
+    let users = Arc::new(InMemoryUserRepository::new(vec![
+        engineer.clone(),
+        other.clone(),
+        admin.clone(),
+    ]));
     let jwt = Arc::new(
         JwtSigner::new(JwtConfig {
             secret: SECRET.to_string(),
@@ -170,22 +196,46 @@ async fn harness_with(retriever: Arc<dyn SopRetriever>, turn_timeout_ms: u64) ->
     let gaps = Arc::new(InMemoryGapRepository::new());
     let sessions = Arc::new(InMemorySessionRepository::new());
     let assets_root = tempfile::tempdir().expect("temp dir");
-    let state = ApiState::new(app_state, assets_root.path().to_path_buf())
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+    let chain = AuditChain::new(audit_store.clone());
+    chain
+        .append(AuditAppend::new("LOGIN_SUCCESS", "seed-1").with_actor(Some(engineer.user_id)))
+        .await
+        .expect("seed audit");
+    chain
+        .append(AuditAppend::new("STAGE_TRANSITION", "seed-2"))
+        .await
+        .expect("seed audit");
+    let mut state = ApiState::new(app_state, assets_root.path().to_path_buf())
         .with_dependencies(documents, assets, gaps.clone())
         .with_sessions(sessions.clone())
         .with_retrieval(retriever, Arc::new(NoopVectorStore))
         .with_auth_service(auth_service)
+        .with_audit_store(audit_store.clone())
         .with_turn_timeout(std::time::Duration::from_millis(turn_timeout_ms));
+    if let Some(model) = model {
+        state = state.with_model(model);
+    }
     let (engineer_token, _) = jwt
         .issue_access_token(&engineer, Uuid::new_v4(), Utc::now())
+        .expect("token");
+    let (other_token, _) = jwt
+        .issue_access_token(&other, Uuid::new_v4(), Utc::now())
+        .expect("token");
+    let (admin_token, _) = jwt
+        .issue_access_token(&admin, Uuid::new_v4(), Utc::now())
         .expect("token");
     Harness {
         app: router(state.clone()),
         state,
         engineer_token,
         engineer_id: engineer.user_id,
+        other_token,
+        admin_token,
         session_repo: sessions,
+        gap_repo: gaps,
         audit,
+        audit_store,
         _assets_root: assets_root,
     }
 }
@@ -196,6 +246,7 @@ async fn harness() -> Harness {
             ASSET_ID.to_string()
         ])])),
         60_000,
+        None,
     )
     .await
 }
@@ -493,7 +544,7 @@ async fn seed_analyze_session(harness: &Harness) -> Uuid {
 
 #[tokio::test]
 async fn timeout_is_504_for_json_and_error_done_for_sse() {
-    let harness = harness_with(Arc::new(SlowRetriever), 5).await;
+    let harness = harness_with(Arc::new(SlowRetriever), 5, None).await;
     let session_id = seed_analyze_session(&harness).await;
 
     let (status, _, bytes) = send(
@@ -663,6 +714,422 @@ async fn health_and_readiness_are_public() {
 
     let (status, _, _) = send(&harness.app, "GET", "/readyz", None, None).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+async fn send_with_request_id(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    request_id: &str,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-request-id", request_id);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(value) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&value).expect("json")))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+    let response = app.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body")
+        .to_vec();
+    (status, headers, bytes)
+}
+
+#[tokio::test]
+async fn non_owner_gets_404_without_session_existence_oracle() {
+    let harness = harness().await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, _) = send(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sessions/{session_id}"),
+        Some(&harness.other_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.other_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sessions/{session_id}"),
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin may read any session");
+}
+
+#[tokio::test]
+async fn log_paste_is_scrubbed_persisted_and_audited() {
+    let harness = harness().await;
+    let session_id = create_session(&harness).await;
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "tolong analisis log ini",
+            "log_paste": "ORA-00942 password=hunter2 Authorization: Bearer abc123"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let messages = harness
+        .session_repo
+        .list_messages(session_id, None)
+        .await
+        .expect("messages");
+    let user = messages
+        .iter()
+        .find(|message| message.role == "user")
+        .expect("user message");
+    assert!(!user.content.contains("hunter2"));
+    assert!(!user.content.contains("abc123"));
+    assert!(user.content.contains("REDACTED_SECRET"));
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sessions/{session_id}"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["slots"]["has_log_paste"], true);
+    assert!(
+        harness
+            .audit
+            .contains_kind(AuditEventKind::InputScrubbed)
+            .await
+    );
+}
+
+#[tokio::test]
+async fn malicious_request_id_is_replaced_and_valid_id_propagates() {
+    let harness = harness().await;
+    let session_id = create_session(&harness).await;
+
+    let (status, headers, bytes) = send_with_request_id(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+        "bad id<script>",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let response_id = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .expect("request id")
+        .to_string();
+    assert_ne!(response_id, "bad id<script>");
+    assert!(Uuid::parse_str(&response_id).is_ok());
+    let body = String::from_utf8(bytes).expect("sse");
+    assert!(body.contains(&format!("\"request_id\":\"{response_id}\"")));
+
+    let (status, headers, bytes) = send_with_request_id(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lagi" })),
+        "req-abc.123_XYZ",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok()),
+        Some("req-abc.123_XYZ")
+    );
+    let body = String::from_utf8(bytes).expect("sse");
+    assert!(body.contains("\"request_id\":\"req-abc.123_XYZ\""));
+}
+
+#[tokio::test]
+async fn auth_me_returns_the_verified_principal() {
+    let harness = harness().await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/auth/me",
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    let me = body_json(&bytes);
+    assert_eq!(me["username"], "engineer.sse");
+    assert_eq!(me["role"], "user_kantor");
+    assert!(me["expires_at"].is_string());
+
+    let (status, _, _) = send(&harness.app, "GET", "/api/v1/auth/me", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn admin_gap_endpoints_list_and_update() {
+    let harness = harness().await;
+    let gap = harness
+        .gap_repo
+        .upsert_gap(
+            SopSegment::Ebis,
+            &"a".repeat(64),
+            "workflow down password=hunter2",
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("seed gap");
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/gaps?segment=EBIS",
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    assert_eq!(body_json(&bytes)["items"].as_array().map(Vec::len), Some(1));
+    assert!(!String::from_utf8(bytes).expect("body").contains("hunter2"));
+
+    let (status, _, _) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/gaps",
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "PATCH",
+        &format!("/api/v1/admin/gaps/{}", gap.gap_id),
+        Some(&harness.admin_token),
+        Some(json!({ "status": "triaged" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    assert_eq!(body_json(&bytes)["status"], "triaged");
+
+    let (status, _, _) = send(
+        &harness.app,
+        "PATCH",
+        &format!("/api/v1/admin/gaps/{}", gap.gap_id),
+        Some(&harness.engineer_token),
+        Some(json!({ "status": "resolved" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = send(
+        &harness.app,
+        "PATCH",
+        &format!("/api/v1/admin/gaps/{}", Uuid::new_v4()),
+        Some(&harness.admin_token),
+        Some(json!({ "status": "resolved" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = send(
+        &harness.app,
+        "PATCH",
+        &format!("/api/v1/admin/gaps/{}", gap.gap_id),
+        Some(&harness.admin_token),
+        Some(json!({ "status": "unknown" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn admin_audit_endpoints_list_and_verify() {
+    let harness = harness().await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/audit?limit=10",
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    assert_eq!(body_json(&bytes)["items"].as_array().map(Vec::len), Some(2));
+
+    let (status, _, _) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/audit",
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/audit/verify",
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    assert_eq!(body_json(&bytes)["checked"], 2);
+    assert!(body_json(&bytes)["first_broken_seq"].is_null());
+
+    harness
+        .audit_store
+        .tamper_payload(1, json!({ "tampered": true }))
+        .await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/audit/verify",
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body_json(&bytes)["error"]["code"], "AUDIT_CHAIN_BROKEN");
+}
+
+struct ScriptedModel;
+
+#[async_trait::async_trait]
+impl TriageModelClient for ScriptedModel {
+    fn provider_id(&self) -> &'static str {
+        "scripted-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        Ok(CompletionResponse {
+            provider_id: "scripted-model".to_string(),
+            content: "MODEL ANSWER".to_string(),
+            estimated_tokens: 1,
+            fallbacks: Vec::new(),
+        })
+    }
+
+    async fn health(&self) -> Result<(), TriageError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn model_reply_is_used_when_a_model_is_wired() {
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(ScriptedModel)),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(String::from_utf8(bytes)
+        .expect("sse")
+        .contains("MODEL ANSWER"));
+}
+
+#[tokio::test]
+async fn confirm_and_handover_do_not_double_count_gaps() {
+    let harness = harness_with(Arc::new(StaticRetriever::default()), 60_000, None).await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "workflow tidak bisa dibuka di production EBIS"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lanjut" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let gaps = harness.gap_repo.all().await;
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].occurrence_count, 1);
+
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(harness.gap_repo.all().await[0].occurrence_count, 1);
+
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/handover"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(harness.gap_repo.all().await[0].occurrence_count, 1);
 }
 
 #[test]

@@ -2,6 +2,22 @@
 
 pub mod admin;
 pub mod assets;
+pub mod audit;
 pub mod auth;
+pub mod gaps;
 pub mod health;
 pub mod sessions;
+
+use axum::http::HeaderMap;
+
+/// Reads the request id already validated by the router middleware, minting one only when
+/// the handler is reached without it (for example in unit tests).
+pub(crate) fn request_id_from(headers: &HeaderMap) -> String {
+    headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}

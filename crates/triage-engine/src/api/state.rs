@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sop_memory_rag::{SopRetriever, SopVectorStore};
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::agent::provider::TriageModelClient;
+use crate::audit::chain::AuditStore;
 use crate::audit::AuditSink;
 use crate::auth::jwt::JwtSigner;
 use crate::auth::middleware::{AppState, AuthContext};
@@ -42,6 +43,12 @@ pub struct ApiState {
     /// Present when the process bootstrapped login/refresh; handlers fail closed otherwise.
     pub auth_service: Option<Arc<AuthService>>,
     pub database: Option<Arc<Database>>,
+    /// Read/verify side of the hash-chained audit log for the admin endpoints.
+    pub audit_store: Option<Arc<dyn AuditStore>>,
+    /// Optional triage model; tests may leave it unset for deterministic replies.
+    pub model: Option<Arc<dyn TriageModelClient>>,
+    /// True when an OTLP provider is installed, so turns can emit a real trace id.
+    pub telemetry_active: bool,
     in_flight: Arc<Mutex<HashMap<Uuid, Instant>>>,
     turn_timeout: Duration,
 }
@@ -62,6 +69,9 @@ impl ApiState {
             assets_root,
             auth_service: None,
             database: None,
+            audit_store: None,
+            model: None,
+            telemetry_active: false,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
         }
@@ -109,6 +119,25 @@ impl ApiState {
         self
     }
 
+    pub fn with_audit_store(mut self, audit_store: Arc<dyn AuditStore>) -> Self {
+        self.audit_store = Some(audit_store);
+        self
+    }
+
+    pub fn with_model(mut self, model: Arc<dyn TriageModelClient>) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    pub fn with_telemetry_active(mut self, active: bool) -> Self {
+        self.telemetry_active = active;
+        self
+    }
+
+    pub fn model(&self) -> Option<&Arc<dyn TriageModelClient>> {
+        self.model.as_ref()
+    }
+
     pub fn turn_timeout(&self) -> Duration {
         self.turn_timeout
     }
@@ -125,7 +154,11 @@ impl ApiState {
     /// Reserves the single in-flight turn slot for one session. The returned guard frees it
     /// on drop, including error and panic paths; stale entries expire after 90 s.
     pub async fn try_begin_turn(&self, session_id: Uuid) -> Result<InFlightTurnGuard, TriageError> {
-        let mut in_flight = self.in_flight.lock().await;
+        // Never held across an await: the guard is bookkeeping only.
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         in_flight.retain(|_, started| started.elapsed() < TURN_GUARD_TTL);
         if in_flight.contains_key(&session_id) {
             return Err(TriageError::new(
@@ -167,9 +200,11 @@ pub struct InFlightTurnGuard {
 
 impl Drop for InFlightTurnGuard {
     fn drop(&mut self) {
-        if let Ok(mut in_flight) = self.in_flight.try_lock() {
-            in_flight.remove(&self.session_id);
-        }
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight.remove(&self.session_id);
     }
 }
 

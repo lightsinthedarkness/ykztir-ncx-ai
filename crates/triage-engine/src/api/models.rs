@@ -366,6 +366,13 @@ pub struct SessionDetailResponse {
     pub messages: Vec<MessageDto>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDetailQuery {
+    #[serde(default)]
+    pub after_turn: Option<i32>,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageRequest {
@@ -404,4 +411,105 @@ pub struct HandoverResponse {
     pub handover_id: Uuid,
     pub markdown: String,
     pub citations: serde_json::Value,
+}
+
+// ---------------------------------------------------------------- Task 7c fix round
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MeResponse {
+    pub user_id: Uuid,
+    pub username: String,
+    pub role: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GapListQuery {
+    pub status: Option<String>,
+    pub segment: Option<sop_core::SopSegment>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+impl GapListQuery {
+    pub fn cursor(&self) -> Result<Option<crate::db::PageCursor>, crate::error::TriageError> {
+        match self.cursor.as_deref() {
+            Some(raw) => crate::db::PageCursor::decode(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GapSummaryDto {
+    pub gap_id: Uuid,
+    pub session_id: Option<Uuid>,
+    pub segment: sop_core::SopSegment,
+    pub query_text: String,
+    pub status: String,
+    pub occurrence_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GapListResponse {
+    pub items: Vec<GapSummaryDto>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GapPatchRequest {
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GapPatchResponse {
+    pub gap_id: Uuid,
+    pub status: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditQuery {
+    pub from_seq: Option<i64>,
+    pub to_seq: Option<i64>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AuditRecordDto {
+    pub seq: i64,
+    pub event_type: String,
+    pub actor_user_id: Option<Uuid>,
+    pub request_id: String,
+    pub payload: serde_json::Value,
+    pub recorded_at: DateTime<Utc>,
+    pub prev_hash: String,
+    pub record_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AuditListResponse {
+    pub items: Vec<AuditRecordDto>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditVerifyQuery {
+    pub from_seq: Option<i64>,
+    pub to_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AuditVerifyResponse {
+    pub checked: u64,
+    pub first_broken_seq: Option<i64>,
+    pub head_hash: Option<String>,
 }

@@ -38,6 +38,7 @@ rig-core = { version = "0.47.1", default-features = false }
 # Spike S4: MCP stdio server only; no HTTP transport, so no extra TLS/reqwest stack.
 rmcp = { version = "=1.4.0", default-features = false, features = ["server", "transport-io"] }
 opentelemetry = "0.33.1"
+opentelemetry-http = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls", "tls-ring"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
 schemars = { version = "0.8", features = ["chrono", "uuid1"] }

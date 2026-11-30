@@ -117,6 +117,18 @@ pub struct StageAdvance {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One persisted message returned by `list_messages`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMessage {
+    pub message_id: Uuid,
+    pub session_id: Uuid,
+    pub turn_index: i32,
+    pub role: String,
+    pub content: String,
+    pub citations: Option<Value>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewHandover {
     pub handover_id: Uuid,
@@ -144,6 +156,12 @@ pub trait SessionRepository: Send + Sync {
     /// Sets `closed_at` once; returns `false` when the session was already closed.
     async fn close(&self, session_id: Uuid, closed_at: DateTime<Utc>) -> Result<bool, TriageError>;
     async fn insert_handover(&self, handover: &NewHandover) -> Result<(), TriageError>;
+    /// Messages in `(turn_index ASC, created_at ASC)` order, optionally after one turn.
+    async fn list_messages(
+        &self,
+        session_id: Uuid,
+        after_turn: Option<i32>,
+    ) -> Result<Vec<StoredMessage>, TriageError>;
     async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -391,6 +409,36 @@ impl SessionRepository for SqlxSessionRepository {
         Ok(())
     }
 
+    async fn list_messages(
+        &self,
+        session_id: Uuid,
+        after_turn: Option<i32>,
+    ) -> Result<Vec<StoredMessage>, TriageError> {
+        let rows = sqlx::query(
+            "SELECT message_id, session_id, turn_index, role, content, citations, created_at              FROM triage_messages              WHERE session_id = $1 AND ($2::int IS NULL OR turn_index > $2)              ORDER BY turn_index ASC, created_at ASC",
+        )
+        .bind(session_id)
+        .bind(after_turn)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("list messages", err))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let citations: Option<Json<Value>> = row.get("citations");
+                StoredMessage {
+                    message_id: row.get("message_id"),
+                    session_id: row.get("session_id"),
+                    turn_index: row.get("turn_index"),
+                    role: row.get("role"),
+                    content: row.get("content"),
+                    citations: citations.map(|value| value.0),
+                    created_at: row.get("created_at"),
+                }
+            })
+            .collect())
+    }
+
     async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -586,6 +634,36 @@ impl SessionRepository for InMemorySessionRepository {
         }
         self.handovers.lock().await.push(handover.clone());
         Ok(())
+    }
+
+    async fn list_messages(
+        &self,
+        session_id: Uuid,
+        after_turn: Option<i32>,
+    ) -> Result<Vec<StoredMessage>, TriageError> {
+        let mut messages: Vec<StoredMessage> = self
+            .messages
+            .lock()
+            .await
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .filter(|message| {
+                after_turn
+                    .map(|turn| message.turn_index > turn)
+                    .unwrap_or(true)
+            })
+            .map(|message| StoredMessage {
+                message_id: message.message_id,
+                session_id: message.session_id,
+                turn_index: message.turn_index,
+                role: message.role.clone(),
+                content: message.content.clone(),
+                citations: message.citations.clone(),
+                created_at: message.created_at,
+            })
+            .collect();
+        messages.sort_by_key(|message| (message.turn_index, message.created_at));
+        Ok(messages)
     }
 
     async fn list_for_user(

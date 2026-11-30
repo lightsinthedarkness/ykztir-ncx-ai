@@ -5,20 +5,25 @@
 //! same outcome. The LLM provider chain can replace the reply text without changing the
 //! event contract.
 
+use std::num::NonZeroU32;
+
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
+use opentelemetry::trace::{Span, Tracer};
 use serde_json::json;
-use sop_core::scrub_secrets;
+use sop_core::{scrub_secrets, SopSegment};
 use uuid::Uuid;
 
+use crate::agent::provider::{ChatMessage, CompletionRequest};
+use crate::api::handlers::request_id_from;
 use crate::api::models::{
     CloseSessionResponse, CreateSessionRequest, HandoverResponse, MessageDto, MessageQuery,
-    MessageRequest, SessionCreatedResponse, SessionDetailResponse, SessionListQuery,
-    SessionListResponse, SessionSummaryDto, TurnResponse,
+    MessageRequest, SessionCreatedResponse, SessionDetailQuery, SessionDetailResponse,
+    SessionListQuery, SessionListResponse, SessionSummaryDto, TurnResponse,
 };
 use crate::api::sse::{
     encode_events, CitationHit, CitationsEvent, DoneEvent, ErrorEvent, SseEvent, StageEvent,
@@ -29,13 +34,13 @@ use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::AuthUser;
 use crate::auth::rbac::Principal;
 use crate::db::repositories::sessions::{
-    NewHandover, NewMessage, NewSession, SessionRecord, StageAdvance,
+    NewHandover, NewMessage, NewSession, SessionRecord, StageAdvance, StoredMessage,
 };
 use crate::error::{TriageError, TriageErrorCode};
 use crate::retrieval::TurnQuery;
 use crate::state::{
-    Confirmation, ConfirmedAnalysis, HeuristicRouter, RouterRequest, StageSignal, StateMachine,
-    StructuredRouter, TriageSlots, TriageStage, VerdictKind,
+    Citation, Confirmation, ConfirmedAnalysis, HeuristicRouter, RecordedGap, RouterRequest,
+    StageSignal, StateMachine, StructuredRouter, TriageSlots, TriageStage, VerdictKind,
 };
 
 pub const MAX_CONTENT_BYTES: usize = 16 * 1024;
@@ -75,6 +80,7 @@ async fn load_session(state: &ApiState, session_id: Uuid) -> Result<SessionRecor
 pub async fn create_session(
     State(state): State<ApiState>,
     AuthUser(principal): AuthUser,
+    headers: HeaderMap,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionCreatedResponse>), TriageError> {
     let open = state.sessions.count_open(principal.user_id).await?;
@@ -95,12 +101,25 @@ pub async fn create_session(
             created_at: now,
         })
         .await?;
+    let request_id = request_id_from(&headers);
+    state
+        .auth
+        .audit
+        .append(
+            AuditEvent::new(
+                AuditEventKind::SessionCreated,
+                Some(principal.user_id),
+                json!({ "session_id": session_id, "segment": request.segment }),
+            )
+            .with_request_id(&request_id),
+        )
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(SessionCreatedResponse {
             session_id,
             stage: "INTERVIEW".to_string(),
-            slots: json!({}),
+            slots: serde_json::to_value(TriageSlots::default()).unwrap_or(json!({})),
             created_at: now,
         }),
     ))
@@ -130,17 +149,31 @@ pub async fn get_session(
     State(state): State<ApiState>,
     AuthUser(principal): AuthUser,
     Path(session_id): Path<Uuid>,
+    Query(query): Query<SessionDetailQuery>,
 ) -> Result<Json<SessionDetailResponse>, TriageError> {
     let session = load_session(&state, session_id).await?;
     ensure_owner(&session, &principal)?;
+    let messages = state
+        .sessions
+        .list_messages(session_id, query.after_turn)
+        .await?;
     Ok(Json(SessionDetailResponse {
         session_id: session.session_id,
         stage: session.stage,
         slots: session.slots,
         fast_path: session.fast_path,
         closed_at: session.closed_at,
-        messages: Vec::<MessageDto>::new(),
+        messages: messages.into_iter().map(message_dto).collect(),
     }))
+}
+
+fn message_dto(message: StoredMessage) -> MessageDto {
+    MessageDto {
+        turn_index: message.turn_index,
+        role: message.role,
+        content: message.content,
+        created_at: message.created_at,
+    }
 }
 
 fn triage_state(session: &SessionRecord) -> Result<crate::state::TriageState, TriageError> {
@@ -218,11 +251,114 @@ fn verdict_reply(state: &crate::state::TriageState) -> String {
     }
 }
 
+struct StoredAnalysis {
+    citations: Vec<Citation>,
+    gap: Option<RecordedGap>,
+    status: String,
+}
+
+fn segment_from_label(raw: &str) -> Option<SopSegment> {
+    match raw {
+        "EBIS" => Some(SopSegment::Ebis),
+        "RETAIL" => Some(SopSegment::Retail),
+        "WIBS" => Some(SopSegment::Wibs),
+        "GENERAL" => Some(SopSegment::General),
+        _ => None,
+    }
+}
+
+/// Rebuilds the analysis persisted on the last ANALYZE turn. Confirm and handover must not
+/// call retrieval again: that would upsert the same SOP gap a second time.
+async fn stored_analysis(
+    state: &ApiState,
+    session_id: Uuid,
+) -> Result<Option<StoredAnalysis>, TriageError> {
+    let messages = state.sessions.list_messages(session_id, None).await?;
+    for message in messages.iter().rev() {
+        if message.role != "assistant" {
+            continue;
+        }
+        let Some(value) = message.citations.as_ref() else {
+            continue;
+        };
+        let status = value
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("matched")
+            .to_string();
+        let mut citations = Vec::new();
+        if let Some(hits) = value.get("hits").and_then(serde_json::Value::as_array) {
+            for hit in hits {
+                let parsed: CitationHit = serde_json::from_value(hit.clone()).map_err(|_| {
+                    TriageError::new(
+                        TriageErrorCode::Internal,
+                        "stored citation payload is malformed",
+                    )
+                })?;
+                let segment = segment_from_label(&parsed.segment).ok_or_else(|| {
+                    TriageError::new(
+                        TriageErrorCode::Internal,
+                        "stored citation segment is unknown",
+                    )
+                })?;
+                let doc_version = NonZeroU32::new(parsed.doc_version).ok_or_else(|| {
+                    TriageError::new(
+                        TriageErrorCode::Internal,
+                        "stored citation version is invalid",
+                    )
+                })?;
+                citations.push(Citation {
+                    doc_id: parsed.doc_id,
+                    source_filename: parsed.source_filename,
+                    segment,
+                    doc_version,
+                    section_heading: parsed.section_heading,
+                    content_sha256: parsed.content_sha256,
+                    asset_ids: parsed.asset_ids,
+                });
+            }
+        }
+        let gap = value
+            .get("gap")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|gap| {
+                let gap_id = gap
+                    .get("gap_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok())?;
+                let segment = gap
+                    .get("segment")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(segment_from_label)?;
+                let occurrence_count = gap
+                    .get("occurrence_count")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|value| i32::try_from(value).ok())?;
+                Some(RecordedGap {
+                    gap_id,
+                    segment,
+                    occurrence_count,
+                })
+            });
+        if citations.is_empty() && gap.is_none() {
+            // A VERDICT follow-up stores no new analysis; keep looking for the ANALYZE one.
+            continue;
+        }
+        return Ok(Some(StoredAnalysis {
+            citations,
+            gap,
+            status,
+        }));
+    }
+    Ok(None)
+}
+
 async fn run_turn(
     state: &ApiState,
     principal: &Principal,
     session: &SessionRecord,
     request: &MessageRequest,
+    log_paste: Option<&str>,
     request_id: &str,
 ) -> Result<(Vec<SseEvent>, TurnResponse), TriageError> {
     let machine = StateMachine::default();
@@ -232,7 +368,29 @@ async fn run_turn(
     let previous_stage = triage.stage;
     let turn_index = triage.turn_count;
     let now = Utc::now();
-    let content = scrub_secrets(&request.content);
+    let trace_id = if state.telemetry_active {
+        let tracer = opentelemetry::global::tracer("triage-engine");
+        let mut span = tracer.start("triage.turn");
+        let id = {
+            let context = span.span_context();
+            if context.is_valid() {
+                Some(context.trace_id().to_string())
+            } else {
+                None
+            }
+        };
+        span.end();
+        id
+    } else {
+        None
+    };
+    let mut content = scrub_secrets(&request.content);
+    if let Some(paste) = log_paste {
+        content.push('\n');
+        content.push_str(paste);
+        triage.slots.has_log_paste = true;
+    }
+    let query_text: String = content.chars().take(4_000).collect();
     let decision = router
         .classify(&RouterRequest {
             stage: triage.stage,
@@ -271,7 +429,7 @@ async fn run_turn(
                 let outcome = retrieval
                     .for_turn(TurnQuery {
                         principal,
-                        query: &content,
+                        query: &query_text,
                         segment: triage.slots.segment,
                         source_type: None,
                         include_inactive: false,
@@ -307,44 +465,32 @@ async fn run_turn(
                 };
             }
             TriageStage::Confirm => {
-                let query = triage
-                    .slots
-                    .symptom
-                    .clone()
-                    .unwrap_or_else(|| content.clone());
-                let outcome = retrieval
-                    .for_turn(TurnQuery {
-                        principal,
-                        query: &query,
-                        segment: triage.slots.segment,
-                        source_type: None,
-                        include_inactive: false,
-                        top_k: DEFAULT_TURN_TOP_K,
-                        session_id: Some(session.session_id),
-                        now,
-                    })
-                    .await?;
+                // Read the analysis stored on the last ANALYZE turn instead of querying
+                // again: a second for_turn() would upsert sop_gaps and double-count.
+                let analysis_snapshot = stored_analysis(state, session.session_id)
+                    .await?
+                    .ok_or_else(|| {
+                        TriageError::new(
+                            TriageErrorCode::StageConflict,
+                            "there is no stored analysis to confirm",
+                        )
+                        .with_details(json!({ "reason": "NO_PENDING_ANALYSIS" }))
+                    })?;
+                let matched = analysis_snapshot.gap.is_none();
                 machine.apply(
                     &mut triage,
                     StageSignal::RetrievalDone {
-                        matched: outcome.is_match(),
-                        citations: outcome.citations.clone(),
-                        gap: outcome.recorded_gap.clone(),
+                        matched,
+                        citations: analysis_snapshot.citations.clone(),
+                        gap: analysis_snapshot.gap.clone(),
                     },
                 )?;
                 citations = triage.citations.clone();
-                retrieval_status = Some(
-                    if outcome.is_match() {
-                        "matched"
-                    } else {
-                        "no_sop_match"
-                    }
-                    .to_string(),
-                );
-                let analysis = if outcome.is_match() {
+                retrieval_status = Some(analysis_snapshot.status.clone());
+                let analysis = if matched {
                     ConfirmedAnalysis::grounded(citations.clone(), turn_index)?
                 } else {
-                    let gap = outcome.recorded_gap.clone().ok_or_else(|| {
+                    let gap = analysis_snapshot.gap.clone().ok_or_else(|| {
                         TriageError::new(
                             TriageErrorCode::Internal,
                             "a no-SOP-match turn must carry the recorded gap",
@@ -372,11 +518,40 @@ async fn run_turn(
             }
         }
     }
+    if let Some(model) = state.model() {
+        let system = format!(
+            "You are the on-prem SOP triage engine. Stage: {}. Segment: {:?}. \
+             Answer only from SOP citations; never execute SQL or connect to Oracle/Siebel.",
+            triage.stage, triage.slots.segment
+        );
+        let completion = model
+            .complete(CompletionRequest {
+                system,
+                messages: vec![ChatMessage::user(content.clone())],
+                max_tokens: 1_024,
+                temperature: 0.0,
+            })
+            .await?;
+        reply = completion.content;
+    }
     reply = scrub_secrets(&reply);
     triage.turn_count = triage.turn_count.saturating_add(1);
 
     let stage = triage.stage;
     let verdict_kind = triage.verdict_kind.map(|kind| kind.as_str().to_string());
+    let hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
+    let gap_payload = triage.pending_gap.as_ref().map(|gap| {
+        json!({
+            "gap_id": gap.gap_id,
+            "segment": gap.segment,
+            "occurrence_count": gap.occurrence_count,
+        })
+    });
+    let analysis_payload = json!({
+        "status": retrieval_status.clone().unwrap_or_else(|| "none".to_string()),
+        "hits": hits.clone(),
+        "gap": gap_payload,
+    });
     let advance = StageAdvance {
         stage: stage.as_str().to_string(),
         verdict_kind: verdict_kind.clone(),
@@ -405,10 +580,7 @@ async fn run_turn(
             content: reply.clone(),
             tool_name: None,
             is_error: None,
-            citations: Some(json!(citations
-                .iter()
-                .map(CitationHit::from)
-                .collect::<Vec<_>>())),
+            citations: Some(analysis_payload.clone()),
             created_at: now,
         },
     ];
@@ -428,13 +600,51 @@ async fn run_turn(
                     "from": previous_stage.as_str(),
                     "to": stage.as_str(),
                     "turn_index": turn_index,
+                    "trace_id": trace_id.clone(),
                 }),
             )
             .with_request_id(request_id),
         )
         .await?;
-
-    let hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
+    if stage == TriageStage::Verdict {
+        state
+            .auth
+            .audit
+            .append(
+                AuditEvent::new(
+                    AuditEventKind::VerdictIssued,
+                    Some(principal.user_id),
+                    json!({
+                        "session_id": session.session_id,
+                        "verdict_kind": verdict_kind.clone(),
+                        "citations": hits.len(),
+                        "trace_id": trace_id.clone(),
+                    }),
+                )
+                .with_request_id(request_id),
+            )
+            .await?;
+    }
+    if let Some(refusal) = decision.refusal {
+        state
+            .auth
+            .audit
+            .append(
+                AuditEvent::new(
+                    AuditEventKind::AuthzDenied,
+                    Some(principal.user_id),
+                    json!({
+                        "session_id": session.session_id,
+                        "reason": match refusal {
+                            crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
+                            crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
+                        },
+                    }),
+                )
+                .with_request_id(request_id),
+            )
+            .await?;
+    }
     let mut events = vec![
         SseEvent::Stage(StageEvent {
             stage,
@@ -454,7 +664,7 @@ async fn run_turn(
     }
     events.push(SseEvent::Done(DoneEvent {
         request_id: request_id.to_string(),
-        trace_id: None,
+        trace_id: trace_id.clone(),
         stage,
         verdict_kind: verdict_kind.clone(),
         audit_seq: None,
@@ -490,7 +700,7 @@ fn timeout_events(request_id: &str, stage: TriageStage, error: &TriageError) -> 
     vec![
         SseEvent::Error(ErrorEvent {
             code: error.code,
-            message: error.message.clone(),
+            message: scrub_secrets(&error.message),
             request_id: request_id.to_string(),
         }),
         SseEvent::Done(DoneEvent {
@@ -509,6 +719,7 @@ pub async fn post_message(
     AuthUser(principal): AuthUser,
     Path(session_id): Path<Uuid>,
     Query(query): Query<MessageQuery>,
+    headers: HeaderMap,
     Json(request): Json<MessageRequest>,
 ) -> Result<Response, TriageError> {
     if request.content.len() > MAX_CONTENT_BYTES {
@@ -525,19 +736,43 @@ pub async fn post_message(
             ));
         }
     }
+    let log_paste = request.log_paste.as_deref().map(scrub_secrets);
+    let request_id = request_id_from(&headers);
     let session = load_session(&state, session_id).await?;
     ensure_message_owner(&session, &principal)?;
     if session.is_closed() {
         return Err(closed());
     }
     let _guard = state.try_begin_turn(session_id).await?;
-    let request_id = Uuid::new_v4().to_string();
+    if let (Some(original), Some(scrubbed)) = (request.log_paste.as_deref(), log_paste.as_deref()) {
+        if original != scrubbed {
+            state
+                .auth
+                .audit
+                .append(
+                    AuditEvent::new(
+                        AuditEventKind::InputScrubbed,
+                        Some(principal.user_id),
+                        json!({ "session_id": session_id, "field": "log_paste" }),
+                    )
+                    .with_request_id(&request_id),
+                )
+                .await?;
+        }
+    }
     let timeout = state.turn_timeout();
     let stream = query.stream.unwrap_or(true);
     if stream {
         match tokio::time::timeout(
             timeout,
-            run_turn(&state, &principal, &session, &request, &request_id),
+            run_turn(
+                &state,
+                &principal,
+                &session,
+                &request,
+                log_paste.as_deref(),
+                &request_id,
+            ),
         )
         .await
         {
@@ -558,7 +793,14 @@ pub async fn post_message(
     } else {
         match tokio::time::timeout(
             timeout,
-            run_turn(&state, &principal, &session, &request, &request_id),
+            run_turn(
+                &state,
+                &principal,
+                &session,
+                &request,
+                log_paste.as_deref(),
+                &request_id,
+            ),
         )
         .await
         {
@@ -576,6 +818,7 @@ pub async fn close_session(
     State(state): State<ApiState>,
     AuthUser(principal): AuthUser,
     Path(session_id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<Json<CloseSessionResponse>, TriageError> {
     let session = load_session(&state, session_id).await?;
     ensure_owner(&session, &principal)?;
@@ -591,7 +834,7 @@ pub async fn close_session(
                 Some(principal.user_id),
                 json!({ "session_id": session_id, "already_closed": !changed }),
             )
-            .with_request_id(format!("close-{session_id}")),
+            .with_request_id(request_id_from(&headers)),
         )
         .await?;
     Ok(Json(CloseSessionResponse {
@@ -605,6 +848,7 @@ pub async fn handover(
     State(state): State<ApiState>,
     AuthUser(principal): AuthUser,
     Path(session_id): Path<Uuid>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<HandoverResponse>), TriageError> {
     let session = load_session(&state, session_id).await?;
     ensure_owner(&session, &principal)?;
@@ -614,29 +858,11 @@ pub async fn handover(
             "a handover note is only available at VERDICT",
         ));
     }
-    let slots: TriageSlots = serde_json::from_value(session.slots.clone()).unwrap_or_default();
-    let query = slots
-        .symptom
-        .clone()
-        .unwrap_or_else(|| "handover note".to_string());
-    let outcome = state
-        .retrieval_service()
-        .for_turn(TurnQuery {
-            principal: &principal,
-            query: &query,
-            segment: slots.segment,
-            source_type: None,
-            include_inactive: false,
-            top_k: DEFAULT_TURN_TOP_K,
-            session_id: Some(session_id),
-            now: Utc::now(),
-        })
-        .await?;
-    let hits = outcome
-        .citations
-        .iter()
-        .map(CitationHit::from)
-        .collect::<Vec<_>>();
+    // Read the stored analysis; re-running retrieval here would upsert the same gap.
+    let hits: Vec<CitationHit> = stored_analysis(&state, session_id)
+        .await?
+        .map(|analysis| analysis.citations.iter().map(CitationHit::from).collect())
+        .unwrap_or_default();
     let markdown = scrub_secrets(&format!(
         "# Handover Note - MO NCX Triage\n\n- Session: {}\n- Stage: {}\n- Verdict: {}\n- Segment: {:?}\n\n## Citations\n\n{}\n",
         session.session_id,
@@ -661,6 +887,22 @@ pub async fn handover(
         created_at: Utc::now(),
     };
     state.sessions.insert_handover(&handover).await?;
+    state
+        .auth
+        .audit
+        .append(
+            AuditEvent::new(
+                AuditEventKind::HandoverGenerated,
+                Some(principal.user_id),
+                json!({
+                    "session_id": session_id,
+                    "handover_id": handover.handover_id,
+                    "citations": hits.len(),
+                }),
+            )
+            .with_request_id(request_id_from(&headers)),
+        )
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(HandoverResponse {

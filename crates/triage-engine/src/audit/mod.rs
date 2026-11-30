@@ -38,6 +38,11 @@ pub enum AuditEventKind {
     ProviderFallback,
     StageTransition,
     SessionClosed,
+    SessionCreated,
+    HandoverGenerated,
+    VerdictIssued,
+    InputScrubbed,
+    GapStatusUpdated,
 }
 
 impl AuditEventKind {
@@ -61,6 +66,11 @@ impl AuditEventKind {
             AuditEventKind::ProviderFallback => "PROVIDER_FALLBACK",
             AuditEventKind::StageTransition => "STAGE_TRANSITION",
             AuditEventKind::SessionClosed => "SESSION_CLOSED",
+            AuditEventKind::SessionCreated => "SESSION_CREATED",
+            AuditEventKind::HandoverGenerated => "HANDOVER_GENERATED",
+            AuditEventKind::VerdictIssued => "VERDICT_ISSUED",
+            AuditEventKind::InputScrubbed => "INPUT_SCRUBBED",
+            AuditEventKind::GapStatusUpdated => "GAP_STATUS_UPDATED",
         }
     }
 }

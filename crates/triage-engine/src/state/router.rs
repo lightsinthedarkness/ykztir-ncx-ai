@@ -292,7 +292,7 @@ fn classify_environment(lower: &str) -> Option<Environment> {
 fn classify_component(lower: &str) -> Option<String> {
     COMPONENT_MARKERS
         .iter()
-        .find(|marker| lower.contains(**marker))
+        .find(|marker| contains_word(lower, marker))
         .map(|marker| (*marker).to_string())
 }
 

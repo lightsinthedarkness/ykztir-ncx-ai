@@ -2,7 +2,7 @@
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use serde_json::json;
 
@@ -11,11 +11,41 @@ use crate::api::state::ApiState;
 use crate::assets::{AssetGate, AuthorizedAsset};
 use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::{AuthUser, RequireAdmin};
+use crate::db::repositories::assets::AssetRecord;
 use crate::error::{TriageError, TriageErrorCode};
 
 fn header_value(raw: &str) -> Result<HeaderValue, TriageError> {
     HeaderValue::from_str(raw)
         .map_err(|_| TriageError::new(TriageErrorCode::Internal, "invalid response header value"))
+}
+
+/// Filename used in Content-Disposition (spec §8.2): never a raw storage path, never a
+/// path separator, quote or control byte, and bounded in length.
+pub fn sanitized_filename(asset: &AssetRecord) -> String {
+    let raw = asset
+        .storage_uri
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("asset");
+    let mut cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect();
+    while cleaned.starts_with('.') {
+        cleaned.remove(0);
+    }
+    if cleaned.is_empty() {
+        return "asset".to_string();
+    }
+    cleaned
 }
 
 /// Builds the hardened binary response shared by both asset endpoints.
@@ -25,10 +55,15 @@ pub fn asset_response(
 ) -> Result<Response, TriageError> {
     let mime_type = authorized.asset.mime_type.clone();
     let etag = format!("\"{}\"", authorized.asset.content_sha256);
+    let disposition = format!(
+        "inline; filename=\"{}\"",
+        sanitized_filename(&authorized.asset)
+    );
     let mut response = Response::new(Body::from(authorized.bytes));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, header_value(&mime_type)?);
     headers.insert(header::ETAG, header_value(&etag)?);
+    headers.insert(header::CONTENT_DISPOSITION, header_value(&disposition)?);
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -50,7 +85,28 @@ pub async fn user_asset(
     UrlPath(asset_id): UrlPath<String>,
 ) -> Result<Response, TriageError> {
     let gate = state.asset_gate();
-    let authorized = gate.authorize_user(&principal, &asset_id).await?;
+    let authorized = match gate.authorize_user(&principal, &asset_id).await {
+        Ok(authorized) => authorized,
+        Err(error) => {
+            // Spec §7: an object-level denial is a 404 and is audited without changing the
+            // status or revealing which precondition failed.
+            if error.status() == StatusCode::NOT_FOUND {
+                let event = AuditEvent::new(
+                    AuditEventKind::AuthzDenied,
+                    Some(principal.user_id),
+                    json!({
+                        "asset_id": asset_id,
+                        "reason": "ASSET_ACCESS_DENIED",
+                    }),
+                )
+                .with_request_id(format!("asset-denied-{asset_id}"));
+                if let Err(audit_error) = state.auth.audit.append(event).await {
+                    tracing::warn!(code = %audit_error.code, "asset denial audit append failed");
+                }
+            }
+            return Err(error);
+        }
+    };
     state
         .auth
         .audit

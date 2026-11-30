@@ -311,6 +311,10 @@ async fn asset_review_gate_hides_everything_but_approved_active_assets() {
         headers.get("x-content-type-options").expect("nosniff"),
         "nosniff"
     );
+    assert_eq!(
+        headers.get("content-disposition").expect("cd"),
+        "inline; filename=\"approved.png\""
+    );
     assert!(
         harness
             .audit
@@ -332,6 +336,15 @@ async fn asset_review_gate_hides_everything_but_approved_active_assets() {
             assert_eq!(status, StatusCode::NOT_FOUND, "{asset_id}");
         }
     }
+    // Every object-level denial is audited (spec §7), including unknown ids below.
+    let denied = harness
+        .audit
+        .events()
+        .await
+        .into_iter()
+        .filter(|event| event.kind == AuditEventKind::AuthzDenied)
+        .count();
+    assert_eq!(denied, 4, "two assets x two callers");
 
     let (status, _, _) = send(
         &harness.app,
@@ -439,7 +452,7 @@ async fn asset_review_gate_enforces_version_acl_and_path_hardening() {
     .await;
     assert_eq!(status, StatusCode::OK, "admin_sop is in the ACL");
 
-    // Path hardening: traversal, reserved device name, s3 storage and non-whitelisted mime.
+    // Path hardening that must stay indistinguishable from a missing asset.
     for (asset_id, storage_uri, mime_type) in [
         (
             "bad-traversal",
@@ -451,7 +464,6 @@ async fn asset_review_gate_enforces_version_acl_and_path_hardening() {
             format!("local://{DOC_ID}/v2/CON.png"),
             "image/png",
         ),
-        ("bad-s3", "s3://bucket/step1.png".to_string(), "image/png"),
         (
             "bad-mime",
             format!("local://{DOC_ID}/v2/approved.png"),
@@ -476,13 +488,79 @@ async fn asset_review_gate_enforces_version_acl_and_path_hardening() {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{asset_id}");
-        let body = json_body(&bytes);
-        let code = body["error"]["code"].as_str().unwrap_or("");
-        assert!(
-            code == "ASSET_NOT_FOUND" || code == "ASSET_STORAGE_UNSUPPORTED",
-            "{asset_id}: {code}"
+        assert_eq!(
+            json_body(&bytes)["error"]["code"],
+            "ASSET_NOT_FOUND",
+            "{asset_id} must not hint at the failed precondition"
         );
     }
+
+    // s3:// on an approved + active + ACL-matching asset is the documented exception:
+    // ASSET_STORAGE_UNSUPPORTED (still HTTP 404) survives the gate's hide().
+    seed_asset(
+        &harness.assets,
+        "bad-s3",
+        AssetReviewStatus::Approved,
+        "image/png",
+        "s3://bucket/step1.png".to_string(),
+        sha256_bytes(b"x"),
+    )
+    .await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/assets/bad-s3",
+        &harness.engineer_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        json_body(&bytes)["error"]["code"],
+        "ASSET_STORAGE_UNSUPPORTED"
+    );
+
+    // The same scheme before approval, or for a caller outside the ACL, leaks nothing.
+    seed_asset(
+        &harness.assets,
+        "s3-pending",
+        AssetReviewStatus::PendingReview,
+        "image/png",
+        "s3://bucket/pending.png".to_string(),
+        sha256_bytes(b"x"),
+    )
+    .await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/assets/s3-pending",
+        &harness.engineer_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&bytes)["error"]["code"], "ASSET_NOT_FOUND");
+
+    seed_asset_for(
+        &harness.assets,
+        acl_doc,
+        "s3-acl-denied",
+        AssetReviewStatus::Approved,
+        "image/png",
+        "s3://bucket/acl.png".to_string(),
+        sha256_bytes(b"x"),
+    )
+    .await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/assets/s3-acl-denied",
+        &harness.engineer_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&bytes)["error"]["code"], "ASSET_NOT_FOUND");
 
     // Symlink escape: a link inside the root that resolves outside must be hidden.
     #[cfg(unix)]
@@ -517,6 +595,109 @@ async fn asset_review_gate_enforces_version_acl_and_path_hardening() {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+}
+
+#[tokio::test]
+async fn tampered_asset_bytes_are_hidden_from_users_and_reported_to_admins() {
+    let harness = harness().await;
+    let path = harness
+        .assets_root
+        .path()
+        .join(format!("{DOC_ID}/v2/approved.png"));
+    std::fs::write(&path, b"tampered-after-approval").expect("tamper");
+
+    // The user path collapses an integrity mismatch into the same 404 as a missing asset
+    // and audits the denial.
+    let uri = format!("/api/v1/assets/{}", harness.approved_id);
+    let (status, _, bytes) = send(&harness.app, "GET", &uri, &harness.engineer_token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json_body(&bytes)["error"]["code"], "ASSET_NOT_FOUND");
+    assert!(
+        harness
+            .audit
+            .contains_kind(AuditEventKind::AuthzDenied)
+            .await
+    );
+
+    // The admin preview is transparent: a broken row is a server-side integrity failure.
+    let preview = format!("/api/v1/admin/assets/{}/preview", harness.approved_id);
+    let (status, _, bytes) = send(&harness.app, "GET", &preview, &harness.admin_token, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(&bytes)["error"]["code"], "INTERNAL");
+    assert!(
+        !harness
+            .audit
+            .contains_kind(AuditEventKind::AdminAssetPreviewed)
+            .await,
+        "no preview audit for bytes that were never served"
+    );
+}
+
+#[tokio::test]
+async fn reject_decision_is_audited_once_and_unknown_fields_are_rejected() {
+    let harness = harness().await;
+    let uri = format!("/api/v1/admin/assets/{}/review", harness.pending_id);
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &uri,
+        &harness.admin_token,
+        Some(serde_json::json!({ "decision": "rejected", "note": "not a SOP screenshot" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["review_status"], "rejected");
+    let rejected = |kinds: Vec<AuditEventKind>| {
+        kinds
+            .into_iter()
+            .filter(|kind| *kind == AuditEventKind::AssetRejected)
+            .count()
+    };
+    assert_eq!(rejected(harness.audit.kinds().await), 1);
+    assert_eq!(
+        harness.audit.count().await,
+        1,
+        "one audit record per decision"
+    );
+
+    // Repeating the same decision is idempotent and silent.
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &uri,
+        &harness.admin_token,
+        Some(serde_json::json!({ "decision": "rejected" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rejected(harness.audit.kinds().await), 1);
+
+    // A conflicting decision is a 409 and writes nothing.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &uri,
+        &harness.admin_token,
+        Some(serde_json::json!({ "decision": "approved" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json_body(&bytes)["error"]["code"], "REVIEW_CONFLICT");
+    assert_eq!(rejected(harness.audit.kinds().await), 1);
+    assert_eq!(harness.audit.count().await, 1, "exactly one review audit");
+
+    // deny_unknown_fields: a stray key is refused by extraction, before any audit write.
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &uri,
+        &harness.admin_token,
+        Some(serde_json::json!({ "decision": "approved", "reviewer": "someone" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(harness.audit.count().await, 1);
 }
 
 #[tokio::test]
@@ -686,9 +867,31 @@ async fn asset_list_supports_status_filter_and_is_admin_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        json_body(&bytes)["items"].as_array().expect("items").len(),
-        2
-    );
-    assert!(json_body(&bytes)["next_cursor"].as_str().is_some());
+    let first_page = json_body(&bytes);
+    let first_items = first_page["items"].as_array().expect("items");
+    assert_eq!(first_items.len(), 2);
+    let cursor = first_page["next_cursor"].as_str().expect("next_cursor");
+
+    // Follow the cursor: page 2 holds the remaining asset and ends the listing.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/admin/assets?doc_id={DOC_ID}&limit=2&cursor={cursor}"),
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let second_page = json_body(&bytes);
+    let second_items = second_page["items"].as_array().expect("items");
+    assert_eq!(second_items.len(), 1);
+    assert!(second_page["next_cursor"].is_null());
+    for item in second_items {
+        assert!(
+            !first_items
+                .iter()
+                .any(|first| first["asset_id"] == item["asset_id"]),
+            "page 2 must not repeat page 1"
+        );
+    }
 }

@@ -277,7 +277,9 @@ pub async fn document_consistency(
     let consistent = if document.is_archived {
         vector_version.is_none()
     } else {
-        vector_version == Some(document.active_version as u32)
+        // A negative registry version can never match the unsigned vector payload, and a
+        // cast would silently wrap it into a plausible value.
+        u32::try_from(document.active_version).ok() == vector_version
     };
     Ok(Json(ConsistencyResponse {
         doc_id,

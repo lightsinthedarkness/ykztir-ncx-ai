@@ -227,20 +227,30 @@ impl LocalAssetGate {
     }
 
     fn hide(err: TriageError) -> TriageError {
-        // Any path/mime/containment problem is indistinguishable from "no such asset".
-        if err.code == TriageErrorCode::PayloadTooLarge {
-            err
-        } else {
-            not_found("asset is not available")
+        // Any path/mime/containment/integrity problem is indistinguishable from "no such
+        // asset". ASSET_STORAGE_UNSUPPORTED is the one documented exception (spec §8.2):
+        // an approved, active, ACL-matching asset on s3:// keeps its own code, while an
+        // unapproved/unauthorized s3:// row never reaches this point.
+        match err.code {
+            TriageErrorCode::PayloadTooLarge | TriageErrorCode::AssetStorageUnsupported => err,
+            _ => not_found("asset is not available"),
         }
     }
 
+    /// Reads one local asset and proves the bytes still match the hash recorded at
+    /// registration time. A swapped/tampered file is hidden exactly like a missing one.
     async fn load(&self, asset: &AssetRecord) -> Result<Vec<u8>, TriageError> {
         validate_mime_type(&asset.mime_type).map_err(Self::hide)?;
-        read_local_asset(&self.assets_root, &asset.storage_uri)
+        let local = read_local_asset(&self.assets_root, &asset.storage_uri)
             .await
-            .map(|local| local.bytes)
-            .map_err(Self::hide)
+            .map_err(Self::hide)?;
+        if local.content_sha256 != asset.content_sha256 {
+            return Err(Self::hide(TriageError::new(
+                TriageErrorCode::Internal,
+                "asset bytes no longer match the registered content_sha256",
+            )));
+        }
+        Ok(local.bytes)
     }
 }
 
@@ -290,9 +300,16 @@ impl AssetGate for LocalAssetGate {
             .await?
             .ok_or_else(|| not_found("asset is not available"))?;
         // Admin preview is transparent about path/mime problems (no review-status leak there,
-        // because the row already had to exist).
+        // because the row already had to exist), but a tampered file is a server-side
+        // integrity failure, not a client error: it must surface as INTERNAL.
         validate_mime_type(&asset.mime_type)?;
         let local = read_local_asset(&self.assets_root, &asset.storage_uri).await?;
+        if local.content_sha256 != asset.content_sha256 {
+            return Err(TriageError::new(
+                TriageErrorCode::Internal,
+                "asset bytes no longer match the registered content_sha256",
+            ));
+        }
         Ok(AuthorizedAsset {
             asset,
             bytes: local.bytes,

@@ -16,14 +16,18 @@ Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan
   - Verify: `cargo test -p triage-engine --test auth_test --test rbac_test && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
   - Dependencies: Task 1
 
-- [ ] **Task 3: Pool, 5 Trait Repository + Fake In-Memory, Migrasi `0002–0004`, `AuditChain`** *(Size: L — 12 files)*
+- [x] **Task 3: Pool, 5 Trait Repository + Fake In-Memory, Migrasi `0002–0004`, `AuditChain`** *(Size: L — 12 files)*
   - **Binding note AGY (2026-11-30):** `0002_triage.sql` memakai **partial unique index** `UNIQUE (session_id, turn_index) WHERE role = 'user'` — bukan `UNIQUE (session_id, turn_index, role)` — agar assistant/tool message pada giliran yang sama tidak bertabrakan; error pelanggaran tetap dipetakan ke `409 STAGE_CONFLICT {details.reason = TURN_IN_FLIGHT}`.
   - Acceptance: `UserRepository`/`SessionRepository`/`DocumentRepository`/`AssetRepository`/`GapRepository` ada dengan adapter sqlx tipis + fake in-memory; migrasi memuat partial unique index `UNIQUE (session_id, turn_index) WHERE role = 'user'` (lihat binding note), `sop_assets.content_sha256`, partial index sesi terbuka; `recorded_at` milidetik dari Rust dipakai untuk hash **dan** `INSERT`; `verify(from_seq > 1)` memakai anchor `record_hash` baris `from_seq-1`; trigger menolak `UPDATE/DELETE`; 2 append konkuren tetap valid.
   - Verify: `cargo test -p triage-engine` + `TRIAGE_TEST_DATABASE_URL=postgres://triage_test@127.0.0.1/triage_test cargo test -p triage-engine --test postgres_live_test` + fmt/clippy
+  - **Delivered (2026-11-30):** migrasi `0002_triage.sql` (partial unique index `WHERE role = 'user'`), `0003_sop_registry.sql` (`sop_assets.content_sha256`), `0004_audit_chain.sql` (tanpa `DEFAULT now()`, trigger anti-mutasi, grant defensif); `db/pool.rs`; 5 repository (`users`,`sessions`,`documents`,`assets`,`gaps`) dengan adapter sqlx runtime + fake in-memory; `audit/{chain,events,store_postgres}.rs`; test `audit_chain_test`,`gaps_test`,`repositories_test`,`postgres_live_test`.
+  - **Deviasi tercatat (disetujui AGY):** tambahan `audit/store_postgres.rs` & `tests/repositories_test.rs`; audit `request_id` menolak whitespace internal; `Database` memakai `Debug` yang meredaksi pool; test gap memakai hash unik per run agar idempoten.
+  - **Verifikasi (2026-11-30):** workspace **176 test PASS**; live PostgreSQL **7/7 PASS** (trigger menolak UPDATE/DELETE, 2 append konkuren valid, gap `ON CONFLICT`, partial-unique turn guard, version guard + archive, `content_sha256` review rules) dan **idempoten saat dijalankan ulang**; `cargo llvm-cov --workspace --fail-under-lines 80` → **80.62% lines**; `gitleaks` 0 leaks; `cargo tree -i openssl-sys` → tidak ada paket; `bash ./init.sh` → `=== Verification Complete ===`.
+  - Dependencies: Tasks 1–2
   - Dependencies: Tasks 1–2
 
 ### Checkpoint 1 (setelah Tasks 1–3)
-- [ ] Compile bersih tanpa OpenSSL, `zero_db_policy` PASS, migrasi idempoten, rantai audit milidetik + trigger + `verify` parsial terbukti, coverage offline ≥ 80%.
+- [x] Compile bersih tanpa OpenSSL (`cargo tree -i openssl-sys` → tidak ada paket), `zero_db_policy` PASS, migrasi idempoten (0001–0004 dari nol di PostgreSQL 18.6), rantai audit milidetik + trigger + `verify` parsial terbukti, `llvm-cov` 80.62% lines.
 
 ## Phase 2: State Machine, Retrieval, Registrasi & Aset (Tasks 4–6)
 

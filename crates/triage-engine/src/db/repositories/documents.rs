@@ -1,0 +1,547 @@
+//! `DocumentRepository`: canonical SOP registry with advisory-locked version promotion
+//! (binding note AGY: no `&mut PgConnection` leaks through the trait).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::types::Json;
+use sqlx::{PgPool, Row};
+use tokio::sync::Mutex;
+
+use crate::db::repositories::{
+    parse_segment, parse_source_type, segment_to_str, source_type_to_str,
+};
+use crate::db::{clamp_limit, map_db_error, Page, PageCursor};
+use crate::error::{TriageError, TriageErrorCode};
+use sop_core::{SopSegment, SourceType};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentRecord {
+    pub doc_id: String,
+    pub source_filename: String,
+    pub segment: SopSegment,
+    pub source_type: SourceType,
+    pub role_acl: Vec<String>,
+    pub active_version: i32,
+    pub latest_ingested_version: i32,
+    pub valid_from: DateTime<Utc>,
+    pub is_archived: bool,
+    pub chunk_count: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentSummary {
+    pub doc_id: String,
+    pub source_filename: String,
+    pub segment: SopSegment,
+    pub source_type: SourceType,
+    pub active_version: i32,
+    pub latest_ingested_version: i32,
+    pub valid_from: DateTime<Utc>,
+    pub is_archived: bool,
+    pub chunk_count: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentPromotion {
+    pub doc_id: String,
+    pub source_filename: String,
+    pub segment: SopSegment,
+    pub source_type: SourceType,
+    pub role_acl: Vec<String>,
+    pub new_version: i32,
+    pub valid_from: DateTime<Utc>,
+    pub chunk_count: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentFilter {
+    pub segment: Option<SopSegment>,
+    pub source_type: Option<SourceType>,
+    pub query: Option<String>,
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionDecision {
+    pub allowed: bool,
+    pub registry_version: Option<i32>,
+}
+
+fn validate_doc_id(doc_id: &str) -> Result<(), TriageError> {
+    if doc_id.trim().is_empty() || doc_id != doc_id.trim() {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "doc_id must be non-empty and trimmed",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_acl(role_acl: &[String]) -> Result<(), TriageError> {
+    if role_acl.is_empty() {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "role_acl must not be empty",
+        ));
+    }
+    Ok(())
+}
+
+#[async_trait]
+pub trait DocumentRepository: Send + Sync {
+    async fn get(&self, doc_id: &str) -> Result<Option<DocumentRecord>, TriageError>;
+    async fn list(
+        &self,
+        filter: &DocumentFilter,
+        limit: i64,
+        cursor: Option<PageCursor>,
+    ) -> Result<Page<DocumentSummary>, TriageError>;
+    /// Serialises on `hashtext(doc_id)` and reports whether `incoming_version` may become
+    /// the active version (never older than the registry unless `allow_rollback`).
+    async fn verify_version_locked(
+        &self,
+        doc_id: &str,
+        incoming_version: i32,
+        allow_rollback: bool,
+    ) -> Result<VersionDecision, TriageError>;
+    async fn promote_version(&self, promotion: &DocumentPromotion) -> Result<(), TriageError>;
+    async fn archive(&self, doc_id: &str, archived_at: DateTime<Utc>) -> Result<bool, TriageError>;
+}
+
+// ---------------------------------------------------------------- PostgreSQL
+
+#[derive(Clone)]
+pub struct SqlxDocumentRepository {
+    pool: PgPool,
+}
+
+impl SqlxDocumentRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    fn row_to_record(row: &sqlx::postgres::PgRow) -> Result<DocumentRecord, TriageError> {
+        let role_acl: Json<Vec<String>> = row.get("role_acl");
+        Ok(DocumentRecord {
+            doc_id: row.get("doc_id"),
+            source_filename: row.get("source_filename"),
+            segment: parse_segment(&row.get::<String, _>("segment"))?,
+            source_type: parse_source_type(&row.get::<String, _>("source_type"))?,
+            role_acl: role_acl.0,
+            active_version: row.get("active_version"),
+            latest_ingested_version: row.get("latest_ingested_version"),
+            valid_from: row.get("valid_from"),
+            is_archived: row.get("is_archived"),
+            chunk_count: row.get("chunk_count"),
+            updated_at: row.get("updated_at"),
+        })
+    }
+
+    fn summary_to_page(
+        rows: Vec<sqlx::postgres::PgRow>,
+        limit: i64,
+    ) -> Result<Page<DocumentSummary>, TriageError> {
+        let mut items = Vec::new();
+        for row in &rows {
+            items.push(DocumentSummary {
+                doc_id: row.get("doc_id"),
+                source_filename: row.get("source_filename"),
+                segment: parse_segment(&row.get::<String, _>("segment"))?,
+                source_type: parse_source_type(&row.get::<String, _>("source_type"))?,
+                active_version: row.get("active_version"),
+                latest_ingested_version: row.get("latest_ingested_version"),
+                valid_from: row.get("valid_from"),
+                is_archived: row.get("is_archived"),
+                chunk_count: row.get("chunk_count"),
+                updated_at: row.get("updated_at"),
+            });
+        }
+        let next_cursor = if rows.len() as i64 > limit {
+            items.pop();
+            items
+                .last()
+                .map(|last| PageCursor::new(last.updated_at, last.doc_id.clone()).encode())
+        } else {
+            None
+        };
+        Ok(Page::new(items, next_cursor))
+    }
+}
+
+#[async_trait]
+impl DocumentRepository for SqlxDocumentRepository {
+    async fn get(&self, doc_id: &str) -> Result<Option<DocumentRecord>, TriageError> {
+        validate_doc_id(doc_id)?;
+        let row = sqlx::query("SELECT doc_id, source_filename, segment, source_type, role_acl, active_version, latest_ingested_version, valid_from, is_archived, chunk_count, updated_at FROM sop_documents WHERE doc_id = $1")
+        .bind(doc_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_db_error("get document", err))?;
+        match row {
+            Some(row) => Self::row_to_record(&row).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn list(
+        &self,
+        filter: &DocumentFilter,
+        limit: i64,
+        cursor: Option<PageCursor>,
+    ) -> Result<Page<DocumentSummary>, TriageError> {
+        let limit = clamp_limit(limit);
+        let (cursor_ts, cursor_id) = match &cursor {
+            Some(cursor) => (Some(cursor.timestamp()?), Some(cursor.id.clone())),
+            None => (None, None),
+        };
+        let rows = sqlx::query("SELECT doc_id, source_filename, segment, source_type, role_acl, active_version, latest_ingested_version, valid_from, is_archived, chunk_count, updated_at FROM sop_documents \
+             WHERE ($1::text IS NULL OR segment = $1) \
+               AND ($2::text IS NULL OR source_type = $2) \
+               AND ($3::bool OR is_archived = FALSE) \
+               AND ($4::text IS NULL OR source_filename ILIKE '%' || $4 || '%') \
+               AND ($5::timestamptz IS NULL OR (updated_at, doc_id) < ($5::timestamptz, $6::text)) \
+             ORDER BY updated_at DESC, doc_id DESC LIMIT $7")
+        .bind(filter.segment.map(segment_to_str))
+        .bind(filter.source_type.map(source_type_to_str))
+        .bind(filter.include_archived)
+        .bind(filter.query.as_deref())
+        .bind(cursor_ts)
+        .bind(cursor_id)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("list documents", err))?;
+        Self::summary_to_page(rows, limit)
+    }
+
+    async fn verify_version_locked(
+        &self,
+        doc_id: &str,
+        incoming_version: i32,
+        allow_rollback: bool,
+    ) -> Result<VersionDecision, TriageError> {
+        validate_doc_id(doc_id)?;
+        if incoming_version <= 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "incoming_version must be > 0",
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_db_error("begin version guard", err))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(doc_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("lock document", err))?;
+        let row = sqlx::query("SELECT active_version FROM sop_documents WHERE doc_id = $1")
+            .bind(doc_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("read active version", err))?;
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error("commit version guard", err))?;
+        match row {
+            None => Ok(VersionDecision {
+                allowed: true,
+                registry_version: None,
+            }),
+            Some(row) => {
+                let active: i32 = row.get("active_version");
+                Ok(VersionDecision {
+                    allowed: allow_rollback || incoming_version >= active,
+                    registry_version: Some(active),
+                })
+            }
+        }
+    }
+
+    async fn promote_version(&self, promotion: &DocumentPromotion) -> Result<(), TriageError> {
+        validate_doc_id(&promotion.doc_id)?;
+        validate_acl(&promotion.role_acl)?;
+        if promotion.new_version <= 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "new_version must be > 0",
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_db_error("begin promotion", err))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&promotion.doc_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("lock document for promotion", err))?;
+        sqlx::query(
+            "INSERT INTO sop_documents \
+             (doc_id, source_filename, segment, source_type, role_acl, active_version, \
+              latest_ingested_version, valid_from, chunk_count, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9) \
+             ON CONFLICT (doc_id) DO UPDATE SET \
+               source_filename = EXCLUDED.source_filename, \
+               segment = EXCLUDED.segment, \
+               source_type = EXCLUDED.source_type, \
+               role_acl = EXCLUDED.role_acl, \
+               active_version = EXCLUDED.active_version, \
+               latest_ingested_version = GREATEST(sop_documents.latest_ingested_version, EXCLUDED.latest_ingested_version), \
+               valid_from = EXCLUDED.valid_from, \
+               chunk_count = EXCLUDED.chunk_count, \
+               updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&promotion.doc_id)
+        .bind(&promotion.source_filename)
+        .bind(segment_to_str(promotion.segment))
+        .bind(source_type_to_str(promotion.source_type))
+        .bind(Json(&promotion.role_acl))
+        .bind(promotion.new_version)
+        .bind(promotion.valid_from)
+        .bind(promotion.chunk_count)
+        .bind(promotion.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("promote document version", err))?;
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error("commit promotion", err))?;
+        Ok(())
+    }
+
+    async fn archive(&self, doc_id: &str, archived_at: DateTime<Utc>) -> Result<bool, TriageError> {
+        validate_doc_id(doc_id)?;
+        let affected = sqlx::query(
+            "UPDATE sop_documents SET is_archived = TRUE, updated_at = $2 \
+             WHERE doc_id = $1 AND is_archived = FALSE",
+        )
+        .bind(doc_id)
+        .bind(archived_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_db_error("archive document", err))?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+}
+
+// ---------------------------------------------------------------- in-memory fake
+
+#[derive(Debug, Default)]
+pub struct InMemoryDocumentRepository {
+    documents: Mutex<Vec<DocumentRecord>>,
+    lock: Mutex<()>,
+}
+
+impl InMemoryDocumentRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn seed(&self, document: DocumentRecord) {
+        self.documents.lock().await.push(document);
+    }
+}
+
+#[async_trait]
+impl DocumentRepository for InMemoryDocumentRepository {
+    async fn get(&self, doc_id: &str) -> Result<Option<DocumentRecord>, TriageError> {
+        validate_doc_id(doc_id)?;
+        Ok(self
+            .documents
+            .lock()
+            .await
+            .iter()
+            .find(|document| document.doc_id == doc_id)
+            .cloned())
+    }
+
+    async fn list(
+        &self,
+        filter: &DocumentFilter,
+        limit: i64,
+        cursor: Option<PageCursor>,
+    ) -> Result<Page<DocumentSummary>, TriageError> {
+        let limit = clamp_limit(limit);
+        let cursor_key = match &cursor {
+            Some(cursor) => Some((cursor.timestamp()?, cursor.id.clone())),
+            None => None,
+        };
+        let query = filter
+            .query
+            .as_ref()
+            .map(|value| value.to_ascii_lowercase());
+        let mut items: Vec<DocumentSummary> = self
+            .documents
+            .lock()
+            .await
+            .iter()
+            .filter(|document| filter.include_archived || !document.is_archived)
+            .filter(|document| {
+                filter
+                    .segment
+                    .map(|segment| segment == document.segment)
+                    .unwrap_or(true)
+            })
+            .filter(|document| {
+                filter
+                    .source_type
+                    .map(|source_type| source_type == document.source_type)
+                    .unwrap_or(true)
+            })
+            .filter(|document| match &query {
+                Some(needle) => document
+                    .source_filename
+                    .to_ascii_lowercase()
+                    .contains(needle),
+                None => true,
+            })
+            .filter(|document| match &cursor_key {
+                Some((timestamp, id)) => {
+                    document.updated_at < *timestamp
+                        || (document.updated_at == *timestamp && document.doc_id < *id)
+                }
+                None => true,
+            })
+            .map(|document| DocumentSummary {
+                doc_id: document.doc_id.clone(),
+                source_filename: document.source_filename.clone(),
+                segment: document.segment,
+                source_type: document.source_type,
+                active_version: document.active_version,
+                latest_ingested_version: document.latest_ingested_version,
+                valid_from: document.valid_from,
+                is_archived: document.is_archived,
+                chunk_count: document.chunk_count,
+                updated_at: document.updated_at,
+            })
+            .collect();
+        items.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.doc_id.cmp(&left.doc_id))
+        });
+        let next_cursor = if items.len() as i64 > limit {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|last| PageCursor::new(last.updated_at, last.doc_id.clone()).encode())
+        } else {
+            None
+        };
+        Ok(Page::new(items, next_cursor))
+    }
+
+    async fn verify_version_locked(
+        &self,
+        doc_id: &str,
+        incoming_version: i32,
+        allow_rollback: bool,
+    ) -> Result<VersionDecision, TriageError> {
+        validate_doc_id(doc_id)?;
+        if incoming_version <= 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "incoming_version must be > 0",
+            ));
+        }
+        let _guard = self.lock.lock().await;
+        let active = self
+            .documents
+            .lock()
+            .await
+            .iter()
+            .find(|document| document.doc_id == doc_id)
+            .map(|document| document.active_version);
+        match active {
+            None => Ok(VersionDecision {
+                allowed: true,
+                registry_version: None,
+            }),
+            Some(active) => Ok(VersionDecision {
+                allowed: allow_rollback || incoming_version >= active,
+                registry_version: Some(active),
+            }),
+        }
+    }
+
+    async fn promote_version(&self, promotion: &DocumentPromotion) -> Result<(), TriageError> {
+        validate_doc_id(&promotion.doc_id)?;
+        validate_acl(&promotion.role_acl)?;
+        if promotion.new_version <= 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "new_version must be > 0",
+            ));
+        }
+        let _guard = self.lock.lock().await;
+        let mut documents = self.documents.lock().await;
+        match documents
+            .iter_mut()
+            .find(|document| document.doc_id == promotion.doc_id)
+        {
+            Some(existing) => {
+                existing.source_filename = promotion.source_filename.clone();
+                existing.segment = promotion.segment;
+                existing.source_type = promotion.source_type;
+                existing.role_acl = promotion.role_acl.clone();
+                existing.active_version = promotion.new_version;
+                existing.latest_ingested_version =
+                    existing.latest_ingested_version.max(promotion.new_version);
+                existing.valid_from = promotion.valid_from;
+                existing.chunk_count = promotion.chunk_count;
+                existing.updated_at = promotion.updated_at;
+            }
+            None => documents.push(DocumentRecord {
+                doc_id: promotion.doc_id.clone(),
+                source_filename: promotion.source_filename.clone(),
+                segment: promotion.segment,
+                source_type: promotion.source_type,
+                role_acl: promotion.role_acl.clone(),
+                active_version: promotion.new_version,
+                latest_ingested_version: promotion.new_version,
+                valid_from: promotion.valid_from,
+                is_archived: false,
+                chunk_count: promotion.chunk_count,
+                updated_at: promotion.updated_at,
+            }),
+        }
+        Ok(())
+    }
+
+    async fn archive(&self, doc_id: &str, archived_at: DateTime<Utc>) -> Result<bool, TriageError> {
+        validate_doc_id(doc_id)?;
+        let mut documents = self.documents.lock().await;
+        let document = documents
+            .iter_mut()
+            .find(|document| document.doc_id == doc_id)
+            .ok_or_else(|| {
+                TriageError::new(TriageErrorCode::DocumentNotFound, "document does not exist")
+            })?;
+        if document.is_archived {
+            return Ok(false);
+        }
+        document.is_archived = true;
+        document.updated_at = archived_at;
+        Ok(true)
+    }
+}
+
+/// Role list used by the asset gate; kept here so both adapters share one parser.
+pub fn parse_role_acl(value: &Value) -> Result<Vec<String>, TriageError> {
+    serde_json::from_value(value.clone()).map_err(|_| {
+        TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "role_acl must be a JSON array of strings",
+        )
+    })
+}

@@ -12,6 +12,12 @@ pub mod error;
 pub mod http_client;
 pub mod models;
 
+pub use audit::chain::{
+    build_record, compute_record_hash, genesis_hash, truncate_to_millis, verify_records,
+    AuditAppend, AuditChain, AuditRecord, AuditStore, AuditVerifyReport, InMemoryAuditStore,
+};
+pub use audit::events::ChainedAuditSink;
+pub use audit::store_postgres::PostgresAuditStore;
 pub use audit::{AuditEvent, AuditEventKind, AuditSink, InMemoryAuditSink};
 pub use auth::jwt::{AccessClaims, JwtConfig, JwtSigner};
 pub use auth::middleware::{AppState, AuthUser, RequireAdmin};
@@ -24,9 +30,26 @@ pub use config::{
     DEFAULT_JWT_ISSUER, MAX_ACCESS_TOKEN_TTL_SECS, MAX_REFRESH_TOKEN_TTL_SECS,
     MIN_JWT_SECRET_BYTES,
 };
+pub use db::pool::Database;
+pub use db::repositories::assets::{
+    AssetFilter, AssetRecord, AssetRepository, AssetSummary, AssetUpsert, InMemoryAssetRepository,
+    ReviewDecision, ReviewOutcome, SqlxAssetRepository,
+};
+pub use db::repositories::documents::{
+    DocumentFilter, DocumentPromotion, DocumentRecord, DocumentRepository, DocumentSummary,
+    InMemoryDocumentRepository, SqlxDocumentRepository, VersionDecision,
+};
+pub use db::repositories::gaps::{
+    GapFilter, GapRecord, GapRepository, GapStatus, InMemoryGapRepository, SqlxGapRepository,
+};
+pub use db::repositories::sessions::{
+    InMemorySessionRepository, NewHandover, NewMessage, NewSession, SessionRecord,
+    SessionRepository, SessionSummary, SqlxSessionRepository, StageAdvance,
+};
+pub use db::repositories::users::SqlxUserRepository;
 pub use db::{
-    InMemoryRefreshTokenRepository, InMemoryUserRepository, RefreshTokenRecord,
-    RefreshTokenRepository, UserRecord, UserRepository,
+    InMemoryRefreshTokenRepository, Page, PageCursor, RefreshTokenRecord, RefreshTokenRepository,
+    UserRecord, UserRepository,
 };
 pub use error::{TriageError, TriageErrorCode};
 pub use http_client::{build_outbound_client, OutboundClientConfig};

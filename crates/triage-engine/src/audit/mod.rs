@@ -4,6 +4,10 @@
 //! PostgreSQL hash-chained implementation lands in Task 3 behind the same trait.
 //! Events never carry passwords, raw tokens or unscrubbed payloads.
 
+pub mod chain;
+pub mod events;
+pub mod store_postgres;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;

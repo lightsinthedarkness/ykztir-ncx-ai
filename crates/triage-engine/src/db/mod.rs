@@ -5,12 +5,147 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use chrono::{DateTime, TimeZone, Utc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::auth::rbac::Role;
 use crate::error::{TriageError, TriageErrorCode};
+
+pub mod pool;
+pub mod repositories;
+
+/// Maximum page size accepted by any keyset-paginated listing.
+pub const MAX_PAGE_LIMIT: i64 = 100;
+
+pub fn clamp_limit(limit: i64) -> i64 {
+    limit.clamp(1, MAX_PAGE_LIMIT)
+}
+
+/// Opaque keyset cursor: `base64url(millis|id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageCursor {
+    pub timestamp_millis: i64,
+    pub id: String,
+}
+
+impl PageCursor {
+    pub fn new(timestamp: DateTime<Utc>, id: impl Into<String>) -> Self {
+        Self {
+            timestamp_millis: timestamp.timestamp_millis(),
+            id: id.into(),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(format!("{}|{}", self.timestamp_millis, self.id))
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, TriageError> {
+        let bytes = URL_SAFE_NO_PAD.decode(raw.trim()).map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "cursor is not valid base64url",
+            )
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "cursor is not valid UTF-8",
+            )
+        })?;
+        let (millis, id) = text.split_once('|').ok_or_else(|| {
+            TriageError::new(TriageErrorCode::InvalidArgument, "cursor is malformed")
+        })?;
+        let timestamp_millis = millis.parse::<i64>().map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "cursor timestamp is malformed",
+            )
+        })?;
+        if id.is_empty() {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "cursor id is empty",
+            ));
+        }
+        Ok(Self {
+            timestamp_millis,
+            id: id.to_string(),
+        })
+    }
+
+    pub fn timestamp(&self) -> Result<DateTime<Utc>, TriageError> {
+        Utc.timestamp_millis_opt(self.timestamp_millis)
+            .single()
+            .ok_or_else(|| {
+                TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "cursor timestamp is out of range",
+                )
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+impl<T> Page<T> {
+    pub fn new(items: Vec<T>, next_cursor: Option<String>) -> Self {
+        Self { items, next_cursor }
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            next_cursor: None,
+        }
+    }
+}
+
+/// Maps a `sqlx` failure onto the engine taxonomy without leaking SQL text to clients.
+pub fn map_db_error(context: &str, err: sqlx::Error) -> TriageError {
+    let message = format!("{context} failed: {err}");
+    match &err {
+        sqlx::Error::RowNotFound => TriageError::new(
+            TriageErrorCode::Internal,
+            format!("{context}: row not found"),
+        ),
+        sqlx::Error::PoolTimedOut => TriageError::new(
+            TriageErrorCode::DependencyUnavailable,
+            format!("{context}: connection pool timed out"),
+        ),
+        sqlx::Error::Io(_) | sqlx::Error::PoolClosed => TriageError::new(
+            TriageErrorCode::DependencyUnavailable,
+            format!("{context}: database is unavailable"),
+        ),
+        sqlx::Error::Database(db_err) => match db_err.code().as_deref() {
+            Some("23514") => TriageError::new(TriageErrorCode::InvalidArgument, message),
+            Some("23503") => TriageError::new(TriageErrorCode::Internal, message),
+            _ => TriageError::new(TriageErrorCode::Internal, message),
+        },
+        _ => TriageError::new(TriageErrorCode::Internal, message),
+    }
+}
+
+/// True when `err` is a unique violation raised by the named constraint.
+pub fn is_unique_violation(err: &sqlx::Error, constraint: &str) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => {
+            db_err.code().as_deref() == Some("23505")
+                && db_err
+                    .constraint()
+                    .map(|name| name == constraint)
+                    .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct UserRecord {

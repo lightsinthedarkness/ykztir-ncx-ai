@@ -1,0 +1,632 @@
+//! `SessionRepository`: triage session state, turns and handover notes (spec §4.2 / §4.4).
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::types::Json;
+use sqlx::{PgPool, Row};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::db::repositories::{parse_segment, segment_to_str};
+use crate::db::{clamp_limit, is_unique_violation, map_db_error, Page, PageCursor};
+use crate::error::{TriageError, TriageErrorCode};
+use sop_core::SopSegment;
+
+/// Constraint that guards one user message per turn (binding note AGY).
+pub const ONE_USER_TURN_CONSTRAINT: &str = "triage_messages_one_user_per_turn";
+pub const STAGES: [&str; 4] = ["INTERVIEW", "ANALYZE", "CONFIRM", "VERDICT"];
+pub const MESSAGE_ROLES: [&str; 4] = ["user", "assistant", "tool", "system"];
+const MAX_MESSAGES_PER_TURN: usize = 8;
+
+pub fn validate_stage(stage: &str) -> Result<(), TriageError> {
+    if STAGES.contains(&stage) {
+        Ok(())
+    } else {
+        Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "stage must be one of INTERVIEW/ANALYZE/CONFIRM/VERDICT",
+        ))
+    }
+}
+
+fn validate_message(message: &NewMessage) -> Result<(), TriageError> {
+    if message.turn_index < 0 {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "turn_index must be >= 0",
+        ));
+    }
+    if !MESSAGE_ROLES.contains(&message.role.as_str()) {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "message role must be user/assistant/tool/system",
+        ));
+    }
+    if message.content.trim().is_empty() {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "message content must not be blank",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewSession {
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    pub segment: Option<SopSegment>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRecord {
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    pub segment: Option<SopSegment>,
+    pub stage: String,
+    pub fast_path: bool,
+    pub verdict_kind: Option<String>,
+    pub slots: Value,
+    pub turn_count: i32,
+    pub hops: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+impl SessionRecord {
+    pub fn is_closed(&self) -> bool {
+        self.closed_at.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummary {
+    pub session_id: Uuid,
+    pub stage: String,
+    pub segment: Option<SopSegment>,
+    pub turn_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMessage {
+    pub message_id: Uuid,
+    pub session_id: Uuid,
+    pub turn_index: i32,
+    pub role: String,
+    pub content: String,
+    pub tool_name: Option<String>,
+    pub is_error: Option<bool>,
+    pub citations: Option<Value>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageAdvance {
+    pub stage: String,
+    pub verdict_kind: Option<String>,
+    pub slots: Value,
+    pub turn_count: i32,
+    pub hops: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewHandover {
+    pub handover_id: Uuid,
+    pub session_id: Uuid,
+    pub created_by: Uuid,
+    pub markdown: String,
+    pub citations: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[async_trait]
+pub trait SessionRepository: Send + Sync {
+    async fn create(&self, session: &NewSession) -> Result<(), TriageError>;
+    async fn load(&self, session_id: Uuid) -> Result<Option<SessionRecord>, TriageError>;
+    async fn count_open(&self, user_id: Uuid) -> Result<i64, TriageError>;
+    /// Applies the stage transition and appends the turn's messages in one unit of work.
+    /// A duplicate user message for the same turn surfaces as `409 STAGE_CONFLICT`
+    /// (`reason = TURN_IN_FLIGHT`).
+    async fn apply_turn(
+        &self,
+        session_id: Uuid,
+        advance: &StageAdvance,
+        messages: &[NewMessage],
+    ) -> Result<(), TriageError>;
+    /// Sets `closed_at` once; returns `false` when the session was already closed.
+    async fn close(&self, session_id: Uuid, closed_at: DateTime<Utc>) -> Result<bool, TriageError>;
+    async fn insert_handover(&self, handover: &NewHandover) -> Result<(), TriageError>;
+    async fn list_for_user(
+        &self,
+        user_id: Uuid,
+        include_closed: bool,
+        limit: i64,
+        cursor: Option<PageCursor>,
+    ) -> Result<Page<SessionSummary>, TriageError>;
+}
+
+fn turn_in_flight() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::StageConflict,
+        "another turn for this session is already in flight",
+    )
+    .with_details(serde_json::json!({ "reason": "TURN_IN_FLIGHT" }))
+}
+
+// ---------------------------------------------------------------- PostgreSQL
+
+#[derive(Clone)]
+pub struct SqlxSessionRepository {
+    pool: PgPool,
+}
+
+impl SqlxSessionRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    fn row_to_session(row: &sqlx::postgres::PgRow) -> Result<SessionRecord, TriageError> {
+        let segment_raw: Option<String> = row.get("segment");
+        let segment = match segment_raw {
+            Some(raw) => Some(parse_segment(&raw)?),
+            None => None,
+        };
+        let slots: Json<Value> = row.get("slots");
+        Ok(SessionRecord {
+            session_id: row.get("session_id"),
+            user_id: row.get("user_id"),
+            segment,
+            stage: row.get("stage"),
+            fast_path: row.get("fast_path"),
+            verdict_kind: row.get("verdict_kind"),
+            slots: slots.0,
+            turn_count: row.get("turn_count"),
+            hops: row.get("hops"),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+            closed_at: row.get("closed_at"),
+        })
+    }
+
+    fn summary_to_page(
+        rows: Vec<sqlx::postgres::PgRow>,
+        limit: i64,
+    ) -> Result<Page<SessionSummary>, TriageError> {
+        let mut items = Vec::new();
+        for row in &rows {
+            let segment_raw: Option<String> = row.get("segment");
+            let segment = match segment_raw {
+                Some(raw) => Some(parse_segment(&raw)?),
+                None => None,
+            };
+            items.push(SessionSummary {
+                session_id: row.get("session_id"),
+                stage: row.get("stage"),
+                segment,
+                turn_count: row.get("turn_count"),
+                created_at: row.get("created_at"),
+                updated_at: row.get("updated_at"),
+                closed_at: row.get("closed_at"),
+            });
+        }
+        let next_cursor = if rows.len() as i64 > limit {
+            items.pop();
+            items
+                .last()
+                .map(|last| PageCursor::new(last.created_at, last.session_id.to_string()).encode())
+        } else {
+            None
+        };
+        Ok(Page::new(items, next_cursor))
+    }
+}
+
+#[async_trait]
+impl SessionRepository for SqlxSessionRepository {
+    async fn create(&self, session: &NewSession) -> Result<(), TriageError> {
+        sqlx::query(
+            "INSERT INTO triage_sessions (session_id, user_id, segment, stage, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'INTERVIEW', $4, $4)",
+        )
+        .bind(session.session_id)
+        .bind(session.user_id)
+        .bind(session.segment.map(segment_to_str))
+        .bind(session.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_db_error("create session", err))?;
+        Ok(())
+    }
+
+    async fn load(&self, session_id: Uuid) -> Result<Option<SessionRecord>, TriageError> {
+        let row = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, created_at, updated_at, closed_at FROM triage_sessions WHERE session_id = $1")
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_db_error("load session", err))?;
+        match row {
+            Some(row) => Self::row_to_session(&row).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn count_open(&self, user_id: Uuid) -> Result<i64, TriageError> {
+        let row = sqlx::query(
+            "SELECT count(*) AS open_sessions FROM triage_sessions \
+             WHERE user_id = $1 AND closed_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| map_db_error("count open sessions", err))?;
+        Ok(row.get::<i64, _>("open_sessions"))
+    }
+
+    async fn apply_turn(
+        &self,
+        session_id: Uuid,
+        advance: &StageAdvance,
+        messages: &[NewMessage],
+    ) -> Result<(), TriageError> {
+        validate_stage(&advance.stage)?;
+        if messages.len() > MAX_MESSAGES_PER_TURN {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                format!("at most {MAX_MESSAGES_PER_TURN} messages per turn"),
+            ));
+        }
+        for message in messages {
+            validate_message(message)?;
+            if message.session_id != session_id {
+                return Err(TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "message belongs to a different session",
+                ));
+            }
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_db_error("begin turn transaction", err))?;
+
+        for message in messages {
+            sqlx::query(
+                "INSERT INTO triage_messages \
+                 (message_id, session_id, turn_index, role, content, tool_name, is_error, citations, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(message.message_id)
+            .bind(message.session_id)
+            .bind(message.turn_index)
+            .bind(&message.role)
+            .bind(&message.content)
+            .bind(message.tool_name.as_deref())
+            .bind(message.is_error)
+            .bind(message.citations.as_ref().map(Json))
+            .bind(message.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                if is_unique_violation(&err, ONE_USER_TURN_CONSTRAINT) {
+                    turn_in_flight()
+                } else {
+                    map_db_error("append turn message", err)
+                }
+            })?;
+        }
+
+        let updated = sqlx::query(
+            "UPDATE triage_sessions \
+             SET stage = $2, verdict_kind = $3, slots = $4, turn_count = $5, hops = $6, updated_at = $7 \
+             WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .bind(&advance.stage)
+        .bind(advance.verdict_kind.as_deref())
+        .bind(Json(&advance.slots))
+        .bind(advance.turn_count)
+        .bind(advance.hops)
+        .bind(advance.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| map_db_error("advance session", err))?
+        .rows_affected();
+        if updated == 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::SessionNotFound,
+                "session does not exist",
+            ));
+        }
+
+        tx.commit()
+            .await
+            .map_err(|err| map_db_error("commit turn transaction", err))?;
+        Ok(())
+    }
+
+    async fn close(&self, session_id: Uuid, closed_at: DateTime<Utc>) -> Result<bool, TriageError> {
+        let affected = sqlx::query(
+            "UPDATE triage_sessions SET closed_at = $2, updated_at = now() \
+             WHERE session_id = $1 AND closed_at IS NULL",
+        )
+        .bind(session_id)
+        .bind(closed_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_db_error("close session", err))?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    async fn insert_handover(&self, handover: &NewHandover) -> Result<(), TriageError> {
+        if handover.markdown.trim().is_empty() {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "handover markdown must not be blank",
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO handover_notes (handover_id, session_id, created_by, markdown, citations, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(handover.handover_id)
+        .bind(handover.session_id)
+        .bind(handover.created_by)
+        .bind(&handover.markdown)
+        .bind(Json(&handover.citations))
+        .bind(handover.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| map_db_error("insert handover", err))?;
+        Ok(())
+    }
+
+    async fn list_for_user(
+        &self,
+        user_id: Uuid,
+        include_closed: bool,
+        limit: i64,
+        cursor: Option<PageCursor>,
+    ) -> Result<Page<SessionSummary>, TriageError> {
+        let limit = clamp_limit(limit);
+        let (cursor_ts, cursor_id) = match &cursor {
+            Some(cursor) => (Some(cursor.timestamp()?), Some(cursor.id.clone())),
+            None => (None, None),
+        };
+        let rows = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, created_at, updated_at, closed_at FROM triage_sessions \
+             WHERE user_id = $1 \
+               AND ($2::bool OR closed_at IS NULL) \
+               AND ($3::timestamptz IS NULL OR (created_at, session_id) < ($3::timestamptz, $4::uuid)) \
+             ORDER BY created_at DESC, session_id DESC LIMIT $5")
+        .bind(user_id)
+        .bind(include_closed)
+        .bind(cursor_ts)
+        .bind(cursor_id)
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("list sessions", err))?;
+        Self::summary_to_page(rows, limit)
+    }
+}
+
+// ---------------------------------------------------------------- in-memory fake
+
+#[derive(Debug, Default)]
+pub struct InMemorySessionRepository {
+    sessions: Mutex<Vec<SessionRecord>>,
+    messages: Mutex<Vec<NewMessage>>,
+    handovers: Mutex<Vec<NewHandover>>,
+}
+
+impl InMemorySessionRepository {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn handovers(&self) -> Vec<NewHandover> {
+        self.handovers.lock().await.clone()
+    }
+
+    pub async fn messages_for(&self, session_id: Uuid) -> Vec<NewMessage> {
+        self.messages
+            .lock()
+            .await
+            .iter()
+            .filter(|message| message.session_id == session_id)
+            .cloned()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SessionRepository for InMemorySessionRepository {
+    async fn create(&self, session: &NewSession) -> Result<(), TriageError> {
+        let mut sessions = self.sessions.lock().await;
+        if sessions
+            .iter()
+            .any(|existing| existing.session_id == session.session_id)
+        {
+            return Err(TriageError::new(
+                TriageErrorCode::StageConflict,
+                "session already exists",
+            ));
+        }
+        sessions.push(SessionRecord {
+            session_id: session.session_id,
+            user_id: session.user_id,
+            segment: session.segment,
+            stage: "INTERVIEW".to_string(),
+            fast_path: false,
+            verdict_kind: None,
+            slots: Value::Object(serde_json::Map::new()),
+            turn_count: 0,
+            hops: 0,
+            created_at: session.created_at,
+            updated_at: session.created_at,
+            closed_at: None,
+        });
+        Ok(())
+    }
+
+    async fn load(&self, session_id: Uuid) -> Result<Option<SessionRecord>, TriageError> {
+        Ok(self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .find(|session| session.session_id == session_id)
+            .cloned())
+    }
+
+    async fn count_open(&self, user_id: Uuid) -> Result<i64, TriageError> {
+        Ok(self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|session| session.user_id == user_id && session.closed_at.is_none())
+            .count() as i64)
+    }
+
+    async fn apply_turn(
+        &self,
+        session_id: Uuid,
+        advance: &StageAdvance,
+        messages: &[NewMessage],
+    ) -> Result<(), TriageError> {
+        validate_stage(&advance.stage)?;
+        if messages.len() > MAX_MESSAGES_PER_TURN {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                format!("at most {MAX_MESSAGES_PER_TURN} messages per turn"),
+            ));
+        }
+        let mut stored = self.messages.lock().await;
+        for message in messages {
+            validate_message(message)?;
+            if message.session_id != session_id {
+                return Err(TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "message belongs to a different session",
+                ));
+            }
+            if message.role == "user"
+                && stored.iter().any(|existing| {
+                    existing.session_id == session_id
+                        && existing.turn_index == message.turn_index
+                        && existing.role == "user"
+                })
+            {
+                return Err(turn_in_flight());
+            }
+        }
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.session_id == session_id)
+            .ok_or_else(|| {
+                TriageError::new(TriageErrorCode::SessionNotFound, "session does not exist")
+            })?;
+        session.stage = advance.stage.clone();
+        session.verdict_kind = advance.verdict_kind.clone();
+        session.slots = advance.slots.clone();
+        session.turn_count = advance.turn_count;
+        session.hops = advance.hops;
+        session.updated_at = advance.updated_at;
+        stored.extend(messages.iter().cloned());
+        Ok(())
+    }
+
+    async fn close(&self, session_id: Uuid, closed_at: DateTime<Utc>) -> Result<bool, TriageError> {
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions
+            .iter_mut()
+            .find(|session| session.session_id == session_id)
+            .ok_or_else(|| {
+                TriageError::new(TriageErrorCode::SessionNotFound, "session does not exist")
+            })?;
+        if session.closed_at.is_some() {
+            return Ok(false);
+        }
+        session.closed_at = Some(closed_at);
+        session.updated_at = closed_at;
+        Ok(true)
+    }
+
+    async fn insert_handover(&self, handover: &NewHandover) -> Result<(), TriageError> {
+        if handover.markdown.trim().is_empty() {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "handover markdown must not be blank",
+            ));
+        }
+        self.handovers.lock().await.push(handover.clone());
+        Ok(())
+    }
+
+    async fn list_for_user(
+        &self,
+        user_id: Uuid,
+        include_closed: bool,
+        limit: i64,
+        cursor: Option<PageCursor>,
+    ) -> Result<Page<SessionSummary>, TriageError> {
+        let limit = clamp_limit(limit);
+        let cursor_key = match &cursor {
+            Some(cursor) => Some((cursor.timestamp()?, cursor.id.clone())),
+            None => None,
+        };
+        let mut items: Vec<SessionSummary> = self
+            .sessions
+            .lock()
+            .await
+            .iter()
+            .filter(|session| session.user_id == user_id)
+            .filter(|session| include_closed || session.closed_at.is_none())
+            .map(|session| SessionSummary {
+                session_id: session.session_id,
+                stage: session.stage.clone(),
+                segment: session.segment,
+                turn_count: session.turn_count,
+                created_at: session.created_at,
+                updated_at: session.updated_at,
+                closed_at: session.closed_at,
+            })
+            .filter(|summary| match &cursor_key {
+                Some((timestamp, id)) => {
+                    summary.created_at < *timestamp
+                        || (summary.created_at == *timestamp
+                            && summary.session_id.to_string() < *id)
+                }
+                None => true,
+            })
+            .collect();
+        items.sort_by(|left, right| {
+            right.created_at.cmp(&left.created_at).then_with(|| {
+                right
+                    .session_id
+                    .to_string()
+                    .cmp(&left.session_id.to_string())
+            })
+        });
+        let next_cursor = if items.len() as i64 > limit {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|last| PageCursor::new(last.created_at, last.session_id.to_string()).encode())
+        } else {
+            None
+        };
+        Ok(Page::new(items, next_cursor))
+    }
+}

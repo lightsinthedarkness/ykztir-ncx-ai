@@ -41,6 +41,19 @@ export default tseslint.config(
         { name: "sessionStorage", message: "Tokens stay in memory (spec D1)." },
         { name: "indexedDB", message: "Tokens stay in memory (spec D1)." },
       ],
+      "no-restricted-properties": [
+        "error",
+        { object: "window", property: "localStorage", message: "Tokens stay in memory (spec D1)." },
+        { object: "window", property: "sessionStorage", message: "Tokens stay in memory (spec D1)." },
+        { object: "window", property: "indexedDB", message: "Tokens stay in memory (spec D1)." },
+        { object: "globalThis", property: "localStorage", message: "Tokens stay in memory (spec D1)." },
+        { object: "globalThis", property: "sessionStorage", message: "Tokens stay in memory (spec D1)." },
+        { object: "globalThis", property: "indexedDB", message: "Tokens stay in memory (spec D1)." },
+        { object: "self", property: "localStorage", message: "Tokens stay in memory (spec D1)." },
+        { object: "self", property: "sessionStorage", message: "Tokens stay in memory (spec D1)." },
+        { object: "self", property: "indexedDB", message: "Tokens stay in memory (spec D1)." },
+        { object: "document", property: "cookie", message: "Session cookies are out of scope; tokens stay in memory (spec D1)." },
+      ],
       "no-restricted-syntax": [
         "error",
         {
@@ -50,6 +63,22 @@ export default tseslint.config(
         {
           selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']",
           message: "Raw HTML is forbidden; render Markdown safely (spec D3).",
+        },
+        {
+          selector: "CallExpression[callee.property.name='setAttribute'][arguments.0.value='style']",
+          message: "setAttribute('style') bypasses the CSP; use a CSS class.",
+        },
+        {
+          selector: "AssignmentExpression[left.object.property.name='style']",
+          message: "Inline style mutation bypasses the CSP; use a CSS class.",
+        },
+        {
+          selector: "AssignmentExpression[left.property.name='style']",
+          message: "Inline style assignment bypasses the CSP; use a CSS class.",
+        },
+        {
+          selector: "AssignmentExpression[left.property.name=/^(inner|outer)HTML$/]",
+          message: "innerHTML/outerHTML injection is forbidden; render through React.",
         },
       ],
     },

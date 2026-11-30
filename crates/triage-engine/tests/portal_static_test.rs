@@ -19,7 +19,7 @@ use triage_engine::{InMemoryAuditSink, RateLimitConfig, UserRecord};
 const SECRET: &str = "unit-test-jwt-secret-0123456789abcdef";
 
 /// Locked wire value: the test must not simply echo the production constant.
-const EXPECTED_CSP: &str = "default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const EXPECTED_CSP: &str = "default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 const SHELL: &[u8] = b"<!doctype html><html lang=\"id\"><title>portal</title></html>";
 
@@ -194,6 +194,11 @@ async fn traversal_probes_are_rejected_before_disk_access() {
         "/app/C:%2fWindows/win.ini",
         "/app/foo%00.js",
         "/app/..%5cwin.ini",
+        "/app/%252e%252e/etc/passwd",
+        "/app/%255cwin.ini",
+        "/app/.env",
+        "/app/CON",
+        "/app/NUL.js",
     ] {
         let response = get(&app, uri).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "uri {uri}");
@@ -271,6 +276,54 @@ async fn oversized_files_are_not_served() {
     let app = app(Some(dist.path().to_path_buf()));
     let response = get(&app, "/app/assets/huge.js").await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn portal_responses_carry_baseline_security_headers() {
+    let dist = dist_with_shell();
+    let app = app(Some(dist.path().to_path_buf()));
+    let response = get(&app, "/app").await;
+    assert_eq!(header(&response, "x-content-type-options"), "nosniff");
+    assert_eq!(header(&response, "x-frame-options"), "DENY");
+    assert_eq!(header(&response, "referrer-policy"), "no-referrer");
+}
+
+#[tokio::test]
+async fn html_is_never_cached_anywhere_in_the_portal() {
+    let dist = dist_with_shell();
+    write(
+        &dist.path().join("assets/sneaky.html"),
+        b"<!doctype html><p>nested</p>",
+    );
+    let app = app(Some(dist.path().to_path_buf()));
+    for uri in [
+        "/app",
+        "/app/",
+        "/app/login",
+        "/app/index.html",
+        "/app/assets/sneaky.html",
+    ] {
+        let response = get(&app, uri).await;
+        assert_eq!(response.status(), StatusCode::OK, "uri {uri}");
+        assert_eq!(header(&response, "cache-control"), "no-store", "uri {uri}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_index_html_cannot_escape_the_root() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().expect("outside dir");
+    let secret = outside.path().join("secret.html");
+    write(&secret, b"outside-secret");
+    let dist = tempfile::tempdir().expect("dist dir");
+    symlink(&secret, dist.path().join("index.html")).expect("symlink index");
+
+    let app = app(Some(dist.path().to_path_buf()));
+    let response = get(&app, "/app").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(!body_text(response).await.contains("outside-secret"));
 }
 
 #[test]

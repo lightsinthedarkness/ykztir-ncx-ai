@@ -6,12 +6,14 @@
 //! PartialUpsert) -> TX B registry promotion + asset rows + DOCUMENT_REGISTERED audit.
 
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
 use serde_json::json;
 use sop_core::ExtractedAsset;
 use sop_memory_rag::{SopMemoryErrorCode, UpsertOptions};
+
+use crate::api::handlers::request_id_from;
 
 use crate::api::models::{
     review_status_label, ArchiveDocumentResponse, AssetListQuery, AssetListResponse,
@@ -106,6 +108,7 @@ fn stale_version_error(registry_version: Option<i32>, incoming: i32) -> TriageEr
 pub async fn register_ingest(
     State(state): State<ApiState>,
     RequireAdmin(principal): RequireAdmin,
+    headers: HeaderMap,
     Json(request): Json<IngestRegisterRequest>,
 ) -> Result<(StatusCode, Json<RegisterIngestResponse>), TriageError> {
     validate_ingest(&request)?;
@@ -193,7 +196,7 @@ pub async fn register_ingest(
                     "points_upserted": report.points_upserted,
                 }),
             )
-            .with_request_id(format!("ingest-{}", metadata.doc_id)),
+            .with_request_id(request_id_from(&headers)),
         )
         .await?;
 
@@ -292,6 +295,7 @@ pub async fn document_consistency(
 pub async fn archive_document(
     State(state): State<ApiState>,
     RequireAdmin(principal): RequireAdmin,
+    headers: HeaderMap,
     UrlPath(doc_id): UrlPath<String>,
 ) -> Result<Json<ArchiveDocumentResponse>, TriageError> {
     // Registry first: an unknown or already archived document never reaches Qdrant.
@@ -331,7 +335,7 @@ pub async fn archive_document(
                 Some(principal.user_id),
                 json!({ "doc_id": doc_id, "points_deactivated": points_deactivated }),
             )
-            .with_request_id(format!("archive-{doc_id}")),
+            .with_request_id(request_id_from(&headers)),
         )
         .await?;
     Ok(Json(ArchiveDocumentResponse {
@@ -366,6 +370,7 @@ pub async fn list_assets(
 pub async fn review_asset(
     State(state): State<ApiState>,
     RequireAdmin(principal): RequireAdmin,
+    headers: HeaderMap,
     UrlPath(asset_id): UrlPath<String>,
     Json(request): Json<ReviewAssetRequest>,
 ) -> Result<Json<ReviewAssetResponse>, TriageError> {
@@ -399,7 +404,7 @@ pub async fn review_asset(
                             "note_present": request.note.is_some(),
                         }),
                     )
-                    .with_request_id(format!("review-{asset_id}")),
+                    .with_request_id(request_id_from(&headers)),
                 )
                 .await?;
         }

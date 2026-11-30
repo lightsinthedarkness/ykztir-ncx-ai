@@ -384,7 +384,8 @@ async fn run_turn(
             None
         }
     });
-    let mut content = scrub_secrets(&request.content);
+    let scrubbed_request = scrub_secrets(&request.content);
+    let mut content = scrubbed_request.clone();
     if let Some(paste) = log_paste {
         content.push('\n');
         content.push_str(paste);
@@ -522,14 +523,22 @@ async fn run_turn(
     // the provider, which would otherwise overwrite it with model text.
     if let (None, Some(model)) = (decision.refusal, state.model()) {
         let system = format!(
-            "You are the on-prem SOP triage engine. Stage: {}. Segment: {:?}. \
-             Answer only from SOP citations; never execute SQL or connect to Oracle/Siebel.",
-            triage.stage, triage.slots.segment
+            "{} Stage: {}. Segment: {:?}. Answer only from SOP citations.",
+            crate::agent::agent_loop::SYSTEM_FRAME_RULE,
+            triage.stage,
+            triage.slots.segment
         );
+        let model_user_message = match log_paste {
+            Some(paste) => format!(
+                "{scrubbed_request}\n{}",
+                crate::agent::frame_untrusted_log_paste(paste, "user_paste")
+            ),
+            None => scrubbed_request,
+        };
         let completion = model
             .complete(CompletionRequest {
                 system,
-                messages: vec![ChatMessage::user(content.clone())],
+                messages: vec![ChatMessage::user(model_user_message)],
                 max_tokens: 1_024,
                 temperature: 0.0,
             })

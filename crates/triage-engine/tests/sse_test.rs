@@ -1299,3 +1299,84 @@ fn sse_encoder_orders_and_terminates() {
     );
     assert!(body.contains("\"request_id\":\"req\""));
 }
+
+struct CapturingModel {
+    last_system: Arc<std::sync::Mutex<Option<String>>>,
+    last_user: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+#[async_trait::async_trait]
+impl TriageModelClient for CapturingModel {
+    fn provider_id(&self) -> &'static str {
+        "capturing-test"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        if let Ok(mut guard) = self.last_system.lock() {
+            *guard = Some(request.system);
+        }
+        if let Ok(mut guard) = self.last_user.lock() {
+            *guard = request.messages.first().map(|msg| msg.content.clone());
+        }
+        Ok(CompletionResponse {
+            provider_id: "capturing-test".to_string(),
+            content: "Model framed reply".to_string(),
+            estimated_tokens: 4,
+            fallbacks: Vec::new(),
+        })
+    }
+
+    async fn health(&self) -> Result<(), TriageError> {
+        Ok(())
+    }
+}
+
+/// Regression (Whole-Branch Review): when `log_paste` is present and a model is wired, the
+/// pasted log must be wrapped inside `<untrusted_log_paste>` with `SYSTEM_FRAME_RULE`.
+#[tokio::test]
+async fn model_prompt_frames_untrusted_log_paste() {
+    let last_system = Arc::new(std::sync::Mutex::new(None));
+    let last_user = Arc::new(std::sync::Mutex::new(None));
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(CapturingModel {
+            last_system: last_system.clone(),
+            last_user: last_user.clone(),
+        })),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "EBIS prod error SBL-DAT-00225 pada order",
+            "log_paste": "2026-11-30 ERROR SBL-DAT-00225: raw log line"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let system = last_system
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("system prompt captured");
+    let user = last_user
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("user message captured");
+    assert!(system.contains("<untrusted_log_paste>"));
+    assert!(user.contains("<untrusted_log_paste origin=\"user_paste\""));
+    assert!(user.contains("</untrusted_log_paste>"));
+    assert!(user.contains("2026-11-30 ERROR SBL-DAT-00225: raw log line"));
+}

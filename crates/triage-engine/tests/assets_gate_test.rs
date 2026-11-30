@@ -895,3 +895,42 @@ async fn asset_list_supports_status_filter_and_is_admin_only() {
         );
     }
 }
+
+/// Regression (Whole-Branch Review): probing an oversized or space-containing asset_id must
+/// still record `AuthzDenied` using the validated request_id header rather than failing audit
+/// validation on untrusted path bytes.
+#[tokio::test]
+async fn asset_denial_audit_uses_validated_request_id_for_oversized_or_spaced_asset_id() {
+    let harness = harness().await;
+    let long_id = "a".repeat(140);
+    let spaced_id = "bad%20asset%20id";
+
+    for path in [
+        format!("/api/v1/assets/{long_id}"),
+        format!("/api/v1/assets/{spaced_id}"),
+    ] {
+        let (status, _, _) = send(&harness.app, "GET", &path, &harness.engineer_token, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    let events = harness.audit.events().await;
+    let denied = events
+        .iter()
+        .filter(|event| {
+            event.kind == AuditEventKind::AuthzDenied
+                && event.detail["reason"] == "ASSET_ACCESS_DENIED"
+        })
+        .count();
+    assert_eq!(
+        denied, 2,
+        "both oversized and spaced asset_id probes must be audited as AuthzDenied"
+    );
+    for event in events
+        .iter()
+        .filter(|event| event.kind == AuditEventKind::AuthzDenied)
+    {
+        let req_id = event.request_id.as_deref().unwrap_or("");
+        assert!(!req_id.is_empty() && req_id.len() <= 128);
+        assert!(!req_id.chars().any(char::is_whitespace));
+    }
+}

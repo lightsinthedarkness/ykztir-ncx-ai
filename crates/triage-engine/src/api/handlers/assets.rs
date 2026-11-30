@@ -2,9 +2,11 @@
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use serde_json::json;
+
+use crate::api::handlers::request_id_from;
 
 use crate::api::models::review_status_label;
 use crate::api::state::ApiState;
@@ -82,8 +84,10 @@ pub fn asset_response(
 pub async fn user_asset(
     State(state): State<ApiState>,
     AuthUser(principal): AuthUser,
+    headers: HeaderMap,
     UrlPath(asset_id): UrlPath<String>,
 ) -> Result<Response, TriageError> {
+    let request_id = request_id_from(&headers);
     let gate = state.asset_gate();
     let authorized = match gate.authorize_user(&principal, &asset_id).await {
         Ok(authorized) => authorized,
@@ -99,7 +103,7 @@ pub async fn user_asset(
                         "reason": "ASSET_ACCESS_DENIED",
                     }),
                 )
-                .with_request_id(format!("asset-denied-{asset_id}"));
+                .with_request_id(request_id.clone());
                 if let Err(audit_error) = state.auth.audit.append(event).await {
                     tracing::warn!(code = %audit_error.code, "asset denial audit append failed");
                 }
@@ -120,7 +124,7 @@ pub async fn user_asset(
                     "doc_version": authorized.asset.doc_version,
                 }),
             )
-            .with_request_id(format!("asset-{}", authorized.asset.asset_id)),
+            .with_request_id(request_id),
         )
         .await?;
     asset_response(authorized, None)
@@ -130,8 +134,10 @@ pub async fn user_asset(
 pub async fn admin_preview(
     State(state): State<ApiState>,
     RequireAdmin(principal): RequireAdmin,
+    headers: HeaderMap,
     UrlPath(asset_id): UrlPath<String>,
 ) -> Result<Response, TriageError> {
+    let request_id = request_id_from(&headers);
     let gate = state.asset_gate();
     let authorized = gate.preview_admin(&asset_id).await?;
     let status = review_status_label(authorized.asset.review_status);
@@ -148,7 +154,7 @@ pub async fn admin_preview(
                     "review_status": status,
                 }),
             )
-            .with_request_id(format!("preview-{}", authorized.asset.asset_id)),
+            .with_request_id(request_id),
         )
         .await?;
     asset_response(authorized, Some(status))

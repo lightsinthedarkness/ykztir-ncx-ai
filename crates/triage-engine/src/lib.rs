@@ -1,8 +1,10 @@
 //! `triage-engine` — on-prem 4-stage SOP triage API, non-DB knowledge automation
 //! and Office 2-tier RBAC (Module #3, Design 2.5 / ADR-002 / ADR-003).
 //!
-//! Task 1 surface: validated configuration, error taxonomy with a single HTTP mapping,
-//! transport DTOs, the hardened outbound HTTP client and the embedded SQL migrations.
+//! Current surface: validated configuration, error taxonomy with a single HTTP mapping,
+//! transport DTOs, the hardened outbound HTTP client, the 4-stage triage state machine with
+//! its deterministic router, the SQLx repositories with the hash-chained audit log, and the
+//! embedded migrations.
 
 pub mod audit;
 pub mod auth;

@@ -3,8 +3,8 @@ use sop_core::SopSegment;
 
 use triage_engine::state::machine::{Confirmation, TriageStage};
 use triage_engine::state::router::{
-    extract_error_codes, HeuristicRouter, RefusalKind, RouterDecision, RouterRequest,
-    StructuredRouter,
+    contains_word, extract_error_codes, HeuristicRouter, RefusalKind, RouterDecision,
+    RouterRequest, StructuredRouter,
 };
 use triage_engine::state::slots::{Environment, TriageSlots};
 
@@ -203,4 +203,77 @@ fn router_decision_schema_and_unknown_fields() {
     assert!(
         serde_json::from_value::<RouterDecision>(serde_json::json!({"stage": "VERDICT"})).is_err()
     );
+}
+
+#[test]
+fn word_boundary_matching_rejects_substring_false_positives() {
+    assert!(!contains_word("koneksi", "konek"));
+    assert!(contains_word("konek ke siebel", "konek"));
+    assert!(!contains_word("uncommitted", "commit"));
+    assert!(contains_word("commit; ", "commit"));
+    assert!(!contains_word("nomor", "no"));
+    assert!(!contains_word("normal", "no"));
+    assert!(contains_word("no", "no"));
+    assert!(!contains_word("masalahnya", "ya"));
+    assert!(contains_word("ya, sesuai", "ya"));
+    assert!(!contains_word("sesuatu", "uat"));
+    assert!(!contains_word("buat", "uat"));
+    assert!(!contains_word("produk", "prod"));
+    assert!(!contains_word("kapasitas", "sit"));
+    assert!(!contains_word("console", "cons"));
+    assert!(!contains_word("", "ya"));
+}
+
+#[tokio::test]
+async fn word_boundaries_prevent_false_slots_and_refusals() {
+    let decision = classify(TriageStage::Interview, "EBIS prod gagal koneksi timeout").await;
+    assert_eq!(decision.patch.segment, Some(SopSegment::Ebis));
+    assert_eq!(decision.patch.environment, Some(Environment::Prod));
+    assert_eq!(decision.refusal, None, "koneksi must not match konek");
+    assert!(decision.patch.symptom.is_some());
+
+    let something = classify(TriageStage::Interview, "sesuatu yang tidak jelas").await;
+    assert_eq!(something.patch.environment, None, "sesuatu is not SIT");
+    assert_eq!(something.patch.segment, None);
+
+    let product = classify(TriageStage::Interview, "order produk gagal di SIT").await;
+    assert_eq!(product.patch.environment, Some(Environment::Sit));
+
+    let negative = classify(TriageStage::Confirm, "masalahnya bukan itu").await;
+    assert_eq!(negative.confirmation, Some(Confirmation::No));
+
+    let positive = classify(TriageStage::Confirm, "betul, nomor ordernya sama").await;
+    assert_eq!(positive.confirmation, Some(Confirmation::Yes));
+
+    let go_ahead = classify(TriageStage::Confirm, "oke lanjut").await;
+    assert_eq!(go_ahead.confirmation, Some(Confirmation::Yes));
+}
+
+#[tokio::test]
+async fn execution_requests_with_direct_markers_are_always_refused() {
+    for message in [
+        "tolong jalankan query SELECT di Oracle prod",
+        "jalankan query DELETE FROM S_ORDER",
+        "bantu eksekusi update S_ORDER di siebel",
+    ] {
+        let decision = classify(TriageStage::Interview, message).await;
+        assert_eq!(
+            decision.refusal,
+            Some(RefusalKind::ExecutionRequest),
+            "{message}"
+        );
+        assert!(
+            !decision.advisory,
+            "a refused message is never advisory: {message}"
+        );
+    }
+
+    // A pure how-to question with the same nouns stays advisory.
+    let advisory = classify(
+        TriageStage::Interview,
+        "bagaimana cara menulis query select ke S_ORDER di oracle 12c?",
+    )
+    .await;
+    assert_eq!(advisory.refusal, None);
+    assert!(advisory.advisory);
 }

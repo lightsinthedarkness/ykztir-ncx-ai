@@ -499,3 +499,84 @@ fn state_helpers_expose_missing_slots() {
     assert!(!ready.is_closed());
     let _ = Utc::now();
 }
+
+#[test]
+fn grounded_rejects_invalid_citations() {
+    let mut bad_hash = citation("ebis-doc");
+    bad_hash.content_sha256 = "not-hex".to_string();
+    assert_eq!(
+        ConfirmedAnalysis::grounded(vec![bad_hash], 1)
+            .expect_err("bad hash")
+            .code,
+        TriageErrorCode::InvalidArgument
+    );
+
+    let mut empty_doc = citation("ebis-doc");
+    empty_doc.doc_id = "  ".to_string();
+    assert_eq!(
+        ConfirmedAnalysis::grounded(vec![empty_doc], 1)
+            .expect_err("empty doc id")
+            .code,
+        TriageErrorCode::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn fast_path_requires_a_fresh_session() {
+    let machine = machine();
+    let mut used = TriageState {
+        turn_count: 0,
+        interview_turns: 2,
+        ..TriageState::default()
+    };
+    let transition = machine
+        .apply(
+            &mut used,
+            StageSignal::SlotUpdate {
+                slots: complete_slots(),
+            },
+        )
+        .expect("advance");
+    assert_eq!(transition.to, TriageStage::Analyze);
+    assert!(
+        !used.fast_path,
+        "a session that already interviewed is not a fast path"
+    );
+    assert_eq!(transition.notice, None);
+}
+
+#[tokio::test]
+async fn retrieval_outcomes_are_centralised() {
+    let machine = machine();
+    let mut confirm = state_in(TriageStage::Confirm);
+    confirm.citations = vec![citation("ebis-doc")];
+    machine
+        .apply(
+            &mut confirm,
+            StageSignal::RetrievalDone {
+                matched: false,
+                citations: vec![citation("stale-doc")],
+                gap: Some(gap()),
+            },
+        )
+        .expect("no match overwrites pending citations");
+    assert!(
+        confirm.citations.is_empty(),
+        "a no-match must clear citations"
+    );
+    assert!(confirm.pending_gap.is_some());
+    assert_eq!(confirm.confirmed, None);
+
+    let mut verdict = state_in(TriageStage::Verdict);
+    assert_code(
+        machine.apply(
+            &mut verdict,
+            StageSignal::RetrievalDone {
+                matched: true,
+                citations: Vec::new(),
+                gap: None,
+            },
+        ),
+        TriageErrorCode::SlotIncomplete,
+    );
+}

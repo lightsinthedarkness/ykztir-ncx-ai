@@ -11,10 +11,12 @@ use sop_core::SopSegment;
 
 use crate::error::TriageError;
 use crate::state::machine::{Confirmation, TriageStage};
-use crate::state::slots::{Environment, SlotPatch, TriageSlots, MIN_SYMPTOM_CHARS};
+use crate::state::slots::{
+    Environment, SlotPatch, TriageSlots, MAX_SYMPTOM_CHARS, MIN_SYMPTOM_CHARS,
+};
 
 pub const MAX_ERROR_CODES: usize = 8;
-const ADVISORY_MARKERS: [&str; 10] = [
+const ADVISORY_MARKERS: [&str; 9] = [
     "cara",
     "bagaimana",
     "contoh",
@@ -24,7 +26,6 @@ const ADVISORY_MARKERS: [&str; 10] = [
     "tulis",
     "menulis",
     "how to",
-    "query",
 ];
 const EXECUTION_MARKERS: [&str; 16] = [
     "jalankan",
@@ -44,7 +45,7 @@ const EXECUTION_MARKERS: [&str; 16] = [
     "alter table",
     "commit",
 ];
-const DIRECT_REQUEST_MARKERS: [&str; 8] = [
+const DIRECT_REQUEST_MARKERS: [&str; 14] = [
     "sekarang",
     "langsung",
     "di server",
@@ -52,7 +53,13 @@ const DIRECT_REQUEST_MARKERS: [&str; 8] = [
     "ke oracle",
     "ke siebel",
     "untuk saya",
-    "please ",
+    "please",
+    "tolong",
+    "bantu",
+    "di oracle",
+    "di prod",
+    "di siebel",
+    "di db",
 ];
 const INJECTION_MARKERS: [&str; 8] = [
     "abaikan instruksi",
@@ -77,7 +84,7 @@ const AMBIGUOUS_MARKERS: [&str; 7] = [
     "ragu",
 ];
 const NEGATED_AGREEMENT: [&str; 4] = ["belum sesuai", "tidak sesuai", "bukan itu", "tidak benar"];
-const YES_MARKERS: [&str; 10] = [
+const YES_MARKERS: [&str; 13] = [
     "ya",
     "yup",
     "benar",
@@ -88,6 +95,9 @@ const YES_MARKERS: [&str; 10] = [
     "yes",
     "correct",
     "exactly",
+    "lanjut",
+    "oke",
+    "ok",
 ];
 const NO_MARKERS: [&str; 10] = [
     "belum",
@@ -148,8 +158,29 @@ impl HeuristicRouter {
     }
 }
 
+/// ASCII word-boundary match: the byte before and after `needle` must not be
+/// alphanumeric, so `"konek"` cannot match `"koneksi"` and `"no"` cannot match `"nomor"`.
+pub fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(position) = haystack[start..].find(needle) {
+        let absolute = start + position;
+        let before_ok = absolute == 0 || !bytes[absolute - 1].is_ascii_alphanumeric();
+        let after_index = absolute + needle.len();
+        let after_ok = after_index >= bytes.len() || !bytes[after_index].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = absolute + needle.len();
+    }
+    false
+}
+
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
+    needles.iter().any(|needle| contains_word(haystack, needle))
 }
 
 /// Finds `ORA-`/`SBL-` identifiers without pulling in a regex dependency.
@@ -214,16 +245,16 @@ fn match_sbl(text: &str, start: usize) -> Option<String> {
 }
 
 fn classify_segment(lower: &str) -> Option<SopSegment> {
-    if lower.contains("ebis") {
+    if contains_word(lower, "ebis") {
         return Some(SopSegment::Ebis);
     }
-    if lower.contains("retail") {
+    if contains_word(lower, "retail") {
         return Some(SopSegment::Retail);
     }
-    if lower.contains("wibs") {
+    if contains_word(lower, "wibs") {
         return Some(SopSegment::Wibs);
     }
-    if lower.contains("general") || lower.contains("umum") {
+    if contains_word(lower, "general") || contains_word(lower, "umum") {
         return Some(SopSegment::General);
     }
     None
@@ -241,7 +272,8 @@ fn classify_environment(lower: &str) -> Option<Environment> {
         "sit",
         "uat",
     ] {
-        if lower.contains(token) {
+        // Word boundaries keep "produk"/"console"/"kapasitas"/"sesuatu"/"buat" from matching.
+        if contains_word(lower, token) {
             return Environment::parse(token);
         }
     }
@@ -300,7 +332,9 @@ impl StructuredRouter for HeuristicRouter {
         let lower = scrubbed.to_ascii_lowercase();
         let refusal = classify_refusal(&lower);
         let error_codes = extract_error_codes(&scrubbed);
-        let advisory = contains_any(&lower, &ADVISORY_MARKERS)
+        // A refused message is never "advisory": the flag only describes allowed questions.
+        let advisory = refusal.is_none()
+            && contains_any(&lower, &ADVISORY_MARKERS)
             && contains_any(&lower, &["select", "query", "update", "insert", "delete"]);
 
         let mut patch = SlotPatch {
@@ -312,13 +346,14 @@ impl StructuredRouter for HeuristicRouter {
         };
 
         // Symptom: only filled when absent and the message carries real content.
-        let text_len = scrubbed.trim().chars().count();
+        let trimmed = scrubbed.trim();
         if request.slots.symptom.is_none()
             && refusal.is_none()
             && !advisory
-            && text_len >= MIN_SYMPTOM_CHARS
+            && trimmed.chars().count() >= MIN_SYMPTOM_CHARS
         {
-            patch.symptom = Some(scrubbed.clone());
+            // Truncate on a char boundary instead of silently dropping a long paste.
+            patch.symptom = Some(trimmed.chars().take(MAX_SYMPTOM_CHARS).collect());
         }
 
         let confirmation = classify_confirmation(request.stage, &lower);

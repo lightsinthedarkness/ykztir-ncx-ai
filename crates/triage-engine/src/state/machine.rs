@@ -112,18 +112,54 @@ pub struct RecordedGap {
 }
 
 /// The single proof accepted for entering `VERDICT`.
+///
+/// The inner enum is private: constructing one is only possible through the validating
+/// constructors, so a caller cannot fabricate a grounded verdict without citations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmedAnalysis {
-    /// Normal path: grounded on SOP citations (never empty).
+pub struct ConfirmedAnalysis(ConfirmedAnalysisInner);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfirmedAnalysisInner {
     Grounded {
         citations: Vec<Citation>,
         confirm_turn_index: u32,
     },
-    /// No-SOP path: zero steps/commands, carries the recorded gap id.
     NoSopMatch {
         gap_id: Uuid,
         confirm_turn_index: u32,
     },
+}
+
+impl Citation {
+    /// Rejects citations that could not have come from a real retrieval hit.
+    pub fn validate(&self) -> Result<(), TriageError> {
+        if self.doc_id.trim().is_empty() || self.doc_id != self.doc_id.trim() {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "citation doc_id must be non-empty and trimmed",
+            ));
+        }
+        if self.source_filename.trim().is_empty()
+            || self.source_filename != self.source_filename.trim()
+        {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "citation source_filename must be non-empty and trimmed",
+            ));
+        }
+        if self.content_sha256.len() != 64
+            || !self
+                .content_sha256
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "citation content_sha256 must be 64 lowercase hex characters",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ConfirmedAnalysis {
@@ -137,49 +173,52 @@ impl ConfirmedAnalysis {
                 "a grounded verdict requires at least one SOP citation",
             ));
         }
-        Ok(ConfirmedAnalysis::Grounded {
+        for citation in &citations {
+            citation.validate()?;
+        }
+        Ok(ConfirmedAnalysis(ConfirmedAnalysisInner::Grounded {
             citations,
             confirm_turn_index,
-        })
+        }))
     }
 
     /// Only constructible from an already-persisted gap, so `gap_id` is always real.
     pub fn no_sop_match(gap: RecordedGap, confirm_turn_index: u32) -> Self {
-        ConfirmedAnalysis::NoSopMatch {
+        ConfirmedAnalysis(ConfirmedAnalysisInner::NoSopMatch {
             gap_id: gap.gap_id,
             confirm_turn_index,
-        }
+        })
     }
 
     pub fn verdict_kind(&self) -> VerdictKind {
-        match self {
-            ConfirmedAnalysis::Grounded { .. } => VerdictKind::Grounded,
-            ConfirmedAnalysis::NoSopMatch { .. } => VerdictKind::NoSopMatch,
+        match &self.0 {
+            ConfirmedAnalysisInner::Grounded { .. } => VerdictKind::Grounded,
+            ConfirmedAnalysisInner::NoSopMatch { .. } => VerdictKind::NoSopMatch,
         }
     }
 
     pub fn citations(&self) -> &[Citation] {
-        match self {
-            ConfirmedAnalysis::Grounded { citations, .. } => citations,
-            ConfirmedAnalysis::NoSopMatch { .. } => &[],
+        match &self.0 {
+            ConfirmedAnalysisInner::Grounded { citations, .. } => citations,
+            ConfirmedAnalysisInner::NoSopMatch { .. } => &[],
         }
     }
 
     pub fn confirm_turn_index(&self) -> u32 {
-        match self {
-            ConfirmedAnalysis::Grounded {
+        match &self.0 {
+            ConfirmedAnalysisInner::Grounded {
                 confirm_turn_index, ..
             }
-            | ConfirmedAnalysis::NoSopMatch {
+            | ConfirmedAnalysisInner::NoSopMatch {
                 confirm_turn_index, ..
             } => *confirm_turn_index,
         }
     }
 
     pub fn gap_id(&self) -> Option<Uuid> {
-        match self {
-            ConfirmedAnalysis::Grounded { .. } => None,
-            ConfirmedAnalysis::NoSopMatch { gap_id, .. } => Some(*gap_id),
+        match &self.0 {
+            ConfirmedAnalysisInner::Grounded { .. } => None,
+            ConfirmedAnalysisInner::NoSopMatch { gap_id, .. } => Some(*gap_id),
         }
     }
 }
@@ -312,6 +351,38 @@ fn stalled(hops: u32, max_hops: u8) -> TriageError {
     .with_details(serde_json::json!({ "hops": hops, "max_stage_hops": max_hops }))
 }
 
+/// Single place that applies a retrieval outcome: a match must cite at least one valid chunk,
+/// a miss must carry the recorded gap, and the two are mutually exclusive.
+fn apply_retrieval(
+    state: &mut TriageState,
+    matched: bool,
+    citations: Vec<Citation>,
+    gap: Option<RecordedGap>,
+) -> Result<(), TriageError> {
+    if matched {
+        if citations.is_empty() {
+            return Err(TriageError::new(
+                TriageErrorCode::SlotIncomplete,
+                "a matched retrieval must cite at least one SOP chunk",
+            ));
+        }
+        for citation in &citations {
+            citation.validate()?;
+        }
+        state.citations = citations;
+        state.pending_gap = None;
+    } else {
+        let Some(gap) = gap else {
+            return Err(internal(
+                "a no-SOP-match retrieval must carry the recorded gap",
+            ));
+        };
+        state.citations.clear();
+        state.pending_gap = Some(gap);
+    }
+    Ok(())
+}
+
 pub struct StateMachine {
     config: StateMachineConfig,
 }
@@ -367,7 +438,8 @@ impl StateMachine {
             (TriageStage::Interview, StageSignal::SlotUpdate { slots }) => {
                 state.slots = slots;
                 if state.slots.is_complete() {
-                    state.fast_path = state.turn_count == 0;
+                    state.fast_path =
+                        state.turn_count == 0 && state.interview_turns == 0 && state.hops == 0;
                     let notice = if state.fast_path {
                         Some(StageNotice::FastPath)
                     } else {
@@ -413,26 +485,8 @@ impl StateMachine {
                     gap,
                 },
             ) => {
-                if matched {
-                    if citations.is_empty() {
-                        return Err(TriageError::new(
-                            TriageErrorCode::SlotIncomplete,
-                            "a matched retrieval must cite at least one SOP chunk",
-                        ));
-                    }
-                    state.citations = citations;
-                    state.pending_gap = None;
-                    state.confirmed = None;
-                } else {
-                    let Some(gap) = gap else {
-                        return Err(internal(
-                            "a no-SOP-match retrieval must carry the recorded gap",
-                        ));
-                    };
-                    state.citations = citations;
-                    state.pending_gap = Some(gap);
-                    state.confirmed = None;
-                }
+                apply_retrieval(state, matched, citations, gap)?;
+                state.confirmed = None;
                 (TriageStage::Confirm, None)
             }
             (TriageStage::Analyze, StageSignal::Confirmation { .. }) => {
@@ -503,16 +557,8 @@ impl StateMachine {
                     gap,
                 },
             ) => {
-                if matched && citations.is_empty() {
-                    return Err(TriageError::new(
-                        TriageErrorCode::SlotIncomplete,
-                        "a matched retrieval must cite at least one SOP chunk",
-                    ));
-                }
-                state.citations = citations;
-                if !matched {
-                    state.pending_gap = gap;
-                }
+                apply_retrieval(state, matched, citations, gap)?;
+                state.confirmed = None;
                 (TriageStage::Confirm, None)
             }
             (TriageStage::Confirm, StageSignal::SlotUpdate { slots }) => {
@@ -540,16 +586,8 @@ impl StateMachine {
                     gap,
                 },
             ) => {
-                if matched && citations.is_empty() {
-                    return Err(TriageError::new(
-                        TriageErrorCode::SlotIncomplete,
-                        "a matched retrieval must cite at least one SOP chunk",
-                    ));
-                }
-                state.citations = citations;
-                if !matched {
-                    state.pending_gap = gap;
-                }
+                apply_retrieval(state, matched, citations, gap)?;
+                state.confirmed = None;
                 (TriageStage::Verdict, None)
             }
             (TriageStage::Verdict, StageSignal::Confirmation { .. }) => {

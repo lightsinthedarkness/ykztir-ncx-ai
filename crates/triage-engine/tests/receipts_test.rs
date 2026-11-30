@@ -6,6 +6,7 @@ use serde_json::json;
 use sop_core::sha256_bytes;
 use triage_engine::agent::receipts::{canonical_json, scrub_json, ReceiptChain, ReceiptInput};
 use triage_engine::{AuditEventKind, InMemoryAuditSink};
+use uuid::Uuid;
 
 #[tokio::test]
 async fn receipt_hashes_are_deterministic_and_chained() {
@@ -16,6 +17,7 @@ async fn receipt_hashes_are_deterministic_and_chained() {
         .record(ReceiptInput {
             tool_name: "sop_search",
             step: 1,
+            actor_user_id: None,
             arguments: &args,
             observed_result: "two chunks",
             full_result: "two chunks",
@@ -37,6 +39,7 @@ async fn receipt_hashes_are_deterministic_and_chained() {
         .record(ReceiptInput {
             tool_name: "sop_search",
             step: 2,
+            actor_user_id: None,
             arguments: &json!({ "query": "next" }),
             observed_result: "one chunk",
             full_result: "one chunk",
@@ -62,6 +65,7 @@ async fn receipt_hashes_are_deterministic_and_chained() {
         .record(ReceiptInput {
             tool_name: "sop_search",
             step: 1,
+            actor_user_id: None,
             arguments: &args,
             observed_result: "two chunks",
             full_result: "two chunks",
@@ -77,12 +81,14 @@ async fn receipt_hashes_are_deterministic_and_chained() {
 #[tokio::test]
 async fn receipts_audit_hashes_not_secrets() {
     let args = json!({ "query": "ORA-00942", "db_password": "s3cret-value" });
+    let actor = Uuid::new_v4();
     let audit = Arc::new(InMemoryAuditSink::new());
     let mut chain = ReceiptChain::new(audit.clone());
     chain
         .record(ReceiptInput {
             tool_name: "sop_search",
             step: 1,
+            actor_user_id: Some(actor),
             arguments: &args,
             observed_result: "result with token=abc123",
             full_result: "result with token=abc123 and more",
@@ -96,6 +102,7 @@ async fn receipts_audit_hashes_not_secrets() {
     let events = audit.events().await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, AuditEventKind::ToolReceipt);
+    assert_eq!(events[0].actor_user_id, Some(actor));
     let serialized = serde_json::to_string(&events[0].detail).expect("detail");
     assert!(!serialized.contains("s3cret-value"));
     assert!(!serialized.contains("abc123"));
@@ -112,6 +119,7 @@ async fn truncated_and_full_results_hash_separately() {
         .record(ReceiptInput {
             tool_name: "sop_search",
             step: 1,
+            actor_user_id: None,
             arguments: &json!({ "query": "x" }),
             observed_result: "first 8 KiB",
             full_result: "first 8 KiB plus the truncated tail",

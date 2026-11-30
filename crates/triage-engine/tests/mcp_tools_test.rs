@@ -44,14 +44,14 @@ fn user(username: &str, role: Role) -> UserRecord {
     UserRecord::new(Uuid::new_v4(), username, PASSWORD.to_string(), role)
 }
 
-fn promotion(version: u32, role_acl: Vec<String>) -> DocumentPromotion {
+fn promotion(version: i32, role_acl: Vec<String>) -> DocumentPromotion {
     DocumentPromotion {
         doc_id: DOC_ID.to_string(),
         source_filename: "SOP Workflow.docx".to_string(),
         segment: SopSegment::Ebis,
         source_type: SourceType::Sop,
         role_acl,
-        new_version: 2,
+        new_version: version,
         allow_rollback: version == 2,
         valid_from: Utc
             .with_ymd_and_hms(2026, 11, 30, 1, 0, 0)
@@ -62,8 +62,10 @@ fn promotion(version: u32, role_acl: Vec<String>) -> DocumentPromotion {
     }
 }
 
-async fn seed_asset(
+async fn seed_asset_for(
     assets: &InMemoryAssetRepository,
+    doc_id: &str,
+    doc_version: i32,
     asset_id: &str,
     status: AssetReviewStatus,
     caption: &str,
@@ -71,9 +73,9 @@ async fn seed_asset(
     assets
         .seed(AssetRecord {
             asset_id: asset_id.to_string(),
-            doc_id: DOC_ID.to_string(),
-            doc_version: 2,
-            storage_uri: format!("local://{DOC_ID}/v2/{asset_id}.png"),
+            doc_id: doc_id.to_string(),
+            doc_version,
+            storage_uri: format!("local://{doc_id}/v{doc_version}/{asset_id}.png"),
             mime_type: "image/png".to_string(),
             content_sha256: sha256_bytes(asset_id.as_bytes()),
             caption: caption.to_string(),
@@ -83,6 +85,15 @@ async fn seed_asset(
             reviewed_at: Some(Utc::now()),
         })
         .await;
+}
+
+async fn seed_asset(
+    assets: &InMemoryAssetRepository,
+    asset_id: &str,
+    status: AssetReviewStatus,
+    caption: &str,
+) {
+    seed_asset_for(assets, DOC_ID, 2, asset_id, status, caption).await;
 }
 
 fn chunk(asset_ids: Vec<String>) -> RetrievedChunk {
@@ -307,6 +318,39 @@ async fn mcp_principal_defaults_to_least_privilege() {
     .await
     .expect("downgraded");
     assert_eq!(downgraded.role, Role::UserKantor);
+
+    let missing_user = McpPrincipal::resolve(
+        |key| (key == "TRIAGE_MCP_PRINCIPAL_USER_ID").then(|| Uuid::new_v4().to_string()),
+        &users,
+    )
+    .await;
+    assert_eq!(
+        missing_user.expect_err("unknown user").code,
+        TriageErrorCode::ConfigInvalid
+    );
+
+    let invalid_uuid = McpPrincipal::resolve(
+        |key| (key == "TRIAGE_MCP_PRINCIPAL_USER_ID").then(|| "not-a-uuid".to_string()),
+        &users,
+    )
+    .await;
+    assert_eq!(
+        invalid_uuid.expect_err("invalid uuid").code,
+        TriageErrorCode::ConfigInvalid
+    );
+
+    let mut inactive_user = user("inactive.mcp", Role::UserKantor);
+    inactive_user.is_active = false;
+    let inactive_users = InMemoryUserRepository::new(vec![inactive_user.clone()]);
+    let inactive = McpPrincipal::resolve(
+        |key| (key == "TRIAGE_MCP_PRINCIPAL_USER_ID").then(|| inactive_user.user_id.to_string()),
+        &inactive_users,
+    )
+    .await;
+    assert_eq!(
+        inactive.expect_err("inactive user").code,
+        TriageErrorCode::ConfigInvalid
+    );
 }
 
 #[tokio::test]
@@ -431,7 +475,8 @@ async fn mcp_gap_record_scrubs_and_upserts() {
     assert!(!foreign.observation.ok);
     assert_eq!(
         foreign.observation.error_code,
-        Some(TriageErrorCode::Forbidden)
+        Some(TriageErrorCode::SessionNotFound),
+        "a foreign session must be indistinguishable from a missing one"
     );
 }
 
@@ -445,7 +490,11 @@ async fn mcp_handover_requires_owner_and_verdict() {
         &harness.engineer,
     )
     .await;
-    assert_eq!(foreign.error_code, Some(TriageErrorCode::Forbidden));
+    assert_eq!(
+        foreign.error_code,
+        Some(TriageErrorCode::SessionNotFound),
+        "ownership denial must not reveal that the session exists"
+    );
 
     let early = call(
         &harness.registry,
@@ -510,6 +559,152 @@ async fn mcp_asset_metadata_hides_pending_and_never_exposes_uri() {
 }
 
 #[tokio::test]
+async fn mcp_asset_metadata_enforces_status_version_archive_and_acl() {
+    let base = harness(8_192).await;
+    let rejected = format!("{DOC_ID}:v2:img3");
+    seed_asset(
+        &base.assets,
+        &rejected,
+        AssetReviewStatus::Rejected,
+        "rejected shot",
+    )
+    .await;
+    let denied = call(
+        &base.registry,
+        TOOL_ASSET_METADATA,
+        json!({ "asset_id": rejected }),
+        &base.engineer,
+    )
+    .await;
+    assert_eq!(denied.error_code, Some(TriageErrorCode::AssetNotFound));
+    let admin = base
+        .registry
+        .call_now(
+            TOOL_ASSET_METADATA,
+            &json!({ "asset_id": rejected }),
+            &base.admin,
+        )
+        .await;
+    assert!(admin.observation.ok);
+    assert!(admin.text.contains("rejected"));
+
+    // An archived document hides its approved asset from user_kantor.
+    base.documents
+        .archive(DOC_ID, Utc::now())
+        .await
+        .expect("archive");
+    let archived = call(
+        &base.registry,
+        TOOL_ASSET_METADATA,
+        json!({ "asset_id": format!("{DOC_ID}:v2:img0") }),
+        &base.engineer,
+    )
+    .await;
+    assert_eq!(archived.error_code, Some(TriageErrorCode::AssetNotFound));
+
+    // A newer active version hides the stale v2 asset from user_kantor.
+    let stale = harness(8_192).await;
+    stale
+        .documents
+        .promote_version(&promotion(
+            3,
+            vec!["user_kantor".to_string(), "admin_sop".to_string()],
+        ))
+        .await
+        .expect("v3");
+    let stale_denied = call(
+        &stale.registry,
+        TOOL_ASSET_METADATA,
+        json!({ "asset_id": format!("{DOC_ID}:v2:img0") }),
+        &stale.engineer,
+    )
+    .await;
+    assert_eq!(
+        stale_denied.error_code,
+        Some(TriageErrorCode::AssetNotFound)
+    );
+
+    // admin_sop-only ACL: the engineer gets 404, the admin gets metadata.
+    let acl = harness(8_192).await;
+    let mut acl_doc = promotion(2, vec!["admin_sop".to_string()]);
+    acl_doc.doc_id = "admin-doc-mcp".to_string();
+    acl.documents
+        .promote_version(&acl_doc)
+        .await
+        .expect("acl document");
+    let acl_asset = "admin-doc-mcp:v2:img0";
+    seed_asset_for(
+        &acl.assets,
+        "admin-doc-mcp",
+        2,
+        acl_asset,
+        AssetReviewStatus::Approved,
+        "admin only",
+    )
+    .await;
+    let acl_denied = call(
+        &acl.registry,
+        TOOL_ASSET_METADATA,
+        json!({ "asset_id": acl_asset }),
+        &acl.engineer,
+    )
+    .await;
+    assert_eq!(acl_denied.error_code, Some(TriageErrorCode::AssetNotFound));
+    let acl_admin = acl
+        .registry
+        .call_now(
+            TOOL_ASSET_METADATA,
+            &json!({ "asset_id": acl_asset }),
+            &acl.admin,
+        )
+        .await;
+    assert!(acl_admin.observation.ok);
+}
+
+#[tokio::test]
+async fn mcp_argument_limits_are_enforced_before_deserialization() {
+    let harness = harness(8_192).await;
+    let huge = json!({ "query": "x".repeat(9_000) });
+    let observation = call(&harness.registry, TOOL_SOP_SEARCH, huge, &harness.engineer).await;
+    assert_eq!(
+        observation.error_code,
+        Some(TriageErrorCode::ToolValidationFailed)
+    );
+
+    let mut deep = json!("leaf");
+    for _ in 0..9 {
+        deep = json!({ "n": deep });
+    }
+    let observation = call(
+        &harness.registry,
+        TOOL_SOP_SEARCH,
+        json!({ "query": deep }),
+        &harness.engineer,
+    )
+    .await;
+    assert_eq!(
+        observation.error_code,
+        Some(TriageErrorCode::ToolValidationFailed)
+    );
+
+    let mut wide = serde_json::Map::new();
+    for index in 0..65 {
+        wide.insert(format!("k{index}"), json!(index));
+    }
+    let observation = call(
+        &harness.registry,
+        TOOL_SOP_SEARCH,
+        Value::Object(wide),
+        &harness.engineer,
+    )
+    .await;
+    assert_eq!(
+        observation.error_code,
+        Some(TriageErrorCode::ToolValidationFailed)
+    );
+}
+
+#[tokio::test]
 async fn mcp_unknown_tools_and_fields_are_observations() {
     let harness = harness(8_192).await;
     let unknown = call(
@@ -535,14 +730,19 @@ async fn mcp_unknown_tools_and_fields_are_observations() {
         Some(TriageErrorCode::ToolValidationFailed)
     );
 
-    let receipts = harness
-        .audit
-        .events()
-        .await
+    let events = harness.audit.events().await;
+    let receipts = events
         .iter()
         .filter(|event| event.kind == AuditEventKind::ToolReceipt)
-        .count();
-    assert_eq!(receipts, 2, "every call writes a receipt");
+        .collect::<Vec<_>>();
+    assert_eq!(receipts.len(), 2, "every call writes a receipt");
+    for receipt in receipts {
+        assert_eq!(
+            receipt.actor_user_id,
+            Some(harness.engineer.user_id),
+            "MCP tool execution must be attributed in audit_log"
+        );
+    }
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sop_core::{scrub_secrets, sha256_bytes, REDACTED_SECRET};
+use uuid::Uuid;
 
 use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::error::TriageError;
@@ -39,6 +40,8 @@ pub struct ToolReceipt {
 pub struct ReceiptInput<'a> {
     pub tool_name: &'a str,
     pub step: u32,
+    /// Caller attribution for the audit record; the account that triggered the tool call.
+    pub actor_user_id: Option<Uuid>,
     pub arguments: &'a Value,
     /// The possibly-truncated result handed back to the model.
     pub observed_result: &'a str,
@@ -113,7 +116,7 @@ impl ReceiptChain {
             .append(
                 AuditEvent::new(
                     AuditEventKind::ToolReceipt,
-                    None,
+                    input.actor_user_id,
                     serde_json::json!({
                         "tool_name": input.tool_name,
                         "step": input.step,

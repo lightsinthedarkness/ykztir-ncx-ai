@@ -415,6 +415,12 @@ fn repair_json_text(text: &str) -> String {
     out
 }
 
+/// Public entry point for non-parser callers (the MCP registry) that must enforce the
+/// same 8 KiB / depth-8 / 64-key caps before deserializing a tool payload.
+pub fn validate_argument_limits(arguments: &Value) -> Result<(), ToolParseError> {
+    check_argument_limits(arguments)
+}
+
 fn check_argument_limits(arguments: &Value) -> Result<(), ToolParseError> {
     let serialized = serde_json::to_string(arguments)
         .map_err(|_| ToolParseError::validation("tool arguments are not serializable"))?;

@@ -1,6 +1,5 @@
 //! handover_note_generate: owner-scoped, VERDICT-only deterministic handover note (spec §9).
 
-use chrono::Utc;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -43,7 +42,7 @@ pub async fn handover_note_generate(
         created_by: context.principal.user_id,
         markdown: markdown.clone(),
         citations: json!([]),
-        created_at: Utc::now(),
+        created_at: context.now,
     };
     context.sessions.insert_handover(&handover).await?;
     Ok(json!({

@@ -173,6 +173,9 @@ impl ToolRegistry {
                 Some(error),
             ),
         };
+        // Scrub once, at the boundary: text, structured_content and the receipt hashes must
+        // all describe the same redacted value.
+        let payload = crate::agent::receipts::scrub_json(&payload);
         let full_text = sop_core::scrub_secrets(&payload.to_string());
         let (text, truncated) = crate::agent::truncate_utf8(&full_text, self.max_result_bytes);
         let receipt = {
@@ -181,6 +184,7 @@ impl ToolRegistry {
                 .record(ReceiptInput {
                     tool_name: name,
                     step: 1,
+                    actor_user_id: (!principal.user_id.is_nil()).then_some(principal.user_id),
                     arguments,
                     observed_result: &text,
                     full_result: &full_text,
@@ -279,6 +283,8 @@ impl ToolRegistry {
 }
 
 fn parse_arguments<T: DeserializeOwned>(arguments: &Value) -> Result<T, TriageError> {
+    crate::agent::parser::validate_argument_limits(arguments)
+        .map_err(|error| TriageError::new(TriageErrorCode::ToolValidationFailed, error.message))?;
     serde_json::from_value(arguments.clone()).map_err(|_| {
         TriageError::new(
             TriageErrorCode::ToolValidationFailed,

@@ -471,6 +471,7 @@ impl AgentLoop {
                                 .record(ReceiptInput {
                                     tool_name: &call.name,
                                     step: u32::from(steps),
+                                    actor_user_id: None,
                                     arguments: &call.arguments,
                                     observed_result: &observed,
                                     full_result: &scrubbed_full,
@@ -509,6 +510,7 @@ impl AgentLoop {
                                 .record(ReceiptInput {
                                     tool_name: &call.name,
                                     step: u32::from(steps),
+                                    actor_user_id: None,
                                     arguments: &call.arguments,
                                     observed_result: &observed_message,
                                     full_result: &observation.message,

@@ -18,6 +18,9 @@ use crate::error::{TriageError, TriageErrorCode};
 use crate::mcp::McpPrincipal;
 
 /// Handover and gap mutations are owner-scoped; admin_sop is the only override.
+///
+/// A non-owner must not be able to tell an existing session from a missing one, so the
+/// denial is the same 404-shaped SessionNotFound as an unknown id (spec §7/§11).
 pub(crate) fn require_session_owner(
     session: &SessionRecord,
     principal: &McpPrincipal,
@@ -26,8 +29,8 @@ pub(crate) fn require_session_owner(
         Ok(())
     } else {
         Err(TriageError::new(
-            TriageErrorCode::Forbidden,
-            "this session does not belong to the caller",
+            TriageErrorCode::SessionNotFound,
+            "session not found",
         ))
     }
 }

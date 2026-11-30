@@ -5,17 +5,19 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use serde_json::json;
+use sop_core::sha256_bytes;
 use tokio::sync::Mutex;
 use triage_engine::agent::agent_loop::{AgentLoop, LoopClock, LoopToolExecutor};
 use triage_engine::agent::parser::{ToolCall, ToolCallParser, ToolSpec};
 use triage_engine::agent::provider::{CompletionRequest, CompletionResponse, TriageModelClient};
 use triage_engine::{
-    AgentLoopConfig, InMemoryAuditSink, MonotonicClock, TriageError, TriageErrorCode, TriageStage,
-    TurnInput,
+    AgentLoopConfig, AuditEventKind, InMemoryAuditSink, MonotonicClock, TriageError,
+    TriageErrorCode, TriageStage, TurnInput,
 };
 
 struct ScriptedModel {
     replies: Mutex<VecDeque<String>>,
+    seen: Mutex<Vec<CompletionRequest>>,
     default_reply: String,
     tokens: u32,
     calls: AtomicUsize,
@@ -25,6 +27,7 @@ impl ScriptedModel {
     fn new(replies: Vec<String>, default_reply: impl Into<String>, tokens: u32) -> Self {
         Self {
             replies: Mutex::new(replies.into()),
+            seen: Mutex::new(Vec::new()),
             default_reply: default_reply.into(),
             tokens,
             calls: AtomicUsize::new(0),
@@ -40,8 +43,9 @@ impl TriageModelClient for ScriptedModel {
 
     async fn complete(
         &self,
-        _request: CompletionRequest,
+        request: CompletionRequest,
     ) -> Result<CompletionResponse, TriageError> {
+        self.seen.lock().await.push(request);
         self.calls.fetch_add(1, Ordering::SeqCst);
         let reply = self
             .replies
@@ -248,4 +252,61 @@ async fn tool_error_becomes_an_observation_and_the_turn_completes() {
     );
     assert!(outcome.observations[0].retryable);
     assert!(outcome.observations[0].receipt_seq > 0);
+}
+
+#[tokio::test]
+async fn full_tool_result_reaches_the_prompt_and_matches_the_receipt_hash() {
+    let full_result = "x".repeat(4_096);
+    let model = Arc::new(ScriptedModel::new(
+        vec![
+            "<tool name=\"sop_search\">{\"query\":\"ORA-00942\"}</tool>".to_string(),
+            "done".to_string(),
+        ],
+        "done",
+        1,
+    ));
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let tool = Arc::new(FixedTool {
+        result: Ok(full_result.clone()),
+        calls: tool_calls.clone(),
+    });
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let mut loop_engine = AgentLoop::new(
+        AgentLoopConfig::default(),
+        model.clone(),
+        tool,
+        ToolCallParser::new(vec![tool_spec()]),
+        audit.clone(),
+        Arc::new(MonotonicClock::new()),
+    )
+    .expect("agent loop");
+    loop_engine
+        .run_turn(&TurnInput::new("investigate", TriageStage::Analyze))
+        .await
+        .expect("turn");
+    assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
+
+    let seen = model.seen.lock().await;
+    assert_eq!(seen.len(), 2);
+    let prompt = &seen[1]
+        .messages
+        .last()
+        .expect("tool result message")
+        .content;
+    assert!(
+        prompt.contains(&full_result),
+        "the full 4 KiB tool result must reach the prompt, not a 500-char stub"
+    );
+
+    let events = audit.events().await;
+    let receipt = events
+        .iter()
+        .find(|event| event.kind == AuditEventKind::ToolReceipt)
+        .expect("receipt");
+    assert_eq!(
+        receipt.detail["result_sha256"],
+        sha256_bytes(full_result.as_bytes()),
+        "the prompt result and the receipt hash must describe the same bytes"
+    );
+    assert_eq!(receipt.detail["truncated"], false);
 }

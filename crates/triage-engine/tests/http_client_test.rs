@@ -1,9 +1,11 @@
 use triage_engine::error::TriageErrorCode;
 use triage_engine::http_client::{
-    build_outbound_client, OutboundClientConfig, DEFAULT_OUTBOUND_TIMEOUT_MS,
+    build_outbound_client, read_bounded_body, OutboundClientConfig, DEFAULT_OUTBOUND_TIMEOUT_MS,
     MAX_OUTBOUND_TIMEOUT_MS, MIN_OUTBOUND_TIMEOUT_MS,
 };
 use triage_engine::OutboundClientConfig as ReExportedConfig;
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[test]
 fn defaults_are_within_the_documented_range() {
@@ -80,4 +82,32 @@ fn outbound_client_source_keeps_proxy_and_redirect_hardening() {
         !compact.contains("cookie_store(true)"),
         "outbound client must never persist cookies"
     );
+}
+
+#[tokio::test]
+async fn bounded_body_read_rejects_an_oversized_reply() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(1_024)))
+        .mount(&server)
+        .await;
+    let client = build_outbound_client(&OutboundClientConfig::default()).expect("client");
+    let mut response = client.get(server.uri()).send().await.expect("response");
+    let error = read_bounded_body(&mut response, 128)
+        .await
+        .expect_err("body must be rejected");
+    assert_eq!(error.code, TriageErrorCode::PayloadTooLarge);
+}
+
+#[tokio::test]
+async fn bounded_body_read_returns_a_small_reply_intact() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("small body"))
+        .mount(&server)
+        .await;
+    let client = build_outbound_client(&OutboundClientConfig::default()).expect("client");
+    let mut response = client.get(server.uri()).send().await.expect("response");
+    let body = read_bounded_body(&mut response, 128).await.expect("body");
+    assert_eq!(body, b"small body");
 }

@@ -308,7 +308,9 @@ impl AgentLoop {
             framed.push_str(&frame_sop_chunk(chunk));
             framed.push('\n');
         }
-        framed.push_str(&scrub_secrets(&input.user_message));
+        // The free-text message is data too: escaping the angle brackets keeps a user
+        // paste from forging a closing frame and injecting a fake SOP chunk.
+        framed.push_str(&escape_for_frame(&scrub_secrets(&input.user_message)));
         framed
     }
 
@@ -446,6 +448,15 @@ impl AgentLoop {
                             "repeat_count": repeat_count,
                         })));
                     }
+                    // The cap is exact: a tool execution is one step, so it must not run
+                    // once the budget is already spent.
+                    if steps >= self.config.max_steps_per_turn {
+                        return Err(TriageError::new(
+                            TriageErrorCode::LoopBudgetExhausted,
+                            "turn exceeded max_steps_per_turn",
+                        )
+                        .with_details(serde_json::json!({ "steps": steps })));
+                    }
                     let tool_started = self.clock.now_ms();
                     let result = self.tools.execute(&call).await;
                     steps = steps.saturating_add(1);
@@ -478,11 +489,7 @@ impl AgentLoop {
                             self.push_turn(
                                 input.stage,
                                 TurnRole::Tool,
-                                render_tool_result(
-                                    &call.name,
-                                    &observation.message,
-                                    &receipt.result_sha256,
-                                ),
+                                render_tool_result(&call.name, &observed, &receipt.result_sha256),
                                 Some(call.name.clone()),
                                 Some(receipt.result_sha256),
                                 Vec::new(),

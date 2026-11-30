@@ -66,6 +66,42 @@ impl OutboundClientConfig {
     }
 }
 
+/// Reads an outbound response body without ever buffering more than `max_bytes`.
+///
+/// `content_length` is checked first as a cheap rejection, but it is only a hint: a
+/// chunked or lying reply is cut off as soon as the accumulated length would cross the
+/// bound, so a hostile upstream cannot exhaust memory before the caller checks the size.
+pub async fn read_bounded_body(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TriageError> {
+    let bound = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if let Some(length) = response.content_length() {
+        if length > bound {
+            return Err(TriageError::new(
+                TriageErrorCode::PayloadTooLarge,
+                format!("response body exceeds the {max_bytes} byte bound"),
+            ));
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        TriageError::new(
+            TriageErrorCode::DependencyUnavailable,
+            "response body read failed",
+        )
+    })? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(TriageError::new(
+                TriageErrorCode::PayloadTooLarge,
+                format!("response body exceeds the {max_bytes} byte bound"),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Builds the only HTTP client allowed to leave the process.
 pub fn build_outbound_client(cfg: &OutboundClientConfig) -> Result<reqwest::Client, TriageError> {
     cfg.validate()?;

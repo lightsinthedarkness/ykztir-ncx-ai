@@ -82,6 +82,44 @@ fn parses_the_four_supported_shapes() {
 }
 
 #[test]
+fn xml_tool_call_block_is_parsed_and_toolbox_is_not_a_call() {
+    let call = expect_call(
+        "<tool_call>{\"tool\":\"sop_search\",\"arguments\":{\"query\":\"gateway\"}}</tool_call>",
+    );
+    assert_eq!(call.call.name, "sop_search");
+    assert_eq!(call.call.arguments["query"], "gateway");
+    assert!(!call.repaired);
+
+    let repaired = expect_call(
+        "<tool_call>{\"name\":\"sop_search\",\"arguments\":{\"query\":\"x\",}}</tool_call>",
+    );
+    assert!(repaired.repaired);
+
+    assert_eq!(
+        parser()
+            .parse("<toolbox>not a tool call</toolbox>")
+            .expect("parse"),
+        ParseOutcome::NoToolCall
+    );
+    assert_eq!(
+        parser().parse("<tools>index</tools>").expect("parse"),
+        ParseOutcome::NoToolCall
+    );
+}
+
+#[test]
+fn bare_json_repair_propagates_the_repaired_flag() {
+    let call = expect_call("{\"name\":\"sop_search\",\"arguments\":{\"query\":\"x\",}}");
+    assert!(call.repaired);
+    assert_eq!(call.call.arguments["query"], "x");
+
+    let fenced = "\u{60}\u{60}\u{60}json\n{\"tool\":\"sop_search\",\"arguments\":{\"query\":\"y\",}}\n\u{60}\u{60}\u{60}";
+    let call = expect_call(fenced);
+    assert!(call.repaired);
+    assert_eq!(call.call.arguments["query"], "y");
+}
+
+#[test]
 fn plain_text_is_not_a_tool_call() {
     assert_eq!(
         parser()

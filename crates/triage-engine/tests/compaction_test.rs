@@ -148,3 +148,49 @@ async fn compaction_is_a_noop_below_the_threshold() {
     );
     assert_eq!(audit.count().await, 0);
 }
+
+#[tokio::test]
+async fn recompaction_does_not_duplicate_cleared_stub_bullets() {
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let compactor = ContextCompactor::new(config(), audit);
+    let stub = format!(
+        "<tool_result name=sop_search sha256={} cleared/>",
+        sha256_bytes(b"tool")
+    );
+    let mut turns = vec![ConversationTurn {
+        turn_index: 1,
+        stage: TriageStage::Analyze,
+        role: TurnRole::Tool,
+        content: stub,
+        tool_name: Some("sop_search".to_string()),
+        tool_result_sha256: Some(sha256_bytes(b"tool")),
+        slot_delta: Vec::new(),
+    }];
+    for index in 2..=10 {
+        turns.push(long_turn(index, TurnRole::User));
+    }
+    let slots = slots();
+    let citations = vec![citation()];
+    let outcome = compactor
+        .compact(CompactionInput {
+            turns: &turns,
+            slots: &slots,
+            stage: TriageStage::Analyze,
+            citations: &citations,
+        })
+        .await
+        .expect("compact");
+    assert!(outcome.compacted);
+    let digest = outcome.digest.expect("digest");
+    assert!(
+        !digest
+            .bullets
+            .iter()
+            .any(|bullet| bullet.contains("old tool result cleared")),
+        "an existing cleared stub must not add another bullet"
+    );
+    assert!(outcome
+        .turns
+        .iter()
+        .any(|turn| turn.content.contains("cleared/>")));
+}

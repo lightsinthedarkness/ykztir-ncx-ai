@@ -184,28 +184,46 @@ impl ToolCallParser {
         if body.is_empty() {
             return Ok(None);
         }
-        let value = match serde_json::from_str::<Value>(body) {
-            Ok(value) => value,
-            Err(_) => {
-                let repaired = repair_json_text(body);
-                match serde_json::from_str::<Value>(&repaired) {
-                    Ok(value) => value,
-                    Err(_) => return Ok(None),
-                }
-            }
+        let (value, repaired) = match serde_json::from_str::<Value>(body) {
+            Ok(value) => (value, false),
+            Err(_) => match serde_json::from_str::<Value>(&repair_json_text(body)) {
+                Ok(value) => (value, true),
+                Err(_) => return Ok(None),
+            },
         };
-        self.parse_tool_object(&value)
+        self.parse_tool_object(&value, repaired)
     }
 
     fn parse_xml(&self, text: &str) -> Result<Option<ParsedToolCall>, ToolParseError> {
-        let Some(open) = text.find("<tool") else {
-            return Ok(None);
-        };
-        if text.matches("<tool").count() > MAX_TOOL_CALLS_PER_STEP {
+        let tool_call_blocks = text.matches("<tool_call>").count();
+        let named_opens = named_tool_opens(text);
+        let named_blocks = named_opens.len();
+        if tool_call_blocks + named_blocks > MAX_TOOL_CALLS_PER_STEP
+            || tool_call_blocks > MAX_TOOL_CALLS_PER_STEP
+        {
             return Err(ToolParseError::validation(
                 "at most one tool call is allowed per step",
             ));
         }
+        if tool_call_blocks == 1 {
+            let open = text
+                .find("<tool_call>")
+                .map(|index| index + "<tool_call>".len())
+                .ok_or_else(|| ToolParseError::validation("tool_call block is malformed"))?;
+            let close = text[open..]
+                .find("</tool_call>")
+                .map(|index| open + index)
+                .ok_or_else(|| ToolParseError::validation("tool_call block is not closed"))?;
+            let body = text[open..close].trim();
+            let (value, repaired) = parse_json_text(body)?;
+            return self
+                .parse_tool_object(&value, repaired)?
+                .map(Some)
+                .ok_or_else(|| ToolParseError::validation("tool_call block does not name a tool"));
+        }
+        let Some(open) = named_opens.first().copied() else {
+            return Ok(None);
+        };
         let rest = &text[open..];
         let tag_end = rest
             .find('>')
@@ -225,13 +243,20 @@ impl ToolCallParser {
     }
 
     fn parse_bare(&self, text: &str) -> Result<Option<ParsedToolCall>, ToolParseError> {
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return Ok(None);
-        };
-        self.parse_tool_object(&value)
+        match serde_json::from_str::<Value>(text) {
+            Ok(value) => self.parse_tool_object(&value, false),
+            Err(_) => match serde_json::from_str::<Value>(&repair_json_text(text)) {
+                Ok(value) => self.parse_tool_object(&value, true),
+                Err(_) => Ok(None),
+            },
+        }
     }
 
-    fn parse_tool_object(&self, value: &Value) -> Result<Option<ParsedToolCall>, ToolParseError> {
+    fn parse_tool_object(
+        &self,
+        value: &Value,
+        outer_repaired: bool,
+    ) -> Result<Option<ParsedToolCall>, ToolParseError> {
         let Some(object) = value.as_object() else {
             return Ok(None);
         };
@@ -262,8 +287,9 @@ impl ToolCallParser {
         let name = name
             .as_str()
             .ok_or_else(|| ToolParseError::validation("tool name must be a string"))?;
-        let (arguments, repaired) = self.parse_arguments_value(arguments)?;
-        self.finish(name, arguments, repaired).map(Some)
+        let (arguments, arguments_repaired) = self.parse_arguments_value(arguments)?;
+        self.finish(name, arguments, outer_repaired || arguments_repaired)
+            .map(Some)
     }
 
     fn parse_arguments_value(
@@ -307,6 +333,27 @@ impl ToolCallParser {
             repaired,
         })
     }
+}
+
+/// Opening positions of `<tool name=...>` tags. Only a real tag boundary counts, so
+/// `<toolbox>` and `<tools>` are plain text and never a tool call.
+fn named_tool_opens(text: &str) -> Vec<usize> {
+    const PREFIX: &str = "<tool";
+    let mut opens = Vec::new();
+    let mut search = 0;
+    while let Some(relative) = text[search..].find(PREFIX) {
+        let index = search + relative;
+        let after = &text[index + PREFIX.len()..];
+        if after.starts_with(' ')
+            || after.starts_with('\t')
+            || after.starts_with('\n')
+            || after.starts_with('\r')
+        {
+            opens.push(index);
+        }
+        search = index + PREFIX.len();
+    }
+    opens
 }
 
 fn attribute_value<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {

@@ -168,11 +168,15 @@ impl ContextCompactor {
         for turn in older {
             match turn.role {
                 TurnRole::Tool => {
+                    let already_stub = turn.content.starts_with("<tool_result")
+                        && turn.content.ends_with("cleared/>");
+                    if !already_stub {
+                        bullets.push(format!(
+                            "turn {} ({}): old tool result cleared",
+                            turn.turn_index, turn.stage
+                        ));
+                    }
                     let stub = stub_for(turn);
-                    bullets.push(format!(
-                        "turn {} ({}): old tool result cleared",
-                        turn.turn_index, turn.stage
-                    ));
                     turns.push(ConversationTurn {
                         content: stub,
                         ..turn.clone()
@@ -198,7 +202,7 @@ impl ContextCompactor {
                 "citation: {} v{} sha256={}",
                 citation.doc_id,
                 citation.doc_version,
-                &citation.content_sha256[..citation.content_sha256.len().min(12)]
+                citation.content_sha256.chars().take(12).collect::<String>()
             ));
         }
         let digest = SessionDigest { bullets };

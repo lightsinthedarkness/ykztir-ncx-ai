@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::{TriageError, TriageErrorCode};
-use crate::http_client::{build_outbound_client, OutboundClientConfig};
+use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
 
 use super::payload::JevPayload;
 
@@ -157,7 +157,7 @@ impl JevClient {
             "criteria": { "choice": { "options": ["INTERVIEW", "ANALYZE", "CONFIRM", "VERDICT"] } },
             "input": payload,
         });
-        let response = self
+        let mut response = self
             .http
             .post(&url)
             .header(
@@ -178,18 +178,9 @@ impl JevClient {
                 format!("Jev returned HTTP {}", status.as_u16()),
             ));
         }
-        let bytes = response.bytes().await.map_err(|_| {
-            TriageError::new(
-                TriageErrorCode::ModelUnavailable,
-                "Jev reply was unreadable",
-            )
-        })?;
-        if bytes.len() > MAX_JEV_RESPONSE_BYTES {
-            return Err(TriageError::new(
-                TriageErrorCode::ModelUnavailable,
-                "Jev reply exceeded the response bound",
-            ));
-        }
+        let bytes = read_bounded_body(&mut response, MAX_JEV_RESPONSE_BYTES)
+            .await
+            .map_err(|error| TriageError::new(TriageErrorCode::ModelUnavailable, error.message))?;
         let parsed: JevResponse = serde_json::from_slice(&bytes).map_err(|_| {
             TriageError::new(
                 TriageErrorCode::ModelUnavailable,

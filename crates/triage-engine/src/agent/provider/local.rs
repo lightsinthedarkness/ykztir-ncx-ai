@@ -9,7 +9,7 @@ use std::fmt;
 use serde::Deserialize;
 
 use crate::error::{TriageError, TriageErrorCode};
-use crate::http_client::{build_outbound_client, OutboundClientConfig};
+use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
 
 use super::{CompletionRequest, CompletionResponse, TriageModelClient, PROVIDER_LOCAL_OPENAI};
 
@@ -186,7 +186,7 @@ impl LocalModelClient {
         if let Some(api_key) = &self.config.api_key {
             builder = builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"));
         }
-        let response = builder
+        let mut response = builder
             .send()
             .await
             .map_err(|_| AttemptError::fatal("local model request failed"))?;
@@ -197,15 +197,14 @@ impl LocalModelClient {
                 status.as_u16()
             )));
         }
-        let bytes = response
-            .bytes()
+        let bytes = read_bounded_body(&mut response, MAX_MODEL_REPLY_BYTES)
             .await
-            .map_err(|_| AttemptError::fatal("local model reply was unreadable"))?;
-        if bytes.len() > MAX_MODEL_REPLY_BYTES {
-            return Err(AttemptError::fatal(
-                "local model reply exceeded the response bound",
-            ));
-        }
+            .map_err(|error| match error.code {
+                TriageErrorCode::PayloadTooLarge => {
+                    AttemptError::fatal("local model reply exceeded the response bound")
+                }
+                _ => AttemptError::fatal("local model reply was unreadable"),
+            })?;
         let parsed: ChatResponse = serde_json::from_slice(&bytes)
             .map_err(|_| AttemptError::retryable("local model reply was not valid JSON"))?;
         let content = parsed

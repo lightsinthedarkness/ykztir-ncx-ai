@@ -108,8 +108,16 @@ Task 1 (workspace + deps terverifikasi + config/error/DTO + http_client + migras
 ### Task 7a: Spike S5 + Tool-Call Parser, Compaction, Receipts, Provider Chain, `src/jev/`, Agent Loop (Size: L — 9 files)
 **Files:** `src/agent/{mod,agent_loop,compaction,parser,receipts,provider/{mod,rig_adapter,local,jev}}.rs`; `src/jev/{mod,client,payload}.rs`; `tests/{parser_test,compaction_test,receipts_test,provider_fallback_test,input_scrub_test,jev_redaction_test}.rs`
 
+**Spike S5 (2026-11-30, `lightvela-vm`):**
+- `cargo info rig-core@0.47.1` → crate tersedia, `rust-version = 1.97.1`, fitur default `derive + rustls`.
+- Dipakai `default-features = false` (tanpa `reqwest`): `Cargo.lock` menambah `rig-core 0.47.1`, `rig-http 0.47.1`, `schemars 1.2.3`; `rig-reqwest`/`reqwest 0.13` **tidak** ikut.
+- `schemars 1.2.3` hidup berdampingan dengan `schemars 0.8.22` (dua major; tidak ada tipe schema yang menyeberang, jadi tidak ada konflik).
+- **Temuan transport:** fitur `reqwest` rig memakai `rig-reqwest 0.47.1` → `reqwest 0.13` + `ReqwestClient::from(reqwest::Client)`, sedangkan klien keluar engine adalah `reqwest 0.12` dari `build_outbound_client()` (`.no_proxy()`, `redirect::Policy::none()`). Memakai transport rig akan melewati invariant §2.2, jadi adaptor minimal memakai kontrak request rig (`CompletionRequest`/`Message` + `validate_message_content`) lalu mengirim lewat transport OpenAI-compatible yang hardened.
+- `cargo check -p triage-engine --all-targets` PASS. `cargo tree -i openssl-sys` → `error: package ID specification openssl-sys did not match any packages` (pohon kosong, tidak ada OpenSSL).
+
 **Steps (RED → GREEN):**
-1. **Spike S5** (`rig-core 0.47.1` ↔ `mistral.rs` `:8000`, tool-call round-trip) — catat hasilnya di plan saat eksekusi.
+1. **Spike S5** (`rig-core 0.47.1` ↔ `mistral.rs` `:8000`, tool-call round-trip) — hasil di atas; round-trip model live tetap ditunda ke Task 8 (tidak ada server model di VM saat task ini).
+   - *Deviasi tercatat:* `tests/agent_loop_test.rs` ditambahkan di luar daftar 6 test untuk membuktikan stop conditions §6.2 (`max_steps`, `no_progress`, token sesi, wall clock) dan tool error-as-observation.
 2. Test gagal: 4 bentuk tool-call + argumen invalid + `> 8 KB` + kedalaman `> 8` + perbaikan 1×; stop conditions (`max_steps`, `no_progress 3×`, token sesi) yang gagal bila dimatikan; kompaksi mempertahankan `slots/stage/citations` dan 6–8 giliran verbatim; receipt `prev_hash`/`args_sha256` deterministik; `wiremock` → `PROVIDER_FALLBACK`; framing `<untrusted_log_paste>`/`<sop_chunk>` disisipkan; `input_scrub` + `jev_redaction` PASS.
 3. Implement; Jev client **hanya** di `src/jev/**` (re-export tipis via `agent::provider::jev`) agar sesuai `CONSTRAINTS.md` Exception `E1`.
 4. Verify: `cargo test -p triage-engine --test parser_test --test compaction_test --test receipts_test --test provider_fallback_test --test input_scrub_test --test jev_redaction_test && cargo clippy --workspace --all-targets -- -D warnings`.

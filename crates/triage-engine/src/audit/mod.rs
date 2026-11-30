@@ -33,6 +33,9 @@ pub enum AuditEventKind {
     AdminAssetPreviewed,
     AssetApproved,
     AssetRejected,
+    ToolReceipt,
+    ContextCompacted,
+    ProviderFallback,
 }
 
 impl AuditEventKind {
@@ -51,6 +54,9 @@ impl AuditEventKind {
             AuditEventKind::AdminAssetPreviewed => "ADMIN_ASSET_PREVIEWED",
             AuditEventKind::AssetApproved => "ASSET_APPROVED",
             AuditEventKind::AssetRejected => "ASSET_REJECTED",
+            AuditEventKind::ToolReceipt => "TOOL_RECEIPT",
+            AuditEventKind::ContextCompacted => "CONTEXT_COMPACTED",
+            AuditEventKind::ProviderFallback => "PROVIDER_FALLBACK",
         }
     }
 }

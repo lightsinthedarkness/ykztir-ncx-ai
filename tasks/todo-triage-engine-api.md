@@ -58,9 +58,12 @@ Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan
 
 ## Phase 3: Agent Loop, MCP, Observability & Final Gate (Tasks 7a–8)
 
-- [ ] **Task 7a: Spike S5 + Parser, Compaction, Receipts, Provider Chain, `src/jev/`, Agent Loop** *(Size: L — 9 files)*
+- [x] **Task 7a: Spike S5 + Parser, Compaction, Receipts, Provider Chain, `src/jev/`, Agent Loop** *(Size: L — 9 files)*
   - Acceptance: hasil Spike S5 (`rig-core 0.47.1` ↔ model lokal) dicatat di plan; parser menerima 4 bentuk tool-call dan menolak argumen invalid/`> 8 KB`/kedalaman `> 8` dengan 1× perbaikan; stop conditions gagal bila dimatikan (`max_steps`, `no_progress 3×`, token sesi, 60 s); kompaksi 75% menyisakan 6–8 giliran verbatim dan menjaga `slots/stage/citations`; `TOOL_RECEIPT` ber-`prev_hash`; `wiremock` membuktikan `PROVIDER_FALLBACK`; framing `<untrusted_log_paste>`/`<sop_chunk>` disisipkan sebelum LLM; Jev **hanya** di `src/jev/**`; `input_scrub` + `jev_redaction` PASS.
   - Verify: `cargo test -p triage-engine --test parser_test --test compaction_test --test receipts_test --test provider_fallback_test --test input_scrub_test --test jev_redaction_test && cargo clippy --workspace --all-targets -- -D warnings`
+  - **Delivered (2026-11-30):** `src/jev/{mod,client,payload}.rs` (payload hanya stage/presence/segment/question sintetis, `.no_proxy()` + `redirect::Policy::none()` lewat `build_outbound_client`, `E1_ENABLED=false` default, hop Jev hanya ditambahkan saat flag true); `src/agent/{mod,parser,compaction,receipts,agent_loop,provider/{mod,rig_adapter,local,jev}}.rs`; `tests/{parser,compaction,receipts,provider_fallback,input_scrub,jev_redaction,agent_loop}_test.rs`.
+  - **Deviasi tercatat:** `tests/agent_loop_test.rs` ditambahkan di luar 6 test wajib untuk stop conditions §6.2 dan tool error-as-observation; `rig-core 0.47.1` dipakai `default-features=false` (kontrak request + normalisasi prompt saja) karena transport `rig-reqwest` memakai reqwest 0.13, yang akan melewati `build_outbound_client` (bukti Spike S5 di plan); `AuditEventKind` baru `TOOL_RECEIPT`/`CONTEXT_COMPACTED`/`PROVIDER_FALLBACK`.
+  - **Verifikasi (2026-11-30):** workspace **284 test PASS** (0 FAILED; 33 test baru Task 7a); `cargo test -p triage-engine jev_redaction` PASS; `input_scrub` PASS; `cargo test zero_db_policy` PASS; `cargo llvm-cov --workspace --fail-under-lines 80` → **81.40% lines** (live env); `cargo tree -i openssl-sys` → `did not match any packages` (kosong); `gitleaks` 0 leaks (46 commit); `bash ./init.sh` → `=== Verification Complete ===` (exit 0; `CARGO_PROFILE_DEV_DEBUG=0` agar muat di disk 50 GB).
   - Dependencies: Tasks 1–4
 
 - [ ] **Task 7b: Spike S4 + `ToolRegistry`, 5 MCP Tool, Principal & `triage-mcp`** *(Size: M — 6 files)*

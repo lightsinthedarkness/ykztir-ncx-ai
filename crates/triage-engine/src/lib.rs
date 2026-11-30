@@ -6,6 +6,7 @@
 //! its deterministic router, the SQLx repositories with the hash-chained audit log, and the
 //! embedded migrations.
 
+pub mod agent;
 pub mod api;
 pub mod assets;
 pub mod audit;
@@ -14,10 +15,20 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod http_client;
+pub mod jev;
 pub mod models;
 pub mod retrieval;
 pub mod state;
 
+pub use agent::{
+    estimate_tokens, frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, ChatMessage, ChatRole,
+    CompactionInput, CompactionOutcome, CompletionRequest, CompletionResponse, ContextCompactor,
+    ConversationTurn, LocalModelClient, LoopClock, LoopOutcome, LoopToolExecutor, MonotonicClock,
+    OpenAiCompatConfig, ParseOutcome, ParsedToolCall, PromptChunk, ProviderChain, ProviderFallback,
+    ReceiptChain, SessionDigest, ToolCall, ToolCallParser, ToolObservation, ToolParseError,
+    ToolReceipt, ToolSpec, TriageModelClient, TurnInput, TurnRole, MAX_ARGUMENTS_BYTES,
+    MAX_JSON_DEPTH, MAX_JSON_KEYS,
+};
 pub use api::ApiState;
 pub use assets::{
     read_local_asset, resolve_local_asset_path, resolve_within_root, validate_mime_type, AssetGate,
@@ -65,6 +76,7 @@ pub use db::{
 };
 pub use error::{TriageError, TriageErrorCode};
 pub use http_client::{build_outbound_client, OutboundClientConfig};
+pub use jev::{JevAnswer, JevClient, JevConfig, JevPayload, QuestionType, SlotPresenceFlags};
 pub use models::{ErrorBody, ErrorEnvelope, HealthResponse, IngestRegisterRequest};
 pub use retrieval::{
     gap_query_hash, map_memory_error, RetrievalService, StaticRetriever, TurnRetrieval,

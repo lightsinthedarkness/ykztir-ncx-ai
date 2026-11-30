@@ -34,7 +34,7 @@ const EXECUTION_MARKERS: [&str; 16] = [
     "run this",
     "konek",
     "connect to",
-    "ssh ",
+    "ssh",
     "sqlplus",
     "sql>",
     "drop table",
@@ -165,12 +165,21 @@ pub fn contains_word(haystack: &str, needle: &str) -> bool {
         return false;
     }
     let bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    // A boundary is only required on the side where the marker itself starts/ends with an
+    // alphanumeric byte: "update s_" must match "update s_order", "sql>" must match "sql>select",
+    // while "ssh" and "cons" still need real word boundaries.
+    let require_before = needle_bytes[0].is_ascii_alphanumeric();
+    let require_after = needle_bytes[needle_bytes.len() - 1].is_ascii_alphanumeric();
     let mut start = 0;
     while let Some(position) = haystack[start..].find(needle) {
         let absolute = start + position;
-        let before_ok = absolute == 0 || !bytes[absolute - 1].is_ascii_alphanumeric();
+        let before_ok =
+            !require_before || absolute == 0 || !bytes[absolute - 1].is_ascii_alphanumeric();
         let after_index = absolute + needle.len();
-        let after_ok = after_index >= bytes.len() || !bytes[after_index].is_ascii_alphanumeric();
+        let after_ok = !require_after
+            || after_index >= bytes.len()
+            || !bytes[after_index].is_ascii_alphanumeric();
         if before_ok && after_ok {
             return true;
         }

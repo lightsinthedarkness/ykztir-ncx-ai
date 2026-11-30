@@ -683,3 +683,187 @@ fn stale_error_code_is_mapped() {
         409
     );
 }
+
+#[tokio::test]
+async fn local_asset_reader_rejects_symlink_escape_and_oversized_files() {
+    let harness = harness(VectorBehaviour::Ok, Arc::new(StaticRetriever::default()));
+    let doc_id = "ebis-doc-symlink";
+    let outside = harness
+        .assets_root
+        .path()
+        .parent()
+        .expect("parent")
+        .join(format!("outside-{doc_id}.png"));
+    std::fs::write(&outside, b"outside-bytes").expect("write outside");
+    let link_parent = harness.assets_root.path().join(doc_id).join("v2");
+    std::fs::create_dir_all(&link_parent).expect("mkdir");
+    let link = link_parent.join("step1.png");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+
+    // A symlink that resolves outside assets_root must never be served or hashed.
+    #[cfg(unix)]
+    {
+        let (status, body) = send(
+            &harness.app,
+            "POST",
+            "/api/v1/admin/ingest-results",
+            &harness.admin_token,
+            Some(ingest_body(
+                doc_id,
+                2,
+                Some(format!("local://{doc_id}/v2/step1.png")),
+                false,
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(harness.vectors.upserts(), 0);
+    }
+
+    // An oversized regular file is rejected with 413 before hashing.
+    let big_doc = "ebis-doc-big";
+    let big_relative = format!("{big_doc}/v2/step1.png");
+    let big_path = harness.assets_root.path().join(&big_relative);
+    std::fs::create_dir_all(big_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(
+        &big_path,
+        vec![0u8; (triage_engine::MAX_ASSET_BYTES + 1) as usize],
+    )
+    .expect("write big");
+    let (status, body) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/admin/ingest-results",
+        &harness.admin_token,
+        Some(ingest_body(
+            big_doc,
+            2,
+            Some(format!("local://{big_relative}")),
+            false,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(harness.vectors.upserts(), 0);
+}
+
+#[tokio::test]
+async fn local_asset_reader_rejects_unsupported_storage_and_mime() {
+    let harness = harness(VectorBehaviour::Ok, Arc::new(StaticRetriever::default()));
+    let (status, body) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/admin/ingest-results",
+        &harness.admin_token,
+        Some(ingest_body(
+            "doc-s3",
+            2,
+            Some("s3://bucket/step1.png".to_string()),
+            false,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "ASSET_STORAGE_UNSUPPORTED");
+
+    // image/svg+xml is outside the serving whitelist.
+    let doc_id = "doc-svg";
+    let uri = write_asset_file(&harness, doc_id, 2, b"<svg/>");
+    let mut body_value = ingest_body(doc_id, 2, None, false);
+    let mut svg_asset = serde_json::to_value(asset(doc_id, 2, uri)).expect("asset");
+    svg_asset["mime_type"] = Value::String("image/svg+xml".to_string());
+    body_value["ingest"]["assets"] = Value::Array(vec![svg_asset]);
+    let (status, body) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/admin/ingest-results",
+        &harness.admin_token,
+        Some(body_value),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+
+    // A Windows device name is refused lexically.
+    let (status, body) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/admin/ingest-results",
+        &harness.admin_token,
+        Some(ingest_body(
+            "doc-reserved",
+            2,
+            Some("local://doc-reserved/v2/CON.png".to_string()),
+            false,
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(harness.vectors.upserts(), 0);
+}
+
+#[tokio::test]
+async fn allow_version_rollback_permits_a_lower_version() {
+    let harness = harness(VectorBehaviour::Ok, Arc::new(StaticRetriever::default()));
+    let doc_id = "ebis-doc-rollback";
+    harness
+        .documents
+        .promote_version(&promotion(doc_id, 3))
+        .await
+        .expect("seed v3");
+
+    let (status, body) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/admin/ingest-results",
+        &harness.admin_token,
+        Some(ingest_body(doc_id, 2, None, true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["active_version"], 2);
+}
+
+#[tokio::test]
+async fn user_kantor_cannot_reach_admin_document_routes() {
+    let harness = harness(VectorBehaviour::Ok, Arc::new(StaticRetriever::default()));
+    for (method, uri) in [
+        ("GET", "/api/v1/admin/documents"),
+        ("GET", "/api/v1/admin/documents/any-doc/consistency"),
+        ("POST", "/api/v1/admin/documents/any-doc/archive"),
+    ] {
+        let (status, body) = send(&harness.app, method, uri, &harness.engineer_token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn consistency_requires_vectors_to_be_gone_for_archived_documents() {
+    let harness = harness(VectorBehaviour::Ok, Arc::new(StaticRetriever::default()));
+    harness
+        .documents
+        .promote_version(&promotion("doc-archived-consistency", 2))
+        .await
+        .expect("seed");
+    harness
+        .documents
+        .archive("doc-archived-consistency", Utc::now())
+        .await
+        .expect("archive");
+
+    // Vectors still report an active version: that is drift for an archived document.
+    harness.vectors.set_active(2);
+    let (status, body) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/documents/doc-archived-consistency/consistency",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["consistent"], false);
+    assert_eq!(body["vector_version"], 2);
+}

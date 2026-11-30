@@ -8,7 +8,7 @@
 //!   chat answer, an MCP tool or a handover note.
 //! - A `NoSopMatch` records exactly one SOP gap and returns the `RecordedGap` proof.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -181,17 +181,29 @@ impl RetrievalService {
     ) -> Result<Vec<Citation>, TriageError> {
         let role = principal.role.as_str().to_string();
         let mut citations = Vec::new();
+        // Several hits usually share one document version: its approved set is fetched once.
+        let mut approved_cache: HashMap<(String, i32), BTreeSet<String>> = HashMap::new();
         for hit in hits {
-            let approved: BTreeSet<String> = self
-                .assets
-                .approved_ids(
-                    &hit.doc_id,
-                    hit.doc_version.get() as i32,
-                    std::slice::from_ref(&role),
+            let version = i32::try_from(hit.doc_version.get()).map_err(|_| {
+                TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "retrieved doc_version is out of range",
                 )
-                .await?
-                .into_iter()
-                .collect();
+            })?;
+            let cache_key = (hit.doc_id.clone(), version);
+            let approved = match approved_cache.get(&cache_key) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let fetched: BTreeSet<String> = self
+                        .assets
+                        .approved_ids(&hit.doc_id, version, std::slice::from_ref(&role))
+                        .await?
+                        .into_iter()
+                        .collect();
+                    approved_cache.insert(cache_key, fetched.clone());
+                    fetched
+                }
+            };
             let asset_ids = hit
                 .asset_ids
                 .into_iter()

@@ -5,7 +5,12 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use sop_core::SopSegment;
-use sop_memory_rag::{MatchStatus, RetrievedChunk, SimilarDocCandidate};
+use std::sync::Mutex;
+
+use sop_memory_rag::{
+    MatchStatus, RetrievedChunk, SearchRequest, SearchResponse, SimilarDocCandidate,
+    SopMemoryError, SopRetriever,
+};
 
 use triage_engine::db::repositories::assets::{
     AssetRepository, AssetUpsert, InMemoryAssetRepository, ReviewDecision,
@@ -246,4 +251,143 @@ async fn similar_documents_requires_admin_and_scrubs_the_title() {
         .await
         .expect_err("blank title");
     assert_eq!(error.code, TriageErrorCode::InvalidArgument);
+}
+
+/// Wraps StaticRetriever and records exactly what reached Module #2.
+#[derive(Debug, Default)]
+struct SpyRetriever {
+    hits: Vec<RetrievedChunk>,
+    requests: Mutex<Vec<SearchRequest>>,
+    similar_titles: Mutex<Vec<String>>,
+}
+
+impl SpyRetriever {
+    fn with_hits(hits: Vec<RetrievedChunk>) -> Self {
+        Self {
+            hits,
+            ..Self::default()
+        }
+    }
+
+    fn requests(&self) -> Vec<SearchRequest> {
+        self.requests.lock().expect("requests").clone()
+    }
+
+    fn similar_titles(&self) -> Vec<String> {
+        self.similar_titles.lock().expect("titles").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl SopRetriever for SpyRetriever {
+    async fn search(&self, request: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+        self.requests.lock().expect("requests").push(request);
+        if self.hits.is_empty() {
+            return Ok(SearchResponse {
+                status: MatchStatus::NoSopMatch,
+                hits: Vec::new(),
+            });
+        }
+        Ok(SearchResponse {
+            status: MatchStatus::Matched,
+            hits: self.hits.clone(),
+        })
+    }
+
+    async fn find_similar_active_documents(
+        &self,
+        _caller_role: &str,
+        title_text: &str,
+        _segment: Option<SopSegment>,
+        limit: usize,
+    ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+        self.similar_titles
+            .lock()
+            .expect("titles")
+            .push(title_text.to_string());
+        let _ = limit;
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn the_retriever_receives_the_jwt_role_and_scrubbed_text() {
+    let spy = Arc::new(SpyRetriever::with_hits(vec![chunk("ebis-doc", Vec::new())]));
+    let assets = Arc::new(InMemoryAssetRepository::new());
+    let gaps = Arc::new(InMemoryGapRepository::new());
+    let service = RetrievalService::new(spy.clone(), assets, gaps.clone());
+    let engineer = Principal::new(
+        Uuid::new_v4(),
+        "engineer.ebis",
+        Role::UserKantor,
+        Uuid::new_v4(),
+    );
+
+    service
+        .for_turn(query(
+            &engineer,
+            "login gagal dengan password=sup3rsecret sekarang",
+        ))
+        .await
+        .expect("retrieval");
+    let requests = spy.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].caller_role, "user_kantor",
+        "role comes from the principal"
+    );
+    assert!(
+        requests[0].query.contains("REDACTED"),
+        "{}",
+        requests[0].query
+    );
+    assert!(
+        !requests[0].query.contains("sup3rsecret"),
+        "{}",
+        requests[0].query
+    );
+
+    // The same scrubbed text is what gets persisted as the SOP-gap row.
+    let spy_empty = Arc::new(SpyRetriever::default());
+    let gaps_two = Arc::new(InMemoryGapRepository::new());
+    let service_two = RetrievalService::new(
+        spy_empty,
+        Arc::new(InMemoryAssetRepository::new()),
+        gaps_two.clone(),
+    );
+    service_two
+        .for_turn(query(&engineer, "cara reset password=sup3rsecret"))
+        .await
+        .expect("retrieval");
+    let stored = gaps_two.all().await;
+    assert_eq!(stored.len(), 1);
+    assert!(
+        !stored[0].query_text.contains("sup3rsecret"),
+        "{}",
+        stored[0].query_text
+    );
+    assert!(
+        stored[0].query_text.contains("REDACTED"),
+        "{}",
+        stored[0].query_text
+    );
+}
+
+#[tokio::test]
+async fn similar_titles_are_scrubbed_before_reaching_the_retriever() {
+    let spy = Arc::new(SpyRetriever::default());
+    let service = RetrievalService::new(
+        spy.clone(),
+        Arc::new(InMemoryAssetRepository::new()),
+        Arc::new(InMemoryGapRepository::new()),
+    );
+    let admin = Principal::new(Uuid::new_v4(), "admin.sop", Role::AdminSop, Uuid::new_v4());
+    service
+        .similar_documents(&admin, "SOP HTTPS password=sup3rsecret", None, 5)
+        .await
+        .expect("similar");
+    let titles = spy.similar_titles();
+    assert_eq!(titles.len(), 1);
+    assert!(!titles[0].contains("sup3rsecret"), "{}", titles[0]);
+    assert!(titles[0].contains("REDACTED"), "{}", titles[0]);
 }

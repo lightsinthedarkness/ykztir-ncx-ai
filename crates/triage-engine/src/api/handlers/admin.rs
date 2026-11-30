@@ -5,14 +5,12 @@
 //! TX A version guard -> local asset validation + content_sha256 -> vector upsert (retry 2x on
 //! PartialUpsert) -> TX B registry promotion + asset rows + DOCUMENT_REGISTERED audit.
 
-use std::path::{Component, Path, PathBuf};
-
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use serde_json::json;
-use sop_core::{sha256_bytes, ExtractedAsset, SopSegment};
+use sop_core::ExtractedAsset;
 use sop_memory_rag::{SopMemoryErrorCode, UpsertOptions};
 
 use crate::api::models::{
@@ -21,6 +19,7 @@ use crate::api::models::{
     SimilarDocumentResponse,
 };
 use crate::api::state::ApiState;
+use crate::assets::{read_local_asset, validate_mime_type};
 use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::RequireAdmin;
 use crate::db::repositories::assets::AssetUpsert;
@@ -28,8 +27,6 @@ use crate::db::repositories::documents::DocumentPromotion;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::models::IngestRegisterRequest;
 
-/// Hard cap for one local asset file (screenshots are far smaller).
-pub const MAX_ASSET_BYTES: u64 = 8 * 1024 * 1024;
 /// Retries after `PartialUpsert` before the request fails without touching the registry.
 pub const VECTOR_UPSERT_RETRIES: u8 = 2;
 pub const DEFAULT_UPSERT_BATCH: usize = 8;
@@ -38,76 +35,23 @@ fn invalid(message: impl Into<String>) -> TriageError {
     TriageError::new(TriageErrorCode::InvalidArgument, message)
 }
 
-/// Resolves a `local://` storage URI inside `assets_root`, rejecting traversal, absolute
-/// paths, Windows drive prefixes and any symlink escape.
-pub fn resolve_local_asset_path(
-    assets_root: &Path,
-    storage_uri: &str,
-) -> Result<PathBuf, TriageError> {
-    let Some(relative) = storage_uri.strip_prefix("local://") else {
-        return Err(TriageError::new(
-            TriageErrorCode::AssetStorageUnsupported,
-            "only local:// asset storage is supported",
-        ));
-    };
-    if relative.trim().is_empty() {
-        return Err(invalid("asset storage_uri has no path"));
-    }
-    let candidate = Path::new(relative);
-    if candidate.is_absolute() {
-        return Err(invalid("asset storage_uri must be relative"));
-    }
-    for component in candidate.components() {
-        match component {
-            Component::Normal(_) => {}
-            _ => return Err(invalid("asset storage_uri must not contain '.' or '..'")),
-        }
-    }
-    if relative.contains(':') {
-        return Err(invalid("asset storage_uri must not contain a drive prefix"));
-    }
-    Ok(assets_root.join(candidate))
+fn version_as_i32(version: u32) -> Result<i32, TriageError> {
+    i32::try_from(version).map_err(|_| invalid("doc_version is out of range"))
 }
 
 async fn local_asset_upsert(
-    assets_root: &Path,
+    assets_root: &std::path::Path,
     asset: &ExtractedAsset,
 ) -> Result<AssetUpsert, TriageError> {
-    let path = resolve_local_asset_path(assets_root, &asset.storage_uri)?;
-    let metadata = tokio::fs::metadata(&path).await.map_err(|_| {
-        TriageError::new(
-            TriageErrorCode::AssetNotFound,
-            "asset file referenced by storage_uri does not exist",
-        )
-    })?;
-    if metadata.len() > MAX_ASSET_BYTES {
-        return Err(TriageError::new(
-            TriageErrorCode::PayloadTooLarge,
-            "asset file exceeds the 8 MiB limit",
-        ));
-    }
-    let root = tokio::fs::canonicalize(assets_root).await.map_err(|_| {
-        TriageError::new(
-            TriageErrorCode::ConfigInvalid,
-            "assets_root is not readable",
-        )
-    })?;
-    let canonical = tokio::fs::canonicalize(&path).await.map_err(|_| {
-        TriageError::new(TriageErrorCode::AssetNotFound, "asset file is not readable")
-    })?;
-    if !canonical.starts_with(&root) {
-        return Err(invalid("asset storage_uri escapes assets_root"));
-    }
-    let bytes = tokio::fs::read(&canonical).await.map_err(|_| {
-        TriageError::new(TriageErrorCode::AssetNotFound, "asset file is not readable")
-    })?;
+    validate_mime_type(&asset.mime_type)?;
+    let local = read_local_asset(assets_root, &asset.storage_uri).await?;
     let upsert = AssetUpsert {
         asset_id: asset.asset_id.clone(),
         doc_id: asset.doc_id.clone(),
-        doc_version: asset.doc_version.get() as i32,
+        doc_version: version_as_i32(asset.doc_version.get())?,
         storage_uri: asset.storage_uri.clone(),
         mime_type: asset.mime_type.clone(),
-        content_sha256: sha256_bytes(&bytes),
+        content_sha256: local.content_sha256,
         caption: asset.caption.clone(),
         section_heading: asset.section_heading.clone(),
         section_path: asset.section_path.clone(),
@@ -166,7 +110,7 @@ pub async fn register_ingest(
     validate_ingest(&request)?;
     let ingest = request.ingest;
     let metadata = &ingest.metadata;
-    let version = metadata.doc_version.get() as i32;
+    let version = version_as_i32(metadata.doc_version.get())?;
     let now = Utc::now();
 
     // TX A: version guard before any external side effect.
@@ -228,7 +172,7 @@ pub async fn register_ingest(
         new_version: version,
         allow_rollback: request.allow_version_rollback,
         valid_from: metadata.valid_from,
-        chunk_count: ingest.chunks.len() as i32,
+        chunk_count: i32::try_from(ingest.chunks.len()).unwrap_or(i32::MAX),
         updated_at: now,
     };
     state.documents.promote_version(&promotion).await?;
@@ -256,7 +200,7 @@ pub async fn register_ingest(
         StatusCode::CREATED,
         Json(RegisterIngestResponse {
             doc_id: metadata.doc_id.clone(),
-            doc_version: version as u32,
+            doc_version: metadata.doc_version.get(),
             active_version: version,
             points_upserted: report.points_upserted,
             points_deactivated: report.points_deactivated,
@@ -325,11 +269,18 @@ pub async fn document_consistency(
                 TriageErrorCode::DependencyUnavailable,
                 "the vector index is unavailable",
             )
-        })?;
-    let vector_version = vector_version.map(|version| version.get());
+        })?
+        .map(|version| version.get());
+    // An archived document must have no active version in the vector index; an active one
+    // must match the registry version.
+    let consistent = if document.is_archived {
+        vector_version.is_none()
+    } else {
+        vector_version == Some(document.active_version as u32)
+    };
     Ok(Json(ConsistencyResponse {
         doc_id,
-        consistent: vector_version == Some(document.active_version as u32),
+        consistent,
         registry_version: document.active_version,
         vector_version,
     }))
@@ -340,6 +291,16 @@ pub async fn archive_document(
     RequireAdmin(principal): RequireAdmin,
     UrlPath(doc_id): UrlPath<String>,
 ) -> Result<Json<ArchiveDocumentResponse>, TriageError> {
+    // Registry first: an unknown or already archived document never reaches Qdrant.
+    let document = state.documents.get(&doc_id).await?.ok_or_else(|| {
+        TriageError::new(TriageErrorCode::DocumentNotFound, "document does not exist")
+    })?;
+    if document.is_archived {
+        return Err(TriageError::new(
+            TriageErrorCode::DocumentNotFound,
+            "document is already archived",
+        ));
+    }
     let now = Utc::now();
     let points_deactivated = state
         .vector_store
@@ -375,9 +336,4 @@ pub async fn archive_document(
         archived,
         points_deactivated,
     }))
-}
-
-/// Keeps `SopSegment` in the public surface used by the handler tests.
-pub fn segment_of(segment: SopSegment) -> SopSegment {
-    segment
 }

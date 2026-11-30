@@ -192,3 +192,17 @@ fn gap_status_wire_strings_round_trip() {
         TriageErrorCode::Internal
     );
 }
+
+#[tokio::test]
+async fn gap_cursor_requires_a_uuid_id() {
+    let repo = InMemoryGapRepository::new();
+    let bogus = PageCursor {
+        timestamp_micros: Utc::now().timestamp_micros(),
+        id: "not-a-uuid".to_string(),
+    };
+    let error = repo
+        .list(&GapFilter::default(), 5, Some(bogus))
+        .await
+        .expect_err("bad cursor must be rejected");
+    assert_eq!(error.code, TriageErrorCode::InvalidArgument);
+}

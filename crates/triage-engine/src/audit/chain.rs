@@ -5,6 +5,7 @@
 //! `record_hash = sha256(prev_hash || LF || event_type || LF || recorded_at_millis || LF ||
 //! actor || LF || session || LF || request_id || LF || canonical_json(payload))`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -18,7 +19,9 @@ use uuid::Uuid;
 use crate::error::{TriageError, TriageErrorCode};
 
 pub const REQUEST_ID_MAX_LEN: usize = 128;
-/// Serialises appends inside one transaction (`pg_advisory_xact_lock(hashtext(...))`).
+/// Advisory-lock namespace for the audit chain (2-arg `pg_advisory_xact_lock`).
+pub const AUDIT_LOCK_NS: i32 = 1;
+/// Logical lock key; the store binds it as `hashtext($2)`.
 pub const CHAIN_LOCK_NAME: &str = "ykztir.audit_log.chain";
 
 fn internal(message: impl Into<String>) -> TriageError {
@@ -41,10 +44,69 @@ fn format_timestamp(timestamp: DateTime<Utc>) -> String {
     timestamp.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// `serde_json`'s default object map is a BTreeMap, so key order is already canonical.
+/// Recursively scrubs every string leaf with the shared `sop_core` scrubber so a pasted
+/// credential can never enter the audit table or its hash (CONSTRAINTS.md Floor #4 / Gate #7).
+pub fn scrub_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(sop_core::scrub_secrets(text)),
+        Value::Array(items) => Value::Array(items.iter().map(scrub_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), scrub_value(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Deterministic serializer written explicitly over `BTreeMap` so the bytes stay stable even
+/// if another crate enables `serde_json/preserve_order` later.
 fn canonical_json(value: &Value) -> Result<String, TriageError> {
-    serde_json::to_string(value)
-        .map_err(|err| internal(format!("audit payload is not serialisable: {err}")))
+    let mut out = String::new();
+    write_canonical(value, &mut out)?;
+    Ok(out)
+}
+
+fn write_canonical(value: &Value, out: &mut String) -> Result<(), TriageError> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        Value::Number(number) => out.push_str(&number.to_string()),
+        Value::String(text) => {
+            let encoded = serde_json::to_string(text).map_err(|err| {
+                internal(format!("audit payload string is not serialisable: {err}"))
+            })?;
+            out.push_str(&encoded);
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> =
+                map.iter().map(|(key, item)| (key.as_str(), item)).collect();
+            out.push('{');
+            for (index, (key, item)) in sorted.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let encoded_key = serde_json::to_string(key).map_err(|err| {
+                    internal(format!("audit payload key is not serialisable: {err}"))
+                })?;
+                out.push_str(&encoded_key);
+                out.push(':');
+                write_canonical(item, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,10 +145,16 @@ impl AuditAppend {
     }
 
     pub fn validate(&self) -> Result<(), TriageError> {
-        if self.event_type.trim().is_empty() || self.event_type != self.event_type.trim() {
+        if self.event_type.trim().is_empty()
+            || self.event_type != self.event_type.trim()
+            || self
+                .event_type
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
             return Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
-                "audit event_type must be non-empty and trimmed",
+                "audit event_type must be a trimmed token without whitespace or control characters",
             ));
         }
         if self.request_id.trim().is_empty()
@@ -130,6 +198,8 @@ pub fn build_record(
 ) -> Result<AuditRecord, TriageError> {
     append.validate()?;
     let recorded_at = truncate_to_millis(recorded_at)?;
+    // Defence in depth: the payload is scrubbed here, before it is hashed or stored.
+    let payload = scrub_value(&append.payload);
     let record_hash = compute_record_hash(
         prev_hash,
         &append.event_type,
@@ -137,7 +207,7 @@ pub fn build_record(
         append.actor_user_id,
         append.session_id,
         &append.request_id,
-        &append.payload,
+        &payload,
     )?;
     Ok(AuditRecord {
         seq: 0,
@@ -146,7 +216,7 @@ pub fn build_record(
         actor_user_id: append.actor_user_id,
         session_id: append.session_id,
         request_id: append.request_id.clone(),
-        payload: append.payload.clone(),
+        payload,
         prev_hash: prev_hash.to_string(),
         record_hash,
     })
@@ -198,11 +268,33 @@ pub struct AuditVerifyReport {
 
 /// Recomputes the chain over `records` (already ordered by seq) starting from `anchor`
 /// (the `record_hash` of the row immediately before the first record, or genesis).
-pub fn verify_records(records: &[AuditRecord], anchor: Option<&str>) -> AuditVerifyReport {
+/// Recomputes the chain over `records` starting at `from_seq`, using `anchor` (the
+/// `record_hash` of the row immediately before `from_seq`, or genesis when `from_seq == 1`).
+///
+/// Detects: a hash mismatch, a `prev_hash` mismatch, and a missing row anywhere in
+/// `[from_seq, ...]` (seq continuity). An empty input reports `checked: 0` and
+/// `head_hash: None` so callers cannot mistake "nothing verified" for a valid head.
+pub fn verify_records(
+    records: &[AuditRecord],
+    anchor: Option<&str>,
+    from_seq: i64,
+) -> AuditVerifyReport {
+    if records.is_empty() {
+        return AuditVerifyReport {
+            checked: 0,
+            first_broken_seq: None,
+            head_hash: None,
+        };
+    }
     let mut previous = anchor.map(str::to_string).unwrap_or_else(genesis_hash);
     let mut checked = 0;
     let mut first_broken_seq = None;
-    for record in records {
+    for (index, record) in records.iter().enumerate() {
+        let expected_seq = from_seq + index as i64;
+        if record.seq != expected_seq {
+            first_broken_seq = Some(expected_seq);
+            break;
+        }
         let expected = compute_record_hash(
             &previous,
             &record.event_type,
@@ -226,7 +318,7 @@ pub fn verify_records(records: &[AuditRecord], anchor: Option<&str>) -> AuditVer
     AuditVerifyReport {
         checked,
         first_broken_seq,
-        head_hash: Some(previous),
+        head_hash: if checked == 0 { None } else { Some(previous) },
     }
 }
 
@@ -296,13 +388,24 @@ impl<S: AuditStore> AuditChain<S> {
                 head_hash: None,
             });
         }
+        let records = self.store.fetch_range(from_seq, upper).await?;
         let anchor = if from_seq <= 1 {
             None
         } else {
-            self.store.record_hash_at(from_seq - 1).await?
+            match self.store.record_hash_at(from_seq - 1).await? {
+                Some(hash) => Some(hash),
+                None if records.is_empty() => None,
+                // A later row exists but the anchor does not: rows were deleted.
+                None => {
+                    return Ok(AuditVerifyReport {
+                        checked: 0,
+                        first_broken_seq: Some(from_seq - 1),
+                        head_hash: None,
+                    });
+                }
+            }
         };
-        let records = self.store.fetch_range(from_seq, upper).await?;
-        Ok(verify_records(&records, anchor.as_deref()))
+        Ok(verify_records(&records, anchor.as_deref(), from_seq))
     }
 }
 

@@ -33,7 +33,8 @@ impl SqlxUserRepository {
             password_hash: row.get("password_hash"),
             role,
             is_active: row.get("is_active"),
-            failed_login_count: row.get::<i32, _>("failed_login_count").max(0) as u32,
+            failed_login_count: u32::try_from(row.get::<i32, _>("failed_login_count"))
+                .unwrap_or(u32::MAX),
             locked_until: row.get::<Option<DateTime<Utc>>, _>("locked_until"),
         })
     }

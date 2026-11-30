@@ -31,10 +31,10 @@ pub struct AssetUpsert {
 
 impl AssetUpsert {
     pub fn validate(&self) -> Result<(), TriageError> {
-        if self.asset_id.trim().is_empty() || self.asset_id != self.asset_id.trim() {
+        if self.asset_id != self.asset_id.trim() {
             return Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
-                "asset_id must be non-empty and trimmed",
+                "asset_id must be trimmed",
             ));
         }
         if self.doc_version <= 0 {
@@ -262,19 +262,17 @@ impl AssetRepository for SqlxAssetRepository {
         cursor: Option<PageCursor>,
     ) -> Result<Page<AssetSummary>, TriageError> {
         let limit = clamp_limit(limit);
-        let (cursor_ts, cursor_id) = match &cursor {
-            Some(cursor) => (Some(cursor.timestamp()?), Some(cursor.id.clone())),
-            None => (None, None),
-        };
+        // Paginate on `asset_id` (NOT NULL for every row): `reviewed_at` is NULL for
+        // pending assets and would silently drop them from page 2 onwards.
+        let after_id = cursor.as_ref().map(|cursor| cursor.id.clone());
         let rows = sqlx::query("SELECT asset_id, doc_id, doc_version, storage_uri, mime_type, content_sha256, caption, section_heading, review_status, reviewed_by, reviewed_at FROM sop_assets \
              WHERE ($1::text IS NULL OR review_status = $1) \
                AND ($2::text IS NULL OR doc_id = $2) \
-               AND ($3::timestamptz IS NULL OR (reviewed_at, asset_id) < ($3::timestamptz, $4::text)) \
-             ORDER BY reviewed_at DESC NULLS LAST, asset_id DESC LIMIT $5")
+               AND ($3::text IS NULL OR asset_id < $3::text) \
+             ORDER BY asset_id DESC LIMIT $4")
         .bind(filter.review_status.map(review_status_to_str))
         .bind(filter.doc_id.as_deref())
-        .bind(cursor_ts)
-        .bind(cursor_id)
+        .bind(after_id)
         .bind(limit + 1)
         .fetch_all(&self.pool)
         .await
@@ -292,14 +290,18 @@ impl AssetRepository for SqlxAssetRepository {
                 review_status: parse_review_status(&row.get::<String, _>("review_status"))?,
             });
         }
-        let next_cursor = if rows.len() as i64 > limit {
-            items.pop();
+        let has_more = rows.len() as i64 > limit;
+        if has_more {
+            items.truncate(limit as usize);
+        }
+        // The cursor always comes from the last row actually returned, never the lookahead row.
+        let next_cursor = if has_more {
             items.last().map(|last| {
-                let timestamp = rows
-                    .last()
-                    .and_then(|row| row.get::<Option<DateTime<Utc>>, _>("reviewed_at"))
-                    .unwrap_or_else(Utc::now);
-                PageCursor::new(timestamp, last.asset_id.clone()).encode()
+                PageCursor {
+                    timestamp_micros: 0,
+                    id: last.asset_id.clone(),
+                }
+                .encode()
             })
         } else {
             None

@@ -203,6 +203,10 @@ async fn append_links_prev_hash_and_verify_passes() {
 
     let beyond_head = chain.verify(9, None).await.expect("empty range");
     assert_eq!(beyond_head.checked, 0);
+    assert_eq!(
+        beyond_head.head_hash, None,
+        "nothing verified means no head"
+    );
 
     assert_eq!(
         chain.verify(0, None).await.expect_err("from_seq 0").code,
@@ -244,13 +248,13 @@ async fn verify_records_reports_the_first_mismatch() {
             .expect("append");
     }
     let records = store.all().await;
-    let ok = verify_records(&records, None);
+    let ok = verify_records(&records, None, 1);
     assert_eq!(ok.checked, 2);
     assert_eq!(ok.first_broken_seq, None);
 
     let mut broken = records.clone();
     broken[0].record_hash = "f".repeat(64);
-    let report = verify_records(&broken, None);
+    let report = verify_records(&broken, None, 1);
     assert_eq!(report.first_broken_seq, Some(1));
 }
 
@@ -286,4 +290,91 @@ async fn chained_sink_records_engine_events() {
 
     let chain = AuditChain::new(store.clone());
     assert_eq!(chain.verify(1, None).await.expect("verify").checked, 2);
+}
+
+#[tokio::test]
+async fn payload_credentials_are_scrubbed_before_hashing_and_storage() {
+    let store = Arc::new(InMemoryAuditStore::new());
+    let chain = AuditChain::new(store.clone());
+    chain
+        .append(
+            AuditAppend::new("INPUT_SCRUBBED", "req-scrub").with_payload(json!({
+                "command": "keytool -importkeystore -storepass sup3rsecret",
+                "nested": { "note": ["password=abc123"] },
+                "count": 2,
+            })),
+        )
+        .await
+        .expect("append");
+
+    let records = store.all().await;
+    let rendered = serde_json::to_string(&records[0].payload).expect("payload json");
+    assert!(!rendered.contains("sup3rsecret"), "{rendered}");
+    assert!(!rendered.contains("abc123"), "{rendered}");
+    assert!(rendered.contains("REDACTED"), "{rendered}");
+    assert_eq!(records[0].payload["count"], 2);
+
+    // The stored hash must be the hash of the scrubbed payload, so the chain still verifies.
+    let report = chain.verify(1, None).await.expect("verify");
+    assert_eq!(report.first_broken_seq, None);
+    assert_eq!(report.checked, 1);
+}
+
+#[tokio::test]
+async fn event_type_rejects_whitespace_and_control_characters() {
+    let store = Arc::new(InMemoryAuditStore::new());
+    let chain = AuditChain::new(store);
+    for bad in [
+        "LOGIN SUCCESS",
+        "LOGIN\nSUCCESS",
+        "LOGIN\tSUCCESS",
+        "LOGIN\u{0}SUCCESS",
+    ] {
+        let error = chain
+            .append(AuditAppend::new(bad, "req-1"))
+            .await
+            .expect_err("unsafe event_type must be rejected");
+        assert_eq!(error.code, TriageErrorCode::InvalidArgument, "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn missing_rows_are_reported_by_sequence() {
+    let store = Arc::new(InMemoryAuditStore::new());
+    let chain = AuditChain::new(store.clone());
+    for index in 0..3 {
+        chain
+            .append(append("STAGE_TRANSITION", &format!("req-{index}")))
+            .await
+            .expect("append");
+    }
+    let records = store.all().await;
+
+    // Dropping a middle row must be detected as a sequence gap at the missing seq.
+    let mut gap = records.clone();
+    gap.remove(1);
+    let report = verify_records(&gap, Some(&records[0].record_hash), 2);
+    assert_eq!(report.first_broken_seq, Some(2));
+
+    // Verifying a range whose anchor row is absent must report the anchor as broken.
+    let report = verify_records(&records[1..], None, 5);
+    assert_eq!(report.first_broken_seq, Some(5));
+}
+
+#[tokio::test]
+async fn verify_reports_a_missing_anchor_without_falling_back_to_genesis() {
+    let store = Arc::new(InMemoryAuditStore::new());
+    let chain = AuditChain::new(store.clone());
+    assert_eq!(chain.verify(2, None).await.expect("empty store").checked, 0);
+
+    for index in 0..2 {
+        chain
+            .append(append("TOOL_RECEIPT", &format!("req-{index}")))
+            .await
+            .expect("append");
+    }
+    // seq 9 is beyond the head: empty range, nothing to verify.
+    let beyond = chain.verify(9, None).await.expect("beyond head");
+    assert_eq!(beyond.checked, 0);
+    assert_eq!(beyond.head_hash, None);
 }

@@ -12,7 +12,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::audit::chain::{
-    build_record, genesis_hash, AuditAppend, AuditRecord, AuditStore, CHAIN_LOCK_NAME,
+    build_record, genesis_hash, AuditAppend, AuditRecord, AuditStore, AUDIT_LOCK_NS,
+    CHAIN_LOCK_NAME,
 };
 use crate::db::map_db_error;
 use crate::error::{TriageError, TriageErrorCode};
@@ -61,7 +62,8 @@ impl AuditStore for PostgresAuditStore {
             .await
             .map_err(|err| map_db_error("begin audit transaction", err))?;
 
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        sqlx::query("SELECT pg_advisory_xact_lock($1::int4, hashtext($2))")
+            .bind(AUDIT_LOCK_NS)
             .bind(CHAIN_LOCK_NAME)
             .execute(&mut *tx)
             .await

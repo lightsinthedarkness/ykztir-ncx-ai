@@ -15,6 +15,9 @@ use crate::db::{clamp_limit, map_db_error, Page, PageCursor};
 use crate::error::{TriageError, TriageErrorCode};
 use sop_core::{SopSegment, SourceType};
 
+/// Advisory-lock namespace for document version promotion (2-arg `pg_advisory_xact_lock`).
+pub const DOC_LOCK_NS: i32 = 2;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocumentRecord {
     pub doc_id: String,
@@ -52,6 +55,7 @@ pub struct DocumentPromotion {
     pub source_type: SourceType,
     pub role_acl: Vec<String>,
     pub new_version: i32,
+    pub allow_rollback: bool,
     pub valid_from: DateTime<Utc>,
     pub chunk_count: i32,
     pub updated_at: DateTime<Utc>,
@@ -202,7 +206,7 @@ impl DocumentRepository for SqlxDocumentRepository {
              WHERE ($1::text IS NULL OR segment = $1) \
                AND ($2::text IS NULL OR source_type = $2) \
                AND ($3::bool OR is_archived = FALSE) \
-               AND ($4::text IS NULL OR source_filename ILIKE '%' || $4 || '%') \
+               AND ($4::text IS NULL OR strpos(lower(source_filename), lower($4)) > 0) \
                AND ($5::timestamptz IS NULL OR (updated_at, doc_id) < ($5::timestamptz, $6::text)) \
              ORDER BY updated_at DESC, doc_id DESC LIMIT $7")
         .bind(filter.segment.map(segment_to_str))
@@ -236,7 +240,8 @@ impl DocumentRepository for SqlxDocumentRepository {
             .begin()
             .await
             .map_err(|err| map_db_error("begin version guard", err))?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        sqlx::query("SELECT pg_advisory_xact_lock($1::int4, hashtext($2))")
+            .bind(DOC_LOCK_NS)
             .bind(doc_id)
             .execute(&mut *tx)
             .await
@@ -278,11 +283,35 @@ impl DocumentRepository for SqlxDocumentRepository {
             .begin()
             .await
             .map_err(|err| map_db_error("begin promotion", err))?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        sqlx::query("SELECT pg_advisory_xact_lock($1::int4, hashtext($2))")
+            .bind(DOC_LOCK_NS)
             .bind(&promotion.doc_id)
             .execute(&mut *tx)
             .await
             .map_err(|err| map_db_error("lock document for promotion", err))?;
+
+        // Re-check inside the lock: verify_version_locked may have run in an earlier transaction.
+        let current = sqlx::query("SELECT active_version FROM sop_documents WHERE doc_id = $1")
+            .bind(&promotion.doc_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("read active version for promotion", err))?;
+        if let Some(row) = current {
+            let active: i32 = row.get("active_version");
+            if !promotion.allow_rollback && promotion.new_version < active {
+                tx.rollback()
+                    .await
+                    .map_err(|err| map_db_error("rollback stale promotion", err))?;
+                return Err(TriageError::new(
+                    TriageErrorCode::StaleVersionRejected,
+                    "incoming doc_version is older than the active version",
+                )
+                .with_details(serde_json::json!({
+                    "registry_version": active,
+                    "incoming_version": promotion.new_version,
+                })));
+            }
+        }
         sqlx::query(
             "INSERT INTO sop_documents \
              (doc_id, source_filename, segment, source_type, role_acl, active_version, \
@@ -297,6 +326,7 @@ impl DocumentRepository for SqlxDocumentRepository {
                latest_ingested_version = GREATEST(sop_documents.latest_ingested_version, EXCLUDED.latest_ingested_version), \
                valid_from = EXCLUDED.valid_from, \
                chunk_count = EXCLUDED.chunk_count, \
+               is_archived = FALSE, \
                updated_at = EXCLUDED.updated_at",
         )
         .bind(&promotion.doc_id)
@@ -485,6 +515,21 @@ impl DocumentRepository for InMemoryDocumentRepository {
         }
         let _guard = self.lock.lock().await;
         let mut documents = self.documents.lock().await;
+        if let Some(existing) = documents
+            .iter()
+            .find(|document| document.doc_id == promotion.doc_id)
+        {
+            if !promotion.allow_rollback && promotion.new_version < existing.active_version {
+                return Err(TriageError::new(
+                    TriageErrorCode::StaleVersionRejected,
+                    "incoming doc_version is older than the active version",
+                )
+                .with_details(serde_json::json!({
+                    "registry_version": existing.active_version,
+                    "incoming_version": promotion.new_version,
+                })));
+            }
+        }
         match documents
             .iter_mut()
             .find(|document| document.doc_id == promotion.doc_id)
@@ -499,6 +544,7 @@ impl DocumentRepository for InMemoryDocumentRepository {
                     existing.latest_ingested_version.max(promotion.new_version);
                 existing.valid_from = promotion.valid_from;
                 existing.chunk_count = promotion.chunk_count;
+                existing.is_archived = false;
                 existing.updated_at = promotion.updated_at;
             }
             None => documents.push(DocumentRecord {
@@ -521,12 +567,13 @@ impl DocumentRepository for InMemoryDocumentRepository {
     async fn archive(&self, doc_id: &str, archived_at: DateTime<Utc>) -> Result<bool, TriageError> {
         validate_doc_id(doc_id)?;
         let mut documents = self.documents.lock().await;
-        let document = documents
+        // Parity with SqlxDocumentRepository: an unknown id is a no-op, not an error.
+        let Some(document) = documents
             .iter_mut()
             .find(|document| document.doc_id == doc_id)
-            .ok_or_else(|| {
-                TriageError::new(TriageErrorCode::DocumentNotFound, "document does not exist")
-            })?;
+        else {
+            return Ok(false);
+        };
         if document.is_archived {
             return Ok(false);
         }

@@ -53,10 +53,10 @@ fn cursors_round_trip_and_reject_garbage() {
     let encoded = cursor.encode();
     let decoded = PageCursor::decode(&encoded).expect("decode");
     assert_eq!(decoded.id, "doc-1");
-    assert_eq!(decoded.timestamp_millis, timestamp.timestamp_millis());
+    assert_eq!(decoded.timestamp_micros, timestamp.timestamp_micros());
     assert_eq!(
-        decoded.timestamp().expect("timestamp").timestamp_millis(),
-        timestamp.timestamp_millis()
+        decoded.timestamp().expect("timestamp").timestamp_micros(),
+        timestamp.timestamp_micros()
     );
 
     for bad in ["", "not-base64!!", "Zm9v"] {
@@ -255,6 +255,7 @@ fn promotion(doc_id: &str, version: i32) -> DocumentPromotion {
         source_type: SourceType::Sop,
         role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
         new_version: version,
+        allow_rollback: false,
         valid_from: Utc::now(),
         chunk_count: 15,
         updated_at: Utc::now(),
@@ -716,5 +717,109 @@ async fn session_rejects_too_many_messages_in_one_turn() {
             .expect_err("message cap")
             .code,
         TriageErrorCode::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn session_cursor_requires_a_uuid_id() {
+    let repo = InMemorySessionRepository::new();
+    let user_id = Uuid::new_v4();
+    repo.create(&NewSession {
+        session_id: Uuid::new_v4(),
+        user_id,
+        segment: None,
+        created_at: Utc::now(),
+    })
+    .await
+    .expect("create");
+
+    let bogus = PageCursor {
+        timestamp_micros: Utc::now().timestamp_micros(),
+        id: "not-a-uuid".to_string(),
+    };
+    let error = repo
+        .list_for_user(user_id, false, 5, Some(bogus))
+        .await
+        .expect_err("bad cursor must be rejected");
+    assert_eq!(error.code, TriageErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn duplicate_user_rows_in_one_slice_are_rejected() {
+    let repo = InMemorySessionRepository::new();
+    let user_id = Uuid::new_v4();
+    let session_id = Uuid::new_v4();
+    repo.create(&NewSession {
+        session_id,
+        user_id,
+        segment: None,
+        created_at: Utc::now(),
+    })
+    .await
+    .expect("create");
+
+    let messages = vec![
+        new_message(session_id, 0, "user"),
+        new_message(session_id, 0, "user"),
+    ];
+    let error = repo
+        .apply_turn(session_id, &advance("ANALYZE", 1), &messages)
+        .await
+        .expect_err("two user rows for one turn must conflict");
+    assert_eq!(error.code, TriageErrorCode::StageConflict);
+}
+
+#[tokio::test]
+async fn close_and_archive_unknown_ids_are_no_ops() {
+    let sessions = InMemorySessionRepository::new();
+    assert!(!sessions
+        .close(Uuid::new_v4(), Utc::now())
+        .await
+        .expect("unknown session close"));
+
+    let documents = InMemoryDocumentRepository::new();
+    assert!(!documents
+        .archive("missing-doc", Utc::now())
+        .await
+        .expect("unknown document archive"));
+}
+
+#[tokio::test]
+async fn stale_promotion_is_rejected_and_reingest_unarchives() {
+    let repo = InMemoryDocumentRepository::new();
+    let doc_id = "ebis-doc-stale";
+    repo.promote_version(&promotion(doc_id, 3))
+        .await
+        .expect("promote v3");
+
+    let error = repo
+        .promote_version(&promotion(doc_id, 1))
+        .await
+        .expect_err("stale promotion must be rejected under the lock");
+    assert_eq!(error.code, TriageErrorCode::StaleVersionRejected);
+
+    let mut rollback = promotion(doc_id, 1);
+    rollback.allow_rollback = true;
+    repo.promote_version(&rollback)
+        .await
+        .expect("explicit rollback is allowed");
+    assert_eq!(
+        repo.get(doc_id)
+            .await
+            .expect("get")
+            .expect("present")
+            .active_version,
+        1
+    );
+
+    assert!(repo.archive(doc_id, Utc::now()).await.expect("archive"));
+    repo.promote_version(&promotion(doc_id, 2))
+        .await
+        .expect("re-ingest");
+    let stored = repo.get(doc_id).await.expect("get").expect("present");
+    assert_eq!(stored.active_version, 2);
+    assert!(
+        !stored.is_archived,
+        "a re-ingested document must be visible again"
     );
 }

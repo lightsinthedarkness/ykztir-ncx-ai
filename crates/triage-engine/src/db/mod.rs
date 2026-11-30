@@ -27,20 +27,22 @@ pub fn clamp_limit(limit: i64) -> i64 {
 /// Opaque keyset cursor: `base64url(millis|id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageCursor {
-    pub timestamp_millis: i64,
+    /// Microseconds since the Unix epoch: PostgreSQL `TIMESTAMPTZ` is microsecond precise,
+    /// so millisecond truncation would skip rows inside the same millisecond.
+    pub timestamp_micros: i64,
     pub id: String,
 }
 
 impl PageCursor {
     pub fn new(timestamp: DateTime<Utc>, id: impl Into<String>) -> Self {
         Self {
-            timestamp_millis: timestamp.timestamp_millis(),
+            timestamp_micros: timestamp.timestamp_micros(),
             id: id.into(),
         }
     }
 
     pub fn encode(&self) -> String {
-        URL_SAFE_NO_PAD.encode(format!("{}|{}", self.timestamp_millis, self.id))
+        URL_SAFE_NO_PAD.encode(format!("{}|{}", self.timestamp_micros, self.id))
     }
 
     pub fn decode(raw: &str) -> Result<Self, TriageError> {
@@ -56,10 +58,10 @@ impl PageCursor {
                 "cursor is not valid UTF-8",
             )
         })?;
-        let (millis, id) = text.split_once('|').ok_or_else(|| {
+        let (micros, id) = text.split_once('|').ok_or_else(|| {
             TriageError::new(TriageErrorCode::InvalidArgument, "cursor is malformed")
         })?;
-        let timestamp_millis = millis.parse::<i64>().map_err(|_| {
+        let timestamp_micros = micros.parse::<i64>().map_err(|_| {
             TriageError::new(
                 TriageErrorCode::InvalidArgument,
                 "cursor timestamp is malformed",
@@ -72,13 +74,13 @@ impl PageCursor {
             ));
         }
         Ok(Self {
-            timestamp_millis,
+            timestamp_micros,
             id: id.to_string(),
         })
     }
 
     pub fn timestamp(&self) -> Result<DateTime<Utc>, TriageError> {
-        Utc.timestamp_millis_opt(self.timestamp_millis)
+        Utc.timestamp_micros(self.timestamp_micros)
             .single()
             .ok_or_else(|| {
                 TriageError::new(
@@ -108,28 +110,43 @@ impl<T> Page<T> {
     }
 }
 
-/// Maps a `sqlx` failure onto the engine taxonomy without leaking SQL text to clients.
+/// Maps a `sqlx` failure onto the engine taxonomy.
+///
+/// The raw driver error (which can contain SQL text, column names or constraint details) is
+/// logged server-side only; the client-visible message is always generic.
 pub fn map_db_error(context: &str, err: sqlx::Error) -> TriageError {
-    let message = format!("{context} failed: {err}");
+    tracing::error!(context = context, error = %err, "database operation failed");
     match &err {
         sqlx::Error::RowNotFound => TriageError::new(
             TriageErrorCode::Internal,
-            format!("{context}: row not found"),
+            format!("{context}: record not found"),
         ),
         sqlx::Error::PoolTimedOut => TriageError::new(
             TriageErrorCode::DependencyUnavailable,
-            format!("{context}: connection pool timed out"),
+            format!("{context}: database connection pool timed out"),
         ),
         sqlx::Error::Io(_) | sqlx::Error::PoolClosed => TriageError::new(
             TriageErrorCode::DependencyUnavailable,
-            format!("{context}: database is unavailable"),
+            format!("{context}: database unavailable"),
         ),
         sqlx::Error::Database(db_err) => match db_err.code().as_deref() {
-            Some("23514") => TriageError::new(TriageErrorCode::InvalidArgument, message),
-            Some("23503") => TriageError::new(TriageErrorCode::Internal, message),
-            _ => TriageError::new(TriageErrorCode::Internal, message),
+            Some("23514") => TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                format!("{context}: constraint violation"),
+            ),
+            Some("23503") => TriageError::new(
+                TriageErrorCode::Internal,
+                format!("{context}: referential integrity violation"),
+            ),
+            _ => TriageError::new(
+                TriageErrorCode::Internal,
+                format!("{context}: database error"),
+            ),
         },
-        _ => TriageError::new(TriageErrorCode::Internal, message),
+        _ => TriageError::new(
+            TriageErrorCode::Internal,
+            format!("{context}: database error"),
+        ),
     }
 }
 

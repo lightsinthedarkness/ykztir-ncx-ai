@@ -64,6 +64,10 @@ pub struct GapFilter {
     pub segment: Option<SopSegment>,
 }
 
+pub fn invalid_cursor() -> TriageError {
+    TriageError::new(TriageErrorCode::InvalidArgument, "cursor id is not a UUID")
+}
+
 fn validate_query_hash(query_hash: &str) -> Result<(), TriageError> {
     if query_hash.len() != QUERY_HASH_HEX_LEN
         || !query_hash
@@ -180,7 +184,10 @@ impl GapRepository for SqlxGapRepository {
     ) -> Result<Page<GapRecord>, TriageError> {
         let limit = clamp_limit(limit);
         let (cursor_ts, cursor_id) = match &cursor {
-            Some(cursor) => (Some(cursor.timestamp()?), Some(cursor.id.clone())),
+            Some(cursor) => (
+                Some(cursor.timestamp()?),
+                Some(Uuid::parse_str(&cursor.id).map_err(|_| invalid_cursor())?),
+            ),
             None => (None, None),
         };
         let rows = sqlx::query("SELECT gap_id, session_id, segment, query_hash, query_text, status, occurrence_count, created_at, updated_at FROM sop_gaps \
@@ -295,7 +302,10 @@ impl GapRepository for InMemoryGapRepository {
     ) -> Result<Page<GapRecord>, TriageError> {
         let limit = clamp_limit(limit);
         let cursor_key = match &cursor {
-            Some(cursor) => Some((cursor.timestamp()?, cursor.id.clone())),
+            Some(cursor) => Some((
+                cursor.timestamp()?,
+                Uuid::parse_str(&cursor.id).map_err(|_| invalid_cursor())?,
+            )),
             None => None,
         };
         let mut items: Vec<GapRecord> = self
@@ -318,7 +328,7 @@ impl GapRepository for InMemoryGapRepository {
             .filter(|gap| match &cursor_key {
                 Some((timestamp, id)) => {
                     gap.updated_at < *timestamp
-                        || (gap.updated_at == *timestamp && gap.gap_id.to_string() < *id)
+                        || (gap.updated_at == *timestamp && gap.gap_id < *id)
                 }
                 None => true,
             })

@@ -11,13 +11,14 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use sop_core::{AssetReviewStatus, SopSegment, SourceType};
-use triage_engine::audit::chain::{AuditAppend, AuditChain, AuditStore};
+use triage_engine::audit::chain::{AuditAppend, AuditChain};
 use triage_engine::error::TriageErrorCode;
 use triage_engine::{
     AssetRepository, AssetUpsert, Database, DocumentFilter, DocumentPromotion, DocumentRepository,
-    GapRepository, NewMessage, NewSession, PostgresAuditStore, ReviewDecision, ReviewOutcome,
-    SessionRepository, SqlxAssetRepository, SqlxDocumentRepository, SqlxGapRepository,
-    SqlxSessionRepository, StageAdvance,
+    GapRepository, NewMessage, NewSession, PostgresAuditStore, RefreshTokenRecord,
+    RefreshTokenRepository, ReviewDecision, ReviewOutcome, SessionRepository, SqlxAssetRepository,
+    SqlxDocumentRepository, SqlxGapRepository, SqlxRefreshTokenRepository, SqlxSessionRepository,
+    StageAdvance,
 };
 
 const SKIP: &str = "skipping live PostgreSQL test: TRIAGE_TEST_DATABASE_URL is not set";
@@ -137,6 +138,16 @@ async fn audit_log_rejects_update_and_delete() {
         "DELETE on audit_log must be rejected by the trigger"
     );
 
+    // TRUNCATE must be rejected too; run it in a transaction so a missing trigger cannot wipe
+    // the shared test database.
+    let mut tx = database.pool().begin().await.expect("begin truncate probe");
+    let truncate = sqlx::query("TRUNCATE audit_log").execute(&mut *tx).await;
+    assert!(
+        truncate.is_err(),
+        "TRUNCATE on audit_log must be rejected by the trigger"
+    );
+    tx.rollback().await.expect("rollback truncate probe");
+
     let report = chain.verify(1, None).await.expect("verify chain");
     assert_eq!(report.first_broken_seq, None);
 }
@@ -149,33 +160,29 @@ async fn concurrent_audit_appends_keep_the_chain_valid() {
     };
     let store = Arc::new(PostgresAuditStore::new(database.pool().clone()));
     let chain = AuditChain::new(store.clone());
-    let head_before = chain
-        .store()
-        .head()
-        .await
-        .expect("read chain head")
-        .map(|(seq, _)| seq)
-        .unwrap_or(0);
     let request_id = format!("live-{}", Uuid::new_v4());
     let (first, second) = tokio::join!(
         chain.append(AuditAppend::new("TOOL_RECEIPT", &request_id)),
         chain.append(AuditAppend::new("TOOL_RECEIPT", &request_id))
     );
-    first.expect("first append");
-    second.expect("second append");
+    let seq1 = first.expect("first append");
+    let seq2 = second.expect("second append");
+    assert_ne!(seq1, seq2, "each append must get its own seq");
 
-    // Verify only the two rows from this run, anchored on the previous head.
+    // Verify exactly the two rows produced above (other tests may append concurrently).
+    let (from_seq, to_seq) = (seq1.min(seq2), seq1.max(seq2));
     let report = chain
-        .verify(head_before + 1, None)
+        .verify(from_seq, Some(to_seq))
         .await
         .expect("verify chain");
     assert_eq!(
         report.first_broken_seq, None,
         "advisory lock must serialise appends"
     );
-    assert_eq!(
-        report.checked, 2,
-        "exactly the two concurrent rows are verified"
+    assert!(
+        report.checked >= 2,
+        "both concurrent rows must verify, got {}",
+        report.checked
     );
 }
 
@@ -283,6 +290,7 @@ async fn document_version_guard_and_archive_round_trip() {
         source_type: SourceType::Sop,
         role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
         new_version: 1,
+        allow_rollback: false,
         valid_from: Utc::now(),
         chunk_count: 4,
         updated_at: Utc::now(),
@@ -340,6 +348,7 @@ async fn asset_review_state_survives_only_identical_reingest() {
         source_type: SourceType::Sop,
         role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
         new_version: 1,
+        allow_rollback: false,
         valid_from: Utc::now(),
         chunk_count: 2,
         updated_at: Utc::now(),
@@ -397,4 +406,258 @@ async fn asset_review_state_survives_only_identical_reingest() {
     let reset = assets.get(&asset_id).await.expect("get").expect("present");
     assert_eq!(reset.review_status, AssetReviewStatus::PendingReview);
     assert_eq!(reset.reviewed_by, None);
+}
+
+#[tokio::test]
+async fn refresh_token_rotation_is_atomic_and_fk_safe() {
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let user_id = seeded_user(&database).await;
+    let repo = SqlxRefreshTokenRepository::new(database.pool().clone());
+    let now = Utc::now();
+    // Unique digests per run: refresh token hashes are globally UNIQUE.
+    let run = Uuid::new_v4();
+    let family_id = Uuid::new_v4();
+    let old_token_id = Uuid::new_v4();
+    repo.insert(RefreshTokenRecord {
+        token_id: old_token_id,
+        family_id,
+        user_id,
+        token_sha256: token_digest(&run, 7),
+        issued_at: now,
+        expires_at: now + Duration::hours(1),
+        revoked_at: None,
+        replaced_by: None,
+    })
+    .await
+    .expect("insert refresh token");
+
+    let new_token_id = Uuid::new_v4();
+    let rotated = repo
+        .rotate(
+            old_token_id,
+            RefreshTokenRecord {
+                token_id: new_token_id,
+                family_id,
+                user_id,
+                token_sha256: token_digest(&run, 8),
+                issued_at: now,
+                expires_at: now + Duration::hours(2),
+                revoked_at: None,
+                replaced_by: None,
+            },
+            now,
+        )
+        .await
+        .expect("rotate");
+    assert!(rotated, "the first rotation must win");
+
+    let old = repo
+        .find_by_hash(&token_digest(&run, 7))
+        .await
+        .expect("find old")
+        .expect("old row present");
+    assert!(old.revoked_at.is_some());
+    assert_eq!(
+        old.replaced_by,
+        Some(new_token_id),
+        "FK replaced_by must be valid"
+    );
+    assert!(repo
+        .find_by_hash(&token_digest(&run, 8))
+        .await
+        .expect("find new")
+        .is_some());
+
+    // Replaying the same old token must lose.
+    let replay = repo
+        .rotate(
+            old_token_id,
+            RefreshTokenRecord {
+                token_id: Uuid::new_v4(),
+                family_id,
+                user_id,
+                token_sha256: token_digest(&run, 9),
+                issued_at: now,
+                expires_at: now + Duration::hours(2),
+                revoked_at: None,
+                replaced_by: None,
+            },
+            now,
+        )
+        .await
+        .expect("replay rotate");
+    assert!(!replay, "a replayed rotation must not win");
+    assert!(repo
+        .find_by_hash(&token_digest(&run, 9))
+        .await
+        .expect("find")
+        .is_none());
+
+    // Two concurrent rotations of the same token: exactly one winner.
+    let concurrent_id = Uuid::new_v4();
+    repo.insert(RefreshTokenRecord {
+        token_id: concurrent_id,
+        family_id,
+        user_id,
+        token_sha256: token_digest(&run, 10),
+        issued_at: now,
+        expires_at: now + Duration::hours(1),
+        revoked_at: None,
+        replaced_by: None,
+    })
+    .await
+    .expect("insert concurrent token");
+
+    let left = repo.rotate(
+        concurrent_id,
+        RefreshTokenRecord {
+            token_id: Uuid::new_v4(),
+            family_id,
+            user_id,
+            token_sha256: token_digest(&run, 11),
+            issued_at: now,
+            expires_at: now + Duration::hours(2),
+            revoked_at: None,
+            replaced_by: None,
+        },
+        now,
+    );
+    let right = repo.rotate(
+        concurrent_id,
+        RefreshTokenRecord {
+            token_id: Uuid::new_v4(),
+            family_id,
+            user_id,
+            token_sha256: token_digest(&run, 12),
+            issued_at: now,
+            expires_at: now + Duration::hours(2),
+            revoked_at: None,
+            replaced_by: None,
+        },
+        now,
+    );
+    let (left, right) = tokio::join!(left, right);
+    let winners =
+        usize::from(left.expect("left rotate")) + usize::from(right.expect("right rotate"));
+    assert_eq!(winners, 1, "exactly one concurrent rotation may win");
+
+    let revoked = repo
+        .revoke_family(family_id, Utc::now())
+        .await
+        .expect("revoke family");
+    assert!(revoked >= 1);
+}
+
+#[tokio::test]
+async fn asset_and_document_pagination_walk_every_row_once() {
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let documents = SqlxDocumentRepository::new(database.pool().clone());
+    let assets = SqlxAssetRepository::new(database.pool().clone());
+    let tag = Uuid::new_v4().simple().to_string();
+    let mut doc_ids = Vec::new();
+    for index in 0..3 {
+        let doc_id = format!("live-{tag}-doc{index}");
+        documents
+            .promote_version(&DocumentPromotion {
+                doc_id: doc_id.clone(),
+                source_filename: format!("SOP pagination {tag}-{index}.docx"),
+                segment: SopSegment::Ebis,
+                source_type: SourceType::Sop,
+                role_acl: vec!["user_kantor".to_string()],
+                new_version: 1,
+                allow_rollback: false,
+                valid_from: Utc::now(),
+                chunk_count: 1,
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("promote");
+        doc_ids.push(doc_id);
+    }
+
+    // Two pages of size 2 must cover all three documents exactly once.
+    let mut seen: Vec<String> = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = documents
+            .list(
+                &DocumentFilter {
+                    query: Some(tag.clone()),
+                    ..DocumentFilter::default()
+                },
+                2,
+                cursor.clone(),
+            )
+            .await
+            .expect("document page");
+        seen.extend(page.items.iter().map(|item| item.doc_id.clone()));
+        match page.next_cursor {
+            Some(raw) => cursor = Some(triage_engine::PageCursor::decode(&raw).expect("cursor")),
+            None => break,
+        }
+        assert!(seen.len() <= doc_ids.len(), "pagination must terminate");
+    }
+    assert_eq!(seen.len(), 3);
+    let unique: std::collections::BTreeSet<_> = seen.iter().collect();
+    assert_eq!(unique.len(), 3);
+
+    // Pending assets all have reviewed_at = NULL; page 2 must still return them.
+    for index in 0..3u8 {
+        assets
+            .upsert_many(&[AssetUpsert {
+                asset_id: format!("live-{tag}-asset{index}"),
+                doc_id: doc_ids[0].clone(),
+                doc_version: 1,
+                storage_uri: format!("local://{}/v1/step{index}.png", doc_ids[0]),
+                mime_type: "image/png".to_string(),
+                content_sha256: sha(0x50 + index),
+                caption: "capture".to_string(),
+                section_heading: "Konfigurasi".to_string(),
+                section_path: vec!["Konfigurasi".to_string()],
+            }])
+            .await
+            .expect("upsert asset");
+    }
+
+    let mut asset_ids: Vec<String> = Vec::new();
+    let mut asset_cursor = None;
+    loop {
+        let page = assets
+            .list(
+                &triage_engine::AssetFilter {
+                    review_status: Some(AssetReviewStatus::PendingReview),
+                    doc_id: Some(doc_ids[0].clone()),
+                },
+                2,
+                asset_cursor.clone(),
+            )
+            .await
+            .expect("asset page");
+        asset_ids.extend(page.items.iter().map(|item| item.asset_id.clone()));
+        match page.next_cursor {
+            Some(raw) => {
+                asset_cursor = Some(triage_engine::PageCursor::decode(&raw).expect("cursor"))
+            }
+            None => break,
+        }
+        assert!(asset_ids.len() <= 3, "asset pagination must terminate");
+    }
+    assert_eq!(
+        asset_ids.len(),
+        3,
+        "pending assets must survive page 2 onwards"
+    );
+}
+
+/// Builds a per-run digest: the refresh-token hash column is globally unique.
+fn token_digest(run: &Uuid, salt: u8) -> [u8; 32] {
+    let mut digest = [salt; 32];
+    digest[..16].copy_from_slice(run.as_bytes());
+    digest
 }

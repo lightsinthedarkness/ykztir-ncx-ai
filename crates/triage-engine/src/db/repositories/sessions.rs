@@ -8,6 +8,7 @@ use sqlx::{PgPool, Row};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::db::repositories::gaps::invalid_cursor;
 use crate::db::repositories::{parse_segment, segment_to_str};
 use crate::db::{clamp_limit, is_unique_violation, map_db_error, Page, PageCursor};
 use crate::error::{TriageError, TriageErrorCode};
@@ -399,7 +400,10 @@ impl SessionRepository for SqlxSessionRepository {
     ) -> Result<Page<SessionSummary>, TriageError> {
         let limit = clamp_limit(limit);
         let (cursor_ts, cursor_id) = match &cursor {
-            Some(cursor) => (Some(cursor.timestamp()?), Some(cursor.id.clone())),
+            Some(cursor) => (
+                Some(cursor.timestamp()?),
+                Some(Uuid::parse_str(&cursor.id).map_err(|_| invalid_cursor())?),
+            ),
             None => (None, None),
         };
         let rows = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, created_at, updated_at, closed_at FROM triage_sessions \
@@ -512,6 +516,15 @@ impl SessionRepository for InMemorySessionRepository {
             ));
         }
         let mut stored = self.messages.lock().await;
+        let mut user_turns: Vec<i32> = Vec::new();
+        for message in messages {
+            if message.role == "user" {
+                if user_turns.contains(&message.turn_index) {
+                    return Err(turn_in_flight());
+                }
+                user_turns.push(message.turn_index);
+            }
+        }
         for message in messages {
             validate_message(message)?;
             if message.session_id != session_id {
@@ -549,12 +562,13 @@ impl SessionRepository for InMemorySessionRepository {
 
     async fn close(&self, session_id: Uuid, closed_at: DateTime<Utc>) -> Result<bool, TriageError> {
         let mut sessions = self.sessions.lock().await;
-        let session = sessions
+        // Parity with SqlxSessionRepository: an unknown id is a no-op, not an error.
+        let Some(session) = sessions
             .iter_mut()
             .find(|session| session.session_id == session_id)
-            .ok_or_else(|| {
-                TriageError::new(TriageErrorCode::SessionNotFound, "session does not exist")
-            })?;
+        else {
+            return Ok(false);
+        };
         if session.closed_at.is_some() {
             return Ok(false);
         }
@@ -583,7 +597,10 @@ impl SessionRepository for InMemorySessionRepository {
     ) -> Result<Page<SessionSummary>, TriageError> {
         let limit = clamp_limit(limit);
         let cursor_key = match &cursor {
-            Some(cursor) => Some((cursor.timestamp()?, cursor.id.clone())),
+            Some(cursor) => Some((
+                cursor.timestamp()?,
+                Uuid::parse_str(&cursor.id).map_err(|_| invalid_cursor())?,
+            )),
             None => None,
         };
         let mut items: Vec<SessionSummary> = self
@@ -605,8 +622,7 @@ impl SessionRepository for InMemorySessionRepository {
             .filter(|summary| match &cursor_key {
                 Some((timestamp, id)) => {
                     summary.created_at < *timestamp
-                        || (summary.created_at == *timestamp
-                            && summary.session_id.to_string() < *id)
+                        || (summary.created_at == *timestamp && summary.session_id < *id)
                 }
                 None => true,
             })

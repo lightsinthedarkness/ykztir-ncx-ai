@@ -42,6 +42,7 @@ pub use db::repositories::documents::{
 pub use db::repositories::gaps::{
     GapFilter, GapRecord, GapRepository, GapStatus, InMemoryGapRepository, SqlxGapRepository,
 };
+pub use db::repositories::refresh_tokens::SqlxRefreshTokenRepository;
 pub use db::repositories::sessions::{
     InMemorySessionRepository, NewHandover, NewMessage, NewSession, SessionRecord,
     SessionRepository, SessionSummary, SqlxSessionRepository, StageAdvance,

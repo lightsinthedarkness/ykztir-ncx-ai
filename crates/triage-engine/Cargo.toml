@@ -31,6 +31,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Only the live E2E test uses the Qdrant client, for panic-safe collection cleanup.
+qdrant-client.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tower.workspace = true

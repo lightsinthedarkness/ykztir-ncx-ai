@@ -2,7 +2,7 @@
 
 Source spec: [spec/SPEC-triage-engine-api.md](../spec/SPEC-triage-engine-api.md) (v2 — temuan audit AGY ditutup)  
 Source plan: [tasks/plan-triage-engine-api.md](plan-triage-engine-api.md)  
-Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan (`f1c79d7`). Task 2 (Auth/RBAC) selesai, menunggu review; Task 3–8 belum disentuh.
+Status: **Phase 4 TDD selesai untuk Tasks 1–8.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan (`f1c79d7`); Task 2 (Auth/RBAC) selesai; Task 3–7c selesai dengan bukti verifikasi. Task 8 live E2E + final gate PASS (330 test, llvm-cov 81.49% lines, gitleaks 0) dan menunggu Whole-Branch Adversarial Review AGY.
 
 ## Phase 1: Fondasi, Auth & Lapisan Data (Tasks 1–3)
 
@@ -83,16 +83,19 @@ Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan
   - **Verifikasi (2026-11-30, setelah audit fixes):** workspace **327 test PASS** (0 FAILED; sse **19/19**, telemetry 5/5); `postgres_live_test` PASS via `~/.triage_test_env`; `cargo tree -i openssl-sys` → `did not match any packages` (kosong); `cargo llvm-cov --workspace --fail-under-lines 80` → **80.16% lines** (live env); `gitleaks` 0 leaks; `bash ./init.sh` → `=== Verification Complete ===` (exit 0; `CARGO_PROFILE_DEV_DEBUG=0`); `triage-api.rs` 8 baris.
   - Dependencies: Tasks 7a–7b
 
-- [ ] **Task 8: Final Gate, Live End-to-End & Fresh-Context Review** *(Size: M — 4 files)*
+- [x] **Task 8: Final Gate, Live End-to-End & Fresh-Context Review** *(Size: M — 4 files)*
   - Acceptance: seluruh gate offline + live PASS; sesi nyata `INTERVIEW→ANALYZE→CONFIRM→VERDICT` via Qdrant + model lokal; `NoSopMatch` mencatat gap; aset approved dilayani; preview admin bekerja; `gitleaks` 0 leaks; `init.sh` PASS; review fresh-context bersih; `feature_list.json`/`progress.md`/`session-handoff.md` memuat bukti.
   - Verify: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo llvm-cov --workspace --fail-under-lines 80 && cargo test zero_db_policy && gitleaks detect --source . --redact --no-banner && bash ./init.sh` (+ env `TRIAGE_TEST_DATABASE_URL`/`QDRANT_TEST_URL`/`TRIAGE_MODEL_BASE_URL` untuk test live)
+  - **Delivered (2026-11-30):** `tests/triage_live_test.rs` — env-gated **tanpa `#[ignore]`** (`TRIAGE_TEST_DATABASE_URL` + `QDRANT_TEST_URL` + `SOP_BGE_M3_DIR` + `TRIAGE_MODEL_BASE_URL`; salah satu kosong → skip bersih). Skenario nyata lewat `build_router`: PostgreSQL + migrasi + repositori SQLx, Qdrant koleksi unik `test_triage_<uuid>` (`LocalBgem3Embedder` + `HybridRetriever`), `LocalModelClient` ke mistral.rs, 2 aset PNG nyata di `tempdir`; login admin/user, ingest SOP (`POST /admin/ingest-results`), approve 1 aset (`POST /admin/assets/{id}/review` — rute aktual), sesi `INTERVIEW→ANALYZE→CONFIRM→VERDICT` grounded + sitasi hanya `asset_ids` approved + handover 201, sesi `NoSopMatch` tercatat di `GET /admin/gaps`, gate aset (approved 200 + ETag; pending 404; preview admin 200 + `x-review-status`), `GET /admin/audit/verify` bersih. Cleanup koleksi Qdrant panic-safe; user/dokumen ber-prefix unik per run.
+  - **Deviasi tercatat:** `qdrant-client` ditambahkan sebagai **dev-dependency** triage-engine (khusus cleanup `Drop`; versi sudah ada di workspace lock); baris PostgreSQL uji diisolasi dengan prefix unik dan tidak dihapus (audit_log append-only), koleksi Qdrant dihapus; rute di inbox dikoreksi ke rute aktual (`/admin/ingest-results`, `POST .../review`).
+  - **Verifikasi (2026-11-30, `lightvela-vm`; `QDRANT_TEST_URL=http://100.76.73.71:6334`, `TRIAGE_MODEL_BASE_URL=http://100.76.73.71:8000`):** `cargo test --workspace` → **330 test PASS** (0 failed; live E2E **1/1 PASS** 249 dtk); `cargo test -p triage-engine --test triage_live_test -- --nocapture` → **1 passed @ 215.32s**; `cargo test zero_db_policy` → **2 passed**; `cargo llvm-cov --workspace --fail-under-lines 80` → **81.49% lines**; `cargo tree -i openssl-sys` → `did not match any packages`; `gitleaks detect` → **0 leaks (46 commit)**; `bash ./init.sh` → **`=== Verification Complete ===`** (fmt/clippy/test/cov/gitleaks PASS).
   - Dependencies: Tasks 1–7c
 
 ### Checkpoint 2 (Module 3 Complete Gate)
-- [ ] Semua gate PASS, coverage workspace ≥ 80%, 0 fmt/clippy/gitleaks, `zero_db_policy` PASS, tidak ada `unsafe`/`#[allow]`/`#[ignore]`, dokumen state memuat bukti verifikasi.
+- [x] **Gate kode** PASS: seluruh gate offline + live, coverage workspace **81.49% lines** (≥ 80%), 0 fmt/clippy, gitleaks 0 leaks, `zero_db_policy` PASS, tidak ada `unsafe`/`#[allow]`/`#[ignore]` di kode baru. **Sisa untuk AGY:** review fresh-context whole-branch dan pembaruan `feature_list.json`/`progress.md`/`session-handoff.md` dengan bukti (sesuai `tasks/worker-inbox.md`, ketiganya tidak diubah sesi ini).
 
 ## Gate Non-Kode (sebelum Task 1)
 
 - [x] Spec v2 + Plan v2 + checklist ini **disetujui AGY** (`APPROVED_WITH_MINOR_NOTES`, 2026-11-30) (semua D1–D10 sudah **DECIDED** di spec §14).
-- [ ] Role/DB uji disiapkan di `lightvela-vm` (`CREATE ROLE triage_test` + `CREATE DATABASE triage_test OWNER triage_test`) dan `TRIAGE_TEST_DATABASE_URL` tersedia.
-- [ ] Rebase ke `main` dijadwalkan **setelah** AGY merge `feat/sop-memory-rag` (D10), sebelum PR Modul #3.
+- [x] Role/DB uji disiapkan di `lightvela-vm` (`CREATE ROLE triage_test` + `CREATE DATABASE triage_test OWNER triage_test`) dan `TRIAGE_TEST_DATABASE_URL` tersedia. *(Terbukti 2026-11-30: `~/.triage_test_env` diekspor dan seluruh live test berjalan.)*
+- [x] Rebase ke `main` **setelah** AGY merge `feat/sop-memory-rag` (D10), sebelum PR Modul #3. *(Selesai: `main` `3e5155d` sudah ancestor dari `feat/triage-engine-api`; diverifikasi 2026-11-30.)*

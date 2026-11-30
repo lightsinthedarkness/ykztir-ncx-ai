@@ -43,3 +43,12 @@ docs/diagrams/*.delivery*.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Module 4 — web/ (opendesign-web-portal)
+web/node_modules/
+web/dist/
+web/coverage/
+web/test-results/
+web/playwright-report/
+web/.pnpm-store/
+web/*.log

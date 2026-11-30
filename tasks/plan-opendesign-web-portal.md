@@ -3,12 +3,12 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: `incremental-implementation` + `test-driven-development` (RED → GREEN → REFACTOR) + `verification-before-completion`. Setiap task wajib lulus gate-nya sendiri sebelum task berikutnya dibuka. Jangan menggabungkan dua task dalam satu commit.
 
 - **Module ID:** `opendesign-web-portal` (`F4-opendesign-web-portal`)
-- **Approved Spec:** [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-portal.md) *(v1 — kontrak dibaca dari kode `6128286`; selisih K1–K5 di §0.1)*
+- **Approved Spec:** [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-portal.md) *(v2 — menutup 4 Critical + 5 Important + 8 Minor audit AGY; K1–K8 & kamus wire §0.2)*
 - **Task Checklist:** [tasks/todo-opendesign-web-portal.md](todo-opendesign-web-portal.md)
 - **Quality Contract:** [CONSTRAINTS.md](../CONSTRAINTS.md)
-- **Upstream (DONE, `main` `6128286`):** `crates/triage-engine` — 25 rute (`router.rs:21-72`), `ErrorEnvelope` + 33 kode (`error.rs:56`, `models.rs:24-41`), SSE encoder (`sse.rs`)
-- **Branch:** `feat/opendesign-web-portal` (base `6128286`). Tanpa push, tanpa merge ke `main`.
-- **Gate fase:** Phase 1–3 (Spec + Plan + Checklist) **selesai dokumennya**; implementasi menunggu audit & persetujuan AGY.
+- **Upstream (DONE, `main` `da5c914`):** `crates/triage-engine` — 25 rute (`router.rs:21-72`), `ErrorEnvelope` + 33 kode (`error.rs:56`, `models.rs:24-41`), SSE encoder (`sse.rs`)
+- **Branch:** `feat/opendesign-web-portal` (`7181a79`, rebase bersih di atas `main` `da5c914`). Tanpa push, tanpa merge ke `main`.
+- **Gate fase:** Phase 1–3 revisi v2 **selesai dokumennya**; implementasi (Task 0) menunggu persetujuan **G1** dari AGY.
 
 ---
 
@@ -20,232 +20,231 @@ Pada akhir Task 8, satu proses `triage-api` melayani **API + UI** di origin yang
 ┌──────────────────────────── browser (intranet) ────────────────────────────┐
 │  /app/login   /app/triage/:id   /app/admin/{documents,assets,gaps,audit}     │
 │  React 19 + TS strict, CSS Modules + tokens, font lokal (0 CDN)            │
-│  token → memori modul (D1) · AuthenticatedImage → blob URL (revoke wajib)   │
+│  token → memori modul (D1) · authFetch → satu refresh mutex (D9)            │
 └───────────────┬────────────────────────────────────────────┬───────────────┘
-                │ fetch same-origin (Bearer)                 │ fetch POST + ReadableStream
+                │ authFetch GET/POST (Bearer)                 │ authFetch POST + ReadableStream
                 ▼                                            ▼
       /api/v1/*  (JSON, 25 rute, ErrorEnvelope)     /api/v1/sessions/{id}/messages (SSE)
                 └──────────────► axum Router (crates/triage-engine) ◄──────────┘
-                                   ├── ServeDir /app/**  ← web/dist  (Task 0, D5)
+                                   ├── handler /app/**  ← web/dist  (Task 0, D5: S1–S5)
                                    └── CSP + nosniff + DENY + no-referrer
 ```
 
-**Yang harus benar sejak Task 0:** UI tidak boleh punya jalur sendiri ke data. Tidak ada `fetch` absolut, tidak ada CORS, tidak ada proxy produksi, tidak ada `localStorage`.
+**Yang harus benar sejak Task 0:** UI tidak punya jalur sendiri ke data. Tidak ada `fetch` absolut, tidak ada CORS, tidak ada proxy produksi, tidak ada `localStorage`.
 
 ---
 
 ## 2. Dependency Graph
 
 ```text
-Task 0 (Rust /app mount + CSP + cache + test traversal)
-  └── Task 1 (scaffold web/: pnpm, Vite, TS strict, ESLint, Vitest, tokens, shell kosong)
-        └── Task 2 (api client + auth store + SSE parser + AuthenticatedImage)
-              └── Task 3 (login + guard + app shell + nav peran)  ── Checkpoint 1
-                    ├── Task 4 (workspace triage: sidebar, empty state, stage/slots, composer, paste log, SSE)
-                    │     └── Task 5 (markdown aman, CodeBlock+Copy+advisory, citations, lightbox, NoSopMatch, handover)
-                    ├── Task 6 (admin documents + assets review)
-                    │     └── Task 7 (admin gaps + audit + verify chain)
-                    └────────────► Task 8 (final gate: offline proof, a11y, E2E live, gitleaks, init.sh) ── Checkpoint 2
+Task 0 (Rust /app handler: S1–S5, CSP, cache, 10 test termasuk symlink & stale-chunk)
+  └── Task 1 (scaffold web/: pnpm, Vite base /app/, TS strict, ESLint, Vitest, tokens, shell)
+        └── Task 2 (authFetch + cleanup-registry + SSE parser + AuthenticatedImage)
+              └── Task 3 (login + safeNext + guard + app shell + nav peran)  ── Checkpoint 1
+                    ├── Task 4 (workspace triage + wire-literals test + SSE 2 kelas error)
+                    │     └── Task 5 (markdown aman, pre→CodeBlock, citations 2 bentuk, lightbox, handover)
+                    ├── Task 6 (admin documents + assets review: decision approved/rejected)
+                    │     └── Task 7 (admin gaps: triaged + audit: 500 details, from_seq >= 1)
+                    └────────────► Task 8 (final gate: VM bridge, offline runtime, a11y, gitleaks) ── Checkpoint 2
 ```
 
-Tasks 6 dan 7 bergantung pada Task 2/3 (client + shell), **bukan** pada Task 4/5 — boleh dikerjakan paralel oleh dua worker setelah Task 3, dengan kepemilikan berkas terpisah (`src/features/admin/documents|assets` vs `gaps|audit`).
+Task 6 dan 7 boleh paralel setelah Task 3 (kepemilikan berkas terpisah). Task 5 **tidak** bergantung pada Playwright.
 
 ---
 
-## 3. Global Constraints & Risk Mitigations
+## 3. Global Constraints
 
-1. **Nol perubahan Rust di luar Task 0.** Task 1–8 hanya menulis `web/` (+ baris `.gitignore` yang disetujui pada Task 1).
-2. **Kontrak data tidak boleh ditafsirkan ulang.** Nama field = `models.rs`. Bila UI butuh field yang tidak ada, itu **amandemen backend**, bukan penambahan field di tipe TypeScript.
-3. **Tidak ada angka ajaib di UI.** Batas 16 KiB / 200 KiB / 1 MiB diambil dari konstanta yang didokumentasikan di `src/lib/api/limits.ts` dengan komentar merujuk `sessions.rs:46-47` dan `router.rs:15`.
-4. **Tidak ada inline style** (CSP `style-src 'self'`). Gate ESLint wajib aktif sejak Task 1, bukan ditambahkan belakangan.
-5. **Tidak ada pengganti diam-diam** untuk endpoint yang gagal: setiap kegagalan dirender apa adanya + `request_id`.
-6. **Mitigasi risiko** `R1–R6` mengikuti spec §6.5. Yang paling mungkin menggigit lebih dulu: `R1` (registry npm) pada Task 1 dan `R3` (`Cargo.lock` kotor) pada Task 0.
-7. **Stop rule:** dua kegagalan berturut-turut dengan cara yang sama = berhenti, tulis diagnosis, jangan variasi ketiga.
+1. **Nol perubahan Rust di luar Task 0.** Task 1–8 hanya menulis `web/` (+ `.gitignore` pada Task 1).
+2. **Wire literal §0.2 spec mengikat.** `triaged`, `approved`/`rejected`, `no_sop_match`, `sop`/`domain_pack`, `EBIS`… Tidak ada normalisasi di klien.
+3. **Tidak ada angka ajaib.** 16 KiB / 200 KiB / 1 MiB dari konstanta di `src/lib/api/limits.ts` dengan komentar merujuk `sessions.rs:46-47`, `router.rs:15`.
+4. **Tidak ada inline style** (CSP `style-src 'self'`). ESLint aktif sejak Task 1.
+5. **Satu jalur jaringan:** `authFetch` (D9). Tidak ada `fetch` langsung di komponen.
+6. **Tidak ada pengganti diam-diam** untuk endpoint gagal: render apa adanya + `request_id`.
+7. **Stop rule:** dua kegagalan berturut-turut dengan cara yang sama = berhenti, tulis diagnosis.
 
 ---
 
 ## 4. Task Breakdown (TDD Vertical Slices)
 
-### Task 0: Static Portal Mount di `triage-engine` (`/app`, CSP, cache, traversal) — Size: S, ~8 files
+### Task 0: Handler Static Portal di `triage-engine` (S1–S5) — Size: S, ~8 files
 
-**Files:** `Cargo.toml` (workspace: daftarkan `tower-http`); `crates/triage-engine/Cargo.toml`; `crates/triage-engine/src/api/static_portal.rs` (baru); `src/api/state.rs`; `src/api/router.rs`; `src/api/mod.rs`; `tests/portal_static_test.rs` (baru); `Cargo.lock` (hasil VM).
+**Files:** `Cargo.toml` (workspace: `tower-http`); `crates/triage-engine/Cargo.toml`; `crates/triage-engine/src/api/static_portal.rs` (baru); `src/api/state.rs`; `src/api/router.rs`; `src/api/mod.rs`; `tests/portal_static_test.rs` (baru); `Cargo.lock`.
 
 **Langkah (RED → GREEN):**
-1. **RED:** tulis `tests/portal_static_test.rs` dengan 7 kasus spec §6.4. Semua gagal (belum ada `with_portal_static_dir`, belum ada rute `/app`).
-2. Daftarkan dependensi: workspace `tower-http = { version = "0.6.11", features = ["fs"] }` + `tower-http.workspace = true` di crate. `0.6.11` sudah ada di `Cargo.lock:4370-4386` sebagai transitif; fitur `fs` menambah `http-range-header` → lockfile berubah (R2).
-3. `static_portal.rs`: bangun `ServeDir::new(dir).append_index_html_on_directories(true).fallback(ServeFile::new(dir.join("index.html")))` + layer header (CSP §2.3 spec, `Cache-Control` per jenis berkas). Ekspos sebagai `pub fn portal_router(dir: &Path) -> Router`.
-4. `ApiState`: field `portal_static_dir: Option<PathBuf>` (default `None` di `ApiState::new`) + `with_portal_static_dir()`. Semua konstruksi test lama tetap valid.
-5. `router(state)`: tambahkan `.nest("/app", portal_router(dir))` **hanya** bila `Some`, **sebelum** `.with_state(state)`. Jangan mengubah rute API.
-6. `api/mod.rs::run_api()`: teruskan `config.portal_static_dir.clone()` ke `ApiState`.
-7. **GREEN:** 7 kasus lulus; `GET /app` = 404 saat `None` (tidak ada regresi).
+1. **RED:** tulis **10 kasus** spec §6.4 — termasuk **symlink escape**, **stale chunk 404**, probe traversal (backslash/NUL/`:`), `index.html` hilang tanpa panic.
+2. Dependensi: `tower-http = { version = "0.6.11", features = ["fs"] }` di workspace + crate. Fitur `fs` menambah `http-range-header` → lockfile berubah (R2).
+3. `static_portal.rs`: handler sendiri, **bukan** `ServeDir` mentah. Urutan wajib: **S1** pre-check path (tolak `..`, `%2e`, `U+005C`, `U+0000`, `:` → 404 `no-store`) → **S2** `tokio::fs::canonicalize` + `starts_with(root)` + `is_file()` → **S3** fallback `index.html` hanya untuk path navigasi tanpa ekstensi (path `/app/assets/*` atau ber-ekstensi statis yang hilang = 404, **tidak pernah** HTML) → **S4** `immutable` hanya bila 200 + `/app/assets/` + Content-Type bukan `text/html` → **S5** tidak panic saat direktori/`index.html` hilang.
+4. `ApiState`: field `portal_static_dir: Option<PathBuf>` (default `None`) + `with_portal_static_dir()`.
+5. `router(state)`: pasang `/app` **hanya** bila `Some`, sebelum `.with_state(state)`; rute API tidak berubah.
+6. `api/mod.rs::run_api()`: teruskan `config.portal_static_dir.clone()`.
+7. **GREEN:** 10 kasus lulus; `None` → `/app` 404 (tanpa regresi).
 
-**Verify (VM, tanpa MSVC lokal):**
+**Verify (VM):**
 ```powershell
-powershell -ExecutionPolicy Bypass -File ./scripts/vm-cargo.ps1 -PullLock -CargoCmd "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p triage-engine --test portal_static_test && cargo test -p triage-engine"
+powershell -ExecutionPolicy Bypass -File ./scripts/vm-cargo.ps1 -PullLock -CargoCmd "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p triage-engine --test portal_static_test && cargo test -p triage-engine && cargo tree -i openssl-sys && cargo test zero_db_policy"
 ```
 
-**Exit:** CSP terpasang hanya di `/app/**`; traversal 404; 0 test lama berubah perilaku; `Cargo.lock` di-commit bersama task ini.
+**Exit:** CSP hanya `/app/**`; symlink & stale-chunk & traversal → 404 `no-store`; 0 test lama berubah; `Cargo.lock` di-commit bersama task ini.
 
 ---
 
-### Task 1: Scaffold `web/` (pnpm, Vite, TS strict, ESLint, Vitest, tokens, shell kosong) — Size: M, ~16 files
+### Task 1: Scaffold `web/` (base `/app/`, TS strict, ESLint, Vitest, tokens) — Size: M, ~16 files
 
-**Files:** `.gitignore` (+ `web/node_modules/`, `web/dist/`, `web/coverage/`, `web/test-results/`, `web/playwright-report/`); `web/package.json`; `web/pnpm-lock.yaml`; `web/tsconfig.json`; `web/tsconfig.node.json`; `web/vite.config.ts`; `web/eslint.config.js`; `web/index.html`; `web/playwright.config.ts`; `web/scripts/check-offline-bundle.mjs`; `web/src/main.tsx`; `web/src/app/App.tsx`; `web/src/styles/tokens.css`; `web/src/styles/global.css`; `web/public/fonts/*` (woff2 + OFL); `web/README.md`.
+**Files:** `.gitignore` (+ `web/node_modules/`, `web/dist/`, `web/coverage/`, `web/test-results/`, `web/playwright-report/`); `web/package.json`; `web/pnpm-lock.yaml`; `web/tsconfig.json`; `web/tsconfig.node.json`; `web/vite.config.ts`; `web/eslint.config.js`; `web/index.html`; `web/playwright.config.ts`; `web/scripts/check-offline-bundle.mjs`; `web/src/main.tsx`; `web/src/app/App.tsx`; `web/src/styles/tokens.css`; `web/src/styles/global.css`; `web/src/assets/fonts/*` (woff2 + OFL); `web/README.md`.
 
 **Langkah:**
-1. `pnpm init` + pasang dependensi spec §2.1; kunci lockfile; `pnpm install --frozen-lockfile` harus lulus dari kondisi bersih.
-2. `tsconfig` `strict: true` + `noUncheckedIndexedAccess` + `exactOptionalPropertyTypes`; `vite.config.ts`: `server.host="127.0.0.1"`, `server.proxy["/api"]={target:"http://127.0.0.1:8080",changeOrigin:false}`, `build.target="es2022"`, `test.coverage.thresholds` 80% + `include: ["src/lib/**","src/features/**"]`.
-3. `eslint.config.js`: `@typescript-eslint` strict + aturan wajib sejak awal —
-   - `no-restricted-globals`: `localStorage`, `sessionStorage`, `indexedDB`;
-   - `no-restricted-syntax`: `JSXAttribute[name.name='style']` (CSP) dan `JSXAttribute[name.name='dangerouslySetInnerHTML']`;
-   - `jsx-a11y` recommended.
-4. `tokens.css` = tabel token spec §4.2 **apa adanya** (termasuk blok `html[data-theme="dark"]`); `global.css` = reset ringan, `body` tanpa `overflow-x`, fokus `:focus-visible` dengan `outline` token.
-5. `index.html`: `<html lang="id" data-theme="light">`, `<meta name="color-scheme">`, **nol** `<link rel="preconnect">`/`<script src="http...">`.
-6. Font: sediakan woff2 Inter + JetBrains Mono, simpan di `public/fonts/` + `LICENSE-OFL.txt`; `@font-face` lokal dengan `font-display: swap`. Catat asal berkas di `web/README.md`.
-7. `App.tsx` (sementara): shell dengan `<header>`, `<nav>` kosong, `<main>` "Portal siap" — cukup untuk smoke.
-8. `check-offline-bundle.mjs`: pindai `dist/**` untuk `https?://` dengan allowlist namespace spec §6.3 butir 2; exit 1 bila ada temuan lain.
+1. `pnpm init` + dependensi spec §2.1; `pnpm install --frozen-lockfile` lulus dari kondisi bersih.
+2. `vite.config.ts`: **`base: "/app/"`**, `server.host="127.0.0.1"`, `server.proxy["/api"]={target:"http://127.0.0.1:8080",changeOrigin:false}`, `build.target="es2022"`, `test.coverage.provider="v8"`, `thresholds` 80% + `perFile: true`, `include: ["src/lib/**","src/features/**","src/components/**"]`, `exclude: ["src/lib/api/types.ts","**/*.d.ts","src/main.tsx"]`.
+3. `package.json` skrip: `typecheck`, `lint`, **`test` = `vitest run`** (cepat, tanpa ambang), **`test:cov` = `vitest run --coverage`** (gate penuh), `build`, `e2e`. Menjalankan ambang saat memfilter satu berkas dilarang.
+4. `eslint.config.js`: `@typescript-eslint` strict + `no-restricted-globals` (`localStorage`, `sessionStorage`, `indexedDB`) + `no-restricted-syntax` untuk `JSXAttribute[name.name='style']` dan `dangerouslySetInnerHTML` + `jsx-a11y`.
+5. `tokens.css` = token spec §4.2 **v2 apa adanya** — termasuk `--border-control` dan `--text-muted` `#525D70`, `--stage-interview` `#4A5568`; blok `html[data-theme="dark"]`.
+6. `index.html`: `<html lang="id" data-theme="light">`, nol preconnect/script eksternal.
+7. Font: woff2 di `src/assets/fonts/` + `LICENSE-OFL.txt`, **diimpor** dari CSS modul/global agar Vite mem-hash ke `/app/assets/*` (bukan `public/fonts/`). Catat asal di `README.md`.
+8. `check-offline-bundle.mjs`: dua kelas — `.html`/`.css` tanpa `https?://` (kecuali namespace W3C); `.js` allowlist `https://react.dev/errors/` saja.
+9. `App.tsx` sementara: shell `<header>/<nav>/<main>` — cukup untuk smoke.
 
-**Verify:**
-```bash
-cd web
-pnpm install --frozen-lockfile
-pnpm run typecheck && pnpm run lint
-pnpm run test -- --run
-pnpm run build && node scripts/check-offline-bundle.mjs
-```
-
-**Exit:** build menghasilkan `dist/index.html` tanpa URL eksternal; ESLint 0 warning; tidak ada `style=`/`dangerouslySetInnerHTML` di `src/`; `.gitignore` menutup `node_modules`/`dist`/`coverage`.
+**Verify:** `cd web && pnpm install --frozen-lockfile && pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run build && node scripts/check-offline-bundle.mjs`.
+**Exit:** `dist/index.html` ada, aset ber-hash di `/app/assets/`, ESLint 0 warning, nol `style=`/`dangerouslySetInnerHTML`.
 
 ---
 
-### Task 2: Typed API Client, Auth Store (memory-only), SSE Parser & `AuthenticatedImage` — Size: L, ~11 files
+### Task 2: `authFetch`, Cleanup Registry, SSE Parser & `AuthenticatedImage` — Size: L, ~12 files
 
-**Files:** `web/src/lib/api/{types.ts,client.ts,auth.ts,sessions.ts,admin.ts,assets.ts,limits.ts}`; `web/src/lib/auth/{store.ts,token-lifecycle.ts}`; `web/src/lib/sse.ts`; `web/src/components/AuthenticatedImage.tsx`; test: `client.test.ts`, `sse.test.ts`, `store.test.ts`, `AuthenticatedImage.test.tsx`.
+**Files:** `web/src/lib/api/{authFetch.ts,client.ts,types.ts,auth.ts,sessions.ts,admin.ts,assets.ts,limits.ts}`; `web/src/lib/auth/{store.ts,cleanup-registry.ts}`; `web/src/lib/sse.ts`; `web/src/components/AuthenticatedImage.tsx`; test `authFetch.test.ts`, `sse.test.ts`, `AuthenticatedImage.test.tsx`.
 
 **Langkah (RED → GREEN):**
-1. `types.ts`: mirror **persis** DTO spec §5.1 (21 tipe + union `SseEvent`). Tanpa field tambahan, tanpa `any`.
-2. `client.ts`: `request<T>()` — base relatif, header Bearer, parse `ErrorEnvelope` → `ApiError { status, code, message, requestId, details }`; non-JSON → `ApiError` sintetis tanpa kebocoran body; `signal` diteruskan.
-3. `token-lifecycle.ts` + `store.ts`: token di closure modul; `getAccessToken()`, `setSession()`, `clear()`, `subscribe()`; **refresh mutex** (satu promise in-flight, 401 beruntun menunggu yang sama, maksimal satu retry). Test: 3 request 401 serentak → 1 `/auth/refresh`.
-4. `sse.ts`: `postMessageStream(sessionId, body, { signal, onEvent })` — `fetch` POST, cek `res.ok`, `res.body.getReader()`, buffer sampai pemisah event (baris kosong ganda), dukung `data:` ganda, abaikan baris komentar berawalan titik dua, hentikan pada `done`, laporkan `onEnd({sawDone})`. Test: chunk terpotong di tengah blok `data:`; `error` lalu `done{partial:true}`; EOF tanpa `done`.
-5. `AuthenticatedImage.tsx`: props `{ src, alt, onStatus? }` → `fetch` Bearer → `blob` → `createObjectURL` → `<img>`; cleanup `revokeObjectURL`; abort saat unmount; state `loading|ready|error`. Test: hitung `createObjectURL` vs `revokeObjectURL` setelah unmount & ganti `src`; tegaskan tidak ada `token=` di URL.
-6. `limits.ts`: `MESSAGE_MAX_BYTES = 16*1024`, `LOG_PASTE_MAX_BYTES = 200*1024`, komentar merujuk `sessions.rs:46-47`.
+1. `types.ts`: mirror DTO spec §5.1 + **union literal persis kamus §0.2** (`GapStatus`, `ReviewDecision`, `ReviewStatus`, `SourceType`, `Segment`, `VerdictKind`, `CitationsStatus`). Dua tipe `citations` terpisah: `MessageCitations` (envelope) dan `HandoverCitations = CitationHit[]`.
+2. `authFetch.ts`: base relatif, header Bearer, `signal` diteruskan, satu **refresh mutex** global, maksimal **satu** retry per request, `ApiError {status, code, message, requestId, details}`, non-JSON → error sintetis.
+3. `cleanup-registry.ts`: daftar `AbortController` + `blob:` URL aktif; `clearAll()` meng-`abort()` semua dan meng-`revokeObjectURL` semua; dipanggil pada logout dan `REFRESH_REUSE_DETECTED`.
+4. `sse.ts`: `postMessageStream` **wajib memakai `authFetch`** (bukan `fetch` mentah) agar token kedaluwarsa ter-refresh otomatis; buffer sampai pemisah event; dukung `data:` ganda, komentar, `done` terminal, EOF tanpa `done` → `onEnd({sawDone:false})`; **bedakan** non-2xx (JSON `ErrorEnvelope`) dari 200 (stream).
+5. `AuthenticatedImage.tsx`: `authFetch` + Bearer → `blob()` → `createObjectURL` (terdaftar di registry) → `<img>`; revoke pada cleanup/ganti/logout; abort saat unmount.
+6. Test kunci: 3 request 401 serentak → **1** `/auth/refresh`; SSE 401 → refresh → ulang; `createObjectURL` = `revokeObjectURL` setelah unmount; registry kosong setelah logout; tidak ada `token=` di URL.
 
-**Verify:** `pnpm run test -- --run src/lib src/components` + coverage `src/lib` ≥ 80% + typecheck + lint.
-
-**Exit:** nol akses storage persisten (dijaga ESLint); parser SSE lulus semua kasus tepi; `AuthenticatedImage` tidak pernah memakai `<img src="/api/...">` langsung.
+**Verify:** `pnpm run test:cov -- src/lib src/components` (gate ≥ 80%) + typecheck + lint.
+**Exit:** nol akses storage persisten; nol `fetch` mentah di `src/` (grep gate).
 
 ---
 
-### Task 3: Login Kantor + Protected Routes + App Shell + Nav Peran — Size: M, ~9 files
+### Task 3: Login + `safeNext` + Protected Routes + App Shell — Size: M, ~10 files
 
-**Files:** `web/src/app/{router.tsx,RequireAuth.tsx,RequireRole.tsx,AppShell.tsx,NotFoundPage.tsx}`; `web/src/features/auth/LoginPage.tsx` (+ `LoginPage.module.css`); `web/src/components/{ErrorBanner.tsx,RequestIdTag.tsx}`; test `LoginPage.test.tsx`, `router.test.tsx`.
+**Files:** `web/src/app/{router.tsx,RequireAuth.tsx,RequireRole.tsx,AppShell.tsx,NotFoundPage.tsx}`; `web/src/features/auth/LoginPage.tsx` (+ CSS Module); `web/src/lib/nav/safeNext.ts`; `web/src/components/{ErrorBanner.tsx,RequestIdTag.tsx}`; test `LoginPage.test.tsx`, `safeNext.test.ts`, `router.test.tsx`.
 
 **Langkah:**
-1. Router `createBrowserRouter` dengan `basename="/app"` — **wajib**, karena server me-mount UI di `/app` (Task 0) sedangkan dev server memakai `base: "/app/"`.
-2. `LoginPage`: form aksesibel (label nyata, `autocomplete="username"`/`"current-password"`), fokus awal, Enter submit; tangani `401/423/429/503` sesuai spec §3.2 (hitung-mundur 423 dari `details.locked_until`, 429 dari `details.retry_after_secs`).
-3. `RequireAuth`: tanpa token → `/app/login?next=<path>`; `RequireRole`: `admin_sop` only; `user_kantor` → halaman "Akses ditolak" (bukan redirect diam-diam).
-4. `AppShell`: skip-link "Lewati ke konten", header (nama user, peran, tombol Keluar), nav kondisional, `<main id="main">`. Logout: `POST /auth/logout` (best-effort) → `clear()`.
-5. Test: login sukses `user_kantor` → `/app/triage`; `admin_sop` → `/app/admin/documents` **dan** nav admin tampil; `user_kantor` tidak melihat nav admin; `403` dirender sebagai halaman, bukan crash.
+1. Router `createBrowserRouter` `basename: "/app"`; `vite` `base: "/app/"` (Task 1).
+2. `safeNext(raw)`: hanya `/xxx` satu slash; tolak `//`, `http:`, `https:`, `javascript:`, `data:`, whitespace/control; normalisasi prefix `/app` satu kali → tidak pernah `/app/app/...`; gagal → `/app/triage`.
+3. **Redirect pasca-login seragam: semua peran → `safeNext()` atau `/app/triage`** (bukan `/app/admin/documents`).
+4. `LoginPage`: label nyata, fokus awal, Enter submit; tangani `401` generik, `423` (`details.locked_until`), `429` (`details.retry_after_secs`), `503`.
+5. `RequireAuth`/`RequireRole`: tanpa token → `/app/login?next=`; `user_kantor` di `/app/admin/*` → halaman "Akses ditolak".
+6. `AppShell`: skip-link, header (user, peran, Keluar), nav kondisional, `<main id="main">`; logout → `POST /auth/logout` best-effort → `clear()` → `cleanupRegistry.clearAll()`.
+7. Test: kedua peran mendarat di `/app/triage`; nav admin hanya untuk `admin_sop`; `safeNext` menolak `//evil.com`, `javascript:alert(1)`, `/app/app/triage`.
 
-**Verify:** `pnpm run test -- --run src/app src/features/auth` + lint + typecheck.
-**Exit (Checkpoint 1):** UI termuat di bawah CSP tanpa pelanggaran; login nyata berhasil terhadap `triage-api` lokal; **nol** request lintas origin.
+**Verify:** `pnpm run test:cov -- src/app src/features/auth src/lib/nav`.
+**Exit (Checkpoint 1):** UI termuat di bawah CSP tanpa pelanggaran; login nyata (VM) berhasil; 0 request lintas origin.
 
 ---
 
-### Task 4: Workspace Triage Inti — Size: L, ~13 files
+### Task 4: Workspace Triage Inti + Kunci Wire Literal — Size: L, ~14 files
 
-**Files:** `web/src/features/triage/{TriagePage.tsx,SessionSidebar.tsx,GuidedEmptyState.tsx,StageProgress.tsx,SlotTracker.tsx,MessageList.tsx,Composer.tsx,PasteLogDrawer.tsx,RefusalNotice.tsx,useSessionStream.ts}` + CSS Modules; test per komponen + `useSessionStream.test.tsx`.
+**Files:** `web/src/features/triage/{TriagePage.tsx,SessionSidebar.tsx,GuidedEmptyState.tsx,StageProgress.tsx,SlotTracker.tsx,MessageList.tsx,Composer.tsx,PasteLogDrawer.tsx,RefusalNotice.tsx,useSessionStream.ts}` + CSS Modules; `web/src/lib/api/wire-literals.test.ts`; test komponen + `useSessionStream.test.tsx`.
 
 **Langkah:**
-1. `SessionSidebar`: `GET /sessions` dengan filter `include_closed`, tombol *Muat lagi* via `next_cursor`, tombol **Sesi baru** (dialog batas 3 saat `429 SESSION_LIMIT`), tombol **Tutup sesi** (idempoten, tampilkan `already_closed`).
-2. `GuidedEmptyState`: 4 chip segmen + 3 contoh gejala per segmen (statis); klik → `POST /sessions {segment}` → navigasi.
-3. `useSessionStream`: state mesin `idle → sending → streaming → done|error|aborted`; memanggil `postMessageStream`; memperbarui `stage`/`slots`/`citations`/`notice` dari event; pada `error` menyimpan `{code, message, requestId}`; pada EOF tanpa `done` menandai `partial`.
-4. `Composer` + `PasteLogDrawer`: batas byte (UTF-8, bukan jumlah karakter — pakai `TextEncoder`), penghitung sisa, badge scrub, tombol Batalkan → `abort()`.
-5. `StageProgress`: 4 langkah dari `stage`; badge Fast Path; `aria-current="step"`; tanpa animasi bila `prefers-reduced-motion`.
-6. `SlotTracker`: `missing[]` → chip kekurangan; nilai tak dikenal dirender apa adanya.
-7. `MessageList`: `role="log"`, `aria-live="polite"` pada balasan terakhir; teks pengguna selalu teks biasa.
-8. `RefusalNotice`: `ZERO_DB_REFUSAL`/`INJECTION_REFUSED` → kartu peringatan dengan bahasa tegas, bukan toast.
-9. Test integrasi (MSW): urutan `stage→slots→token→citations→done`; `409 TURN_IN_FLIGHT`; `413`; `422 LOOP_BUDGET_EXHAUSTED`; abort di tengah stream.
+1. **`wire-literals.test.ts`**: setiap konstanta union (§0.2) sama persis dengan string di spec, termasuk `triaged` dan `approved`/`rejected`; uji negatif bahwa `in_progress`/`approve`/`reject` **tidak** ada di union.
+2. `SessionSidebar`: `GET /sessions` dengan `include_closed` + `next_cursor`; **Sesi baru** → dialog tutup saat `429 SESSION_LIMIT`; **Tutup** idempoten.
+3. Sesi tertutup: deteksi `error.details?.reason === "SESSION_CLOSED"` (bukan substring pesan).
+4. `GuidedEmptyState`: 4 chip segmen + contoh gejala statis → `POST /sessions {segment}`.
+5. `StageProgress` dari `stage` wire; `verdict_kind` `grounded`/`no_sop_match` → label Indonesia; `SlotTracker` dari `missing[]`.
+6. `Composer`: batas **byte UTF-8** (`TextEncoder`), `Enter` kirim / `Shift+Enter` newline; `PasteLogDrawer`: `Enter` = newline, kirim via tombol/`Ctrl+Enter` berlabel; badge scrub.
+7. `useSessionStream`: dua kelas kegagalan — non-2xx JSON (punya `details`) vs 200 SSE `event: error` (tanpa `details`); `done` terminal; EOF tanpa `done` → partial + tombol muat ulang.
+8. Test MSW: urutan `stage→slots→token→citations→done`; `error→done{partial}` HTTP 200; `409 TURN_IN_FLIGHT`; `413`; abort di tengah stream.
 
-**Verify:** `pnpm run test -- --run src/features/triage` + coverage ≥ 80% untuk `src/features/triage` + lint.
-**Exit:** alur INTERVIEW → VERDICT dapat diselesaikan di UI terhadap server nyata; tidak ada auto-retry pada 409.
+**Verify:** `pnpm run test:cov -- src/features/triage src/lib/api`.
+**Exit:** alur INTERVIEW→VERDICT selesai di UI; tidak ada auto-retry 409; 0 normalisasi wire.
 
 ---
 
-### Task 5: Render Aman, Blok Kode Advisory, Sitasi, Lightbox, `NoSopMatch` & Handover — Size: M, ~10 files
+### Task 5: Render Aman, `pre`→`CodeBlock`, Sitasi 2 Bentuk, Lightbox & Handover — Size: M, ~10 files
 
 **Files:** `web/src/components/{Markdown.tsx,CodeBlock.tsx,CitationCard.tsx,Lightbox.tsx,GapBanner.tsx}`; `web/src/features/triage/HandoverModal.tsx`; test `Markdown.test.tsx`, `CodeBlock.test.tsx`, `CitationCard.test.tsx`, `HandoverModal.test.tsx`.
 
 **Langkah:**
-1. `Markdown`: `react-markdown` + `remark-gfm` **tanpa** `rehype-raw`; `urlTransform` allowlist; `components.code` → `CodeBlock`; tautan eksternal `rel="noopener noreferrer" target="_blank"`, hanya untuk `http(s)`.
-2. `CodeBlock`: `<pre><code>` + label bahasa + **Copy** + banner advisory tetap. Uji negatif: tidak ada `onClick` yang mengeksekusi/`fetch` dari blok.
-3. `CitationCard`: `source_filename`, `section_heading`, `segment`, `doc_version`, hash dipotong; thumbnail via `AuthenticatedImage` **hanya** untuk `asset_ids` yang ada di hit; klik → `Lightbox`.
-4. `Lightbox`: `<dialog>` + `showModal()`, `Esc`, fokus kembali ke pemicu, `aria-label` dari `caption`.
-5. `GapBanner`: status `NoSopMatch` → pesan jujur "dicatat sebagai SOP-Gap"; nol langkah rekaan.
-6. `HandoverModal`: aktif hanya saat `stage==="VERDICT"`; `POST /handover`; render aman; **Copy Markdown** = teks mentah; `409` → nonaktifkan + segarkan detail.
-7. Test XSS: HTML mentah, tautan `javascript:`, dan event handler di dalam konten → tidak ada eksekusi/atribut berbahaya.
+1. `Markdown`: `react-markdown` + `remark-gfm` tanpa `rehype-raw`; **override `pre`** → `CodeBlock`; `code` inline tetap `<code>` ringan (tanpa Copy/banner).
+2. `urlTransform`: allowlist `http`/`https`/`mailto`/relatif; **tolak** `//`, `javascript:`, `data:`, whitespace/control.
+3. `CodeBlock`: label bahasa + **Copy** (Clipboard API; fallback `<textarea class="sr-only">` + `execCommand`, **tanpa** atribut `style`) + banner advisory tetap.
+4. `CitationCard`: terima `CitationHit` (dari event `citations` **dan** dari `HandoverResponse.citations`) — satu tipe, dua pemanggil; thumbnail hanya `asset_ids` pada hit.
+5. `Lightbox` `<dialog>` + `Esc` + fokus kembali; `GapBanner` untuk `no_sop_match`.
+6. `HandoverModal`: aktif hanya `VERDICT`; `citations` diperlakukan sebagai **array**; `409` → nonaktif + segarkan; Copy Markdown = teks mentah.
+7. Test XSS: HTML mentah, `javascript:`, `//evil.com`, event handler → tidak ada eksekusi.
 
-**Verify:** `pnpm run test -- --run src/components src/features/triage && pnpm exec playwright test --grep "markdown|xss|handover"`.
-**Exit:** nol `dangerouslySetInnerHTML` di `src/`; copy bekerja tanpa Clipboard API (fallback diuji).
+**Verify:** `pnpm run test:cov -- src/components src/features/triage` + `pnpm run lint` + `pnpm run typecheck`. **Tidak ada** perintah Playwright di task ini (file `web/e2e/` belum ada — jebakan v1 dihapus).
+**Exit:** nol `dangerouslySetInnerHTML`; inline code tanpa banner; copy bekerja tanpa Clipboard API.
 
 ---
 
 ### Task 6: Panel Admin — Dokumen SOP & Antrean Review Aset — Size: M, ~9 files
 
-**Files:** `web/src/features/admin/documents/{DocumentsPage.tsx,SimilarDocsDialog.tsx,ArchiveDialog.tsx}`; `web/src/features/admin/assets/{AssetsPage.tsx,ReviewDialog.tsx,ReviewStatusBadge.tsx}`; `web/src/lib/api/{admin,assets}.ts` (perluasan); test `DocumentsPage.test.tsx`, `AssetsPage.test.tsx`.
+**Files:** `web/src/features/admin/documents/{DocumentsPage.tsx,SimilarDocsDialog.tsx,ArchiveDialog.tsx}`; `web/src/features/admin/assets/{AssetsPage.tsx,ReviewDialog.tsx,ReviewStatusBadge.tsx}`; perluasan `web/src/lib/api/{admin,assets}.ts`; test `DocumentsPage.test.tsx`, `AssetsPage.test.tsx`.
 
 **Langkah:**
-1. `DocumentsPage`: tabel + filter `segment`/`source_type`/`q`/`include_archived`, paginasi `cursor`; kolom sesuai `DocumentSummaryDto`.
-2. `SimilarDocsDialog`: `GET /admin/documents/similar?title=&segment=&limit=5`; tampilkan `score` + `doc_version`; nol aksi tulis.
-3. Konsistensi: tombol per baris → `GET /admin/documents/{doc_id}/consistency`; `consistent=false` → badge merah + teks saran re-ingest (tanpa aksi).
-4. `ArchiveDialog`: konfirmasi menyebut `source_filename` + `active_version`; `POST .../archive`; ringkasan `points_deactivated`.
-5. `AssetsPage`: filter `review_status` (default `pending_review`); pratinjau via `AuthenticatedImage` **dengan** pembacaan `X-Review-Status`.
-6. `ReviewDialog`: `decision` (`approve`/`reject`) + `note` wajib saat reject (validasi klien); `POST .../review`; `409 REVIEW_CONFLICT` → pesan + refresh baris.
-7. **Catatan teknis:** `AuthenticatedImage` memakai `fetch` sehingga header respons tersedia; jangan menurunkan ke `<img src>` demi header itu. Bila `X-Review-Status` tidak terbaca (mis. cache), badge memakai `review_status` dari baris tabel.
+1. `DocumentsPage`: filter wire `segment` (`EBIS`…`GENERAL`) / `source_type` (`sop`/`domain_pack`) / `q` / `include_archived`; paginasi `cursor`.
+2. `SimilarDocsDialog`: `GET /admin/documents/similar?title=&segment=&limit=5` → `score` + `doc_version`; read-only.
+3. Konsistensi: `GET /admin/documents/{doc_id}/consistency`; `consistent=false` → badge merah + saran (tanpa aksi).
+4. `ArchiveDialog`: konfirmasi `source_filename` + `active_version`; `points_deactivated` ditampilkan.
+5. `AssetsPage`: filter `pending_review|approved|rejected`; pratinjau `AuthenticatedImage` + badge `X-Review-Status`.
+6. **`ReviewDialog`: `decision` wajib `"approved"` atau `"rejected"`** (K7) — konstanta dari `wire-literals`, bukan `approve`/`reject`; `note` wajib saat `rejected`; `409 REVIEW_CONFLICT` → segarkan baris.
+7. Test: body request yang terkirim **persis** `{"decision":"approved"}`; `400` pada nilai lain tidak pernah terjadi dari UI.
 
-**Verify:** `pnpm run test -- --run src/features/admin/documents src/features/admin/assets`.
-**Exit:** `user_kantor` tidak dapat membuka kedua halaman (guard + `403`); approve/reject memperbarui baris tanpa memuat ulang seluruh tabel.
+**Verify:** `pnpm run test:cov -- src/features/admin/documents src/features/admin/assets`.
+**Exit:** `user_kantor` tidak dapat membuka halaman; review memperbarui baris tanpa reload tabel.
 
 ---
 
-### Task 7: Panel Admin — SOP-Gap Backlog & Audit Log + Verifikasi Rantai — Size: M, ~7 files
+### Task 7: Panel Admin — SOP-Gap (`triaged`) & Audit (`500 details`, `from_seq ≥ 1`) — Size: M, ~7 files
 
 **Files:** `web/src/features/admin/gaps/{GapsPage.tsx,GapStatusSelect.tsx}`; `web/src/features/admin/audit/{AuditPage.tsx,AuditDetailDrawer.tsx,VerifyChainButton.tsx}`; test `GapsPage.test.tsx`, `AuditPage.test.tsx`.
 
 **Langkah:**
-1. `GapsPage`: tabel `GET /admin/gaps?status=&segment=&limit=&cursor=`; ubah status via `PATCH /admin/gaps/{gap_id}`; transisi eksplisit `open → in_progress → resolved|dismissed`; `404 GAP_NOT_FOUND` → hapus baris + banner.
-2. `AuditPage`: tabel `GET /admin/audit?from_seq=&to_seq=&limit=&cursor=` (**hanya empat parameter** — K4); kolom sesuai `AuditRecordDto`; `payload` di drawer sebagai JSON read-only dalam `<pre>`, hash penuh via tooltip.
-3. `VerifyChainButton`: `GET /admin/audit/verify`; sukses + `first_broken_seq===null` → banner hijau `checked` + `head_hash`; `first_broken_seq` terisi **atau** `500 AUDIT_CHAIN_BROKEN` → banner merah + `seq` + `request_id`; tidak ada tombol perbaikan.
-4. Test: `from_seq`/`to_seq` divalidasi klien (bilangan bulat ≥ 0); `500` dirender sebagai kondisi terduga (bukan unhandled rejection).
+1. `GapsPage`: filter `status` wire; **`PATCH /admin/gaps/{gap_id}` body `{"status":"triaged"}`** (K6) — opsi UI `open → triaged → resolved|dismissed`, label `triaged` = *Ditriage*; `404 GAP_NOT_FOUND` → hapus baris + banner.
+2. `AuditPage`: `GET /admin/audit?from_seq=&to_seq=&limit=&cursor=` (K4); `payload` JSON read-only `<pre>`; hash penuh di tooltip.
+3. `VerifyChainButton`: `from_seq`/`to_seq` **integer ≥ 1** (validasi klien; `1` default) — bukan `≥ 0`.
+4. **Jalur 500:** `AUDIT_CHAIN_BROKEN` → baca `error.details.first_broken_seq` + `error.details.checked`, tampilkan banner merah + `seq` + jumlah record + `request_id`; **sukses 200** hanya saat `first_broken_seq === null`. Tidak ada tombol perbaikan.
+5. Test: respons 500 dengan details dirender benar (bukan `unhandled rejection`); `from_seq=0` ditolak klien.
 
-**Verify:** `pnpm run test -- --run src/features/admin/gaps src/features/admin/audit` + lint + typecheck.
-**Exit:** kedua halaman selesai; nol filter yang tidak ada di kontrak.
+**Verify:** `pnpm run test:cov -- src/features/admin/gaps src/features/admin/audit`.
+**Exit:** nol filter di luar kontrak; `triaged` terkirim apa adanya.
 
 ---
 
-### Task 8: Final Gate — Offline Proof, A11y, E2E Live, DoD — Size: M, ~6 files
+### Task 8: Final Gate — Jembatan Windows↔VM, Offline Runtime, A11y, DoD — Size: M, ~7 files
 
-**Files:** `web/e2e/{login-triage.spec.ts,admin.spec.ts,offline-and-a11y.spec.ts}`; `web/playwright.config.ts` (final); `web/README.md` (cara jalan); `tasks/todo-opendesign-web-portal.md` (isi bukti); `progress.md` + `feature_list.json` (**hanya** bila AGY mengizinkan pembaruan state).
+**Files:** `web/e2e/{login-triage.spec.ts,admin.spec.ts,offline-and-a11y.spec.ts}`; `web/playwright.config.ts` (final); `web/README.md` (alur jalan); `tasks/todo-opendesign-web-portal.md` (bukti); `progress.md`/`feature_list.json` (hanya bila AGY mengizinkan).
 
-**Langkah:**
-1. Jalankan `triage-api` lokal dengan `TRIAGE_PORTAL_STATIC_DIR=<absolut>/web/dist`; siapkan user uji `admin_sop` + `user_kantor` lewat SQL fixture di DB uji (pola `tests/triage_live_test.rs:195-205`), **bukan** produksi (R6).
-2. E2E 1: login `user_kantor` → buat sesi EBIS → kirim pesan → selesaikan hingga VERDICT → handover → Copy.
-3. E2E 2: login `admin_sop` → review satu aset `pending_review` → verifikasi rantai audit → tampilkan banner.
-4. E2E 3: `page.on("request")` menolak seluruh host non-origin; `@axe-core/playwright` pada 5 halaman (0 serious/critical); cek 390 px & 320 px tanpa `scrollWidth > clientWidth`; keyboard-only menyelesaikan login + kirim pesan.
-5. Jalankan seluruh gate spec §6.2 + `gitleaks` + `./init.sh`.
-6. Tulis bukti (perintah + keluaran) ke `tasks/todo-opendesign-web-portal.md`; tanpa bukti, task tetap `[ ]`.
+**Alur jembatan (wajib ditulis di README, bukan di kepala):**
+1. **Windows:** `cd web && pnpm install --frozen-lockfile && pnpm run build` → `web/dist`.
+2. **Salin ke VM:** `scp -r web/dist lightvela-vm:~/ykztir-ncx-ai/web-dist` (atau `rsync`).
+3. **Seed user uji** di DB `triage_test` (VM): hash **Argon2id PHC** + `INSERT INTO users (user_id, username, password_hash, role)` untuk `admin_sop` & `user_kantor` — pola `tests/triage_live_test.rs:195-205`; **tidak** menyentuh DB produksi (R6).
+4. **VM:** jalankan `triage-api` dengan `TRIAGE_PORTAL_STATIC_DIR=<absolut>/web-dist` + env DB/Qdrant/model.
+5. **SSH port-forward** `127.0.0.1:8080` → VM `8080`; Playwright dijalankan **dari Windows** ke `http://127.0.0.1:8080/app` (`baseURL` di `playwright.config.ts`).
+6. **VM:** `./init.sh` (gate repo penuh).
+
+**Langkah uji:**
+1. E2E 1: `user_kantor` login → mendarat `/app/triage` → sesi EBIS → pesan → VERDICT → handover → Copy.
+2. E2E 2: `admin_sop` → review aset `pending_review` (decision `approved`) → verifikasi rantai audit (jalur 200 dan jalur 500 `AUDIT_CHAIN_BROKEN` dengan details tiruan).
+3. E2E 3: `page.on("request")` + `page.route("**/*")` menolak host non-origin; `@axe-core/playwright` pada 5 halaman (0 serious/critical); 390 px & 320 px tanpa `scrollWidth > clientWidth`; keyboard-only menyelesaikan login + kirim pesan.
+4. Jalankan seluruh gate §6.2 spec + `gitleaks` + `./init.sh`.
+5. Catat bukti (perintah + keluaran + exit code) ke `tasks/todo-opendesign-web-portal.md`; tanpa bukti, task tetap `[ ]`.
 
 **Verify:**
 ```bash
-cd web && pnpm install --frozen-lockfile && pnpm run typecheck && pnpm run lint && pnpm run test -- --run && pnpm run build && node scripts/check-offline-bundle.mjs && pnpm exec playwright test
+cd web && pnpm install --frozen-lockfile && pnpm run typecheck && pnpm run lint && pnpm run test:cov && pnpm run build && node scripts/check-offline-bundle.mjs && pnpm exec playwright test
 gitleaks detect --source . --redact --no-banner
-./init.sh
 ```
 ```powershell
-powershell -ExecutionPolicy Bypass -File ./scripts/vm-cargo.ps1 -CargoCmd "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo llvm-cov --workspace --fail-under-lines 80"
+# di lightvela-vm
+powershell -ExecutionPolicy Bypass -File ./scripts/vm-cargo.ps1 -CargoCmd "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo llvm-cov --workspace --fail-under-lines 80 && cargo tree -i openssl-sys"
+./init.sh
 ```
 
-**Exit (Checkpoint 2):** DoD §6 tercapai dengan bukti terekam; `gitleaks` 0; repo dapat dijalankan ulang dari `init.sh`.
+**Exit (Checkpoint 2):** DoD §6 tercapai dengan bukti terekam; `gitleaks` 0; repo restartable dari `init.sh`.
 
 ---
 
@@ -253,28 +252,29 @@ powershell -ExecutionPolicy Bypass -File ./scripts/vm-cargo.ps1 -CargoCmd "cargo
 
 | Task | Ukuran | Berkas | Risiko utama |
 | :--- | :--- | :---: | :--- |
-| 0 | S | ~8 | `Cargo.lock` kotor (R3), VM `--PullLock` (R2) |
-| 1 | M | ~16 | registry npm (R1), font lokal & lisensi |
-| 2 | L | ~11 | mutex refresh, parser SSE tepi |
-| 3 | M | ~9 | `basename="/app"` vs dev server |
-| 4 | L | ~13 | batas byte UTF-8 vs karakter; abort |
-| 5 | M | ~10 | XSS markdown; CSP & inline style |
-| 6 | M | ~9 | `X-Review-Status` lewat `AuthenticatedImage` |
-| 7 | M | ~7 | `500 AUDIT_CHAIN_BROKEN` sebagai kondisi normal |
-| 8 | M | ~6 | user uji (R6), E2E live butuh DB + model |
+| 0 | S | ~8 | `Cargo.lock` berubah karena fitur `fs` (R2); simetris dengan `assets.rs:117-138` |
+| 1 | M | ~16 | registry npm (R1); `base: "/app/"` vs proxy dev |
+| 2 | L | ~12 | mutex refresh dipakai SSE & gambar; parser SSE tepi |
+| 3 | M | ~10 | `safeNext` (open-redirect) + `basename` ganda |
+| 4 | L | ~14 | batas byte UTF-8; dua kelas error SSE |
+| 5 | M | ~10 | `pre` vs inline; XSS; CSP tanpa inline style |
+| 6 | M | ~9 | wire `approved`/`rejected` (K7) |
+| 7 | M | ~7 | wire `triaged` (K6); `500` dengan details |
+| 8 | M | ~7 | jembatan Windows↔VM (R7); seed user (R6) |
 
-**Total perkiraan:** ~34 berkas baru di `web/`, ~8 berkas Rust/Cargo tersentuh (hanya Task 0; 5 di antaranya berkas Rust).
+**Total perkiraan:** ~35 berkas baru di `web/`, ~8 berkas Rust/Cargo tersentuh (hanya Task 0; 5 di antaranya berkas Rust).
 
 ---
 
 ## 6. Definisi Selesai (DoD)
 
-1. **Kontrak:** seluruh 25 rute dipetakan; tidak ada field DTO yang dikarang; tidak ada filter query di luar kontrak.
-2. **Keamanan:** nol token di storage; nol `?token=`; CSP aktif; nol `dangerouslySetInnerHTML`; nol inline style; `revokeObjectURL` seimbang.
-3. **Advisory-only:** nol kontrol eksekusi; banner pada setiap blok kode.
-4. **Aksesibilitas & responsif:** axe 0 serious/critical; keyboard-only lulus; 390/320 px tanpa overflow.
-5. **Offline:** 0 request lintas origin (bukti runtime) + `check-offline-bundle.mjs` lulus.
-6. **Gate:** `tsc`, `eslint --max-warnings=0`, Vitest ≥ 80% (`src/lib`, `src/features`), `vite build`, Playwright, `cargo fmt/clippy/test` (VM), `cargo llvm-cov ≥ 80%`, `gitleaks` 0, `init.sh` PASS.
-7. **Bukti tercatat:** perintah + keluaran di `tasks/todo-opendesign-web-portal.md`; tanpa itu status tetap "belum".
+1. **Kontrak:** 25 rute dipetakan; **kamus wire §0.2 ditegakkan** (`triaged`, `approved`/`rejected`, `no_sop_match`, `sop`/`domain_pack`); tidak ada field/filter karangan.
+2. **Keamanan:** nol token di storage; nol `?token=`; CSP aktif; nol `dangerouslySetInnerHTML`; nol inline style; `revokeObjectURL` seimbang; `authFetch` satu jalur.
+3. **Static mount:** S1–S5 terbukti oleh 10 uji (symlink, stale chunk, traversal, no-panic).
+4. **Advisory-only:** nol kontrol eksekusi; banner pada setiap blok berpagar.
+5. **A11y & responsif:** axe 0 serious/critical; keyboard-only lulus; 390/320 px tanpa overflow; kontras token v2 terverifikasi.
+6. **Offline:** 0 request lintas origin (runtime) + `check-offline-bundle` dua kelas lulus.
+7. **Gate:** `tsc`, `eslint --max-warnings=0`, `test:cov` ≥ 80% (lib/features/components), `vite build`, Playwright, `cargo fmt/clippy/test` + `cargo tree -i openssl-sys` + `zero_db_policy` (VM), `cargo llvm-cov ≥ 80%`, `gitleaks` 0, `init.sh` PASS.
+8. **Bukti tercatat** di `tasks/todo-opendesign-web-portal.md`; tanpa itu status "belum".
 
-**Yang tidak boleh dilakukan untuk mencapai hijau:** menurunkan ambang coverage, menambah `eslint-disable`/`@ts-ignore`, menghapus test yang gagal, memindahkan logika ke komponen presentasional agar tak terukur, atau melemahkan CSP.
+**Dilarang untuk mencapai hijau:** menurunkan ambang coverage, menambah `eslint-disable`/`@ts-ignore`, menghapus test gagal, memindahkan logika ke komponen presentasional agar tak terukur, melemahkan CSP, atau menormalisasi wire literal di klien.

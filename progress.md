@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-11-29T23:17:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `feat/sop-memory-rag` (branched off `main` at `d99f40d`; ready to merge into `main`)
-- **Current State:** **`F0-foundation-docs` DONE**, **`F1-sop-ingestion` DONE & MERGED TO `main` (`d99f40d`)**, and **`F2-sop-memory-rag` DONE & VERIFIED (`aabc617`, fresh-context adversarial review + re-audit `APPROVED`)**! Ready for Owner approval to merge `feat/sop-memory-rag` → `main` and begin **Module #3 (`F3-triage-engine-api`)**.
+- **Last Updated:** `2026-11-30T22:48:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `feat/triage-engine-api` (branched off `main` at `3e5155d`, HEAD `5ac0a73`; ready to merge into `main`)
+- **Current State:** **`F0-foundation-docs` DONE**, **`F1-sop-ingestion` DONE & MERGED (`d99f40d`)**, **`F2-sop-memory-rag` DONE & MERGED (`3e5155d`)**, and **`F3-triage-engine-api` DONE, VERIFIED, & `APPROVED_WITH_MINOR_NOTES` (`5ac0a73`)**! Ready for Owner decision on 2 optional hardening polish items / merge `feat/triage-engine-api` → `main` and begin **Module #4 (`F4-opendesign-web-portal`)**.
 
 ---
 
@@ -44,9 +44,34 @@
 | **Task 6** | `b3a1bf9` | Implemented offline local-disk `LocalBgem3Embedder` (`Bgem3Embedding::try_new_from_path`, `Arc<tokio::sync::Mutex<_>>`, `lock_owned()` before `spawn_blocking`) & `LocalOnnxReranker` (`OnnxSource::File`, `align_rerank_scores`), live `tests/embedder_live_test.rs` & `tests/qdrant_live_test.rs` (panic-safe `CollectionCleanup`), calibrated `min_lexical_floor_cosine = 0.45`, and offline edge tests crossing `>= 80%` `llvm-cov`. |
 | **Adversarial Review & Fix Pass** | `aabc617` | Fresh-context `code-reviewer` (`3aaf5bb8`) found **2 Critical + 3 Important + 6 Minor** issues; ALL 11 fixed & re-audited **`APPROVED`**: `PayloadIndexKind::Incompatible` + strict BM25 schema check (`Multilingual` + `lowercase=true` + non-Snowball), split gRPC base write timeout (`ingest_batch_timeout_ms`) vs `query_timeout_ms` on `health_check`/`query_batch`, bounded 64-point Step-5 upsert batching with mid-batch `PartialUpsert`, deterministic `(score DESC, doc_version DESC, doc_id ASC, chunk_id ASC)` tie-breaking, `(?i)` + backtick server paths, single-pass scrubbing & precomputed `char_lens`, duplicate-index rejection in `align_rerank_scores`, tightened live/concurrency/3rd-clause tests, and full spec reconciliation. |
 
+### `F3-triage-engine-api` (2026-11-30, Branch `feat/triage-engine-api`) — DONE & APPROVED_WITH_MINOR_NOTES
+- **Spec & Plan v2 (`538e42e` → `d04f040`):** `spec/SPEC-triage-engine-api.md`, `tasks/plan-triage-engine-api.md`, `tasks/todo-triage-engine-api.md` audited `APPROVED_WITH_MINOR_NOTES`.
+- **Incremental TDD Delivery + Per-Task Adversarial Reviews (`2925cd9` → `5ac0a73`, 20 commits):**
+  - **Task 1 (`2925cd9` → `f1c79d7`):** `crates/triage-engine` scaffold, `config.rs`, `error.rs` (33 codes + 500 wire sanitization), `models.rs`, `http_client.rs` (`.no_proxy()`, `redirect::Policy::none()`, private-IP pinning), `0001_auth.sql`, extended `zero_db_policy` — `APPROVED`.
+  - **Task 2 (`4c011ff` → `74adf89`):** Argon2id auth, HS256 JWT (`rust_crypto`), atomic `RefreshTokenRepository::rotate`, logout IDOR fix, case-insensitive login + pruned `RateLimiter`, dummy Argon2id timing protection, `RequireAdmin` `AUTHZ_DENIED` audit, `%XX` query-token blocking — `APPROVED`.
+  - **Task 3 + CP 1 (`2a0249c` → `38c3784`):** Migrations `0002..0005` (PG 16+ compatible, `BEFORE UPDATE/DELETE/TRUNCATE` triggers on `audit_log`), 5 `Sqlx*` + `InMemory*` repositories, `AuditChain` (recursive `scrub_secrets`, canonical `BTreeMap` JSON, `pg_advisory_xact_lock`, strict `verify`) — `APPROVED`.
+  - **Task 4 (`0f2d908` → `5d209ac` → `f1fb763`):** 4-stage `StateMachine` (24 explicit arms, encapsulated `ConfirmedAnalysis`, `fast_path` guard), `TriageSlots`, `HeuristicRouter` (`contains_word` asymmetric boundary, Zero-DB taxonomy, negation-aware confirmation) — `APPROVED`.
+  - **Task 5 (`6ea701c` → `f1fb763`):** `RetrievalService`, ordered ingest pipeline (`TX A` → local asset validation + `content_sha256` → Qdrant upsert + 2× `PartialUpsert` retry → `TX B`), `/documents`, `/documents/similar`, `/consistency`, `/archive` — `APPROVED`.
+  - **Task 6 (`8fd6e80` → `dd3f76d`):** `LocalAssetGate` (lexical + canonical containment, `is_file()`, bounded `take(MAX+1)`, `content_sha256` integrity check on serve & preview, `ASSET_STORAGE_UNSUPPORTED` on `s3://`, `Content-Disposition: inline`, `AUTHZ_DENIED` on 404), admin preview & review queue — `APPROVED`.
+  - **Task 7a (`e137eb3` → `e9d2e7f`):** Spike S5 (`rig-core 0.47.1`), `src/jev/**` (Exception `E1` structural whitelist, `e1_enabled=false` default), `read_bounded_body`, tolerant 4-format tool-call parser, compaction, cryptographic receipts, 8 KB tool-result/hash parity, `AgentLoop` — `APPROVED`.
+  - **Task 7b (`43c7e21` → `0f8d5dd`):** Spike S4 (`rmcp = "=1.4.0"` stdio MCP, 0 `openssl-sys`), `ToolRegistry` (5 non-DB tools, `scrub_json`, 8 KiB/depth 8/64 key arg bounds, `actor_user_id` on `ToolReceipt`, zero session oracle), `triage-mcp.rs` (9 lines) — `APPROVED`.
+  - **Task 7c (`71a4343` → `8271c21` → `33a6381`):** SSE encoder (`stage→token→citations→done`), full Axum router, `InFlightTurnGuard`, `X-Request-Id` allowlist & propagation, `log_paste` + `content` scrubbing & `INPUT_SCRUBBED` audit, `HardenedOtlpClient` (`opentelemetry-otlp` `reqwest-rustls`, 0 `openssl-sys`), real `QdrantSopStore` + `HybridRetriever` + `TriageModelClient` wiring with `decision.refusal` guard, `triage-api.rs` (9 lines) — `APPROVED`.
+  - **Task 8 (`5ac0a73`):** Env-gated live E2E `tests/triage_live_test.rs` (773 lines, panic-safe Qdrant cleanup, no `#[ignore]`) verified against live PostgreSQL 18.6 + Qdrant 1.20.2 + `bge-m3-onnx-int8` + `mistral.rs` (`Qwen3-1.7B-Q8_0.gguf`).
+  - **Whole-Branch Adversarial Review (`8f2bb81f`):** `APPROVED_WITH_MINOR_NOTES` (0 Critical, all hard constraints PASS; 2 Important hardening notes tracked: `assets.rs`/`admin.rs` audit `request_id_from(&headers)` & `sessions.rs` `frame_untrusted_log_paste`).
+
 ---
 
-## 2. Observed Verification Evidence (Latest — `aabc617`)
+## 2. Observed Verification Evidence (Latest — `5ac0a73`, 2026-11-30)
+- `cargo fmt --all -- --check`: **PASS** (0 diffs)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings, `0 unsafe`, `0 #[allow]`, `0 #[ignore]`, `0 .unwrap()/.expect()` in `src/`)
+- `cargo test --workspace` (on `lightvela-vm` with live PostgreSQL + Qdrant + BGE-M3 + mistral.rs): **PASS — 330 tests, 0 failed** (including live `embedder_live_test`, `qdrant_live_test`, `postgres_live_test`, and `triage_live_test` E2E)
+- `cargo test zero_db_policy`: **PASS — 2/2**
+- `cargo llvm-cov --workspace --fail-under-lines 80`: **PASS — 81.49% lines** (`12,872` lines, `2,382` missed)
+- `cargo tree -i openssl-sys`: **PASS — empty** (`error: package ID specification openssl-sys did not match any packages`)
+- `gitleaks detect --source . --redact --no-banner`: **PASS — 0 leaks** (46 commits scanned)
+- `CONSTRAINTS.md` diff (`3e5155d..5ac0a73`): **0 diffs**; `tasks/worker-inbox.md`: **untracked**
+
+### Previous Milestone Evidence (`aabc617`, `F2-sop-memory-rag`)
 - `cargo fmt --all -- --check`: **PASS** (0 diffs)
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings, `0 unsafe`, `0 #[allow]`)
 - `cargo test --workspace` (offline): **PASS — 77/77** (`7` `sop-core`, `37` `sop-ingestion`, `33` `sop-memory-rag`: `8` lib unit, `10` validation, `6` versioning, `7` retrieval_gate, `2` offline-guarded live tests)
@@ -57,6 +82,7 @@
 - `QDRANT_TEST_URL=http://100.76.73.71:6334 SOP_BGE_M3_DIR=... cargo test -p sop-memory-rag --test qdrant_live_test`: **PASS** (`5.04s`, idempotent `ensure_collection` 2× with strict BM25 schema validation, 11/11 OOD `NoSopMatch`, all-stopword `0 hits`, near-collision `ora-01017`/`s_order_x` #1, negation `"tidak bisa login"`, `role_acl`, `v1→v2` zero leakage, `find_similar_active_documents`, `archive_document`, live Recall@5 ≥ 90%, p95 ≤ 800 ms, Qdrant `collections: []`)
 - `gitleaks detect --source . --redact --no-banner`: **PASS — 0 leaks** (36 commits scanned)
 - `bash ./init.sh` (on `lightvela-vm`): **PASS** (`=== Verification Complete ===`)
+- `100x verify status` (`verify/ledger.tsv` + `.100x/` initialized 2026-11-30): **PASS — 2/2 `holds`** (`zero-db-and-ssh-policy` + `sop-doc-id-bounds-and-collision`, exhaustive with seeded `verify/red/*.txt` proofs; `gitleaks` 55 commits scanned, 0 leaks)
 
 ---
 
@@ -78,7 +104,6 @@
 ---
 
 ## 4. Next Steps
-1. **Merge `feat/sop-memory-rag` → `main` & Sync `lightvela-vm`** (awaiting Owner confirmation).
-2. **Module #3 (`F3-triage-engine-api` — `crates/triage-engine`):** Phase 1 Spec (`spec/SPEC-triage-engine-api.md`) → Plan → TDD (`axum`, `rig-core`, `rmcp`, `sqlx` PostgreSQL 16/18, 4-Stage State Machine + Fast Path, Agent-Loop Hardening, Office 2-Tier RBAC, Asset Review Gate & Document Listing, Non-DB MCP Tools).
+1. **Owner Decision on Module #3 (`feat/triage-engine-api` @ `5ac0a73`):** Optionally apply 2 small hardening polish items from Whole-Branch Review (`assets.rs`/`admin.rs` audit `request_id_from(&headers)` + `sessions.rs` `frame_untrusted_log_paste`), then merge `feat/triage-engine-api` → `main`, push `origin/main`, and sync `lightvela-vm`.
+2. **Module #4 (`F4-opendesign-web-portal` — `web/`):** Phase 1 Spec (`spec/SPEC-opendesign-web-portal.md`) + OpenDesign standalone intranet UI (separate from `ncxall.my.id/dashboard`) consuming `crates/triage-engine` API & SSE stream.
 3. **Owner Action (Parallel):** Prepare 5–10 anonymized real MO NCX SOP documents + 20–30 real field Q&A pairs for real-corpus `Recall@5` & `NoSopMatch` calibration.
-4. **Sequential Roadmap:** Module #3 (`F3-triage-engine-api`) → Module #4 (`F4-opendesign-web-portal`).

@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Module 2 (F2-sop-memory-rag) DONE & APPROVED (feat/sop-memory-rag) — Ready for Merge to main & Module 3 (F3-triage-engine-api)",
+  "active_phase": "Module 3 (F3-triage-engine-api) DONE & APPROVED_WITH_MINOR_NOTES (feat/triage-engine-api @ 5ac0a73) — Ready for Merge to main & Module 4 (F4-opendesign-web-portal)",
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -10,7 +10,7 @@
       "module": "foundation",
       "status": "done",
       "dependencies": [],
-      "verification": "init.ps1 PASS; gitleaks 0 leaks; 0 broken links; Archify showcase PASS; validate-harness 100/100."
+      "verification": "init.ps1 PASS; gitleaks 0 leaks; 0 broken links; Archify showcase PASS; validate-harness 100/100; 100x verify status PASS (2/2 holds: zero-db-and-ssh-policy + sop-doc-id-bounds-and-collision with seeded red-run proofs)."
     },
     {
       "id": "F1-sop-ingestion",
@@ -35,9 +35,9 @@
       "name": "On-Prem 4-Stage Triage Engine & Non-DB Knowledge Automation (Rust Axum/Rig)",
       "description": "Rust crates/triage-engine (Axum + Rig + rmcp + sqlx) 4-Stage State Machine (INTERVIEW -> ANALYZE -> CONFIRM -> VERDICT) with Offline-First Local Guided Router (+ optional Jev E1), Zero Direct DB guard, Office 2-Tier RBAC + Immutable Audit Log, Non-DB MCP Tools (Auto Handover Note, Auto SOP-Gap Detector), mistral.rs/vLLM/Ollama, & Langfuse OTel.",
       "module": "triage-engine-api",
-      "status": "pending",
+      "status": "done",
       "dependencies": ["F2-sop-memory-rag"],
-      "verification": ""
+      "verification": "Independently verified on lightvela-vm (rustc 1.100.1, PostgreSQL 18.6 triage_test, Qdrant 1.20.2 at 100.76.73.71:6334, bge-m3-onnx-int8, mistral.rs Qwen3-1.7B at 100.76.73.71:8000) + Whole-Branch Fresh-Context Adversarial Review (8f2bb81f, APPROVED_WITH_MINOR_NOTES, 0 Critical): cargo fmt --all -- --check PASS; cargo clippy --workspace --all-targets -- -D warnings PASS (0 warnings, 0 unsafe, 0 #[allow], 0 #[ignore], 0 .unwrap()/.expect() in src/); cargo test --workspace PASS (330 tests incl. live postgres_live_test, embedder_live_test, qdrant_live_test, and triage_live_test E2E); cargo test zero_db_policy PASS; cargo llvm-cov --workspace --fail-under-lines 80 PASS (81.49% lines, 12,872 lines); cargo tree -i openssl-sys empty; gitleaks 0 leaks (46 commits scanned)."
     },
     {
       "id": "F4-opendesign-web-portal",

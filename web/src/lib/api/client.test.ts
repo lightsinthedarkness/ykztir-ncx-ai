@@ -1,0 +1,198 @@
+// @vitest-environment node
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "./client";
+import { clearSession, setSession } from "../auth/store";
+import { cleanupAll } from "../cleanup-registry";
+import { ApiError, type TokenResponse } from "./types";
+
+const tokens: TokenResponse = {
+  access_token: "access-1",
+  refresh_token: "refresh-1",
+  expires_in: 900,
+  user: { user_id: "user-1", username: "engineer", role: "user_kantor" },
+};
+
+function jsonOk(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+interface Call {
+  url: string;
+  init: RequestInit;
+}
+
+function stubFetch(response: Response | (() => Response)): Call[] {
+  const calls: Call[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init: RequestInit = {}) => {
+      calls.push({ url, init });
+      return typeof response === "function" ? response() : response.clone();
+    }),
+  );
+  return calls;
+}
+
+function bodyOf(call: Call): unknown {
+  const raw = call.init.body;
+  return typeof raw === "string" ? JSON.parse(raw) : raw;
+}
+
+describe("api client", () => {
+  beforeEach(() => {
+    cleanupAll();
+    clearSession();
+    vi.unstubAllGlobals();
+  });
+
+  it("logs in with username and password", async () => {
+    const calls = stubFetch(jsonOk(tokens));
+    const result = await api.login("engineer", "secret");
+    expect(result.access_token).toBe("access-1");
+    expect(calls[0]?.url).toBe("/api/v1/auth/login");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(bodyOf(calls[0]!)).toEqual({ username: "engineer", password: "secret" });
+  });
+
+  it("refreshes, logs out (204) and reads /me", async () => {
+    stubFetch(jsonOk(tokens));
+    await api.refresh("refresh-1");
+
+    stubFetch(new Response(null, { status: 204 }));
+    await expect(api.logout()).resolves.toBeUndefined();
+    await expect(api.logout("refresh-1")).resolves.toBeUndefined();
+
+    stubFetch(jsonOk({ user_id: "u", username: "n", role: "user_kantor", expires_at: "x" }));
+    const me = await api.me();
+    expect(me.username).toBe("n");
+  });
+
+  it("creates sessions with and without a segment", async () => {
+    const calls = stubFetch(jsonOk({ session_id: "s", stage: "INTERVIEW", slots: {}, created_at: "x" }));
+    await api.createSession("EBIS");
+    await api.createSession();
+    expect(calls[0]?.url).toBe("/api/v1/sessions");
+    expect(bodyOf(calls[0]!)).toEqual({ segment: "EBIS" });
+    expect(bodyOf(calls[1]!)).toEqual({});
+  });
+
+  it("lists sessions with cursor and include_closed only when true", async () => {
+    const calls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listSessions({ limit: 25, cursor: "abc", includeClosed: true });
+    await api.listSessions({ includeClosed: false });
+    expect(calls[0]?.url).toBe("/api/v1/sessions?limit=25&cursor=abc&include_closed=true");
+    expect(calls[1]?.url).toBe("/api/v1/sessions");
+  });
+
+  it("reads a session with after_turn and closes/handovers it", async () => {
+    const calls = stubFetch(jsonOk({ session_id: "s" }));
+    await api.getSession("s-1", 3);
+    expect(calls[0]?.url).toBe("/api/v1/sessions/s-1?after_turn=3");
+
+    stubFetch(jsonOk({ session_id: "s-1", closed_at: null, already_closed: true }));
+    const closed = await api.closeSession("s-1");
+    expect(closed.already_closed).toBe(true);
+
+    stubFetch(jsonOk({ handover_id: "h", markdown: "#", citations: [] }));
+    const handover = await api.createHandover("s-1");
+    expect(handover.citations).toEqual([]);
+  });
+
+  it("lists documents with every filter", async () => {
+    const calls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listDocuments({
+      segment: "RETAIL",
+      sourceType: "domain_pack",
+      q: "https",
+      includeArchived: true,
+      limit: 10,
+      cursor: "c1",
+    });
+    expect(calls[0]?.url).toBe(
+      "/api/v1/admin/documents?segment=RETAIL&source_type=domain_pack&q=https&include_archived=true&limit=10&cursor=c1",
+    );
+  });
+
+  it("looks up similar documents and consistency, then archives", async () => {
+    const calls = stubFetch(jsonOk({ items: [] }));
+    await api.similarDocuments({ title: "SOP HTTPS", segment: "EBIS", limit: 5 });
+    expect(calls[0]?.url).toBe(
+      "/api/v1/admin/documents/similar?title=SOP+HTTPS&segment=EBIS&limit=5",
+    );
+
+    stubFetch(jsonOk({ doc_id: "d", consistent: true, registry_version: 2, vector_version: 2 }));
+    const consistency = await api.documentConsistency("d-1");
+    expect(consistency.consistent).toBe(true);
+
+    stubFetch(jsonOk({ doc_id: "d-1", archived: true, points_deactivated: 4 }));
+    const archived = await api.archiveDocument("d-1");
+    expect(archived.points_deactivated).toBe(4);
+  });
+
+  it("lists assets and reviews them with and without a note", async () => {
+    const calls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listAssets({ reviewStatus: "pending_review", docId: "d-1", limit: 5 });
+    expect(calls[0]?.url).toBe(
+      "/api/v1/admin/assets?review_status=pending_review&doc_id=d-1&limit=5",
+    );
+
+    const reviewCalls = stubFetch(
+      jsonOk({ asset_id: "a", review_status: "approved", reviewed_at: null }),
+    );
+    await api.reviewAsset("a-1", { decision: "approved" });
+    await api.reviewAsset("a-1", { decision: "rejected", note: "blur" });
+    expect(bodyOf(reviewCalls[0]!)).toEqual({ decision: "approved" });
+    expect(bodyOf(reviewCalls[1]!)).toEqual({ decision: "rejected", note: "blur" });
+    expect(reviewCalls[0]?.url).toBe("/api/v1/admin/assets/a-1/review");
+  });
+
+  it("lists gaps and patches one with the wire status", async () => {
+    const calls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listGaps({ status: "triaged", segment: "WIBS", limit: 10, cursor: "c" });
+    expect(calls[0]?.url).toBe(
+      "/api/v1/admin/gaps?status=triaged&segment=WIBS&limit=10&cursor=c",
+    );
+
+    const patchCalls = stubFetch(jsonOk({ gap_id: "g", status: "resolved", updated_at: "x" }));
+    await api.updateGap("g-1", "resolved");
+    expect(patchCalls[0]?.url).toBe("/api/v1/admin/gaps/g-1");
+    expect(patchCalls[0]?.init.method).toBe("PATCH");
+    expect(bodyOf(patchCalls[0]!)).toEqual({ status: "resolved" });
+  });
+
+  it("lists audit records by sequence and verifies the chain", async () => {
+    const calls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listAudit({ fromSeq: 1, toSeq: 50, limit: 25, cursor: "c" });
+    expect(calls[0]?.url).toBe("/api/v1/admin/audit?from_seq=1&to_seq=50&limit=25&cursor=c");
+
+    stubFetch(jsonOk({ checked: 10, first_broken_seq: null, head_hash: "abc" }));
+    const verified = await api.verifyAudit({ fromSeq: 1 });
+    expect(verified.head_hash).toBe("abc");
+  });
+
+  it("sends the bearer header when a session exists", async () => {
+    setSession(tokens, 0);
+    const calls = stubFetch(jsonOk({ checked: 0, first_broken_seq: null, head_hash: null }));
+    await api.verifyAudit();
+    expect(new Headers(calls[0]?.init.headers).get("Authorization")).toBe("Bearer access-1");
+  });
+
+  it("throws a structured ApiError for non-2xx responses", async () => {
+    stubFetch(
+      new Response(
+        JSON.stringify({ error: { code: "GAP_NOT_FOUND", message: "gone", request_id: "r-1" } }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await expect(api.updateGap("missing", "triaged")).rejects.toMatchObject({
+      name: "ApiError",
+      code: "GAP_NOT_FOUND",
+      status: 404,
+      requestId: "r-1",
+    });
+    await expect(api.updateGap("missing", "triaged")).rejects.toBeInstanceOf(ApiError);
+  });
+});

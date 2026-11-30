@@ -1,0 +1,181 @@
+//! OpenTelemetry wiring and attribute redaction (spec §10).
+//!
+//! The exporter uses OTLP/HTTP with the reqwest-rustls client (zero OpenSSL). When no
+//! endpoint is configured the initializer is a no-op, so offline tests and local runs never
+//! touch the network. Attributes are scrubbed, capped at 2 KiB, and forbidden keys are
+//! dropped before they can reach a span, a log or a trace payload.
+
+use std::time::Duration;
+
+use opentelemetry_otlp::WithExportConfig;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sop_core::scrub_secrets;
+
+use crate::error::{TriageError, TriageErrorCode};
+
+pub const MAX_ATTRIBUTE_BYTES: usize = 2 * 1024;
+pub const DEFAULT_SERVICE_NAME: &str = "triage-engine";
+pub const OTLP_TIMEOUT_SECS: u64 = 5;
+
+/// Keys whose values must never leave the process.
+pub const FORBIDDEN_ATTRIBUTE_MARKERS: [&str; 10] = [
+    "authorization",
+    "cookie",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "private_key",
+    "credential",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryConfig {
+    pub otlp_endpoint: Option<String>,
+    pub service_name: String,
+    pub sample_ratio: f32,
+    pub langfuse_host: Option<String>,
+    pub redact_content: bool,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            otlp_endpoint: None,
+            service_name: DEFAULT_SERVICE_NAME.to_string(),
+            sample_ratio: 1.0,
+            langfuse_host: None,
+            redact_content: true,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    pub fn validate(&self) -> Result<(), TriageError> {
+        if self.service_name.trim().is_empty() || self.service_name != self.service_name.trim() {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                "telemetry service_name must be non-empty and trimmed",
+            ));
+        }
+        if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                "telemetry sample_ratio must be finite and within 0.0..=1.0",
+            ));
+        }
+        for (name, endpoint) in [
+            ("OTLP endpoint", self.otlp_endpoint.as_deref()),
+            ("Langfuse host", self.langfuse_host.as_deref()),
+        ] {
+            if let Some(value) = endpoint {
+                if value != value.trim()
+                    || value.chars().any(char::is_whitespace)
+                    || !(value.starts_with("https://") || value.starts_with("http://"))
+                {
+                    return Err(TriageError::new(
+                        TriageErrorCode::ConfigInvalid,
+                        format!("{name} must be a trimmed http(s) URL"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Keeps the tracer provider alive for the process lifetime and flushes on drop.
+pub struct TelemetryGuard {
+    provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+}
+
+impl TelemetryGuard {
+    pub fn is_active(&self) -> bool {
+        self.provider.is_some()
+    }
+}
+
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        if let Some(provider) = self.provider.take() {
+            let _ = provider.shutdown();
+        }
+    }
+}
+
+/// Initializes OTLP tracing when configured; a no-op otherwise.
+pub fn init_telemetry(config: &TelemetryConfig) -> Result<TelemetryGuard, TriageError> {
+    config.validate()?;
+    let Some(endpoint) = config.otlp_endpoint.clone() else {
+        return Ok(TelemetryGuard { provider: None });
+    };
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint)
+        .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+        .with_timeout(Duration::from_secs(OTLP_TIMEOUT_SECS))
+        .build()
+        .map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                "failed to build the OTLP span exporter",
+            )
+        })?;
+    let resource = opentelemetry_sdk::Resource::builder()
+        .with_service_name(config.service_name.clone())
+        .build();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(resource)
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    Ok(TelemetryGuard {
+        provider: Some(provider),
+    })
+}
+
+/// Returns true when the key must never be recorded.
+pub fn is_forbidden_attribute(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower == "db.query" {
+        return false;
+    }
+    FORBIDDEN_ATTRIBUTE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || lower.contains("url")
+}
+
+/// Scrubs values and drops forbidden keys; every surviving value is capped at 2 KiB.
+pub fn sanitized_attributes<I>(attributes: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    attributes
+        .into_iter()
+        .filter(|(key, _)| !is_forbidden_attribute(key))
+        .map(|(key, value)| {
+            let scrubbed = scrub_secrets(&value);
+            let mut capped = String::new();
+            for ch in scrubbed.chars() {
+                if capped.len() + ch.len_utf8() > MAX_ATTRIBUTE_BYTES {
+                    break;
+                }
+                capped.push(ch);
+            }
+            (key, capped)
+        })
+        .collect()
+}
+
+/// A database span carries the statement name only, never SQL or parameters.
+pub fn db_query_attributes(statement_name: &str) -> Vec<(String, String)> {
+    sanitized_attributes(vec![(
+        "statement_name".to_string(),
+        statement_name.to_string(),
+    )])
+}

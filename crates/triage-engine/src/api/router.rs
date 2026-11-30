@@ -1,0 +1,90 @@
+//! Full HTTP router (spec §3.1): health, auth, sessions, asset gate and admin surface.
+
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::HeaderValue;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
+use uuid::Uuid;
+
+use crate::api::handlers::{admin, assets, auth, health, sessions};
+use crate::api::state::ApiState;
+
+/// Global JSON body cap; the session handler narrows `content`/`log_paste` further.
+pub const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+
+pub fn router(state: ApiState) -> Router {
+    Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
+        .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/refresh", post(auth::refresh))
+        .route("/api/v1/auth/logout", post(auth::logout))
+        .route(
+            "/api/v1/sessions",
+            get(sessions::list_sessions).post(sessions::create_session),
+        )
+        .route("/api/v1/sessions/{session_id}", get(sessions::get_session))
+        .route(
+            "/api/v1/sessions/{session_id}/messages",
+            post(sessions::post_message),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/close",
+            post(sessions::close_session),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/handover",
+            post(sessions::handover),
+        )
+        // Task 5/6 admin surface.
+        .route("/api/v1/admin/ingest-results", post(admin::register_ingest))
+        .route("/api/v1/admin/documents", get(admin::list_documents))
+        .route(
+            "/api/v1/admin/documents/similar",
+            get(admin::similar_documents),
+        )
+        .route(
+            "/api/v1/admin/documents/{doc_id}/consistency",
+            get(admin::document_consistency),
+        )
+        .route(
+            "/api/v1/admin/documents/{doc_id}/archive",
+            post(admin::archive_document),
+        )
+        .route("/api/v1/assets/{asset_id}", get(assets::user_asset))
+        .route("/api/v1/admin/assets", get(admin::list_assets))
+        .route(
+            "/api/v1/admin/assets/{asset_id}/preview",
+            get(assets::admin_preview),
+        )
+        .route(
+            "/api/v1/admin/assets/{asset_id}/review",
+            post(admin::review_asset),
+        )
+        .layer(middleware::from_fn(request_id_middleware))
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
+        .with_state(state)
+}
+
+/// Echoes a caller-supplied request id or mints a UUIDv4, on both request and response.
+async fn request_id_middleware(mut request: Request, next: Next) -> Response {
+    let request_id = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        request.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    let mut response = next.run(request).await;
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    response
+}

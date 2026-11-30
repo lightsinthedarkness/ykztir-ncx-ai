@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod models;
 pub mod retrieval;
 pub mod state;
+pub mod telemetry;
 
 pub use agent::{
     estimate_tokens, frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, ChatMessage, ChatRole,
@@ -30,7 +31,7 @@ pub use agent::{
     ToolReceipt, ToolSpec, TriageModelClient, TurnInput, TurnRole, MAX_ARGUMENTS_BYTES,
     MAX_JSON_DEPTH, MAX_JSON_KEYS,
 };
-pub use api::ApiState;
+pub use api::{run_api, ApiState};
 pub use assets::{
     read_local_asset, resolve_local_asset_path, resolve_within_root, validate_mime_type, AssetGate,
     AuthorizedAsset, LocalAsset, LocalAssetGate, MAX_ASSET_BYTES, SUPPORTED_MIME_TYPES,

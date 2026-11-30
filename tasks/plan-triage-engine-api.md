@@ -142,6 +142,8 @@ Task 1 (workspace + deps terverifikasi + config/error/DTO + http_client + migras
 **Steps (RED → GREEN):**
 1. Test gagal: urutan event `stage→token→citations→done`; `done` tepat sekali termasuk jalur error; timeout SSE → `event: error` + `done {partial:true}` (sedangkan `?stream=false` → 504); `POST /handover` hanya di `VERDICT` (selain itu 409) dan memuat sitasi approved; `telemetry_redaction` (tanpa token/URL/kredensial, `statement_name` saja).
 2. Implement + `run_api()`.
+   **Delivered (2026-11-30):** `src/api/sse.rs` (encoder stage/token/slots/citations/notice/tool/error/done), `src/api/router.rs` (seluruh rute + `DefaultBodyLimit` 1 MiB + middleware `x-request-id`), `src/api/handlers/{auth,sessions,health}.rs`, `src/api/{models,state}.rs` (DTO, auth service opsional, in-flight guard, timeout), `src/telemetry.rs` (OTLP `reqwest-rustls`, redaksi atribut 2 KiB, `statement_name` saja), `src/api/mod.rs` (`run_api` + wiring Qdrant/BGE via env), `src/bin/triage-api.rs` (8 baris), `tests/{sse_test,telemetry_redaction_test}.rs`.
+   - *Deviasi tercatat:* static portal `/app` belum dipasang; `GET /sessions/{id}` mengembalikan `messages: []` karena trait `SessionRepository` belum punya pembacaan pesan (ditunda); balasan giliran deterministik dari state machine (provider chain LLM belum di-wire ke turn, SSE tetap kontrak penuh); `run_api` memakai `StaticRetriever` bila trio env Qdrant/BGE tidak lengkap.
 3. Verify: `cargo test -p triage-engine --test sse_test --test telemetry_redaction_test && cargo clippy --workspace --all-targets -- -D warnings`.
 
 ### Task 8: Final Gate, Live End-to-End & Fresh-Context Review (Size: M — 4 files)

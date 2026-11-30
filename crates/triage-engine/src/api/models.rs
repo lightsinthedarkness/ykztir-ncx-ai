@@ -240,3 +240,168 @@ pub struct ReviewAssetResponse {
     pub review_status: String,
     pub reviewed_at: Option<DateTime<Utc>>,
 }
+
+// ---------------------------------------------------------------- Task 7c: auth & sessions
+
+use uuid::Uuid;
+
+use crate::api::sse::CitationHit;
+use crate::state::TriageStage;
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct UserDto {
+    pub user_id: Uuid,
+    pub username: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub expires_in: i64,
+    pub refresh_token: String,
+    pub user: UserDto,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LogoutRequest {
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionRequest {
+    #[serde(default)]
+    pub segment: Option<sop_core::SopSegment>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SessionCreatedResponse {
+    pub session_id: Uuid,
+    pub stage: String,
+    pub slots: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionListQuery {
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub include_closed: bool,
+}
+
+impl SessionListQuery {
+    pub fn cursor(&self) -> Result<Option<crate::db::PageCursor>, crate::error::TriageError> {
+        match self.cursor.as_deref() {
+            Some(raw) => crate::db::PageCursor::decode(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SessionSummaryDto {
+    pub session_id: Uuid,
+    pub stage: String,
+    pub segment: Option<sop_core::SopSegment>,
+    pub turn_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+impl From<crate::db::repositories::sessions::SessionSummary> for SessionSummaryDto {
+    fn from(summary: crate::db::repositories::sessions::SessionSummary) -> Self {
+        Self {
+            session_id: summary.session_id,
+            stage: summary.stage,
+            segment: summary.segment,
+            turn_count: summary.turn_count,
+            created_at: summary.created_at,
+            updated_at: summary.updated_at,
+            closed_at: summary.closed_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SessionListResponse {
+    pub items: Vec<SessionSummaryDto>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MessageDto {
+    pub turn_index: i32,
+    pub role: String,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SessionDetailResponse {
+    pub session_id: Uuid,
+    pub stage: String,
+    pub slots: serde_json::Value,
+    pub fast_path: bool,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub messages: Vec<MessageDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageRequest {
+    pub content: String,
+    #[serde(default)]
+    pub log_paste: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageQuery {
+    #[serde(default)]
+    pub stream: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct TurnResponse {
+    pub stage: TriageStage,
+    pub previous_stage: TriageStage,
+    pub fast_path: bool,
+    pub reply: String,
+    pub citations: Vec<CitationHit>,
+    pub verdict_kind: Option<String>,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CloseSessionResponse {
+    pub session_id: Uuid,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub already_closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct HandoverResponse {
+    pub handover_id: Uuid,
+    pub markdown: String,
+    pub citations: serde_json::Value,
+}

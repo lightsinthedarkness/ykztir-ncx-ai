@@ -74,10 +74,13 @@ Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan
   - **Verifikasi (2026-11-30):** Spike S4 `rmcp 1.4.0` + `server/transport-io` compile PASS; `cargo tree -i openssl-sys` → `did not match any packages` (kosong); `cargo test -p triage-engine --test mcp_tools_test` → **10/10 PASS**; workspace **301 test PASS** (0 FAILED); `cargo test zero_db_policy` PASS; `cargo llvm-cov --workspace --fail-under-lines 80` → **80.88% lines** (live env); `gitleaks` 0 leaks (46 commit); `bash ./init.sh` → `=== Verification Complete ===` (exit 0; `CARGO_PROFILE_DEV_DEBUG=0`).
   - Dependencies: Task 7a
 
-- [ ] **Task 7c: SSE Streaming, Handover Endpoint, Telemetry & Wiring `triage-api`** *(Size: M — 6 files)*
+- [x] **Task 7c: SSE Streaming, Handover Endpoint, Telemetry & Wiring `triage-api`** *(Size: M — 6 files)*
   - Reminder gate: `cargo tree -i openssl-sys` **wajib kosong** setelah `opentelemetry-otlp [reqwest-rustls]` masuk manifest.
   - Acceptance: urutan event `stage→token→citations→done`; `done` tepat sekali termasuk jalur error; timeout SSE → `event: error` + `done {partial:true}` sedangkan `?stream=false` → `504 TURN_TIMEOUT`; `POST /handover` hanya pada `VERDICT` (selain itu 409) dan memuat sitasi approved; `telemetry_redaction` PASS (tanpa token/URL/kredensial, `db.query` hanya `statement_name`); `triage-api` < 25 baris.
   - Verify: `cargo test -p triage-engine --test sse_test --test telemetry_redaction_test && cargo clippy --workspace --all-targets -- -D warnings`
+  - **Delivered (2026-11-30):** `src/api/sse.rs`, `src/api/router.rs` (rute penuh + 1 MiB body cap + `x-request-id`), `src/api/handlers/{auth,sessions,health}.rs`, `src/api/{models,state}.rs` (DTO, auth service, in-flight guard, timeout), `src/telemetry.rs` (OTLP reqwest-rustls + redaksi), `src/api/mod.rs` (`run_api` + wiring Qdrant/BGE via env), `src/bin/triage-api.rs` (8 baris), `tests/{sse_test,telemetry_redaction_test}.rs`.
+  - **Deviasi tercatat:** static portal `/app` belum dipasang; `GET /sessions/{id}` mengembalikan `messages: []` (trait repository belum punya pembacaan pesan); balasan giliran deterministik dari state machine, provider chain LLM belum di-wire ke turn; `run_api` memakai `StaticRetriever` bila env Qdrant/BGE tidak lengkap.
+  - **Verifikasi (2026-11-30):** workspace **319 test PASS** (0 FAILED; 16 test baru: sse 11 + telemetry 5); `cargo tree -i openssl-sys` → `did not match any packages` (kosong setelah OTel); `cargo llvm-cov --workspace --fail-under-lines 80` → **80.42% lines** (live env); `gitleaks` 0 leaks (46 commit terbaca di VM); `bash ./init.sh` → `=== Verification Complete ===` (exit 0; `CARGO_PROFILE_DEV_DEBUG=0`); `triage-api.rs` 8 baris.
   - Dependencies: Tasks 7a–7b
 
 - [ ] **Task 8: Final Gate, Live End-to-End & Fresh-Context Review** *(Size: M — 4 files)*

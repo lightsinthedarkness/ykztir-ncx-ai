@@ -36,6 +36,8 @@ pub enum AuditEventKind {
     ToolReceipt,
     ContextCompacted,
     ProviderFallback,
+    StageTransition,
+    SessionClosed,
 }
 
 impl AuditEventKind {
@@ -57,6 +59,8 @@ impl AuditEventKind {
             AuditEventKind::ToolReceipt => "TOOL_RECEIPT",
             AuditEventKind::ContextCompacted => "CONTEXT_COMPACTED",
             AuditEventKind::ProviderFallback => "PROVIDER_FALLBACK",
+            AuditEventKind::StageTransition => "STAGE_TRANSITION",
+            AuditEventKind::SessionClosed => "SESSION_CLOSED",
         }
     }
 }

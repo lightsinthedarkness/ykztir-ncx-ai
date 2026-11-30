@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::api::handlers::{admin, assets, audit, auth, gaps, health, sessions};
 use crate::api::state::ApiState;
+use crate::api::static_portal;
 
 /// Global JSON body cap; the session handler narrows `content`/`log_paste` further.
 pub const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
@@ -17,7 +18,7 @@ pub const REQUEST_ID_HEADER: &str = "x-request-id";
 pub const MAX_REQUEST_ID_BYTES: usize = 128;
 
 pub fn router(state: ApiState) -> Router {
-    Router::new()
+    let mut routes = Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .route("/api/v1/auth/login", post(auth::login))
@@ -69,7 +70,16 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/admin/gaps", get(gaps::list_gaps))
         .route("/api/v1/admin/gaps/{gap_id}", patch(gaps::update_gap))
         .route("/api/v1/admin/audit", get(audit::list_audit))
-        .route("/api/v1/admin/audit/verify", get(audit::verify_audit))
+        .route("/api/v1/admin/audit/verify", get(audit::verify_audit));
+    // Module #4 portal: mounted only when the operator points `TRIAGE_PORTAL_STATIC_DIR`
+    // at an absolute `web/dist` (spec S1–S5). API routes above are untouched.
+    if state.portal_static_dir.is_some() {
+        routes = routes
+            .route("/app", get(static_portal::serve_portal))
+            .route("/app/", get(static_portal::serve_portal))
+            .route("/app/{*path}", get(static_portal::serve_portal));
+    }
+    routes
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))

@@ -5,6 +5,7 @@ pub mod models;
 pub mod router;
 pub mod sse;
 pub mod state;
+pub mod static_portal;
 
 use std::sync::Arc;
 
@@ -96,6 +97,7 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_auth_service(auth_service)
         .with_audit_store(audit_reader)
         .with_database(database)
+        .with_portal_static_dir(config.portal_static_dir.clone())
         .with_telemetry_active(telemetry.is_active());
     if let Some(model) = build_model(&config)? {
         state = state.with_model(model);

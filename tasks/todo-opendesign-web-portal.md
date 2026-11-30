@@ -20,28 +20,29 @@ Status: **Revisi v2 dokumen selesai; 0 baris kode `web/`, 0 perubahan Rust.** Se
 
 ## Gate Non-Kode (sebelum Task 0)
 
-- [ ] **G1: Persetujuan AGY atas revisi v2.** Dasar: [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-portal.md) — termasuk D1 (token di memori, reload = re-login), D5 (handler static sendiri, S1–S5), D9 (`authFetch` tunggal), dan kamus wire §0.2.
+- [x] **G1: Persetujuan AGY atas revisi v2 — DISETUJUI.** Dasar: [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-portal.md) — termasuk D1 (token di memori, reload = re-login), D5 (handler static sendiri, S1–S5), D9 (`authFetch` tunggal), dan kamus wire §0.2.
   - Acceptance: AGY menyatakan v2 disetujui atau memberi daftar perubahan; tidak ada task dimulai sebelum ini.
-  - Bukti: _(belum ada)_
+  - Bukti: audit AGY `5c8526e1` atas `277c5d5` → **`APPROVED_WITH_MINOR_NOTES`**: 4/4 Critical, 5/5 Important, 8/8 Minor **PASS** (dicatat di `tasks/worker-inbox.md` putaran Task 0 & 1).
 
 - [x] **G2: Keputusan atas `Cargo.lock` kotor — DITUTUP.**
   - Acceptance: perubahan `Cargo.lock` (+`qdrant-client` dev-dep), `AGENTS.md`, `init.ps1`, dan `verify/` sudah di-commit bersih ke `main` `da5c914`, lalu `feat/opendesign-web-portal` di-rebase bersih (`7181a79`).
   - Bukti: `git log --oneline -1 main` → `da5c914 chore(verify): sync Cargo.lock qdrant-client dev-dep and commit 100x verify harness` (tercatat di inbox AGY; diverifikasi ulang pada putaran v2: `main` = `da5c914`, branch = `7181a79`, `git status --porcelain` bersih kecuali `tasks/worker-inbox.md`).
   - Catatan: `R3` di spec §6.6 kini berstatus selesai; Task 0 tetap memakai `-PullLock` karena fitur `fs` menambah `http-range-header` (R2).
 
-- [ ] **G3: Prasyarat build `web/`.** Registry npm atau mirror internal tersedia (R1); Node 24.22.1 + pnpm 10.6.2 di Windows; Node/npm di `lightvela-vm` dicatat pada Task 8.
+- [x] **G3: Prasyarat build `web/` — VERIFIED.** Registry npm atau mirror internal tersedia (R1); Node 24.22.1 + pnpm 10.6.2 di Windows; Node/npm di `lightvela-vm` dicatat pada Task 8.
   - Verify: `node --version && pnpm --version` → `v24.22.1` / `10.6.2`.
-  - Bukti: _(belum ada)_
+  - Bukti: `node --version; pnpm --version` → `v24.22.1` / `10.6.2` (Windows, 2026-12-01); registry `https://registry.npmjs.org/` PONG 363 ms (diverifikasi AGY, dicatat di inbox).
 
 ---
 
 ## Phase 1: Rust Mount, Scaffold, Klien & Login (Task 0–3)
 
-- [ ] **Task 0: Handler Static Portal di `triage-engine` (S1–S5) + 10 uji** *(Size: S — ~8 files)*
+- [x] **Task 0: Handler Static Portal di `triage-engine` (S1–S5) + 12 uji** *(Size: S — 6 files)*
   - Acceptance: `ApiState::with_portal_static_dir(Option<PathBuf>)` default `None`; rute `/app` + `/app/{*path}` hanya aktif bila di-set; **S1** menolak `..`, `%2e`, backslash (`U+005C`), NUL (`U+0000`), `:` → `404 + no-store` sebelum disk; **S2** `canonicalize` + `starts_with(root)` + `is_file()` (symlink escape tertutup); **S3** fallback `index.html` hanya untuk path navigasi tanpa ekstensi — `/app/assets/*` atau file berekstensi yang hilang = `404`, tidak pernah HTML; **S4** `immutable` hanya bila 200 + `/app/assets/` + bukan `text/html`; **S5** direktori/`index.html` hilang → 404/500 bersih tanpa panic; CSP persis spec §2.3 hanya pada `/app/**`; `/api/v1/auth/me` tanpa bearer tetap `401`; CSP tidak menempel di `/api/v1/*`.
   - Verify (VM): `powershell -ExecutionPolicy Bypass -File ./scripts/vm-cargo.ps1 -PullLock -CargoCmd "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test -p triage-engine --test portal_static_test && cargo test -p triage-engine && cargo tree -i openssl-sys && cargo test zero_db_policy"`
   - Dependencies: G1, G3
-  - Bukti: _(belum ada)_
+  - **Delivered:** `crates/triage-engine/src/api/static_portal.rs` (baru; handler sendiri tanpa dependensi baru), `src/api/{mod,router,state}.rs` (module + `ApiState::with_portal_static_dir` + mount kondisional `/app`, `/app/`, `/app/{*path}`), `tests/portal_static_test.rs` (baru; 12 test). CSP persis string inbox (`base-uri 'self'`); `index.html` + semua 404 = `no-store`; aset ber-hash = `immutable`.
+  - **Verifikasi (2026-12-01, `lightvela-vm`, `vm-cargo.ps1`):** `cargo fmt --all -- --check` → exit 0; `cargo clippy --workspace --all-targets -- -D warnings` → exit 0; `cargo test -p triage-engine --test portal_static_test` → **12 passed, 0 failed** (termasuk symlink escape, stale-chunk 404, probe traversal, no-panic); `cargo test --workspace` → exit 0; `cargo test -p sop-ingestion --test models_test zero_db_policy` → **2 passed**; `cargo tree -i openssl-sys` → `package ID specification did not match any packages`.
 
 - [ ] **Task 1: Scaffold `web/` (`base: "/app/"`, TS strict, ESLint, Vitest, tokens v2)** *(Size: M — ~16 files)*
   - Acceptance: `pnpm install --frozen-lockfile` lulus dari clone bersih; `vite.config.ts` menetapkan **`base: "/app/"`**, proxy `/api`, coverage `include` = `src/lib/**` + `src/features/**` + **`src/components/**`**, `exclude` = `src/lib/api/types.ts`, `**/*.d.ts`, `src/main.tsx`, `perFile: true`; skrip **`test`** (cepat, tanpa ambang) **dan `test:cov`** (gate ≥ 80%) terpisah; ESLint melarang `localStorage`/`sessionStorage`/`indexedDB`, atribut `style`, `dangerouslySetInnerHTML`; `tokens.css` memuat token v2 (termasuk `--border-control` `#737F91`, `--text-muted` `#525D70`, `--stage-interview` `#4A5568`) + blok dark; font woff2 di **`src/assets/fonts/`** + `LICENSE-OFL.txt`; `index.html` `lang="id"` tanpa preconnect; `vite build` → `dist/` dan `check-offline-bundle.mjs` (dua kelas: html/css ketat, js allowlist `https://react.dev/errors/` saja) lulus; `.gitignore` menutup `web/node_modules/`, `web/dist/`, `web/coverage/`, `web/test-results/`, `web/playwright-report/`.

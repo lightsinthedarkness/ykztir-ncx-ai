@@ -40,6 +40,8 @@ pub struct ApiState {
     pub retriever: Arc<dyn SopRetriever>,
     pub vector_store: Arc<dyn SopVectorStore>,
     pub assets_root: PathBuf,
+    /// Absolute `web/dist` root for the Module #4 portal; `None` keeps `/app` unmounted.
+    pub portal_static_dir: Option<PathBuf>,
     /// Present when the process bootstrapped login/refresh; handlers fail closed otherwise.
     pub auth_service: Option<Arc<AuthService>>,
     pub database: Option<Arc<Database>>,
@@ -67,6 +69,7 @@ impl ApiState {
             retriever: Arc::new(crate::retrieval::StaticRetriever::default()),
             vector_store: Arc::new(crate::api::state::NoopVectorStore),
             assets_root,
+            portal_static_dir: None,
             auth_service: None,
             database: None,
             audit_store: None,
@@ -111,6 +114,12 @@ impl ApiState {
 
     pub fn with_turn_timeout(mut self, turn_timeout: Duration) -> Self {
         self.turn_timeout = turn_timeout;
+        self
+    }
+
+    /// Enables the same-origin portal mount; `None` (the default) leaves `/app` absent.
+    pub fn with_portal_static_dir(mut self, portal_static_dir: Option<PathBuf>) -> Self {
+        self.portal_static_dir = portal_static_dir;
         self
     }
 

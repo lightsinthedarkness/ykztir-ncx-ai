@@ -400,7 +400,7 @@ Sumber: `router.rs:21-72`. Auth: `public`, `bearer` (`AuthUser`), `admin` (`Requ
 | 10 | POST | `/api/v1/sessions/{session_id}/messages` | bearer | `{content, log_paste?}` + `?stream=` | 200 SSE (default) **atau** 200 `TurnResponse` (`stream=false`); error in-turn = 200 SSE `event: error` | 409 `STAGE_CONFLICT`, 413, 429, 504 (hanya non-SSE) |
 | 11 | POST | `/api/v1/sessions/{session_id}/close` | bearer | — | 200 `CloseSessionResponse` | 404 |
 | 12 | POST | `/api/v1/sessions/{session_id}/handover` | bearer | — | **201** `HandoverResponse` (`citations: CitationHit[]`) | 409 `STAGE_CONFLICT` (belum VERDICT) |
-| 13 | POST | `/api/v1/admin/ingest-results` | admin | `IngestRegisterRequest` | 201 `RegisterIngestResponse` | 409 `STALE_VERSION_REJECTED`, 409 `SCHEMA_MISMATCH`, 413 — **tidak dipakai UI V1** (§3.6.5) |
+| 13 | POST | `/api/v1/admin/ingest-results` | admin | `IngestRegisterRequest` | 201 `RegisterIngestResponse` | 409 `STALE_VERSION_REJECTED`, 409 `SCHEMA_MISMATCH`, 413 — **tidak dipakai UI V1** (§1.2, §7 D8, §8.2) |
 | 14 | GET | `/api/v1/admin/documents` | admin | `?segment=&source_type=&q=&include_archived=&limit=&cursor=` | 200 `DocumentListResponse` | 400, 403 |
 | 15 | GET | `/api/v1/admin/documents/similar` | admin | `?title=&segment=&limit=` | 200 `SimilarDocumentResponse` | 400 (judul kosong), 403 |
 | 16 | GET | `/api/v1/admin/documents/{doc_id}/consistency` | admin | — | 200 `ConsistencyResponse` | 404 `DOCUMENT_NOT_FOUND` |

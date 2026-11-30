@@ -32,9 +32,12 @@ Status: **Phase 4 TDD berjalan.** Task 1 lulus audit AGY (`2925cd9`) + perbaikan
 
 ## Phase 2: State Machine, Retrieval, Registrasi & Aset (Tasks 4–6)
 
-- [ ] **Task 4: State Machine (enum `ConfirmedAnalysis`), Slots, Router, Fast Path & Endpoint `/close`** *(Size: M — 6 files)*
+- [x] **Task 4: State Machine (enum `ConfirmedAnalysis`), Slots, Router, Fast Path & Endpoint `/close`** *(Size: M — 6 files)*
   - Acceptance: `ConfirmedAnalysis::Grounded { citations }` (`grounded(vec![])` → `SLOT_INCOMPLETE`) dan `NoSopMatch { gap_id }` hanya dari `RecordedGap`; `ANALYZE + Yes` tidak pernah menghasilkan `VERDICT`; payload `VERDICT` jenis `NoSopMatch` memuat 0 langkah/0 command; `POST /sessions/{id}/close` idempoten + audit `SESSION_CLOSED`; `SESSION_LIMIT` hanya menghitung sesi terbuka; turn pada sesi tertutup → 409; `fast_path` hanya `turn_index == 0`; `max_interview_turns = 4` & `max_stage_hops = 3`.
   - Verify: `cargo test -p triage-engine --test state_machine_test --test slots_test --test router_test --test session_lifecycle_test && cargo clippy --workspace --all-targets -- -D warnings`
+  - **Delivered (2026-11-30):** `src/state/{mod,machine,slots,router}.rs` — `ConfirmedAnalysis` enum bertipe (`Grounded` menolak sitasi kosong → `SLOT_INCOMPLETE`; `NoSopMatch` hanya dari `RecordedGap`), `match` eksplisit 24 pasangan `(stage, signal)` tanpa wildcard, `max_interview_turns=4`/`max_stage_hops=3`, fast path hanya `turn_count==0`, `InjectionRefused`/`ZeroDbRefusal` tidak mengubah stage, `HeuristicRouter` deterministik (segmen, environment, `ORA-*`/`SBL-*`, simptom, konfirmasi ID/EN negation-aware, taksonomi advisory-SELECT vs eksekusi), semua teks di-scrub `sop_core::scrub_secrets`.
+  - **Minor Task 3 sekaligus:** `asset_id.is_empty()` lebih dulu, clamp `failed_login_count` via `try_from` (`.unwrap_or(0)` baca / `.unwrap_or(i32::MAX)` tulis), komentar kursor `micros|id` & daftar migrasi `0001..0005` disinkronkan, `schemars` fitur `uuid1` untuk `RecordedGap`.
+  - **Verifikasi (2026-11-30):** workspace **215 test PASS** (36 blok ok, 0 FAILED); live PostgreSQL **9/9 PASS**; `cargo llvm-cov --workspace --fail-under-lines 80` → **81.10% lines** (state: machine 86.57%, router 97.71%, slots 87.91%); `gitleaks` 0 leaks; `bash ./init.sh` → `=== Verification Complete ===`.
   - Dependencies: Tasks 1–3
 
 - [ ] **Task 5: Retrieval, Filter `asset_ids` Approved, Gap, Registrasi Berurutan, Listing & Similar Docs** *(Size: L — 7 files)*

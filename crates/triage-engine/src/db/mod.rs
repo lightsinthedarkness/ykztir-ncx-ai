@@ -24,7 +24,7 @@ pub fn clamp_limit(limit: i64) -> i64 {
     limit.clamp(1, MAX_PAGE_LIMIT)
 }
 
-/// Opaque keyset cursor: `base64url(millis|id)`.
+/// Opaque keyset cursor: `base64url(micros|id)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageCursor {
     /// Microseconds since the Unix epoch: PostgreSQL `TIMESTAMPTZ` is microsecond precise,

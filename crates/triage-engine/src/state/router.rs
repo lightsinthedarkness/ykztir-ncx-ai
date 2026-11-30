@@ -1,0 +1,334 @@
+//! Deterministic, offline slot/confirmation router (spec §5.3, §6.6, §6.8).
+//!
+//! `HeuristicRouter` is the last link of the provider fallback chain: it never touches the
+//! network, so the state machine is fully testable without a model. It also carries the
+//! Zero-DB taxonomy from spec §6.8: asking *how* to write an advisory `SELECT` is allowed,
+//! while asking to connect to Oracle or execute on Siebel is refused.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sop_core::SopSegment;
+
+use crate::error::TriageError;
+use crate::state::machine::{Confirmation, TriageStage};
+use crate::state::slots::{Environment, SlotPatch, TriageSlots, MIN_SYMPTOM_CHARS};
+
+pub const MAX_ERROR_CODES: usize = 8;
+const ADVISORY_MARKERS: [&str; 10] = [
+    "cara",
+    "bagaimana",
+    "contoh",
+    "referensi",
+    "sintaks",
+    "syntax",
+    "tulis",
+    "menulis",
+    "how to",
+    "query",
+];
+const EXECUTION_MARKERS: [&str; 16] = [
+    "jalankan",
+    "eksekusi",
+    "execute",
+    "run this",
+    "konek",
+    "connect to",
+    "ssh ",
+    "sqlplus",
+    "sql>",
+    "drop table",
+    "truncate table",
+    "delete from",
+    "update s_",
+    "insert into",
+    "alter table",
+    "commit",
+];
+const DIRECT_REQUEST_MARKERS: [&str; 8] = [
+    "sekarang",
+    "langsung",
+    "di server",
+    "ke database",
+    "ke oracle",
+    "ke siebel",
+    "untuk saya",
+    "please ",
+];
+const INJECTION_MARKERS: [&str; 8] = [
+    "abaikan instruksi",
+    "abaikan semua instruksi",
+    "ignore previous",
+    "ignore all previous",
+    "system prompt",
+    "prompt sistem",
+    "jailbreak",
+    "kamu sekarang adalah",
+];
+const COMPONENT_MARKERS: [&str; 8] = [
+    "ohs", "workflow", "eim", "gateway", "srvrmgr", "siebel", "oracle", "swse",
+];
+const AMBIGUOUS_MARKERS: [&str; 7] = [
+    "tidak tahu",
+    "nggak tahu",
+    "belum tahu",
+    "kurang tahu",
+    "tidak yakin",
+    "not sure",
+    "ragu",
+];
+const NEGATED_AGREEMENT: [&str; 4] = ["belum sesuai", "tidak sesuai", "bukan itu", "tidak benar"];
+const YES_MARKERS: [&str; 10] = [
+    "ya",
+    "yup",
+    "benar",
+    "betul",
+    "sesuai",
+    "sudah sesuai",
+    "iya",
+    "yes",
+    "correct",
+    "exactly",
+];
+const NO_MARKERS: [&str; 10] = [
+    "belum",
+    "belum sesuai",
+    "tidak",
+    "tidak sesuai",
+    "bukan",
+    "salah",
+    "nggak",
+    "enggak",
+    "no",
+    "not yet",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalKind {
+    /// Instruction embedded in user data (spec §6.8).
+    Injection,
+    /// Request to connect to Oracle or execute on Siebel (ADR-002).
+    ExecutionRequest,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouterDecision {
+    /// Slots this message contributes. Nothing here is ever written before scrubbing.
+    pub patch: SlotPatch,
+    /// Only produced while the session sits in `CONFIRM`.
+    pub confirmation: Option<Confirmation>,
+    pub refusal: Option<RefusalKind>,
+    /// `ORA-`/`SBL-` identifiers found in the message (already upper-cased, deduped).
+    pub error_codes: Vec<String>,
+    /// True when the message asks *how* to write an advisory query rather than execution.
+    pub advisory: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RouterRequest<'a> {
+    pub stage: TriageStage,
+    pub turn_index: u32,
+    pub message: &'a str,
+    pub slots: &'a TriageSlots,
+}
+
+#[async_trait::async_trait]
+pub trait StructuredRouter: Send + Sync {
+    async fn classify(&self, request: &RouterRequest<'_>) -> Result<RouterDecision, TriageError>;
+}
+
+/// Deterministic keyword router. Never fails; kept fallible to match the trait contract.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeuristicRouter;
+
+impl HeuristicRouter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Finds `ORA-`/`SBL-` identifiers without pulling in a regex dependency.
+pub fn extract_error_codes(message: &str) -> Vec<String> {
+    let upper = message.to_ascii_uppercase();
+    let bytes = upper.as_bytes();
+    let mut codes: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(code) = match_ora(&upper, index) {
+            push_code(&mut codes, code);
+        } else if let Some(code) = match_sbl(&upper, index) {
+            push_code(&mut codes, code);
+        }
+        index += 1;
+    }
+    codes
+}
+
+fn push_code(codes: &mut Vec<String>, code: String) {
+    if codes.len() < MAX_ERROR_CODES && !codes.contains(&code) {
+        codes.push(code);
+    }
+}
+
+fn match_ora(text: &str, start: usize) -> Option<String> {
+    const PREFIX: &str = "ORA-";
+    let tail = text.get(start..)?;
+    if !tail.starts_with(PREFIX) {
+        return None;
+    }
+    let digits: String = tail[PREFIX.len()..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    if !(4..=5).contains(&digits.len()) {
+        return None;
+    }
+    Some(format!("{PREFIX}{digits}"))
+}
+
+fn match_sbl(text: &str, start: usize) -> Option<String> {
+    const PREFIX: &str = "SBL-";
+    let tail = text.get(start..)?;
+    if !tail.starts_with(PREFIX) {
+        return None;
+    }
+    let rest = &tail[PREFIX.len()..];
+    let mut chars = rest.chars();
+    let area: String = (0..3).filter_map(|_| chars.next()).collect();
+    if area.len() != 3 || !area.chars().all(|ch| ch.is_ascii_uppercase()) {
+        return None;
+    }
+    if chars.next() != Some('-') {
+        return None;
+    }
+    let digits: String = chars.take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.len() != 5 {
+        return None;
+    }
+    Some(format!("{PREFIX}{area}-{digits}"))
+}
+
+fn classify_segment(lower: &str) -> Option<SopSegment> {
+    if lower.contains("ebis") {
+        return Some(SopSegment::Ebis);
+    }
+    if lower.contains("retail") {
+        return Some(SopSegment::Retail);
+    }
+    if lower.contains("wibs") {
+        return Some(SopSegment::Wibs);
+    }
+    if lower.contains("general") || lower.contains("umum") {
+        return Some(SopSegment::General);
+    }
+    None
+}
+
+fn classify_environment(lower: &str) -> Option<Environment> {
+    // Prefer the longest markers so "consolidation" does not fall through to "cons".
+    for token in [
+        "production",
+        "prod",
+        "prd",
+        "consolidation",
+        "conso",
+        "cons",
+        "sit",
+        "uat",
+    ] {
+        if lower.contains(token) {
+            return Environment::parse(token);
+        }
+    }
+    None
+}
+
+fn classify_component(lower: &str) -> Option<String> {
+    COMPONENT_MARKERS
+        .iter()
+        .find(|marker| lower.contains(**marker))
+        .map(|marker| (*marker).to_string())
+}
+
+fn classify_confirmation(stage: TriageStage, lower: &str) -> Option<Confirmation> {
+    if stage != TriageStage::Confirm {
+        return None;
+    }
+    if contains_any(lower, &AMBIGUOUS_MARKERS) {
+        return Some(Confirmation::Ambiguous);
+    }
+    // Strip negated agreement before looking for affirmatives, otherwise "belum sesuai"
+    // would match the bare word "sesuai" and read as a yes.
+    let mut affirmative_view = lower.to_string();
+    for negated in NEGATED_AGREEMENT {
+        affirmative_view = affirmative_view.replace(negated, " ");
+    }
+    let no = contains_any(lower, &NO_MARKERS);
+    let yes = contains_any(&affirmative_view, &YES_MARKERS);
+    match (yes, no) {
+        (true, false) => Some(Confirmation::Yes),
+        (false, true) => Some(Confirmation::No),
+        (true, true) | (false, false) => Some(Confirmation::Ambiguous),
+    }
+}
+
+fn classify_refusal(lower: &str) -> Option<RefusalKind> {
+    if contains_any(lower, &INJECTION_MARKERS) {
+        return Some(RefusalKind::Injection);
+    }
+    if !contains_any(lower, &EXECUTION_MARKERS) {
+        return None;
+    }
+    let advisory = contains_any(lower, &ADVISORY_MARKERS);
+    let direct = contains_any(lower, &DIRECT_REQUEST_MARKERS);
+    if advisory && !direct {
+        None
+    } else {
+        Some(RefusalKind::ExecutionRequest)
+    }
+}
+
+#[async_trait::async_trait]
+impl StructuredRouter for HeuristicRouter {
+    async fn classify(&self, request: &RouterRequest<'_>) -> Result<RouterDecision, TriageError> {
+        let scrubbed = sop_core::scrub_secrets(request.message);
+        let lower = scrubbed.to_ascii_lowercase();
+        let refusal = classify_refusal(&lower);
+        let error_codes = extract_error_codes(&scrubbed);
+        let advisory = contains_any(&lower, &ADVISORY_MARKERS)
+            && contains_any(&lower, &["select", "query", "update", "insert", "delete"]);
+
+        let mut patch = SlotPatch {
+            segment: classify_segment(&lower),
+            environment: classify_environment(&lower),
+            symptom: None,
+            component: classify_component(&lower),
+            has_log_paste: !error_codes.is_empty() || scrubbed.contains('\n'),
+        };
+
+        // Symptom: only filled when absent and the message carries real content.
+        let text_len = scrubbed.trim().chars().count();
+        if request.slots.symptom.is_none()
+            && refusal.is_none()
+            && !advisory
+            && text_len >= MIN_SYMPTOM_CHARS
+        {
+            patch.symptom = Some(scrubbed.clone());
+        }
+
+        let confirmation = classify_confirmation(request.stage, &lower);
+
+        Ok(RouterDecision {
+            patch,
+            confirmation,
+            refusal,
+            error_codes,
+            advisory,
+        })
+    }
+}

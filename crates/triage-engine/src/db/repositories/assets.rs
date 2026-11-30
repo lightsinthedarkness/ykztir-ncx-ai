@@ -31,7 +31,7 @@ pub struct AssetUpsert {
 
 impl AssetUpsert {
     pub fn validate(&self) -> Result<(), TriageError> {
-        if self.asset_id != self.asset_id.trim() {
+        if self.asset_id.is_empty() || self.asset_id != self.asset_id.trim() {
             return Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
                 "asset_id must be trimmed",

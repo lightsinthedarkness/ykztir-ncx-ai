@@ -11,6 +11,7 @@ pub mod db;
 pub mod error;
 pub mod http_client;
 pub mod models;
+pub mod state;
 
 pub use audit::chain::{
     build_record, compute_record_hash, genesis_hash, truncate_to_millis, verify_records,
@@ -55,9 +56,15 @@ pub use db::{
 pub use error::{TriageError, TriageErrorCode};
 pub use http_client::{build_outbound_client, OutboundClientConfig};
 pub use models::{ErrorBody, ErrorEnvelope, HealthResponse, IngestRegisterRequest};
+pub use state::{
+    Citation, Confirmation, ConfirmedAnalysis, Environment, HeuristicRouter, RecordedGap,
+    RefusalKind, RouterDecision, RouterRequest, SlotName, SlotPatch, StageNotice, StageSignal,
+    StateMachine, StateMachineConfig, StructuredRouter, Transition, TriageSlots, TriageStage,
+    TriageState, VerdictKind,
+};
 
 /// Crate/binary identity used in logs, traces and the health payload.
 pub const APP_NAME: &str = "triage-engine";
 
-/// Embedded migrations. Task 1 ships `0001_auth.sql`; Task 3 adds 0002–0004.
+/// Embedded migrations: 0001 auth, 0002–0003 registry, 0004 audit chain, 0005 audit TRUNCATE guard.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

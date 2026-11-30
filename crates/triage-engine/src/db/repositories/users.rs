@@ -33,8 +33,7 @@ impl SqlxUserRepository {
             password_hash: row.get("password_hash"),
             role,
             is_active: row.get("is_active"),
-            failed_login_count: u32::try_from(row.get::<i32, _>("failed_login_count"))
-                .unwrap_or(u32::MAX),
+            failed_login_count: u32::try_from(row.get::<i32, _>("failed_login_count")).unwrap_or(0),
             locked_until: row.get::<Option<DateTime<Utc>>, _>("locked_until"),
         })
     }
@@ -77,7 +76,7 @@ impl UserRepository for SqlxUserRepository {
              WHERE user_id = $1",
         )
         .bind(user_id)
-        .bind(failed_login_count as i32)
+        .bind(i32::try_from(failed_login_count).unwrap_or(i32::MAX))
         .bind(locked_until)
         .execute(&self.pool)
         .await

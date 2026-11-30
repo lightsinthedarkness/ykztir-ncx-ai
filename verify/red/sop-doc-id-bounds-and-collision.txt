@@ -1,0 +1,10 @@
+Model sop-core make_doc_id & scrubber contract. 25 states, 576 transitions.
+Exhaustive. Every reachable state was visited.
+FAIL  inv:bounded-windows-safe-id. crates/sop-core/src/lib.rs cap is 96, expected 64.
+pass  inv:case-idempotent-and-ext-distinct. 25 checked, exhaustive
+pass  inv:scrubber-rules-present. 25 checked, exhaustive
+pass  guard:compute. 576 checked, exhaustive
+pass  post:compute. 576 checked, exhaustive
+pass  pure. 1 checked, exhaustive
+pass  deadlock. 1 checked, exhaustive
+pass  coverage. 1 checked, exhaustive

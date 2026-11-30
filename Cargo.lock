@@ -4443,6 +4443,7 @@ dependencies = [
  "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "qdrant-client",
  "reqwest 0.12.28",
  "rig-core",
  "rmcp",

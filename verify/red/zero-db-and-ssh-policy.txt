@@ -1,0 +1,3 @@
+Exhaustive. Scanned 1 Cargo manifests and Cargo.lock against 10 banned DB/SSH crates.
+FAIL  inv:zero-banned-manifest-deps. ADR-002 violation in Cargo manifests: Cargo.toml:sibyl
+pass  inv:zero-banned-lockfile-crates. 0 banned Oracle/SSH packages in Cargo.lock, exhaustive

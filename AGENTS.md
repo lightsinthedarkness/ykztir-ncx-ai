@@ -49,6 +49,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo llvm-cov --workspace --fail-under-lines 80
 gitleaks detect --source . --redact --no-banner
+100x verify status
 ```
 
 ## Scope Rules

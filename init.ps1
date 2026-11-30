@@ -29,6 +29,17 @@ foreach ($doc in $requiredDocs) {
 }
 Write-Host "[OK] Core documentation, ADRs (001-003), Spec/Plan & harness files present." -ForegroundColor Green
 
+if (Get-Command 100x -ErrorAction SilentlyContinue) {
+    Write-Host "=== Checking 100x formal verification ledger ===" -ForegroundColor Cyan
+    100x verify status
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[WARN] 100x ledger needs sync — running verify/*.check.mjs directly to ensure no invariant is broken..." -ForegroundColor Yellow
+        foreach ($chk in Get-ChildItem -Path "verify\*.check.mjs" -ErrorAction SilentlyContinue) {
+            node $chk.FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+    }
+}
+
 $hasCargo = [bool](Get-Command cargo -ErrorAction SilentlyContinue)
 if ($hasCargo) {
     $rustcVer = (& rustc --version 2>&1) | Out-String

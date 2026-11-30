@@ -23,6 +23,16 @@ use crate::error::{TriageError, TriageErrorCode};
 pub const FORBIDDEN_QUERY_KEYS: [&str; 4] = ["token", "access_token", "accesstoken", "jwt"];
 pub const TOKEN_IN_QUERY_REASON: &str = "TOKEN_IN_QUERY_FORBIDDEN";
 
+/// Everything the auth extractors need. Implemented by [`AppState`] and by the wider API
+/// state, so handlers with more dependencies can reuse the same extractors.
+pub trait AuthContext: Clone + Send + Sync + 'static {
+    fn jwt(&self) -> &Arc<JwtSigner>;
+    fn users(&self) -> &Arc<dyn UserRepository>;
+    fn limiter(&self) -> &Arc<RateLimiter>;
+    fn rate_limit(&self) -> &RateLimitConfig;
+    fn audit(&self) -> &Arc<dyn AuditSink>;
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub jwt: Arc<JwtSigner>,
@@ -30,6 +40,28 @@ pub struct AppState {
     pub limiter: Arc<RateLimiter>,
     pub rate_limit: RateLimitConfig,
     pub audit: Arc<dyn AuditSink>,
+}
+
+impl AuthContext for AppState {
+    fn jwt(&self) -> &Arc<JwtSigner> {
+        &self.jwt
+    }
+
+    fn users(&self) -> &Arc<dyn UserRepository> {
+        &self.users
+    }
+
+    fn limiter(&self) -> &Arc<RateLimiter> {
+        &self.limiter
+    }
+
+    fn rate_limit(&self) -> &RateLimitConfig {
+        &self.rate_limit
+    }
+
+    fn audit(&self) -> &Arc<dyn AuditSink> {
+        &self.audit
+    }
 }
 
 impl AppState {
@@ -119,11 +151,14 @@ fn bearer_token(parts: &Parts) -> Result<String, TriageError> {
     Ok(token.trim().to_string())
 }
 
-async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<Principal, TriageError> {
+async fn authenticate<S: AuthContext>(
+    parts: &mut Parts,
+    state: &S,
+) -> Result<Principal, TriageError> {
     reject_token_in_query(&parts.uri)?;
     let token = bearer_token(parts)?;
-    let claims = state.jwt.verify_access_token(&token, Utc::now())?;
-    let user = match state.users.find_by_id(claims.sub).await? {
+    let claims = state.jwt().verify_access_token(&token, Utc::now())?;
+    let user = match state.users().find_by_id(claims.sub).await? {
         Some(user) if user.is_active => user,
         _ => return Err(unauthorized("account is not active")),
     };
@@ -133,10 +168,10 @@ async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<Principal, 
     }
     let bucket = format!("user:{}", user.user_id);
     state
-        .limiter
+        .limiter()
         .check(
             &bucket,
-            state.rate_limit.requests_per_minute,
+            state.rate_limit().requests_per_minute,
             tokio::time::Instant::now(),
         )
         .await?;
@@ -150,30 +185,24 @@ async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<Principal, 
 
 pub struct AuthUser(pub Principal);
 
-impl FromRequestParts<AppState> for AuthUser {
+impl<S: AuthContext> FromRequestParts<S> for AuthUser {
     type Rejection = TriageError;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         Ok(AuthUser(authenticate(parts, state).await?))
     }
 }
 
 pub struct RequireAdmin(pub Principal);
 
-impl FromRequestParts<AppState> for RequireAdmin {
+impl<S: AuthContext> FromRequestParts<S> for RequireAdmin {
     type Rejection = TriageError;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let principal = authenticate(parts, state).await?;
         if let Err(err) = principal.require_admin() {
             state
-                .audit
+                .audit()
                 .append(AuditEvent::new(
                     AuditEventKind::AuthzDenied,
                     Some(principal.user_id),

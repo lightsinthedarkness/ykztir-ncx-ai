@@ -3222,6 +3222,7 @@ dependencies = [
  "schemars_derive",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -4158,10 +4159,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sop-core",
+ "sop-memory-rag",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "tower",
+ "tracing",
  "uuid",
 ]
 

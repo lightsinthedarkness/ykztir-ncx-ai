@@ -1,0 +1,176 @@
+//! Wire DTOs for the Module #3 admin endpoints. Every response type derives
+//! `Serialize`/`JsonSchema`; request types additionally use `deny_unknown_fields`.
+
+use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sop_core::{SopSegment, SourceType};
+
+use crate::db::repositories::assets::AssetSummary;
+use crate::db::repositories::documents::{DocumentFilter, DocumentSummary};
+use crate::db::PageCursor;
+
+fn default_limit() -> i64 {
+    25
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentListQuery {
+    pub segment: Option<SopSegment>,
+    pub source_type: Option<SourceType>,
+    pub q: Option<String>,
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    pub cursor: Option<String>,
+}
+
+impl DocumentListQuery {
+    pub fn into_filter(&self) -> DocumentFilter {
+        DocumentFilter {
+            segment: self.segment,
+            source_type: self.source_type,
+            query: self
+                .q
+                .as_ref()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            include_archived: self.include_archived,
+        }
+    }
+
+    pub fn cursor(&self) -> Result<Option<PageCursor>, crate::error::TriageError> {
+        match self.cursor.as_deref() {
+            Some(raw) => PageCursor::decode(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SimilarDocumentQuery {
+    pub title: String,
+    pub segment: Option<SopSegment>,
+    #[serde(default = "default_similar_limit")]
+    pub limit: i64,
+}
+
+fn default_similar_limit() -> i64 {
+    5
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct DocumentSummaryDto {
+    pub doc_id: String,
+    pub source_filename: String,
+    pub segment: SopSegment,
+    pub source_type: SourceType,
+    pub active_version: i32,
+    pub latest_ingested_version: i32,
+    pub valid_from: DateTime<Utc>,
+    pub is_archived: bool,
+    pub chunk_count: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<DocumentSummary> for DocumentSummaryDto {
+    fn from(summary: DocumentSummary) -> Self {
+        Self {
+            doc_id: summary.doc_id,
+            source_filename: summary.source_filename,
+            segment: summary.segment,
+            source_type: summary.source_type,
+            active_version: summary.active_version,
+            latest_ingested_version: summary.latest_ingested_version,
+            valid_from: summary.valid_from,
+            is_archived: summary.is_archived,
+            chunk_count: summary.chunk_count,
+            updated_at: summary.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct DocumentListResponse {
+    pub items: Vec<DocumentSummaryDto>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SimilarDocumentDto {
+    pub doc_id: String,
+    pub source_filename: String,
+    pub segment: SopSegment,
+    pub doc_version: u32,
+    pub valid_from: DateTime<Utc>,
+    pub score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SimilarDocumentResponse {
+    pub items: Vec<SimilarDocumentDto>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ConsistencyResponse {
+    pub doc_id: String,
+    pub consistent: bool,
+    pub registry_version: i32,
+    pub vector_version: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RegisterIngestResponse {
+    pub doc_id: String,
+    pub doc_version: u32,
+    pub active_version: i32,
+    pub points_upserted: usize,
+    pub points_deactivated: u64,
+    pub points_pruned: u64,
+    pub assets_registered: usize,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ArchiveDocumentResponse {
+    pub doc_id: String,
+    pub archived: bool,
+    pub points_deactivated: u64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AssetSummaryDto {
+    pub asset_id: String,
+    pub doc_id: String,
+    pub doc_version: i32,
+    pub mime_type: String,
+    pub content_sha256: String,
+    pub caption: String,
+    pub section_heading: String,
+    pub review_status: String,
+}
+
+fn review_status_label(status: sop_core::AssetReviewStatus) -> &'static str {
+    match status {
+        sop_core::AssetReviewStatus::PendingReview => "pending_review",
+        sop_core::AssetReviewStatus::Approved => "approved",
+        sop_core::AssetReviewStatus::Rejected => "rejected",
+    }
+}
+
+impl From<AssetSummary> for AssetSummaryDto {
+    fn from(summary: AssetSummary) -> Self {
+        Self {
+            asset_id: summary.asset_id,
+            doc_id: summary.doc_id,
+            doc_version: summary.doc_version,
+            mime_type: summary.mime_type,
+            content_sha256: summary.content_sha256,
+            caption: summary.caption,
+            section_heading: summary.section_heading,
+            review_status: review_status_label(summary.review_status).to_string(),
+        }
+    }
+}

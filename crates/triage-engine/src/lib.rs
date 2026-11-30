@@ -6,6 +6,7 @@
 //! its deterministic router, the SQLx repositories with the hash-chained audit log, and the
 //! embedded migrations.
 
+pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod config;
@@ -13,8 +14,10 @@ pub mod db;
 pub mod error;
 pub mod http_client;
 pub mod models;
+pub mod retrieval;
 pub mod state;
 
+pub use api::ApiState;
 pub use audit::chain::{
     build_record, compute_record_hash, genesis_hash, truncate_to_millis, verify_records,
     AuditAppend, AuditChain, AuditRecord, AuditStore, AuditVerifyReport, InMemoryAuditStore,
@@ -58,6 +61,9 @@ pub use db::{
 pub use error::{TriageError, TriageErrorCode};
 pub use http_client::{build_outbound_client, OutboundClientConfig};
 pub use models::{ErrorBody, ErrorEnvelope, HealthResponse, IngestRegisterRequest};
+pub use retrieval::{
+    gap_query_hash, map_memory_error, RetrievalService, StaticRetriever, TurnRetrieval,
+};
 pub use state::{
     Citation, Confirmation, ConfirmedAnalysis, Environment, HeuristicRouter, RecordedGap,
     RefusalKind, RouterDecision, RouterRequest, SlotName, SlotPatch, StageNotice, StageSignal,

@@ -27,6 +27,8 @@ pub enum AuditEventKind {
     RefreshRotated,
     RefreshReuseDetected,
     AuthzDenied,
+    DocumentRegistered,
+    DocumentArchived,
 }
 
 impl AuditEventKind {
@@ -39,6 +41,8 @@ impl AuditEventKind {
             AuditEventKind::RefreshRotated => "REFRESH_ROTATED",
             AuditEventKind::RefreshReuseDetected => "REFRESH_REUSE_DETECTED",
             AuditEventKind::AuthzDenied => "AUTHZ_DENIED",
+            AuditEventKind::DocumentRegistered => "DOCUMENT_REGISTERED",
+            AuditEventKind::DocumentArchived => "DOCUMENT_ARCHIVED",
         }
     }
 }

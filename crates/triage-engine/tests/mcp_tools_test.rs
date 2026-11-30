@@ -140,10 +140,12 @@ async fn make_session(sessions: &InMemorySessionRepository, user_id: Uuid, stage
                 session_id,
                 &StageAdvance {
                     stage: stage.to_string(),
+                    fast_path: false,
                     verdict_kind: Some("grounded".to_string()),
                     slots: json!({ "symptom": "workflow tidak bisa dibuka" }),
                     turn_count: 4,
                     hops: 3,
+                    ambiguous_confirmations: 0,
                     updated_at: Utc::now(),
                 },
                 &[],

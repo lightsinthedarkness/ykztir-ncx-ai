@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use sop_core::scrub_secrets;
 
 use crate::error::{TriageError, TriageErrorCode};
-use crate::http_client::{build_outbound_client, OutboundClientConfig};
+use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
+
+pub const MAX_OTLP_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// OTLP 0.33 uses reqwest 0.13 while the engine's shared client is 0.12, so the hardened
 /// client is adapted to the `HttpClient` port instead of opening a second, unhardened one.
@@ -42,15 +44,17 @@ impl HttpClient for HardenedOtlpClient {
         for (name, value) in parts.headers.iter() {
             builder = builder.header(name, value);
         }
-        let response = builder.body(body.to_vec()).send().await?;
+        let mut response = builder.body(body.to_vec()).send().await?;
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = response.bytes().await?;
+        let bytes = read_bounded_body(&mut response, MAX_OTLP_RESPONSE_BYTES)
+            .await
+            .map_err(|err| std::io::Error::other(err.message))?;
         let mut out = Response::builder().status(status);
         for (name, value) in headers.iter() {
             out = out.header(name, value);
         }
-        Ok(out.body(bytes)?)
+        Ok(out.body(Bytes::from(bytes))?)
     }
 }
 

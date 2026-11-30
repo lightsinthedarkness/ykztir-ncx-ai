@@ -107,6 +107,17 @@ fn jev_redaction_rejects_tampered_payloads() {
     let flags = SlotPresenceFlags::from_slots(&secret_slots());
     assert!(flags.segment);
     assert!(flags.symptom);
+
+    // Non-loopback plaintext HTTP must be refused so TYPESAFE_API_KEY cannot travel unencrypted.
+    assert!(JevConfig::new("http://api.example.com", "secret", true)
+        .validate()
+        .is_err());
+    assert!(JevConfig::new("https://api.example.com", "secret", true)
+        .validate()
+        .is_ok());
+    assert!(JevConfig::new("http://127.0.0.1:8080", "secret", true)
+        .validate()
+        .is_ok());
 }
 
 #[tokio::test]

@@ -38,10 +38,12 @@ fn new_message(session_id: Uuid, turn_index: i32, role: &str) -> NewMessage {
 fn advance(stage: &str, turn_count: i32) -> StageAdvance {
     StageAdvance {
         stage: stage.to_string(),
+        fast_path: false,
         verdict_kind: None,
         slots: json!({ "segment": "EBIS" }),
         turn_count,
         hops: 0,
+        ambiguous_confirmations: 0,
         updated_at: Utc::now(),
     }
 }

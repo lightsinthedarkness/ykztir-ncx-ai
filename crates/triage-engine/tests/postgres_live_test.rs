@@ -244,10 +244,12 @@ async fn session_turn_guard_maps_duplicate_user_turn_to_conflict() {
     };
     let advance = StageAdvance {
         stage: "ANALYZE".to_string(),
+        fast_path: false,
         verdict_kind: None,
         slots: json!({ "segment": "EBIS" }),
         turn_count: 1,
         hops: 0,
+        ambiguous_confirmations: 0,
         updated_at: Utc::now(),
     };
     repo.apply_turn(session_id, &advance, std::slice::from_ref(&message))

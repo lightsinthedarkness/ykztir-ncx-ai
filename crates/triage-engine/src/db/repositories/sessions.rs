@@ -72,6 +72,7 @@ pub struct SessionRecord {
     pub slots: Value,
     pub turn_count: i32,
     pub hops: i32,
+    pub ambiguous_confirmations: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
@@ -110,10 +111,12 @@ pub struct NewMessage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StageAdvance {
     pub stage: String,
+    pub fast_path: bool,
     pub verdict_kind: Option<String>,
     pub slots: Value,
     pub turn_count: i32,
     pub hops: i32,
+    pub ambiguous_confirmations: i32,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -208,6 +211,7 @@ impl SqlxSessionRepository {
             slots: slots.0,
             turn_count: row.get("turn_count"),
             hops: row.get("hops"),
+            ambiguous_confirmations: row.get("ambiguous_confirmations"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
             closed_at: row.get("closed_at"),
@@ -250,13 +254,18 @@ impl SqlxSessionRepository {
 #[async_trait]
 impl SessionRepository for SqlxSessionRepository {
     async fn create(&self, session: &NewSession) -> Result<(), TriageError> {
+        let initial_slots = match session.segment {
+            Some(segment) => serde_json::json!({ "segment": segment }),
+            None => Value::Object(serde_json::Map::new()),
+        };
         sqlx::query(
-            "INSERT INTO triage_sessions (session_id, user_id, segment, stage, created_at, updated_at) \
-             VALUES ($1, $2, $3, 'INTERVIEW', $4, $4)",
+            "INSERT INTO triage_sessions (session_id, user_id, segment, stage, slots, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'INTERVIEW', $4, $5, $5)",
         )
         .bind(session.session_id)
         .bind(session.user_id)
         .bind(session.segment.map(segment_to_str))
+        .bind(Json(&initial_slots))
         .bind(session.created_at)
         .execute(&self.pool)
         .await
@@ -265,7 +274,7 @@ impl SessionRepository for SqlxSessionRepository {
     }
 
     async fn load(&self, session_id: Uuid) -> Result<Option<SessionRecord>, TriageError> {
-        let row = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, created_at, updated_at, closed_at FROM triage_sessions WHERE session_id = $1")
+        let row = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, ambiguous_confirmations, created_at, updated_at, closed_at FROM triage_sessions WHERE session_id = $1")
         .bind(session_id)
         .fetch_optional(&self.pool)
         .await
@@ -345,15 +354,17 @@ impl SessionRepository for SqlxSessionRepository {
 
         let updated = sqlx::query(
             "UPDATE triage_sessions \
-             SET stage = $2, verdict_kind = $3, slots = $4, turn_count = $5, hops = $6, updated_at = $7 \
+             SET stage = $2, fast_path = $3, verdict_kind = $4, slots = $5, turn_count = $6, hops = $7, ambiguous_confirmations = $8, updated_at = $9 \
              WHERE session_id = $1",
         )
         .bind(session_id)
         .bind(&advance.stage)
+        .bind(advance.fast_path)
         .bind(advance.verdict_kind.as_deref())
         .bind(Json(&advance.slots))
         .bind(advance.turn_count)
         .bind(advance.hops)
+        .bind(advance.ambiguous_confirmations)
         .bind(advance.updated_at)
         .execute(&mut *tx)
         .await
@@ -513,6 +524,10 @@ impl SessionRepository for InMemorySessionRepository {
                 "session already exists",
             ));
         }
+        let initial_slots = match session.segment {
+            Some(segment) => serde_json::json!({ "segment": segment }),
+            None => Value::Object(serde_json::Map::new()),
+        };
         sessions.push(SessionRecord {
             session_id: session.session_id,
             user_id: session.user_id,
@@ -520,9 +535,10 @@ impl SessionRepository for InMemorySessionRepository {
             stage: "INTERVIEW".to_string(),
             fast_path: false,
             verdict_kind: None,
-            slots: Value::Object(serde_json::Map::new()),
+            slots: initial_slots,
             turn_count: 0,
             hops: 0,
+            ambiguous_confirmations: 0,
             created_at: session.created_at,
             updated_at: session.created_at,
             closed_at: None,
@@ -599,10 +615,12 @@ impl SessionRepository for InMemorySessionRepository {
                 TriageError::new(TriageErrorCode::SessionNotFound, "session does not exist")
             })?;
         session.stage = advance.stage.clone();
+        session.fast_path = advance.fast_path;
         session.verdict_kind = advance.verdict_kind.clone();
         session.slots = advance.slots.clone();
         session.turn_count = advance.turn_count;
         session.hops = advance.hops;
+        session.ambiguous_confirmations = advance.ambiguous_confirmations;
         session.updated_at = advance.updated_at;
         stored.extend(messages.iter().cloned());
         Ok(())

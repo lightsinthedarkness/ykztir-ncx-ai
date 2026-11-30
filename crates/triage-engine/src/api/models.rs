@@ -353,13 +353,16 @@ pub struct MessageDto {
     pub turn_index: i32,
     pub role: String,
     pub content: String,
+    pub citations: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SessionDetailResponse {
     pub session_id: Uuid,
+    pub segment: Option<sop_core::SopSegment>,
     pub stage: String,
+    pub verdict_kind: Option<String>,
     pub slots: serde_json::Value,
     pub fast_path: bool,
     pub closed_at: Option<DateTime<Utc>>,
@@ -478,6 +481,7 @@ pub struct GapPatchResponse {
 pub struct AuditQuery {
     pub from_seq: Option<i64>,
     pub to_seq: Option<i64>,
+    pub cursor: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: i64,
 }
@@ -487,6 +491,7 @@ pub struct AuditRecordDto {
     pub seq: i64,
     pub event_type: String,
     pub actor_user_id: Option<Uuid>,
+    pub session_id: Option<Uuid>,
     pub request_id: String,
     pub payload: serde_json::Value,
     pub recorded_at: DateTime<Utc>,

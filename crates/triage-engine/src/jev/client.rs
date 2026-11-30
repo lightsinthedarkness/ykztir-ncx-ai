@@ -72,6 +72,26 @@ impl JevConfig {
                 "Jev base_url must name a host",
             ));
         }
+        if self.base_url.starts_with("http://") {
+            let authority = remainder.split('/').next().unwrap_or("");
+            let host = if authority.starts_with('[') {
+                authority
+                    .split(']')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start_matches('[')
+            } else {
+                authority.split(':').next().unwrap_or("")
+            };
+            let is_loopback =
+                host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+            if !is_loopback {
+                return Err(TriageError::new(
+                    TriageErrorCode::ConfigInvalid,
+                    "Jev base_url must use https:// for non-loopback hosts",
+                ));
+            }
+        }
         if self.model.trim().is_empty() || self.model != self.model.trim() {
             return Err(TriageError::new(
                 TriageErrorCode::ConfigInvalid,

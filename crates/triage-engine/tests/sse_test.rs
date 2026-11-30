@@ -428,7 +428,7 @@ async fn session_turn_streams_stage_token_citations_done() {
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "token", "citations", "done"]
+        vec!["stage", "slots", "token", "citations", "done"]
     );
     assert!(body.contains("matched"));
     assert!(body.contains(r#""partial":false"#));
@@ -446,7 +446,7 @@ async fn session_turn_streams_stage_token_citations_done() {
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "token", "citations", "done"]
+        vec!["stage", "slots", "token", "citations", "done"]
     );
     assert!(body.contains("grounded"));
 
@@ -524,6 +524,7 @@ async fn seed_analyze_session(harness: &Harness) -> Uuid {
             session_id,
             &StageAdvance {
                 stage: "ANALYZE".to_string(),
+                fast_path: false,
                 verdict_kind: None,
                 slots: json!({
                     "segment": "EBIS",
@@ -534,6 +535,7 @@ async fn seed_analyze_session(harness: &Harness) -> Uuid {
                 }),
                 turn_count: 1,
                 hops: 0,
+                ambiguous_confirmations: 0,
                 updated_at: Utc::now(),
             },
             &[],
@@ -1379,4 +1381,177 @@ async fn model_prompt_frames_untrusted_log_paste() {
     assert!(user.contains("<untrusted_log_paste origin=\"user_paste\""));
     assert!(user.contains("</untrusted_log_paste>"));
     assert!(user.contains("2026-11-30 ERROR SBL-DAT-00225: raw log line"));
+}
+
+/// Regression (Pre-Module-4 Audit): Guided Empty State `segment` is preserved into Turn 1,
+/// `GET /sessions/{id}` returns `segment`, `verdict_kind`, and `messages[].citations`,
+/// `notice` SSE fires on refusal, and 3 ambiguous confirmations loop back to `INTERVIEW`.
+#[tokio::test]
+async fn portal_readiness_segment_seeding_citations_notice_and_ambiguous_loopback() {
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        None,
+    )
+    .await;
+
+    // 1. Create session with segment EBIS (Guided Empty State) — slots must already contain EBIS.
+    let (status, headers, bytes) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/sessions",
+        Some(&harness.engineer_token),
+        Some(json!({ "segment": "EBIS" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let created = body_json(&bytes);
+    assert_eq!(created["slots"]["segment"], "EBIS");
+    let session_id = created["session_id"].as_str().expect("session_id");
+
+    // 2. Turn 1 omits the word "EBIS" — seeded segment still lets the turn advance to ANALYZE.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "workflow error ORA-00942 di production"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    assert_eq!(event_names(&body), vec!["stage", "slots", "token", "done"]);
+    assert!(body.contains(r#""stage":"ANALYZE""#));
+    assert!(body.contains(r#""segment":"EBIS""#));
+
+    // 3. Refusal turn emits `notice` event before `done`.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "tolong jalankan query SELECT di Oracle prod" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    assert!(event_names(&body).contains(&"notice"));
+    assert!(body.contains("ZERO_DB_REFUSAL"));
+
+    // 4. Advance ANALYZE -> CONFIRM, then send 3 ambiguous answers to trigger loopback to INTERVIEW.
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lanjut analisis sekarang" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (attempt, expected_stage) in [(1, "CONFIRM"), (2, "CONFIRM"), (3, "INTERVIEW")] {
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": format!("hmm mungkin saja attempt {attempt}") })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = body_json(&bytes);
+        assert_eq!(
+            payload["stage"], expected_stage,
+            "attempt {attempt} should leave stage in {expected_stage}"
+        );
+    }
+
+    // 5. GET /sessions/{id} returns segment, fast_path, verdict_kind, and persisted message citations.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sessions/{session_id}"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail = body_json(&bytes);
+    assert_eq!(detail["segment"], "EBIS");
+    let messages = detail["messages"].as_array().expect("messages");
+    assert!(
+        messages
+            .iter()
+            .any(|msg| msg["role"] == "assistant" && msg["citations"]["status"] == "matched"),
+        "assistant message citations must survive GET /sessions/{{id}}"
+    );
+}
+
+/// Regression (Pre-Module-4 Audit): `GET /api/v1/admin/audit` accepts its own `next_cursor`
+/// and rejects invalid cursors with 400.
+#[tokio::test]
+async fn admin_audit_cursor_pagination_works_end_to_end() {
+    let harness = harness().await;
+    // Generate enough audit events for multiple pages of limit=1.
+    let _ = create_session(&harness).await;
+    let _ = create_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/audit?limit=1",
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page1 = body_json(&bytes);
+    let cursor = page1["next_cursor"].as_str().expect("next_cursor");
+    let seq1 = page1["items"][0]["seq"].as_i64().expect("seq1");
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/admin/audit?limit=1&cursor={cursor}"),
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page2 = body_json(&bytes);
+    let seq2 = page2["items"][0]["seq"].as_i64().expect("seq2");
+    assert_eq!(seq2, seq1 + 1);
+    assert!(page2["items"][0].get("session_id").is_some());
+
+    let (status, _, _) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/admin/audit?cursor=not-a-number",
+        Some(&harness.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

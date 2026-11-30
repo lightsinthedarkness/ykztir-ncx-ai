@@ -235,6 +235,23 @@ impl AuthService {
     ) -> Result<TokenPair, TriageError> {
         validate_refresh_token_shape(raw_refresh_token)?;
         let digest = hash_refresh_token(raw_refresh_token.trim());
+        // Throttle both repeated-token probes and random-token DB floods before PostgreSQL.
+        let now_instant = tokio::time::Instant::now();
+        self.limiter
+            .check(
+                "refresh:global",
+                self.config.login_per_minute.saturating_mul(6),
+                now_instant,
+            )
+            .await?;
+        let mut bucket = String::from("refresh:");
+        for byte in digest.iter().take(8) {
+            use std::fmt::Write;
+            let _ = write!(&mut bucket, "{byte:02x}");
+        }
+        self.limiter
+            .check(&bucket, self.config.login_per_minute, now_instant)
+            .await?;
         let Some(stored) = self.refresh_tokens.find_by_hash(&digest).await? else {
             return Err(invalid_refresh_token());
         };

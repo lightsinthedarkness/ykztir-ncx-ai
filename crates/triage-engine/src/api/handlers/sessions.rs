@@ -26,8 +26,8 @@ use crate::api::models::{
     SessionListQuery, SessionListResponse, SessionSummaryDto, TurnResponse,
 };
 use crate::api::sse::{
-    encode_events, CitationHit, CitationsEvent, DoneEvent, ErrorEvent, SseEvent, StageEvent,
-    TokenEvent,
+    encode_events, CitationHit, CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent,
+    SseEvent, StageEvent, TokenEvent,
 };
 use crate::api::state::ApiState;
 use crate::audit::{AuditEvent, AuditEventKind};
@@ -83,11 +83,12 @@ pub async fn create_session(
     headers: HeaderMap,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionCreatedResponse>), TriageError> {
+    let max_open = i64::from(state.auth.rate_limit.max_open_sessions);
     let open = state.sessions.count_open(principal.user_id).await?;
-    if open >= MAX_OPEN_SESSIONS {
+    if open >= max_open {
         return Err(TriageError::new(
             TriageErrorCode::SessionLimit,
-            "at most three sessions may stay open",
+            format!("at most {max_open} sessions may stay open"),
         ));
     }
     let session_id = Uuid::new_v4();
@@ -101,6 +102,10 @@ pub async fn create_session(
             created_at: now,
         })
         .await?;
+    let initial_slots = TriageSlots {
+        segment: request.segment,
+        ..TriageSlots::default()
+    };
     let request_id = request_id_from(&headers);
     state
         .auth
@@ -119,7 +124,7 @@ pub async fn create_session(
         Json(SessionCreatedResponse {
             session_id,
             stage: "INTERVIEW".to_string(),
-            slots: serde_json::to_value(TriageSlots::default()).unwrap_or(json!({})),
+            slots: serde_json::to_value(initial_slots).unwrap_or(json!({})),
             created_at: now,
         }),
     ))
@@ -159,7 +164,9 @@ pub async fn get_session(
         .await?;
     Ok(Json(SessionDetailResponse {
         session_id: session.session_id,
+        segment: session.segment,
         stage: session.stage,
+        verdict_kind: session.verdict_kind,
         slots: session.slots,
         fast_path: session.fast_path,
         closed_at: session.closed_at,
@@ -172,6 +179,7 @@ fn message_dto(message: StoredMessage) -> MessageDto {
         turn_index: message.turn_index,
         role: message.role,
         content: message.content,
+        citations: message.citations,
         created_at: message.created_at,
     }
 }
@@ -181,10 +189,14 @@ fn triage_state(session: &SessionRecord) -> Result<crate::state::TriageState, Tr
         TriageError::new(TriageErrorCode::Internal, "session has an unknown stage")
     })?;
     // Older sessions persist an empty JSON object before the first turn; treat that as
-    // default slots rather than failing the turn.
-    let slots: TriageSlots = serde_json::from_value(session.slots.clone()).unwrap_or_default();
+    // default slots rather than failing the turn, and always preserve the session segment.
+    let mut slots: TriageSlots = serde_json::from_value(session.slots.clone()).unwrap_or_default();
+    if slots.segment.is_none() {
+        slots.segment = session.segment;
+    }
     let turn_count = u32::try_from(session.turn_count).unwrap_or(0);
     let hops = u32::try_from(session.hops).unwrap_or(0);
+    let ambiguous_confirmations = u8::try_from(session.ambiguous_confirmations).unwrap_or(0);
     let verdict_kind = match session.verdict_kind.as_deref() {
         Some(value) if value == VerdictKind::Grounded.as_str() => Some(VerdictKind::Grounded),
         Some(value) if value == VerdictKind::NoSopMatch.as_str() => Some(VerdictKind::NoSopMatch),
@@ -201,7 +213,7 @@ fn triage_state(session: &SessionRecord) -> Result<crate::state::TriageState, Tr
         } else {
             0
         },
-        ambiguous_confirmations: 0,
+        ambiguous_confirmations,
         citations: Vec::new(),
         pending_gap: None,
         confirmed: None,
@@ -565,10 +577,12 @@ async fn run_turn(
     });
     let advance = StageAdvance {
         stage: stage.as_str().to_string(),
+        fast_path: triage.fast_path,
         verdict_kind: verdict_kind.clone(),
         slots: serde_json::to_value(&triage.slots).unwrap_or(json!({})),
         turn_count: i32::try_from(triage.turn_count).unwrap_or(i32::MAX),
         hops: i32::try_from(triage.hops).unwrap_or(i32::MAX),
+        ambiguous_confirmations: i32::from(triage.ambiguous_confirmations),
         updated_at: now,
     };
     let messages = [
@@ -656,12 +670,21 @@ async fn run_turn(
             )
             .await?;
     }
+    let missing_slots = triage
+        .missing_slots()
+        .into_iter()
+        .map(|slot| slot.as_str().to_string())
+        .collect::<Vec<_>>();
     let mut events = vec![
         SseEvent::Stage(StageEvent {
             stage,
             previous_stage,
             fast_path: triage.fast_path,
             turn_index,
+        }),
+        SseEvent::Slots(SlotsEvent {
+            slots: advance.slots.clone(),
+            missing: missing_slots,
         }),
         SseEvent::Token(TokenEvent {
             delta: reply.clone(),
@@ -671,6 +694,16 @@ async fn run_turn(
         events.push(SseEvent::Citations(CitationsEvent {
             status: status.clone(),
             hits: hits.clone(),
+        }));
+    }
+    if let Some(refusal) = decision.refusal {
+        let code = match refusal {
+            crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
+            crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
+        };
+        events.push(SseEvent::Notice(NoticeEvent {
+            code: code.to_string(),
+            message: reply.clone(),
         }));
     }
     events.push(SseEvent::Done(DoneEvent {

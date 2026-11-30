@@ -1,7 +1,7 @@
 //! Full HTTP router (spec §3.1): health, auth, sessions, asset gate and admin surface.
 
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::HeaderValue;
+use axum::http::{header, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
@@ -70,9 +70,29 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/admin/gaps/{gap_id}", patch(gaps::update_gap))
         .route("/api/v1/admin/audit", get(audit::list_audit))
         .route("/api/v1/admin/audit/verify", get(audit::verify_audit))
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .with_state(state)
+}
+
+/// Applies baseline browser security headers across every API response.
+async fn security_headers_middleware(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry("x-content-type-options")
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry("x-frame-options")
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry("referrer-policy")
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    response
 }
 
 /// Echoes a caller-supplied request id or mints a UUIDv4, on both request and response.

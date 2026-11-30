@@ -606,7 +606,10 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
     )
     .await;
     let events = sse_events(&String::from_utf8(bytes).expect("sse"));
-    assert_eq!(event_names(&events), vec!["stage", "token", "done"]);
+    assert_eq!(
+        event_names(&events),
+        vec!["stage", "slots", "token", "done"]
+    );
     assert_turn_events(&events, "ANALYZE");
     assert_eq!(event_data(&events, "stage")["previous_stage"], "INTERVIEW");
 
@@ -620,7 +623,7 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
     let events = sse_events(&String::from_utf8(bytes).expect("sse"));
     assert_eq!(
         event_names(&events),
-        vec!["stage", "token", "citations", "done"]
+        vec!["stage", "slots", "token", "citations", "done"]
     );
     assert_turn_events(&events, "CONFIRM");
     let citations = event_data(&events, "citations");

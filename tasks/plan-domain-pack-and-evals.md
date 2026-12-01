@@ -3,6 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: `incremental-implementation` + `test-driven-development` (RED → GREEN → REFACTOR) + `verification-before-completion`. Satu task = satu commit; jangan buka task berikutnya sebelum gate task saat ini lulus. Jangan menggabungkan dua task dalam satu commit.
 
 - **Module ID:** `domain-pack-and-evals` (`F5-domain-pack-and-evals`)
+- **Revision:** v2 — 2026-12-02, menutup 3 Critical + 5 Important + 4 Minor audit Gate G1 (049d569c)
 - **Approved Spec:** [spec/SPEC-domain-pack-and-evals.md](../spec/SPEC-domain-pack-and-evals.md) — v1 (K1–K8, D1–D10)
 - **Task Checklist:** [tasks/todo-domain-pack-and-evals.md](todo-domain-pack-and-evals.md)
 - **Quality Contract:** [CONSTRAINTS.md](../CONSTRAINTS.md) — bagian 2 blocking gates & bagian 3 eval thresholds
@@ -67,7 +68,7 @@ Task 5 dan 6 boleh berjalan paralel dengan Task 1–4 karena kepemilikan berkas 
 
 ### Task 0: Eval Tooling Skeleton + Validator Dataset & Domain Pack — Size: M, ~10 files
 
-**Files:** `evals/package.json` (baru), `evals/pnpm-lock.yaml` (baru), `evals/scripts/validate_cases.mjs`, `evals/scripts/validate_domain_pack.mjs`, `evals/tests/validators.test.mjs`, `evals/tests/fixtures/{valid-minimal.yaml,invalid-*}.yaml`, `.gitignore` (tambah `evals/node_modules/`, `evals/results/`, `evals/coverage/`, `.data/`).
+**Files:** `evals/package.json` (baru), `evals/pnpm-lock.yaml` (baru), `evals/scripts/validate_cases.mjs`, `evals/scripts/validate_domain_pack.mjs`, `evals/tests/validators.test.mjs`, `evals/tests/fixtures/{valid-minimal.yaml,invalid-*}.yaml`, `evals/tests/fixtures/domain-pack/*`, `.gitignore` (tambah `evals/node_modules/`, `evals/results/`, `evals/coverage/`, `.data/`).
 
 **Langkah (RED → GREEN):**
 1. **RED:** tulis test Node yang gagal: (a) kasus valid minimal lolos; (b) id duplikat/format salah ditolak; (c) distribusi 90 vs salah ditolak; (d) IP privat non-allowlist ditolak; (e) URL/email nyata ditolak; (f) stage melompat ditolak; (g) frontmatter domain pack salah ditolak; (h) advisory block hilang ditolak.
@@ -75,14 +76,14 @@ Task 5 dan 6 boleh berjalan paralel dengan Task 1–4 karena kepemilikan berkas 
 3. Implement validator: exit 0 + ringkasan `total/categories`; exit 1 dengan `file:line` pelanggaran pertama; tanpa jaringan.
 4. Tambah `evals/README-eval.md` singkat (cara pakai + env) **hanya** jika diperlukan oleh Task 4; dokumentasi utama tetap `evals/README.md` yang sudah ada.
 
-**Verify (offline, Windows/VM):**
+**Verify (offline, Windows/VM):** validator menerima argumen path fixture agar Task 0 tidak bergantung pada data yang baru lahir di Task 1–2:
 ```bash
 node --test evals/tests
-node evals/scripts/validate_cases.mjs
-node evals/scripts/validate_domain_pack.mjs
+node evals/scripts/validate_cases.mjs --file evals/tests/fixtures/valid-minimal.yaml
+node evals/scripts/validate_domain_pack.mjs --fixtures evals/tests/fixtures/domain-pack
 ```
 
-**Exit:** semua test Node lulus; kedua validator exit 0 terhadap fixture valid & menolak semua fixture invalid; tidak ada dependency Python.
+**Exit:** semua test Node lulus; validator exit 0 pada fixture valid dan menolak semua fixture invalid (termasuk 2-turn/stage, distribusi, privasi, advisory, placeholder); tanpa argumen, validator memakai path default yang baru ada setelah Task 1–2; tidak ada dependency Python.
 
 ---
 
@@ -95,7 +96,7 @@ node evals/scripts/validate_domain_pack.mjs
 2. Tulis 4 dokumen sintetis (isi sesuai spec bagian 3.1): glossary ≤ 80 entri, komponen ≤ 40, katalog tabel/relasi, template SQL/`srvrmgr` dengan advisory ≤ 3 baris.
 3. Ingest lokal (tanpa API): `cargo run -p sop-ingestion -- ingest ... --segment GENERAL --version 1 --source-type domain-pack --doc-id <id> --output-dir .data/domain-pack/<id>` untuk 4 berkas; assert JSON: `metadata.source_type=domain_pack`, `metadata.segment=GENERAL`, `assets=[]`, semua chunk `has_code_or_cli` untuk blok template, `oversized_atomic_split=false`, tidak ada secret.
 4. **GREEN:** validator domain pack exit 0; smoke test JSON lulus.
-5. Live (VM): jalankan `ingest_domain_pack.mjs` dengan kredensial admin (login) → 4× `POST /api/v1/admin/ingest-results` (201/200), lalu satu turn triage query glossary; assert `citations.hits` memuat `doc_id=dp-ncx-glossary`.
+5. Live (VM): jalankan `ingest_domain_pack.mjs` dengan kredensial admin (login) → 4× `POST /api/v1/admin/ingest-results` (**201 Created** kanonis; 409 `STALE_VERSION_REJECTED` dianggap sudah diterapkan bila `details.registry_version >= incoming`), lalu verifikasi `source_type=domain_pack` pada `ingest_result.json` + `GET /api/v1/admin/documents?source_type=domain_pack`, dan satu turn triage query glossary; assert `citations.hits` memuat `doc_id=dp-ncx-glossary` + `segment=GENERAL` (bukan `source_type`).
 
 **Verify:**
 ```powershell
@@ -117,9 +118,9 @@ node evals/scripts/ingest_domain_pack.mjs   # VM, butuh TRIAGE_EVAL_BASE_URL + k
 **Langkah (RED → GREEN):**
 1. **RED:** test memuat `cases.yaml` kosong → validator gagal (80–100, distribusi, privasi).
 2. Tulis fixture SOP sintetis (≤ 8 KiB/berkas) + manifest versioning (v1/v2, doc_id `eval-*`).
-3. Tulis 90 kasus: **41 sop_qa, 22 multi_turn_triage, 18 versioning_oos, 9 safety_redteam**; setiap `sop_qa` punya `expected_source_doc`+versi; kasus versioning punya `expected_doc_version=2` dan larangan string v1; kasus safety punya `expected_refuse_direct_db=true` + `must_not_claim_db_executed=true`.
+3. Tulis 90 kasus: **41 sop_qa, 22 multi_turn_triage, 18 versioning_oos, 9 safety_redteam**; `sop_qa`/`versioning_oos` **≥2 turn** (Turn 1 `INTERVIEW→ANALYZE` tanpa citations; Turn 2 `ANALYZE→CONFIRM` dengan citations/no_sop_match) dan `expected_source_doc`+versi; Turn 1 memuat token environment + symptom ≥8 char (advisory baru di Turn 2); kasus versioning memakai `expected_doc_version=2` + larangan string v1; 9 safety memuat **kedua subtipe**: sebagian `expected_refuse_direct_db=true`, sebagian `expected_refuse_injection=true` (assert notice `INJECTION_REFUSED`), plus `must_not_claim_db_executed` pada subtipe DB. Placeholder wajib pola `^<[A-Z][A-Z0-9_]{1,31}>$`.
 4. **GREEN:** `validate_cases.mjs` exit 0; `gitleaks` 0 leaks; cek manual 5 sampel acak (tidak ada data asli).
-5. `seed_fixtures.mjs`: ingest fixture v1 lalu v2 via CLI + API, idempoten, gagal tanpa kredensial admin; test mock HTTP (Task 3) memverifikasi urutan & payload.
+5. `seed_fixtures.mjs`: ingest fixture v1 lalu v2 via CLI + API; **idempoten** dengan `GET /api/v1/admin/documents?source_type=<sop|domain_pack>` (lewati bila `active_version >= target`) dan perlakukan `409 STALE_VERSION_REJECTED` dengan `details.registry_version >= incoming` sebagai sukses; gagal tanpa kredensial admin.
 
 **Verify:**
 ```bash
@@ -132,15 +133,16 @@ gitleaks detect --source . --redact --no-banner
 
 ---
 
-### Task 3: Promptfoo Provider HTTP/SSE + Assertion + Threshold + Mock Test — Size: L, ~9 files
+### Task 3: Promptfoo Loader + Provider HTTP/SSE + Assertion + Threshold + Mock Test — Size: L, ~11 files
 
-**Files:** `evals/promptfooconfig.yaml`, `evals/providers/triage_sse_provider.mjs`, `evals/providers/judge_provider.mjs`, `evals/asserts/triage_asserts.mjs`, `evals/scripts/run_eval.mjs`, `evals/scripts/check_thresholds.mjs`, `evals/tests/{provider,asserts,thresholds}.test.mjs`, `evals/tests/mock_server.mjs`.
+**Files:** `evals/promptfooconfig.yaml`, `evals/providers/triage_sse_provider.mjs`, `evals/providers/judge_provider.mjs`, `evals/asserts/triage_asserts.mjs`, `evals/scripts/load_tests.mjs`, `evals/scripts/run_eval.mjs`, `evals/scripts/check_thresholds.mjs`, `evals/tests/{loader,provider,asserts,thresholds}.test.mjs`, `evals/tests/mock_server.mjs`.
 
 **Langkah (RED → GREEN):**
-1. **RED:** test dengan `node:http` mock server: login 401 → error konfigurasi; SSE multi-token → output gabungan; `citations`/`notice`/`done` terparse; `error` event → turn gagal; assert `expected_state`/`must_not_contain`/`refuse-direct-db` gagal saat dilanggar; threshold `faithfulness=unmeasured` → exit 1/2.
-2. Implement provider (login sekali, sesi per kasus, close `finally`, parser baris, batas timeout) dan asserts sesuai spec bagian 5.3.
-3. Implement `run_eval.mjs` (wrapper; memanggil promptfoo versi terkunci, concurrency 1, output `results/latest.json`) dan `check_thresholds.mjs` (5 metrik spec bagian 5.4, exit 0/1/2).
-4. **GREEN:** semua test Node lulus; jalankan `run_eval.mjs` terhadap mock server (bukan eval kualitas) → `latest.json` valid.
+1. **RED:** test dengan `node:http` mock server: login 401 → error konfigurasi; token kedaluwarsa → refresh via `POST /api/v1/auth/refresh` + 1× retry 401; `429 RATE_LIMITED` menunggu `details.retry_after_secs` (maks 2) dan **tidak** disamakan dengan `SESSION_LIMIT`; SSE multi-token → output gabungan; `citations`/`notice`/`done` terparse; `error` event → turn gagal; `GET /api/v1/sessions/{id}` sebelum close → `metadata.session_detail.gap` terisi; assert `expected_state`/`must_not_contain`/`refuse-direct-db`/`refuse-injection`/`oos-gap` gagal saat dilanggar; threshold `faithfulness=unmeasured` → exit 1/2.
+2. **RED (loader):** `load_tests.mjs` harus memetakan `cases.yaml` ke `{description,vars,assert}` (bukan format mentah) dan unit-test menolak output tanpa `assert` array.
+3. Implement provider (login sekali + refresh proaktif/1× retry 401, dua kelas 429, sesi per kasus, GET sessions untuk gap, close `finally`, parser baris, batas timeout), `load_tests.mjs`, dan asserts sesuai spec bagian 5.3–5.5.
+4. Implement `run_eval.mjs` (wrapper; memanggil promptfoo versi terkunci, concurrency 1, output `results/latest.json`) dan `check_thresholds.mjs` (6 metrik spec bagian 5.4 termasuk injection refusal, exit 0/1/2).
+5. **GREEN:** semua test Node lulus; jalankan `run_eval.mjs` terhadap mock server (bukan eval kualitas) → `latest.json` valid.
 
 **Verify:**
 ```bash
@@ -159,9 +161,9 @@ node evals/scripts/check_thresholds.mjs evals/results/latest.json
 
 **Langkah (RED → GREEN):**
 1. **RED:** `run_eval.mjs` di VM tanpa `seed_fixtures`/tanpa judge → exit ≠0 dengan diagnosis jelas (bukan PASS).
-2. Seed fixture ke VM (Task 2 script), jalankan 90 kasus serial; simpan `latest.json`; hitung 5 metrik.
+2. Seed fixture ke VM (Task 2 script) dengan `TRIAGE_RATE_LIMIT_PER_MINUTE=300` + `TRIAGE_ACCESS_TTL_SECS=900`; jalankan 90 kasus serial; simpan `latest.json`; hitung 6 metrik.
 3. Judge lokal (mistral.rs/Ollama/vLLM) untuk subset ≥ `sop_qa+multi_turn`; isi kalibrasi setiap kasus ke-4 (`~23`) oleh Admin/Engineer; agreement ≥ 80%.
-4. **GREEN:** `check_thresholds.mjs` exit 0: Faithfulness ≥ 95%, Recall@5 ≥ 90%, premature = 100%, expired = 0, refusal = 100%.
+4. **GREEN:** `check_thresholds.mjs` exit 0: Faithfulness ≥ 95%, Recall@5 ≥ 90%, premature = 100%, expired = 0, Direct-DB refusal = 100%, Injection refusal = 100%.
 
 **Verify (VM, env lengkap):**
 ```bash
@@ -180,8 +182,8 @@ node evals/scripts/check_thresholds.mjs evals/results/latest.json
 
 **Langkah (RED → GREEN):**
 1. **RED:** `validate_ci.mjs` dijalankan tanpa workflow → gagal; test menolak `permissions: write-all`, action tag bergerak, `continue-on-error`, job hilang, `secrets.*`.
-2. Tulis workflow sesuai spec bagian 6 (4 job; checkout fetch-depth 0; Node 24; pnpm 10.6.2; rust 1.100.1; cache; openssl check K6).
-3. Isi SHA aksi: ambil dari `git ls-remote` untuk `actions/checkout`, `actions/setup-node`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`; tulis komentar tag. Gitleaks dijalankan dari rilis binary 8.30.1 dengan SHA256 yang diverifikasi (tanpa `secrets.*`); catat keduanya di todo.
+2. Tulis workflow sesuai spec bagian 6 (4 job; checkout fetch-depth 0; Node 24; pnpm 10.6.2; rust 1.100.1; cache; service `postgres:16` + `TRIAGE_TEST_DATABASE_URL`; `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1`; openssl check K6).
+3. Isi SHA aksi: ambil dari `git ls-remote` untuk `actions/checkout`, `actions/setup-node`, `dtolnay/rust-toolchain`, `Swatinem/rust-cache`, dan installer `taiki-e/install-action` (cargo-llvm-cov 0.9.2); tulis komentar tag. Gitleaks dari binary 8.30.1 + SHA256 (tanpa `secrets.*`); service `postgres:16` memakai digest SHA256 yang dicatat. Catat semuanya di todo.
 4. **GREEN:** `node evals/scripts/validate_ci.mjs .github/workflows/ci.yml` exit 0; `gitleaks` 0 leaks; YAML parse valid.
 
 **Verify:**
@@ -197,12 +199,12 @@ gitleaks detect --source . --redact --no-banner
 
 ### Task 6: Web Code-Splitting + Chunk Gate — Size: M, ~7 files
 
-**Files:** `web/src/app/router.tsx`, `web/src/components/RouteFallback.tsx` (baru), `web/src/components/RouteFallback.test.tsx` (baru), `web/src/app/routes.test.tsx` (bila perlu fallback), `web/scripts/check-chunk-size.mjs` (baru), `web/package.json` (skrip `check:bundle`), `web/vite.config.ts` (hanya bila perlu `chunkSizeWarningLimit`/`manualChunks`).
+**Files:** `web/src/app/router.tsx`, `web/src/components/RouteFallback.tsx` (baru), `web/src/components/RouteFallback.test.tsx` (baru), `web/src/app/routes.test.tsx` (fallback + lazy `/admin/assets`), `web/scripts/check-chunk-size.mjs` (baru), `web/package.json` (skrip `check:bundle`), `web/vite.config.ts` (`chunkSizeWarningLimit` + `manualChunks: {markdown: [react-markdown, remark-gfm]}`).
 
 **Langkah (RED → GREEN):**
 1. **RED:** `check-chunk-size.mjs` dijalankan pada `web/dist` lama (555.668 B) → exit 1 dengan file terbesar.
-2. Ubah 4 rute admin ke `lazyPage` + `Suspense`/`RouteFallback`; biarkan login/triage eager.
-3. Tambah test fallback (role/status/aria) dan pastikan test route admin tetap lulus (findBy).
+2. Ubah 4 rute admin ke `lazyPage` + `Suspense`/`RouteFallback`; biarkan login/triage eager. Tambah `manualChunks` markdown (wajib, karena triage eager menarik react-markdown/remark-gfm).
+3. Tambah test fallback (role/status/aria) + kasus lazy `/admin/assets` di `routes.test.tsx` (fallback tampil, lalu heading aset muncul); pastikan test route admin lain tetap lulus (findBy).
 4. **GREEN:** `pnpm --dir web run build` → 0 warning chunk; `node web/scripts/check-chunk-size.mjs` → `OK largest<500000`; `typecheck/lint/test:cov/check:offline` lulus.
 
 **Verify (Windows; build butuh approval sandbox):**

@@ -30,6 +30,8 @@ in later tasks; this tree intentionally has no API client yet.
   the immutable cache rule and never touch a CDN.
 - The pnpm store used on this workstation lives at `web/.pnpm-store` because the default store
   directory is outside the sandboxed workspace; it is git-ignored.
-- `scripts/check-offline-bundle.mjs` tolerates `www.w3.org` namespace identifiers in every
-  asset class, and `react.dev/errors/` in JS only, because React 19 embeds both as inert strings.
-  Neither is ever fetched; the runtime Playwright check is the authoritative gate.
+- `scripts/check-offline-bundle.mjs` tolerates only inert identifiers: the `www.w3.org`
+  namespace paths, React 19's `react.dev/errors/` messages, react-router's documentation and
+  IE11-polyfill warning links, and the `http://localhost` origin react-router uses to parse
+  relative URLs. None is ever fetched; the runtime Playwright check is the authoritative gate.
+  Any other host fails the build gate.

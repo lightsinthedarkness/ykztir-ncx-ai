@@ -1,0 +1,161 @@
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { createAppRouter, routes } from "./router";
+import { api } from "../lib/api/client";
+import { clearSession, getAccessToken, getSession, revokeSession, setSession } from "../lib/auth/store";
+import type { TokenResponse } from "../lib/api/types";
+
+const engineer: TokenResponse = {
+  access_token: "access-1",
+  refresh_token: "refresh-1",
+  expires_in: 900,
+  user: { user_id: "u-1", username: "engineer", role: "user_kantor" },
+};
+
+const admin: TokenResponse = {
+  access_token: "access-admin",
+  refresh_token: "refresh-admin",
+  expires_in: 900,
+  user: { user_id: "u-2", username: "admin", role: "admin_sop" },
+};
+
+function renderAt(path: string) {
+  const router = createMemoryRouter(routes, { initialEntries: [path] });
+  render(<RouterProvider router={router} />);
+  return router;
+}
+
+describe("routes", () => {
+  beforeEach(() => {
+    clearSession();
+    document.documentElement.dataset.theme = "light";
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("redirects an unauthenticated visitor to /login with the intended path", async () => {
+    const router = renderAt("/triage");
+
+    await screen.findByRole("heading", { name: "Login Kantor" });
+    expect(router.state.location.pathname).toBe("/login");
+    expect(router.state.location.search).toBe("?next=%2Ftriage");
+  });
+
+  it("keeps the query string in the next parameter", async () => {
+    const router = renderAt("/admin/gaps?status=open");
+
+    await screen.findByRole("heading", { name: "Login Kantor" });
+    expect(router.state.location.search).toBe("?next=%2Fadmin%2Fgaps%3Fstatus%3Dopen");
+  });
+
+  it("shows the triage workspace and no admin navigation to user_kantor", async () => {
+    setSession(engineer, 0);
+    renderAt("/triage");
+
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+    expect(screen.getByRole("link", { name: "Triage SOP" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Dokumen SOP" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Audit Log" })).toBeNull();
+    expect(screen.getByText("user_kantor")).toBeTruthy();
+    expect(screen.getByText("engineer")).toBeTruthy();
+  });
+
+  it("renders a polite 403 for user_kantor inside /admin", async () => {
+    setSession(engineer, 0);
+    renderAt("/admin/documents");
+
+    await screen.findByRole("heading", { name: "403 Akses Ditolak" });
+    expect(screen.getByRole("link", { name: "Kembali ke Triage SOP" })).toBeTruthy();
+    expect(screen.queryByText(/Registry dokumen SOP/)).toBeNull();
+  });
+
+  it("renders all four admin links and the documents page for admin_sop", async () => {
+    setSession(admin, 0);
+    renderAt("/admin/documents");
+
+    await screen.findByRole("heading", { name: "Dokumen SOP" });
+    for (const label of ["Dokumen SOP", "Review Aset", "SOP-Gap", "Audit Log"]) {
+      expect(screen.getByRole("link", { name: label })).toBeTruthy();
+    }
+    expect(screen.getByText("admin_sop")).toBeTruthy();
+  });
+
+  it("redirects the index route and /admin to their defaults", async () => {
+    setSession(admin, 0);
+    const router = renderAt("/");
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+    expect(router.state.location.pathname).toBe("/triage");
+
+    const adminRouter = renderAt("/admin");
+    await screen.findByRole("heading", { name: "Dokumen SOP" });
+    expect(adminRouter.state.location.pathname).toBe("/admin/documents");
+  });
+
+  it("logs out through the API and always clears the local session", async () => {
+    setSession(engineer, 0);
+    const logout = vi.spyOn(api, "logout").mockResolvedValue(undefined);
+    const router = renderAt("/triage");
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Keluar" }));
+
+    await screen.findByRole("heading", { name: "Login Kantor" });
+    expect(logout).toHaveBeenCalledWith("refresh-1");
+    expect(getAccessToken()).toBeNull();
+    expect(router.state.location.pathname).toBe("/login");
+  });
+
+  it("clears the session even when the logout API call fails", async () => {
+    setSession(engineer, 0);
+    vi.spyOn(api, "logout").mockRejectedValue(new Error("network down"));
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Keluar" }));
+
+    await screen.findByRole("heading", { name: "Login Kantor" });
+    expect(getSession().accessToken).toBeNull();
+  });
+
+  it("sends the visitor back to /login when the session is revoked", async () => {
+    setSession(engineer, 0);
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+
+    act(() => {
+      revokeSession();
+    });
+
+    await screen.findByRole("heading", { name: "Login Kantor" });
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("toggles the theme through the document attribute only", async () => {
+    setSession(engineer, 0);
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Mode Gelap" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(screen.getByRole("button", { name: "Mode Terang" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mode Terang" }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+  });
+
+  it("shows the not-found page for an unknown path", async () => {
+    renderAt("/tidak-ada");
+    await screen.findByRole("heading", { name: "Halaman tidak ditemukan" });
+  });
+
+  it("builds the browser router with the /app basename", () => {
+    const router = createAppRouter();
+    expect(router.state.location.pathname).toBe("/");
+    expect(routes.length).toBeGreaterThanOrEqual(3);
+  });
+});

@@ -34,6 +34,27 @@ const NAMESPACE_PATHS = new Set([
   "/1998/Math/MathML",
 ]);
 
+/**
+ * Inert URLs that third-party runtime code embeds as documentation text or as a base for
+ * URL parsing. None of them is ever fetched; the runtime Playwright check is authoritative.
+ */
+const INERT_SCRIPT_URLS = [
+  // React 19 error-decoder links in messages.
+  { host: "react.dev", matches: (pathname) => pathname.startsWith("/errors/") },
+  // react-router v7 warning about an IE11 polyfill.
+  { host: "github.com", matches: (pathname) => pathname.startsWith("/ungap/url-search-params") },
+  // react-router v7 documentation links inside console warnings.
+  { host: "reactrouter.com", matches: (pathname) => pathname.startsWith("/en/main/") },
+  // Base origin used by react-router when it parses relative URLs.
+  { host: "localhost", matches: (pathname) => pathname === "/" },
+];
+
+function isInertScriptUrl(parsed) {
+  return INERT_SCRIPT_URLS.some(
+    (rule) => parsed.hostname === rule.host && rule.matches(parsed.pathname),
+  );
+}
+
 const TEXT_EXTENSIONS = new Set([".html", ".css"]);
 const SCRIPT_EXTENSIONS = new Set([".js", ".mjs"]);
 const SCANNED_EXTENSIONS = new Set([
@@ -58,11 +79,7 @@ function describeViolation(url, extension) {
       ? null
       : "w3.org path is not a namespace identifier: " + parsed.pathname;
   }
-  if (
-    SCRIPT_EXTENSIONS.has(extension) &&
-    parsed.hostname === "react.dev" &&
-    parsed.pathname.startsWith("/errors/")
-  ) {
+  if (SCRIPT_EXTENSIONS.has(extension) && isInertScriptUrl(parsed)) {
     return null;
   }
   return "external host: " + parsed.hostname;

@@ -65,11 +65,13 @@ Status: **Revisi v2 dokumen selesai; 0 baris kode `web/`, 0 perubahan Rust.** Se
 
 `, `releaseLock` di `finally`; `client.ts` memakai `SourceType`/`AssetReviewStatus`, trim `note`, handover tanpa body; `clearSession()` memanggil `cleanupAll()`. Verifikasi VM: **89 tests passed**, coverage 99.85% stmt / 98.46% branch, per-file min 99.23%.
 
-- [ ] **Task 3: Login + `safeNext` + Protected Routes + App Shell** *(Size: M — ~10 files)*
+- [x] **Task 3: Login Kantor, `safeNext`, Protected Routes & App Shell** *(Size: M — 15 files)*
   - Acceptance: `basename: "/app"` konsisten dengan `base: "/app/"`; **`safeNext()`** hanya menerima satu `/` di awal, menolak `//`, `http:`, `https:`, `javascript:`, `data:`, whitespace/control, dan menormalkan prefix `/app` sehingga tidak pernah `/app/app/...`; **redirect pasca-login seragam `/app/triage` untuk kedua peran**; login menangani `401` generik, `423` (`locked_until`), `429` (`retry_after_secs`), `503`; nav admin hanya `admin_sop`; `user_kantor` di `/app/admin/*` → halaman "Akses ditolak"; logout → `clear()` + `cleanupRegistry.clearAll()`.
-  - Verify: `cd web && pnpm run test:cov -- src/app src/features/auth src/lib/nav`
+  - Verify: `cd web && pnpm run typecheck && pnpm run lint && pnpm run test:cov && pnpm run build && pnpm run check:offline`
   - Dependencies: Task 2
-  - Bukti: _(belum ada)_
+  - **Delivered:** `react-router-dom` 7.18.7 + `pnpm-lock.yaml`; `src/app/router.tsx` (route table + `createAppRouter()` dengan `basename: "/app"`), `src/app/routes.test.tsx`; `src/lib/auth/safe-next.ts` + test; `src/features/auth/LoginPage.tsx` + CSS Module + test, `src/features/auth/login-errors.ts`; `src/components/{ProtectedRoute,AdminRoute,AppShell,AppShell.module.css,PlaceholderPage}.tsx`; `src/main.tsx` memakai `RouterProvider`. `src/App.tsx`/`src/App.test.tsx` dihapus (digantikan AppShell + router). `check-offline-bundle.mjs` memakai tabel URL inert eksplisit (namespace W3C, `react.dev/errors`, warning react-router, base `http://localhost`).
+  - **Verifikasi (2026-12-01, `lightvela-vm`, Node 22.22.2 / pnpm 10.33.0):** `pnpm run typecheck` → exit 0 (Windows); `pnpm run lint` → exit 0 (Windows); `pnpm run test:cov` → **10 suites, 121 tests passed**, coverage **All 99.49% stmt / 96.58% branch / 100% funcs / 99.49% lines**, per-file terendah **97.53%** (`AppShell.tsx`) — ambang 80% per file lulus; `pnpm run build` → **330.44 kB** JS / 13.25 kB CSS, `✓ built in 1.46s`; `node scripts/check-offline-bundle.mjs` → `OK - scanned 3 file(s) (1 html)`. `safeNext` menolak `//`, skema, backslash, whitespace/control; redirect pasca-login seragam `/triage`; `user_kantor` tidak melihat menu admin dan mendapat layar 403; logout selalu `revokeSession()` walau API gagal.
+  - **Catatan:** gate `test:cov`/`build`/`check:offline` dijalankan di `lightvela-vm` karena sandbox Windows memblokir spawn esbuild (`EPERM`); typecheck/lint dijalankan native di Windows.
 
 ### Checkpoint 1 (setelah Task 0–3)
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { authFetch, parseErrorEnvelope } from "../lib/api/auth-fetch";
 import { getAccessToken, subscribe } from "../lib/auth/store";
 import { registerAbort, registerBlobUrl, releaseBlobUrl } from "../lib/cleanup-registry";
@@ -16,6 +16,10 @@ interface AuthenticatedImageProps {
 /**
  * Fetches a gated asset with a bearer header and renders it from a blob URL. The portal
  * never puts a token in a query string, so an <img src> pointing at the API cannot work.
+ *
+ * Callbacks live in refs so the fetch effect depends on src alone: an inline parent
+ * callback must not re-fetch the image. A cancelled load never calls a stale callback and
+ * never creates an object URL, so revoke count always matches create count.
  */
 export function AuthenticatedImage({
   src,
@@ -26,6 +30,16 @@ export function AuthenticatedImage({
 }: AuthenticatedImageProps) {
   const [state, setState] = useState<ImageState>("loading");
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const onReviewStatusRef = useRef(onReviewStatus);
+  const onStateChangeRef = useRef(onStateChange);
+
+  useEffect(() => {
+    onReviewStatusRef.current = onReviewStatus;
+  }, [onReviewStatus]);
+
+  useEffect(() => {
+    onStateChangeRef.current = onStateChange;
+  }, [onStateChange]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -35,7 +49,7 @@ export function AuthenticatedImage({
 
     setState("loading");
     setObjectUrl(null);
-    onStateChange?.("loading");
+    onStateChangeRef.current?.("loading");
 
     const load = async () => {
       try {
@@ -47,23 +61,25 @@ export function AuthenticatedImage({
           throw await parseErrorEnvelope(response);
         }
         const reviewStatus = response.headers.get("x-review-status");
-        if (reviewStatus !== null) {
-          onReviewStatus?.(reviewStatus);
-        }
         const blob = await response.blob();
-        created = URL.createObjectURL(blob);
-        registerBlobUrl(created);
         if (cancelled) {
           return;
         }
+        if (reviewStatus !== null) {
+          onReviewStatusRef.current?.(reviewStatus);
+        }
+        created = URL.createObjectURL(blob);
+        registerBlobUrl(created);
         setObjectUrl(created);
         setState("ready");
-        onStateChange?.("ready");
+        onStateChangeRef.current?.("ready");
       } catch {
         if (!cancelled) {
           setState("error");
-          onStateChange?.("error");
+          onStateChangeRef.current?.("error");
         }
+      } finally {
+        unregister();
       }
     };
     void load();
@@ -76,7 +92,7 @@ export function AuthenticatedImage({
         releaseBlobUrl(created);
       }
     };
-  }, [src, onReviewStatus, onStateChange]);
+  }, [src]);
 
   useEffect(
     () =>

@@ -9,6 +9,8 @@ import {
 import {
   clearSession,
   getAccessToken,
+  getRefreshToken,
+  revokeSession,
   setSession,
 } from "../auth/store";
 import { cleanupAll, registerAbort } from "../cleanup-registry";
@@ -217,3 +219,203 @@ describe("parseErrorEnvelope", () => {
     expect(error.requestId).toBe("gw-1");
   });
 });
+
+describe("authFetch hardening", () => {
+  const tokensB: TokenResponse = {
+    access_token: "access-b",
+    refresh_token: "refresh-b",
+    expires_in: 900,
+    user: { user_id: "user-b", username: "admin", role: "admin_sop" },
+  };
+
+  beforeEach(() => {
+    cleanupAll();
+    clearSession();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("rejects non-same-origin paths before touching fetch", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(authFetch("https://evil.test/api")).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      status: 0,
+    });
+    await expect(authFetch("//evil.test/api")).rejects.toBeInstanceOf(ApiError);
+    await expect(authFetch("api/v1/sessions")).rejects.toBeInstanceOf(ApiError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("never sends a bearer to the token endpoints", async () => {
+    setSession(tokens, 0);
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(
+      async () => jsonResponse(200, tokens),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await authFetch("/api/v1/auth/login", { method: "POST" });
+    await authFetch("/api/v1/auth/refresh", { method: "POST" });
+
+    expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("Authorization")).toBeNull();
+    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get("Authorization")).toBeNull();
+  });
+
+  it("does not refresh after a 401 from logout but still sends the bearer", async () => {
+    setSession(tokens, 0);
+    const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(
+      async () => jsonResponse(401, envelope("UNAUTHORIZED")),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await authFetch("/api/v1/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({ refresh_token: "refresh-new" }),
+    });
+
+    expect(response.status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("Authorization")).toBe(
+      "Bearer access-new",
+    );
+  });
+
+  it("cancels the 401 body and replays the original JSON body on retry", async () => {
+    setSession(tokens, 0);
+    let dataCalls = 0;
+    const bodies: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (url === "/api/v1/auth/refresh") {
+        return jsonResponse(200, tokens);
+      }
+      dataCalls += 1;
+      bodies.push(String(init.body));
+      return dataCalls === 1 ? jsonResponse(401, envelope("UNAUTHORIZED")) : jsonResponse(200, {});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await authFetch("/api/v1/sessions", {
+      method: "POST",
+      body: JSON.stringify({ content: "halo" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(bodies).toEqual([JSON.stringify({ content: "halo" }), JSON.stringify({ content: "halo" })]);
+  });
+
+  it("never retries a streamed upload", async () => {
+    setSession(tokens, 0);
+    const fetchMock = vi.fn(async () => jsonResponse(401, envelope("UNAUTHORIZED")));
+    vi.stubGlobal("fetch", fetchMock);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.close();
+      },
+    });
+
+    const response = await authFetch("/api/v1/sessions", { method: "POST", body });
+
+    expect(response.status).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resurrect a session logged out during the refresh", async () => {
+    setSession(tokens, 0);
+    let resolveRefresh: (response: Response) => void = () => undefined;
+    let dataCalls = 0;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/v1/auth/refresh") {
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      dataCalls += 1;
+      return Promise.resolve(jsonResponse(401, envelope("UNAUTHORIZED")));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = authFetch("/api/v1/sessions");
+    await flush();
+    revokeSession();
+    resolveRefresh(jsonResponse(200, { ...tokens, access_token: "stale-access" }));
+
+    const response = await pending;
+    expect(response.status).toBe(401);
+    expect(getAccessToken()).toBeNull();
+    expect(dataCalls).toBe(1);
+  });
+
+  it("keeps user B when user A refresh resolves late", async () => {
+    setSession(tokens, 0);
+    let resolveRefresh: (response: Response) => void = () => undefined;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/v1/auth/refresh") {
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse(401, envelope("UNAUTHORIZED")));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = authFetch("/api/v1/sessions");
+    await flush();
+    setSession(tokensB, 0);
+    resolveRefresh(jsonResponse(200, { ...tokens, access_token: "stale-access" }));
+
+    await pending;
+    expect(getAccessToken()).toBe("access-b");
+    expect(getRefreshToken()).toBe("refresh-b");
+  });
+
+  it("cancels an in-flight refresh when the session is revoked", async () => {
+    setSession(tokens, 0);
+    let refreshSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn((url: string, init: RequestInit = {}) => {
+      if (url === "/api/v1/auth/refresh") {
+        refreshSignal = init.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.resolve(jsonResponse(401, envelope("UNAUTHORIZED")));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = authFetch("/api/v1/sessions");
+    await flush();
+    revokeSession();
+
+    const response = await pending;
+    expect(response.status).toBe(401);
+    expect(refreshSignal?.aborted).toBe(true);
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("revokes on any 401 from the refresh endpoint, not only reuse", async () => {
+    setSession(tokens, 0);
+    const controller = new AbortController();
+    registerAbort(controller);
+    const fetchMock = vi.fn(async (url: string) =>
+      url === "/api/v1/auth/refresh"
+        ? jsonResponse(401, envelope("UNAUTHORIZED"))
+        : jsonResponse(401, envelope("UNAUTHORIZED")),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await authFetch("/api/v1/sessions");
+
+    expect(response.status).toBe(401);
+    expect(getAccessToken()).toBeNull();
+    expect(controller.signal.aborted).toBe(true);
+  });
+});
+

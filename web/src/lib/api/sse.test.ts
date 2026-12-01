@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { streamMessage } from "./sse";
 import type { SseHandlers } from "./sse";
 import { clearSession, setSession } from "../auth/store";
-import { cleanupAll } from "../cleanup-registry";
+import { activeCounts, cleanupAll } from "../cleanup-registry";
 import { ApiError, type TokenResponse } from "./types";
 
 const tokens: TokenResponse = {
@@ -32,6 +32,13 @@ function streamOf(chunks: Uint8Array[], status = 200): Response {
 
 function textStream(text: string, status = 200): Response {
   return streamOf([encoder.encode(text)], status);
+}
+
+function jsonResponseLike(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 function recorder() {
@@ -225,3 +232,67 @@ describe("streamMessage", () => {
     await expect(pending).rejects.toThrow(/aborted/i);
   });
 });
+
+describe("streamMessage hardening", () => {
+  beforeEach(() => {
+    cleanupAll();
+    clearSession();
+    vi.unstubAllGlobals();
+  });
+
+  it("joins multi-line data fields", async () => {
+    const text = 'event: token\ndata: {"delta":\ndata: "dua baris"}\n\n';
+    vi.stubGlobal("fetch", vi.fn(async () => textStream(text)));
+    const { events, handlers } = recorder();
+
+    await streamMessage("s-1", { content: "halo" }, handlers);
+
+    expect(events).toEqual(['token:dua baris']);
+  });
+
+  it("dispatches a trailing event at EOF without a blank line", async () => {
+    const text = 'event: done\ndata: {"partial":true}';
+    vi.stubGlobal("fetch", vi.fn(async () => textStream(text)));
+    const { events, handlers } = recorder();
+
+    const result = await streamMessage("s-1", { content: "halo" }, handlers);
+
+    expect(result.sawDone).toBe(true);
+    expect(events).toEqual(["done:partial=true"]);
+  });
+
+  it("never posts when the signal is already aborted", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    controller.abort();
+    const { handlers } = recorder();
+
+    await expect(
+      streamMessage("s-1", { content: "halo" }, handlers, { signal: controller.signal }),
+    ).rejects.toThrow(/aborted/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(activeCounts().controllers).toBe(0);
+  });
+
+  it("releases the controller after a clean stream", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => textStream(FULL_STREAM)));
+    const { handlers } = recorder();
+
+    await streamMessage("s-1", { content: "halo" }, handlers);
+
+    expect(activeCounts()).toEqual({ controllers: 0, blobUrls: 0 });
+  });
+
+  it("releases the controller after a pre-turn failure", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponseLike(409, { error: { code: "STAGE_CONFLICT", message: "x" } })),
+    );
+    const { handlers } = recorder();
+
+    await expect(streamMessage("s-1", { content: "halo" }, handlers)).rejects.toBeInstanceOf(ApiError);
+    expect(activeCounts().controllers).toBe(0);
+  });
+});
+

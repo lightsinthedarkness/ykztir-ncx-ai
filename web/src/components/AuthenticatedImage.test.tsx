@@ -2,7 +2,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthenticatedImage } from "./AuthenticatedImage";
 import { clearSession, revokeSession, setSession } from "../lib/auth/store";
-import { cleanupAll } from "../lib/cleanup-registry";
+import { activeCounts, cleanupAll } from "../lib/cleanup-registry";
 import type { TokenResponse } from "../lib/api/types";
 
 const tokens: TokenResponse = {
@@ -149,3 +149,102 @@ describe("AuthenticatedImage", () => {
     expect(revokeUrl).toHaveBeenCalledWith("blob:image-1");
   });
 });
+
+describe("AuthenticatedImage hardening", () => {
+  let createUrl: ReturnType<typeof vi.fn>;
+  let revokeUrl: ReturnType<typeof vi.fn>;
+  let counter = 0;
+
+  beforeEach(() => {
+    cleanupAll();
+    clearSession();
+    counter = 0;
+    createUrl = vi.fn(() => {
+      counter += 1;
+      return "blob:image-" + String(counter);
+    });
+    revokeUrl = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { value: createUrl, configurable: true, writable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: revokeUrl, configurable: true, writable: true });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it("drops a load cancelled during blob() without leaking or calling stale callbacks", async () => {
+    let resolveBlob: (blob: Blob) => void = () => undefined;
+    const pendingBlob = new Promise<Blob>((resolve) => {
+      resolveBlob = resolve;
+    });
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "approved" },
+      blob: () => pendingBlob,
+      json: async () => ({}),
+    }) as unknown as Response);
+    vi.stubGlobal("fetch", fetchMock);
+    const onReviewStatus = vi.fn();
+
+    const view = render(
+      <AuthenticatedImage src="/api/v1/assets/a-1" alt="x" onReviewStatus={onReviewStatus} />,
+    );
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalled();
+    });
+    view.unmount();
+    resolveBlob(new Blob(["png"]));
+
+    await waitFor(() => {
+      expect(activeCounts()).toEqual({ controllers: 0, blobUrls: 0 });
+    });
+    expect(onReviewStatus).not.toHaveBeenCalled();
+    expect(createUrl).not.toHaveBeenCalled();
+  });
+
+  it("does not refetch when only the callbacks change", async () => {
+    const fetchMock = vi.fn(async () => imageResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(
+      <AuthenticatedImage src="/api/v1/assets/a-1" alt="SOP" onStateChange={() => undefined} />,
+    );
+    await screen.findByRole("img", { name: "SOP" });
+
+    view.rerender(
+      <AuthenticatedImage src="/api/v1/assets/a-1" alt="SOP" onStateChange={() => undefined} />,
+    );
+    await waitFor(() => {
+      expect(activeCounts().controllers).toBe(0);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps create and revoke balanced across rapid src switches", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => imageResponse()));
+    const view = render(<AuthenticatedImage src="/api/v1/assets/a-1" alt="SOP" />);
+    expect((await screen.findByRole("img", { name: "SOP" })).getAttribute("src")).toBe(
+      "blob:image-1",
+    );
+
+    view.rerender(<AuthenticatedImage src="/api/v1/assets/a-2" alt="SOP" />);
+    expect((await screen.findByRole("img", { name: "SOP" })).getAttribute("src")).toBe(
+      "blob:image-2",
+    );
+
+    view.rerender(<AuthenticatedImage src="/api/v1/assets/a-3" alt="SOP" />);
+    expect((await screen.findByRole("img", { name: "SOP" })).getAttribute("src")).toBe(
+      "blob:image-3",
+    );
+    expect(activeCounts().blobUrls).toBe(1);
+
+    view.unmount();
+    await waitFor(() => {
+      expect(activeCounts().blobUrls).toBe(0);
+    });
+    expect(revokeUrl).toHaveBeenCalledTimes(createUrl.mock.calls.length);
+  });
+});
+

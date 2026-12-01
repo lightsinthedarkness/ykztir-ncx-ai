@@ -2,6 +2,7 @@ import { authFetch, parseErrorEnvelope } from "./auth-fetch";
 import type {
   ArchiveDocumentResponse,
   AssetListResponse,
+  AssetReviewStatus,
   AuditListResponse,
   AuditVerifyResponse,
   CloseSessionResponse,
@@ -19,6 +20,7 @@ import type {
   SessionListResponse,
   SimilarDocumentResponse,
   SopSegment,
+  SourceType,
   TokenResponse,
 } from "./types";
 
@@ -123,13 +125,13 @@ export const api = {
   createHandover(sessionId: string): Promise<HandoverResponse> {
     return requestJson<HandoverResponse>(
       "/api/v1/sessions/" + encodeURIComponent(sessionId) + "/handover",
-      jsonInit("POST", {}),
+      { method: "POST", headers: { Accept: "application/json" } },
     );
   },
 
   listDocuments(params: {
     segment?: SopSegment;
-    sourceType?: string;
+    sourceType?: SourceType;
     q?: string;
     includeArchived?: boolean;
     limit?: number;
@@ -178,7 +180,7 @@ export const api = {
   },
 
   listAssets(params: {
-    reviewStatus?: string;
+    reviewStatus?: AssetReviewStatus;
     docId?: string;
     limit?: number;
     cursor?: string;
@@ -198,10 +200,11 @@ export const api = {
     assetId: string,
     input: ReviewAssetDecisionInput,
   ): Promise<ReviewAssetResponse> {
+    const note = input.note?.trim() ?? "";
     const payload =
-      input.note === undefined
+      note.length === 0
         ? { decision: input.decision }
-        : { decision: input.decision, note: input.note };
+        : { decision: input.decision, note };
     return requestJson<ReviewAssetResponse>(
       "/api/v1/admin/assets/" + encodeURIComponent(assetId) + "/review",
       jsonInit("POST", payload),

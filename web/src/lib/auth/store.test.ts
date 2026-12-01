@@ -2,10 +2,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearSession,
+  commitRefreshedSession,
   ensureRefreshed,
   getAccessToken,
   getRefreshToken,
   getSession,
+  getSessionEpoch,
   revokeSession,
   setRefreshHandler,
   setSession,
@@ -19,6 +21,13 @@ const tokens: TokenResponse = {
   refresh_token: "refresh-1",
   expires_in: 900,
   user: { user_id: "user-1", username: "engineer", role: "user_kantor" },
+};
+
+const tokensB: TokenResponse = {
+  access_token: "access-b",
+  refresh_token: "refresh-b",
+  expires_in: 900,
+  user: { user_id: "user-b", username: "admin", role: "admin_sop" },
 };
 
 describe("auth store", () => {
@@ -63,7 +72,19 @@ describe("auth store", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
-  it("clears the session without touching cleanup", () => {
+  it("bumps the session epoch on every write", () => {
+    const start = getSessionEpoch();
+    setSession(tokens, 0);
+    expect(getSessionEpoch()).toBe(start + 1);
+    clearSession();
+    expect(getSessionEpoch()).toBe(start + 2);
+    setSession(tokensB, 0);
+    expect(getSessionEpoch()).toBe(start + 3);
+    revokeSession();
+    expect(getSessionEpoch()).toBe(start + 4);
+  });
+
+  it("clears the session and releases every stream", () => {
     const controller = new AbortController();
     registerAbort(controller);
     setSession(tokens, 0);
@@ -71,7 +92,7 @@ describe("auth store", () => {
     clearSession();
 
     expect(getAccessToken()).toBeNull();
-    expect(controller.signal.aborted).toBe(false);
+    expect(controller.signal.aborted).toBe(true);
   });
 
   it("revokes a session by aborting streams and clearing state", () => {
@@ -86,6 +107,28 @@ describe("auth store", () => {
     expect(controller.signal.aborted).toBe(true);
     expect(getSession().accessToken).toBeNull();
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("commits a refresh only for the epoch that started it", () => {
+    setSession(tokens, 0);
+    const expectedEpoch = getSessionEpoch();
+
+    expect(commitRefreshedSession(expectedEpoch, tokensB, 0)).toBe(true);
+    expect(getAccessToken()).toBe("access-b");
+
+    const staleEpoch = getSessionEpoch();
+    clearSession();
+    expect(commitRefreshedSession(staleEpoch, tokensB, 0)).toBe(false);
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("refuses a refresh commit once the session was cleared", () => {
+    setSession(tokens, 0);
+    const expectedEpoch = getSessionEpoch();
+    clearSession();
+
+    expect(commitRefreshedSession(expectedEpoch, tokensB, 0)).toBe(false);
+    expect(getSession().user).toBeNull();
   });
 
   it("resolves false when no refresh handler is registered", async () => {
@@ -119,5 +162,26 @@ describe("auth store", () => {
     await ensureRefreshed();
 
     expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets an in-flight refresh when the session is reset", async () => {
+    let release: (value: boolean) => void = () => undefined;
+    const handler = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          release = resolve;
+        }),
+    );
+    setRefreshHandler(handler);
+
+    const pending = ensureRefreshed();
+    clearSession();
+    release(true);
+    await pending;
+
+    const next = ensureRefreshed();
+    expect(handler).toHaveBeenCalledTimes(2);
+    release(true);
+    await next;
   });
 });

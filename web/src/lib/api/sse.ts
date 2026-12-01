@@ -32,6 +32,9 @@ export interface StreamResult {
  * so this reads the body manually and stops at the first done event. HTTP 200 with
  * event: error is a normal in-turn failure and is surfaced through onError; a pre-turn
  * failure arrives as non-2xx JSON and is thrown as ApiError.
+ *
+ * The stream is cancelled and its reader released on every exit path, including abort and
+ * thrown errors, so the cleanup registry never keeps a dead controller.
  */
 export async function streamMessage(
   sessionId: string,
@@ -40,12 +43,19 @@ export async function streamMessage(
   options: { signal?: AbortSignal } = {},
 ): Promise<StreamResult> {
   const controller = new AbortController();
+  if (options.signal?.aborted === true) {
+    controller.abort();
+  }
   const unregister = registerAbort(controller);
   const forwardAbort = () => {
     controller.abort();
   };
   options.signal?.addEventListener("abort", forwardAbort, { once: true });
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   try {
+    if (controller.signal.aborted) {
+      throw new DOMException("the stream was aborted before it started", "AbortError");
+    }
     const response = await authFetch(
       "/api/v1/sessions/" + encodeURIComponent(sessionId) + "/messages",
       {
@@ -66,13 +76,17 @@ export async function streamMessage(
         message: "this browser cannot stream responses",
       });
     }
-    const reader = stream.getReader();
+    reader = stream.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) {
-        break;
+        buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+        if (buffer.trim().length === 0) {
+          return { sawDone: false };
+        }
+        return { sawDone: dispatchEvent(buffer, handlers) };
       }
       buffer = (buffer + decoder.decode(chunk.value, { stream: true })).replace(
         /\r\n/g,
@@ -83,15 +97,21 @@ export async function streamMessage(
         const rawEvent = buffer.slice(0, separator);
         buffer = buffer.slice(separator + 2);
         if (dispatchEvent(rawEvent, handlers)) {
-          await reader.cancel();
+          await reader.cancel().catch(() => undefined);
           return { sawDone: true };
         }
         separator = buffer.indexOf("\n\n");
       }
     }
-    return { sawDone: false };
   } finally {
     options.signal?.removeEventListener("abort", forwardAbort);
+    if (reader !== null) {
+      try {
+        reader.releaseLock();
+      } catch {
+        // The stream is already closed or cancelled; releasing is best-effort.
+      }
+    }
     unregister();
   }
 }

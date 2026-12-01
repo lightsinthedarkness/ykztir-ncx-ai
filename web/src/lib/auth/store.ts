@@ -4,6 +4,10 @@ import type { SessionUser, TokenResponse } from "../api/types";
 /**
  * Memory-only session (spec D1): tokens are never written to localStorage, sessionStorage,
  * IndexedDB or a cookie, so a reload intentionally requires a fresh login.
+ *
+ * Every write bumps a monotonic epoch. A refresh response is only committed when the epoch
+ * it captured is still current, so a logout, revoke or re-login that happened while the
+ * refresh was in flight can never resurrect the old user.
  */
 export interface Session {
   accessToken: string | null;
@@ -23,12 +27,17 @@ const emptySession = (): Session => ({
 });
 
 let session: Session = emptySession();
+let sessionEpoch = 0;
 const listeners = new Set<Listener>();
 let refreshHandler: RefreshHandler | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
 
 export function getSession(): Session {
   return session;
+}
+
+export function getSessionEpoch(): number {
+  return sessionEpoch;
 }
 
 export function getAccessToken(): string | null {
@@ -39,7 +48,7 @@ export function getRefreshToken(): string | null {
   return session.refreshToken;
 }
 
-export function setSession(tokens: TokenResponse, now: number = Date.now()): void {
+function applySession(tokens: TokenResponse, now: number): void {
   session = {
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
@@ -50,12 +59,26 @@ export function setSession(tokens: TokenResponse, now: number = Date.now()): voi
     },
     expiresAt: now + tokens.expires_in * 1000,
   };
+  sessionEpoch += 1;
+  refreshInFlight = null;
   notify();
 }
 
-export function clearSession(): void {
+function resetSession(): void {
   session = emptySession();
+  sessionEpoch += 1;
+  refreshInFlight = null;
   notify();
+}
+
+export function setSession(tokens: TokenResponse, now: number = Date.now()): void {
+  applySession(tokens, now);
+}
+
+/** Clears state and releases every stream and blob URL owned by the session. */
+export function clearSession(): void {
+  cleanupAll();
+  resetSession();
 }
 
 /**
@@ -63,9 +86,24 @@ export function clearSession(): void {
  * every object URL is revoked before subscribers hear about it.
  */
 export function revokeSession(): void {
-  session = emptySession();
   cleanupAll();
-  notify();
+  resetSession();
+}
+
+/**
+ * Commits a refresh result only when the session is still the one that started the
+ * refresh. Returns false for a stale epoch or a session that was cleared meanwhile.
+ */
+export function commitRefreshedSession(
+  expectedEpoch: number,
+  tokens: TokenResponse,
+  now: number = Date.now(),
+): boolean {
+  if (sessionEpoch !== expectedEpoch || session.refreshToken === null) {
+    return false;
+  }
+  applySession(tokens, now);
+  return true;
 }
 
 export function subscribe(listener: Listener): () => void {
@@ -85,14 +123,17 @@ export function setRefreshHandler(handler: RefreshHandler | null): void {
  * Resolves false when no handler is registered or the refresh did not succeed.
  */
 export function ensureRefreshed(): Promise<boolean> {
-  if (!refreshHandler) {
+  if (refreshHandler === null) {
     return Promise.resolve(false);
   }
-  if (!refreshInFlight) {
+  if (refreshInFlight === null) {
     const handler = refreshHandler;
-    refreshInFlight = handler().finally(() => {
-      refreshInFlight = null;
+    const pending = handler().finally(() => {
+      if (refreshInFlight === pending) {
+        refreshInFlight = null;
+      }
     });
+    refreshInFlight = pending;
   }
   return refreshInFlight;
 }

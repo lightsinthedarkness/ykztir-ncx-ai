@@ -196,3 +196,56 @@ describe("api client", () => {
     await expect(api.updateGap("missing", "triaged")).rejects.toBeInstanceOf(ApiError);
   });
 });
+
+describe("api client hardening", () => {
+  beforeEach(() => {
+    cleanupAll();
+    clearSession();
+    vi.unstubAllGlobals();
+  });
+
+  it("encodes path ids that contain reserved characters", async () => {
+    const calls = stubFetch(jsonOk({ doc_id: "d", consistent: true, registry_version: 1, vector_version: 1 }));
+    await api.documentConsistency("doc/1?a=b");
+    expect(calls[0]?.url).toBe("/api/v1/admin/documents/doc%2F1%3Fa%3Db/consistency");
+  });
+
+  it("posts the handover without a body and trims the review note", async () => {
+    const handoverCalls = stubFetch(jsonOk({ handover_id: "h", markdown: "#", citations: [] }));
+    await api.createHandover("s-1");
+    expect(handoverCalls[0]?.init.body).toBeUndefined();
+    expect(handoverCalls[0]?.url).toBe("/api/v1/sessions/s-1/handover");
+
+    const reviewCalls = stubFetch(
+      jsonOk({ asset_id: "a", review_status: "approved", reviewed_at: null }),
+    );
+    await api.reviewAsset("a-1", { decision: "approved", note: "   " });
+    await api.reviewAsset("a-1", { decision: "approved", note: "  blur  " });
+    expect(bodyOf(reviewCalls[0]!)).toEqual({ decision: "approved" });
+    expect(bodyOf(reviewCalls[1]!)).toEqual({ decision: "approved", note: "blur" });
+  });
+
+  it("surfaces AUDIT_CHAIN_BROKEN details from the 500 response", async () => {
+    stubFetch(
+      new Response(
+        JSON.stringify({
+          error: {
+            code: "AUDIT_CHAIN_BROKEN",
+            message: "the audit hash chain is broken",
+            request_id: "r-9",
+            details: { first_broken_seq: 7, checked: 9 },
+          },
+        }),
+        { status: 500, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    await expect(api.verifyAudit({ fromSeq: 1 })).rejects.toMatchObject({
+      code: "AUDIT_CHAIN_BROKEN",
+      status: 500,
+      requestId: "r-9",
+      details: { first_broken_seq: 7, checked: 9 },
+    });
+  });
+});
+

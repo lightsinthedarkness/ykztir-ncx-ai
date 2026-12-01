@@ -266,6 +266,59 @@ fn a_multiline_password_element_is_never_flushed_before_its_close_tag() {
 }
 
 #[test]
+fn a_split_pem_closer_never_flushes_the_body_early() {
+    let begin = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+    let mut scrubber = SecretStreamScrubber::new();
+    let mut emitted = String::new();
+    for delta in [
+        format!("{begin}\n"),
+        "MIIEowIBAAKCAQEA-split-body\n".to_string(),
+        "-----END ".to_string(),
+        "PRIVATE KEY-----".to_string(),
+        "\n".to_string(),
+    ] {
+        emitted.push_str(&scrubber.push(&delta));
+    }
+    emitted.push_str(&scrubber.finish());
+    assert!(
+        !emitted.contains("MIIEowIBAAKCAQEA-split-body"),
+        "split PEM closer leaked the body: {emitted}"
+    );
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+}
+
+#[test]
+fn xml_password_without_trailing_newline_and_namespaced_tags_are_redacted() {
+    // 1. Closing tag arrives without trailing newline in the same delta.
+    let mut plain = SecretStreamScrubber::new();
+    let mut emitted = String::new();
+    for delta in ["<Password>\n", "no-nl-secret\n", "</Password", ">"] {
+        emitted.push_str(&plain.push(delta));
+    }
+    emitted.push_str(&plain.finish());
+    assert!(!emitted.contains("no-nl-secret"), "leaked: {emitted}");
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+
+    // 2. Namespace-prefixed `<ns:Password>` streamed line-by-line.
+    let mut ns = SecretStreamScrubber::new();
+    let mut ns_emitted = String::new();
+    for delta in ["<ns:Password>\n", "ns-secret-val\n", "</ns:Password>\n"] {
+        ns_emitted.push_str(&ns.push(delta));
+    }
+    ns_emitted.push_str(&ns.finish());
+    assert!(
+        !ns_emitted.contains("ns-secret-val"),
+        "leaked: {ns_emitted}"
+    );
+    assert!(ns_emitted.contains("<REDACTED_SECRET>"));
+
+    // 3. Self-closing `<Password/>` does not wedge subsequent streaming flushes.
+    let mut self_close = SecretStreamScrubber::new();
+    let first = self_close.push("<Password/>\n");
+    assert_eq!(first, "<Password/>\n");
+}
+
+#[test]
 fn a_bearer_token_split_at_a_period_is_redacted() {
     let mut scrubber = SecretStreamScrubber::new();
     let mut emitted = String::new();

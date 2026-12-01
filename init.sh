@@ -50,10 +50,17 @@ if [[ -f "Cargo.toml" ]]; then
   echo "=== Running Rust blocking quality gates (CONSTRAINTS.md) ==="
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
-  cargo test --workspace
-  cargo test zero_db_policy
-  command -v cargo-llvm-cov >/dev/null 2>&1 || { echo "[FAIL] cargo-llvm-cov required for >=80% coverage gate" >&2; exit 1; }
-  cargo llvm-cov --workspace --fail-under-lines 80
+  if [[ -n "${TRIAGE_TEST_DATABASE_URL:-}" ]]; then
+    cargo test --workspace -- --test-threads=1
+    cargo test zero_db_policy
+    command -v cargo-llvm-cov >/dev/null 2>&1 || { echo "[FAIL] cargo-llvm-cov required for >=80% coverage gate" >&2; exit 1; }
+    cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1
+  else
+    cargo test --workspace
+    cargo test zero_db_policy
+    command -v cargo-llvm-cov >/dev/null 2>&1 || { echo "[FAIL] cargo-llvm-cov required for >=80% coverage gate" >&2; exit 1; }
+    cargo llvm-cov --workspace --fail-under-lines 80
+  fi
   command -v gitleaks >/dev/null 2>&1 || { echo "[FAIL] gitleaks required for secrets gate" >&2; exit 1; }
   gitleaks detect --source . --redact --no-banner
 else

@@ -22,6 +22,8 @@ export default defineConfig({
   build: {
     target: "es2022",
     sourcemap: false,
+    // Strict CSP `font-src 'self'` forbids `data:` font URIs; never inline assets into CSS/JS.
+    assetsInlineLimit: 0,
   },
   test: {
     environment: "jsdom",

@@ -84,7 +84,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["**/*.test.{ts,tsx}"],
+    files: ["**/*.test.{ts,tsx}", "playwright.config.ts", "e2e/**/*.ts"],
     languageOptions: { globals: { ...globals.browser, ...globals.node } },
   },
 );

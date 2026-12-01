@@ -8,6 +8,7 @@ import {
   getRefreshToken,
   getSession,
   getSessionEpoch,
+  getTerminationReason,
   revokeSession,
   setRefreshHandler,
   setSession,
@@ -129,6 +130,18 @@ describe("auth store", () => {
 
     expect(commitRefreshedSession(expectedEpoch, tokensB, 0)).toBe(false);
     expect(getSession().user).toBeNull();
+  });
+
+  it("records a security termination and clears it on the next login", () => {
+    revokeSession("security");
+    expect(getTerminationReason()).toBe("security");
+
+    setSession(tokens, 0);
+    expect(getTerminationReason()).toBeNull();
+
+    revokeSession("security");
+    clearSession();
+    expect(getTerminationReason()).toBeNull();
   });
 
   it("resolves false when no refresh handler is registered", async () => {

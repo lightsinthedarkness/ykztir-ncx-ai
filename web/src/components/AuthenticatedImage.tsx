@@ -62,7 +62,7 @@ export function AuthenticatedImage({
         }
         const reviewStatus = response.headers.get("x-review-status");
         const blob = await response.blob();
-        if (cancelled) {
+        if (cancelled || controller.signal.aborted) {
           return;
         }
         if (reviewStatus !== null) {

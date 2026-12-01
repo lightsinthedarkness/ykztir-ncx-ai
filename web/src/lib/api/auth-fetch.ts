@@ -66,9 +66,19 @@ export async function parseErrorEnvelope(response: Response): Promise<ApiError> 
   return toApiError(response.status, body, headerRequestId);
 }
 
-/** The bearer may only ever go to this origin: no scheme, no protocol-relative URL. */
+/**
+ * The bearer may only ever go to this origin. A WHATWG URL normalises a backslash to a
+ * slash, so "/\\evil.com" would otherwise become "//evil.com" off-origin; control
+ * characters are rejected for the same reason.
+ */
 function assertSameOrigin(path: string): void {
-  if (!path.startsWith("/") || path.startsWith("//")) {
+  const unsafeCharacter = path.includes("\\")
+    ? true
+    : Array.from(path).some((char) => {
+        const code = char.codePointAt(0) ?? 0;
+        return code <= 0x1f || code === 0x7f;
+      });
+  if (!path.startsWith("/") || path.startsWith("//") || unsafeCharacter) {
     throw new ApiError({
       status: 0,
       code: "INVALID_ARGUMENT",
@@ -138,7 +148,14 @@ export async function refreshAccessToken(): Promise<boolean> {
     });
     if (!response.ok) {
       if (response.status === 401 && getSessionEpoch() === expectedEpoch) {
-        revokeSession();
+        let reused = false;
+        try {
+          const error = await parseErrorEnvelope(response);
+          reused = error.code === "REFRESH_REUSE_DETECTED";
+        } catch {
+          reused = false;
+        }
+        revokeSession(reused ? "security" : undefined);
       }
       return false;
     }

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { createAppRouter, routes } from "./router";
@@ -151,6 +151,50 @@ describe("routes", () => {
   it("shows the not-found page for an unknown path", async () => {
     renderAt("/tidak-ada");
     await screen.findByRole("heading", { name: "Halaman tidak ditemukan" });
+  });
+
+
+  it("ignores a second logout click while the first is in flight", async () => {
+    setSession(engineer, 0);
+    let resolveLogout: () => void = () => undefined;
+    const logout = vi.spyOn(api, "logout").mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveLogout = resolve;
+      }),
+    );
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+
+    const button = screen.getByRole("button", { name: "Keluar" });
+    fireEvent.click(button);
+    fireEvent.click(button);
+
+    expect(logout).toHaveBeenCalledTimes(1);
+    resolveLogout();
+    await screen.findByRole("heading", { name: "Login Kantor" });
+  });
+
+  it("does not clobber a session that changed while logout was in flight", async () => {
+    setSession(engineer, 0);
+    let resolveLogout: () => void = () => undefined;
+    vi.spyOn(api, "logout").mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveLogout = resolve;
+      }),
+    );
+    const router = renderAt("/triage");
+    await screen.findByRole("heading", { name: "Workspace Triage" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Keluar" }));
+    act(() => {
+      setSession(admin, 0);
+    });
+    resolveLogout();
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/triage");
+    });
+    expect(getSession().accessToken).toBe("access-admin");
   });
 
   it("builds the browser router with the /app basename", () => {

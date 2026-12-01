@@ -2,7 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
-import { getAccessToken, setSession } from "../../lib/auth/store";
+import { ApiError } from "../../lib/api/types";
+import {
+  getAccessToken,
+  getTerminationReason,
+  setSession,
+} from "../../lib/auth/store";
 import { safeNext } from "../../lib/auth/safe-next";
 import { describeLoginError } from "./login-errors";
 import styles from "./LoginPage.module.css";
@@ -12,14 +17,30 @@ export function LoginPage() {
   const [searchParams] = useSearchParams();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(() =>
+    getTerminationReason() === "security"
+      ? "Sesi diakhiri karena alasan keamanan."
+      : null,
+  );
   const [submitting, setSubmitting] = useState(false);
+  const [retryAt, setRetryAt] = useState<number | null>(null);
   const usernameRef = useRef<HTMLInputElement>(null);
   const next = safeNext(searchParams.get("next"));
 
   useEffect(() => {
     usernameRef.current?.focus();
   }, []);
+
+  useEffect(() => {
+    if (retryAt === null) {
+      return;
+    }
+    const delay = Math.max(0, retryAt - Date.now());
+    const timer = setTimeout(() => setRetryAt(null), delay);
+    return () => clearTimeout(timer);
+  }, [retryAt]);
+
+  const coolingDown = retryAt !== null;
 
   if (getAccessToken() !== null) {
     return <Navigate to={next} replace />;
@@ -38,6 +59,26 @@ export function LoginPage() {
       navigate(next, { replace: true });
     } catch (caught) {
       setError(describeLoginError(caught));
+      setPassword("");
+      if (caught instanceof ApiError) {
+        const seconds = caught.details?.retry_after_secs;
+        if (
+          caught.code === "RATE_LIMITED" &&
+          typeof seconds === "number" &&
+          Number.isFinite(seconds) &&
+          seconds > 0
+        ) {
+          setRetryAt(Date.now() + seconds * 1000);
+        } else if (caught.code === "ACCOUNT_LOCKED") {
+          const lockedUntil = caught.details?.locked_until;
+          if (typeof lockedUntil === "string") {
+            const timestamp = Date.parse(lockedUntil);
+            if (Number.isFinite(timestamp) && timestamp > Date.now()) {
+              setRetryAt(timestamp);
+            }
+          }
+        }
+      }
     } finally {
       setSubmitting(false);
     }
@@ -81,7 +122,11 @@ export function LoginPage() {
               required
             />
           </div>
-          <button type="submit" className={styles.submit} disabled={submitting}>
+          <button
+            type="submit"
+            className={styles.submit}
+            disabled={submitting || coolingDown}
+          >
             {submitting ? "Memproses..." : "Masuk"}
           </button>
         </form>

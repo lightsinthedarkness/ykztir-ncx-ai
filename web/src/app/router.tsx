@@ -1,4 +1,4 @@
-import { createBrowserRouter, Navigate } from "react-router-dom";
+import { createBrowserRouter, Link, Navigate } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 import { AdminRoute } from "../components/AdminRoute";
 import { AppShell } from "../components/AppShell";
@@ -85,10 +85,11 @@ export const routes: RouteObject[] = [
   {
     path: "*",
     element: (
-      <PlaceholderPage
-        title="Halaman tidak ditemukan"
-        description="Periksa kembali alamat halaman."
-      />
+      <main>
+        <h1>Halaman tidak ditemukan</h1>
+        <p>Periksa kembali alamat halaman.</p>
+        <Link to="/triage">Kembali ke Triage</Link>
+      </main>
     ),
   },
 ];

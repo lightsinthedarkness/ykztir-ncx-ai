@@ -10,6 +10,7 @@ import {
   clearSession,
   getAccessToken,
   getRefreshToken,
+  getTerminationReason,
   revokeSession,
   setSession,
 } from "../auth/store";
@@ -416,6 +417,47 @@ describe("authFetch hardening", () => {
     expect(response.status).toBe(401);
     expect(getAccessToken()).toBeNull();
     expect(controller.signal.aborted).toBe(true);
+  });
+
+  it("rejects a backslash-smuggled origin", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(authFetch("/\\evil.com")).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+      status: 0,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("marks a reused refresh token as a security termination", async () => {
+    setSession(tokens, 0);
+    const fetchMock = vi.fn(async (url: string) =>
+      url === "/api/v1/auth/refresh"
+        ? jsonResponse(401, envelope("REFRESH_REUSE_DETECTED"))
+        : jsonResponse(401, envelope("UNAUTHORIZED")),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await authFetch("/api/v1/sessions");
+
+    expect(getTerminationReason()).toBe("security");
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it("does not mark a plain 401 refresh failure as security", async () => {
+    setSession(tokens, 0);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url === "/api/v1/auth/refresh"
+          ? jsonResponse(401, envelope("UNAUTHORIZED"))
+          : jsonResponse(401, envelope("UNAUTHORIZED")),
+      ),
+    );
+
+    await authFetch("/api/v1/sessions");
+
+    expect(getTerminationReason()).toBeNull();
   });
 });
 

@@ -51,60 +51,6 @@ kbd {
   font-size: var(--text-sm);
 }
 
-.app-shell {
-  display: flex;
-  flex-direction: column;
-  min-height: 100%;
-}
-
-.app-header {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-5);
-  background: var(--surface-raised);
-  border-bottom: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-1);
-}
-
-.app-brand {
-  font-weight: 600;
-  letter-spacing: 0.01em;
-}
-
-.app-main {
-  flex: 1;
-  width: min(100%, 72ch);
-  margin: 0 auto;
-  padding: var(--space-6) var(--space-5);
-}
-
-.app-lead {
-  color: var(--text-secondary);
-}
-
-.app-footer {
-  padding: var(--space-4) var(--space-5);
-  border-top: 1px solid var(--border-subtle);
-  color: var(--text-muted);
-  font-size: var(--text-sm);
-}
-
-.skip-link {
-  position: absolute;
-  left: -9999px;
-  top: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  background: var(--surface-raised);
-  border: 1px solid var(--border-control);
-  border-radius: var(--radius-sm);
-  z-index: 10;
-}
-
-.skip-link:focus {
-  left: var(--space-3);
-}
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

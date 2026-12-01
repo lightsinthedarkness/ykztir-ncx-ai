@@ -24,9 +24,15 @@ export function describeLoginError(error: unknown): string {
     }
     case "RATE_LIMITED": {
       const seconds = error.details?.retry_after_secs;
-      return typeof seconds === "number"
-        ? "Terlalu banyak percobaan. Coba lagi dalam " + String(seconds) + " detik."
-        : "Terlalu banyak percobaan login. Coba lagi nanti.";
+      if (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) {
+        return "Terlalu banyak percobaan. Coba lagi dalam " + String(Math.ceil(seconds)) + " detik.";
+      }
+      return "Terlalu banyak percobaan login. Coba lagi nanti.";
+    }
+    case "DEPENDENCY_UNAVAILABLE": {
+      const suffix =
+        error.requestId === undefined ? "" : " (ID permintaan: " + error.requestId + ")";
+      return "Layanan belum siap. Coba lagi beberapa saat" + suffix + ".";
     }
     default: {
       const suffix =

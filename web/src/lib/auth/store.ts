@@ -26,8 +26,11 @@ const emptySession = (): Session => ({
   expiresAt: null,
 });
 
+export type TerminationReason = "security";
+
 let session: Session = emptySession();
 let sessionEpoch = 0;
+let terminationReason: TerminationReason | null = null;
 const listeners = new Set<Listener>();
 let refreshHandler: RefreshHandler | null = null;
 let refreshInFlight: Promise<boolean> | null = null;
@@ -61,6 +64,7 @@ function applySession(tokens: TokenResponse, now: number): void {
   };
   sessionEpoch += 1;
   refreshInFlight = null;
+  terminationReason = null;
   notify();
 }
 
@@ -71,6 +75,11 @@ function resetSession(): void {
   notify();
 }
 
+/** Why the last session ended; the login page surfaces a security termination. */
+export function getTerminationReason(): TerminationReason | null {
+  return terminationReason;
+}
+
 export function setSession(tokens: TokenResponse, now: number = Date.now()): void {
   applySession(tokens, now);
 }
@@ -78,15 +87,17 @@ export function setSession(tokens: TokenResponse, now: number = Date.now()): voi
 /** Clears state and releases every stream and blob URL owned by the session. */
 export function clearSession(): void {
   cleanupAll();
+  terminationReason = null;
   resetSession();
 }
 
 /**
- * Ends the session for a security reason: state is cleared, every stream is aborted and
- * every object URL is revoked before subscribers hear about it.
+ * Ends the session immediately: state cleared, every stream aborted, every object URL
+ * revoked. A reason (for example a reused refresh token) is surfaced on the login page.
  */
-export function revokeSession(): void {
+export function revokeSession(reason?: TerminationReason): void {
   cleanupAll();
+  terminationReason = reason ?? null;
   resetSession();
 }
 

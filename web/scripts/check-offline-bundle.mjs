@@ -6,7 +6,9 @@
  * WebSocket endpoints as well as http(s):
  *   - .html / .css: no absolute URL at all except the four W3C namespace identifiers,
  *     and no protocol-relative reference (src="//", href="//", url(//)).
- *   - .js / .mjs: the same namespaces plus React 19 inert https://react.dev/errors/
+ *   - .js / .mjs: the same five W3C namespace identifiers plus the four audited
+ *     INERT_SCRIPT_URLS entries (react.dev/errors, github.com/ungap, reactrouter.com/en/main,
+ *     and the http://localhost base origin react-router uses to parse relative URLs)
  *     strings (message text, never requested).
  *   - .svg / .webmanifest / .json are scanned too, so a stray reference cannot hide.
  *
@@ -36,22 +38,47 @@ const NAMESPACE_PATHS = new Set([
 
 /**
  * Inert URLs that third-party runtime code embeds as documentation text or as a base for
- * URL parsing. None of them is ever fetched; the runtime Playwright check is authoritative.
+ * URL parsing: exactly four entries, each pinned by scheme, host, empty port and path.
+ * None of them is ever fetched; the runtime Playwright check is authoritative.
  */
 const INERT_SCRIPT_URLS = [
-  // React 19 error-decoder links in messages.
-  { host: "react.dev", matches: (pathname) => pathname.startsWith("/errors/") },
-  // react-router v7 warning about an IE11 polyfill.
-  { host: "github.com", matches: (pathname) => pathname.startsWith("/ungap/url-search-params") },
+  // React 19 error-decoder links inside messages.
+  {
+    protocol: "https:",
+    host: "react.dev",
+    matches: (url) => url.port === "" && url.pathname.startsWith("/errors/"),
+  },
+  // react-router v7 warning about an IE11 polyfill (the sentence ends with a period, which
+  // becomes part of the pathname, so both exact forms are accepted).
+  {
+    protocol: "https:",
+    host: "github.com",
+    matches: (url) =>
+      url.port === "" &&
+      (url.pathname === "/ungap/url-search-params" ||
+        url.pathname === "/ungap/url-search-params."),
+  },
   // react-router v7 documentation links inside console warnings.
-  { host: "reactrouter.com", matches: (pathname) => pathname.startsWith("/en/main/") },
-  // Base origin used by react-router when it parses relative URLs.
-  { host: "localhost", matches: (pathname) => pathname === "/" },
+  {
+    protocol: "https:",
+    host: "reactrouter.com",
+    matches: (url) => url.port === "" && url.pathname.startsWith("/en/main/"),
+  },
+  // Base origin react-router uses to parse relative URLs.
+  {
+    protocol: "http:",
+    host: "localhost",
+    matches: (url) =>
+      url.port === "" && url.pathname === "/" && url.search === "" && url.hash === "",
+  },
 ];
 
 function isInertScriptUrl(parsed) {
   return INERT_SCRIPT_URLS.some(
-    (rule) => parsed.hostname === rule.host && rule.matches(parsed.pathname),
+    (rule) =>
+      parsed.protocol === rule.protocol &&
+      parsed.hostname === rule.host &&
+      rule.matches(parsed),
   );
 }
 

@@ -65,7 +65,7 @@
   padding: var(--space-3);
   font: inherit;
   font-weight: 600;
-  color: #ffffff;
+  color: var(--accent-fg);
   background: var(--accent);
   border: 1px solid var(--accent);
   border-radius: var(--radius-md);

@@ -24,6 +24,8 @@
   --accent: #1f4e79;
   --accent-hover: #17405f;
   --focus-ring: #2563eb;
+  /* Text on --accent; 8.5:1 contrast on the light accent. */
+  --accent-fg: #ffffff;
 
   /* Semantic */
   --ok-fg: #1e7b4d;
@@ -92,6 +94,8 @@ html[data-theme="dark"] {
   --accent: #5a9bd8;
   --accent-hover: #7cb2e4;
   --focus-ring: #93c5fd;
+  /* Dark text on the light dark-mode accent; 6.9:1 on #5a9bd8, 9.4:1 on #7cb2e4. */
+  --accent-fg: #0b1220;
 
   --ok-fg: #7bd3a6;
   --ok-bg: #0f2a1d;

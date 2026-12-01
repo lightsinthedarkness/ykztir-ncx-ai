@@ -1,11 +1,11 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { LoginPage } from "./LoginPage";
 import { describeLoginError } from "./login-errors";
 import { api } from "../../lib/api/client";
 import { ApiError, type TokenResponse } from "../../lib/api/types";
-import { clearSession, getAccessToken, setSession } from "../../lib/auth/store";
+import { clearSession, getAccessToken, revokeSession, setSession } from "../../lib/auth/store";
 
 const engineer: TokenResponse = {
   access_token: "access-1",
@@ -210,6 +210,88 @@ describe("LoginPage", () => {
 
     await screen.findByText("gaps-home");
   });
+
+  it("clears the password after a failed attempt", async () => {
+    vi.spyOn(api, "login").mockRejectedValue(
+      new ApiError({ status: 401, code: "INVALID_CREDENTIALS", message: "bad" }),
+    );
+    renderLogin();
+    await submitCredentials();
+
+    await screen.findByRole("alert");
+    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
+  });
+
+  it("disables submit during the rate-limit cooldown and re-enables it", async () => {
+    vi.spyOn(api, "login").mockRejectedValue(
+      new ApiError({
+        status: 429,
+        code: "RATE_LIMITED",
+        message: "slow",
+        details: { retry_after_secs: 0.05 },
+      }),
+    );
+    renderLogin();
+    await submitCredentials();
+
+    await screen.findByRole("alert");
+    const button = screen.getByRole("button", { name: "Masuk" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+
+    await waitFor(
+      () => {
+        expect((screen.getByRole("button", { name: "Masuk" }) as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      },
+      { timeout: 2000 },
+    );
+  });
+
+  it("keeps submit disabled until a future locked_until", async () => {
+    vi.spyOn(api, "login").mockRejectedValue(
+      new ApiError({
+        status: 423,
+        code: "ACCOUNT_LOCKED",
+        message: "locked",
+        details: { locked_until: new Date(Date.now() + 60_000).toISOString() },
+      }),
+    );
+    renderLogin();
+    await submitCredentials();
+
+    await screen.findByRole("alert");
+    expect((screen.getByRole("button", { name: "Masuk" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+
+  it("ignores a duplicate form submit while the first request is pending", async () => {
+    let resolveLogin: (tokens: TokenResponse) => void = () => undefined;
+    const login = vi.spyOn(api, "login").mockReturnValue(
+      new Promise<TokenResponse>((resolve) => {
+        resolveLogin = resolve;
+      }),
+    );
+    renderLogin();
+    await submitCredentials();
+
+    const form = screen.getByRole("button", { name: "Memproses..." }).closest("form");
+    if (form === null) {
+      throw new Error("form not found");
+    }
+    fireEvent.submit(form);
+
+    expect(login).toHaveBeenCalledTimes(1);
+    resolveLogin(engineer);
+    await screen.findByText("triage-home");
+  });
+
+  it("surfaces a security termination on mount", () => {
+    revokeSession("security");
+    renderLogin();
+
+    expect(screen.getByRole("alert").textContent).toBe("Sesi diakhiri karena alasan keamanan.");
+  });
 });
 
 describe("describeLoginError", () => {
@@ -243,5 +325,38 @@ describe("describeLoginError", () => {
         new ApiError({ status: 429, code: "RATE_LIMITED", message: "x", details: { retry_after_secs: "30" } }),
       ),
     ).toBe("Terlalu banyak percobaan login. Coba lagi nanti.");
+  });
+
+  it("ceils a fractional retry window and rejects non-positive values", () => {
+    expect(
+      describeLoginError(
+        new ApiError({ status: 429, code: "RATE_LIMITED", message: "x", details: { retry_after_secs: 0.4 } }),
+      ),
+    ).toBe("Terlalu banyak percobaan. Coba lagi dalam 1 detik.");
+    for (const value of [0, -5, Number.POSITIVE_INFINITY]) {
+      expect(
+        describeLoginError(
+          new ApiError({ status: 429, code: "RATE_LIMITED", message: "x", details: { retry_after_secs: value } }),
+        ),
+      ).toBe("Terlalu banyak percobaan login. Coba lagi nanti.");
+    }
+  });
+
+  it("explains an unavailable dependency with the request id", () => {
+    expect(
+      describeLoginError(
+        new ApiError({
+          status: 503,
+          code: "DEPENDENCY_UNAVAILABLE",
+          message: "db down",
+          requestId: "req-77",
+        }),
+      ),
+    ).toBe("Layanan belum siap. Coba lagi beberapa saat (ID permintaan: req-77).");
+    expect(
+      describeLoginError(
+        new ApiError({ status: 503, code: "DEPENDENCY_UNAVAILABLE", message: "db down" }),
+      ),
+    ).toBe("Layanan belum siap. Coba lagi beberapa saat.");
   });
 });

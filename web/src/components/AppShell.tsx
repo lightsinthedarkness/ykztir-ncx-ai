@@ -1,7 +1,13 @@
 import { useSyncExternalStore, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { api } from "../lib/api/client";
-import { getRefreshToken, getSession, revokeSession, subscribe } from "../lib/auth/store";
+import {
+  getRefreshToken,
+  getSession,
+  getSessionEpoch,
+  revokeSession,
+  subscribe,
+} from "../lib/auth/store";
 import styles from "./AppShell.module.css";
 
 type Theme = "light" | "dark";
@@ -47,12 +53,17 @@ export function AppShell() {
     }
     setLoggingOut(true);
     const refreshToken = getRefreshToken();
+    const epoch = getSessionEpoch();
     try {
       await api.logout(refreshToken ?? undefined);
     } catch {
       // Best effort: the local session must end even if the server call fails.
     }
     setLoggingOut(false);
+    // A concurrent revoke/re-login already ended this session; do not clobber it.
+    if (getSessionEpoch() !== epoch) {
+      return;
+    }
     revokeSession();
     navigate("/login", { replace: true });
   };
@@ -82,17 +93,12 @@ export function AppShell() {
           <button type="button" className={styles.action} onClick={toggleTheme}>
             {theme === "dark" ? "Mode Terang" : "Mode Gelap"}
           </button>
-          <button
-            type="button"
-            className={styles.action}
-            onClick={() => void logout()}
-            disabled={loggingOut}
-          >
-            Keluar
+          <button type="button" className={styles.action} onClick={() => void logout()}>
+            {loggingOut ? "Keluar..." : "Keluar"}
           </button>
         </div>
       </header>
-      <main id="main" className={styles.main}>
+      <main id="main" tabIndex={-1} className={styles.main}>
         <Outlet />
       </main>
     </div>

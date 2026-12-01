@@ -2,11 +2,12 @@ import { createBrowserRouter, Link, Navigate } from "react-router-dom";
 import type { RouteObject } from "react-router-dom";
 import { AdminRoute } from "../components/AdminRoute";
 import { AppShell } from "../components/AppShell";
-import { PlaceholderPage } from "../components/PlaceholderPage";
 import { ProtectedRoute } from "../components/ProtectedRoute";
 import { LoginPage } from "../features/auth/LoginPage";
 import { AssetsReviewPage } from "../features/admin/AssetsReviewPage";
 import { DocumentsPage } from "../features/admin/DocumentsPage";
+import { GapsPage } from "../features/admin/GapsPage";
+import { AuditPage } from "../features/admin/AuditPage";
 import { TriageWorkspacePage } from "../features/triage/TriageWorkspacePage";
 
 /** The single route table; tests build a memory router from it. */
@@ -29,24 +30,8 @@ export const routes: RouteObject[] = [
               { index: true, element: <Navigate to="/admin/documents" replace /> },
               { path: "documents", element: <DocumentsPage /> },
               { path: "assets", element: <AssetsReviewPage /> },
-              {
-                path: "gaps",
-                element: (
-                  <PlaceholderPage
-                    title="SOP-Gap"
-                    description="Backlog SOP-Gap akan tampil di sini."
-                  />
-                ),
-              },
-              {
-                path: "audit",
-                element: (
-                  <PlaceholderPage
-                    title="Audit Log"
-                    description="Audit log dan verifikasi rantai hash akan tampil di sini."
-                  />
-                ),
-              },
+              { path: "gaps", element: <GapsPage /> },
+              { path: "audit", element: <AuditPage /> },
             ],
           },
         ],

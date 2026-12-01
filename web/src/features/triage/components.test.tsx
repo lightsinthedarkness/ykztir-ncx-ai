@@ -233,6 +233,27 @@ describe("MessageList", () => {
     expect(screen.getByRole("list", { name: "Sitasi SOP" })).toBeTruthy();
   });
 
+  it("never renders two SOP-Gap banners for the same no-match", () => {
+    render(
+      <MessageList
+        messages={[
+          message({
+            turn_index: 2,
+            role: "assistant",
+            citations: { status: "no_sop_match", hits: [], gap: null },
+          }),
+        ]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={null}
+        verdictKind="no_sop_match"
+      />,
+    );
+    expect(screen.getAllByRole("status", { name: "SOP-Gap" })).toHaveLength(1);
+  });
+
   it("maps timeout failures with the request id and session-closed reasons", () => {
     const { rerender } = render(
       <MessageList

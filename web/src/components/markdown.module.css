@@ -17,6 +17,21 @@
   padding-left: var(--space-5);
 }
 
+/* GFM tables scroll inside their own box instead of widening the page at 390px. */
+.markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.markdown th,
+.markdown td {
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+}
+
 .inlineCode {
   padding: 1px var(--space-1);
   color: var(--code-fg);
@@ -91,7 +106,7 @@
   align-items: center;
   justify-content: center;
   padding: var(--space-5);
-  background: rgba(16, 24, 40, 0.72);
+  background: var(--surface-scrim);
   z-index: 50;
 }
 

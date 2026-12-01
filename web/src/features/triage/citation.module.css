@@ -85,6 +85,10 @@
   border-radius: var(--radius-md);
 }
 
+.gapId {
+  font-family: var(--font-mono);
+}
+
 .gapTitle {
   margin: 0 0 var(--space-2);
   font-size: var(--text-md);

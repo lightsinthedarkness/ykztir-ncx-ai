@@ -5,6 +5,7 @@ import { SafeMarkdown } from "../../components/SafeMarkdown";
 import mdStyles from "../../components/markdown.module.css";
 import type { HandoverResponse } from "../../lib/api/types";
 import { CitationCardList } from "./CitationCardList";
+import { isTopModal, pushModal, trapTab } from "../../lib/modal-stack";
 import { toFailure } from "./useTriageSession";
 import type { StreamFailure } from "./types";
 import styles from "./citation.module.css";
@@ -24,25 +25,44 @@ export function HandoverModal({ sessionId, onClose }: HandoverModalProps) {
   const [state, setState] = useState<HandoverState>({ status: "loading" });
   const [copied, setCopied] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
 
   useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
+    const modal = pushModal();
     const onKey = (event: KeyboardEvent) => {
+      if (!isTopModal(modal.id)) {
+        return;
+      }
       if (event.key === "Escape") {
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === "Tab") {
+        trapTab(event, dialogRef.current);
       }
     };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      modal.release();
+      previouslyFocused?.focus();
+    };
+  }, []);
 
 
   useEffect(() => {
     let cancelled = false;
+    setState({ status: "loading" });
+    setCopied(false);
     void (async () => {
       try {
         const data = await api.createHandover(sessionId);
@@ -71,6 +91,7 @@ export function HandoverModal({ sessionId, onClose }: HandoverModalProps) {
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Handover Note"

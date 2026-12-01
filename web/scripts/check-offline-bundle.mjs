@@ -61,7 +61,8 @@ const INERT_SCRIPT_URLS = [
   {
     protocol: "https:",
     host: "github.com",
-    matches: (url) => url.port === "" && GITHUB_INERT_PATHS.has(url.pathname),
+    matches: (url) =>
+      url.port === "" && url.search === "" && GITHUB_INERT_PATHS.has(url.pathname),
   },
   // react-router v7 documentation links inside console warnings.
   {

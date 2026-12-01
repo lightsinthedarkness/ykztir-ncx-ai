@@ -56,7 +56,7 @@ export function TriageWorkspacePage() {
   const [sidebarFailure, setSidebarFailure] = useState<StreamFailure | null>(null);
   const [creating, setCreating] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
-  const [handoverOpen, setHandoverOpen] = useState(false);
+  const [handoverSessionId, setHandoverSessionId] = useState<string | null>(null);
   const [logPaste, setLogPaste] = useState("");
   const consumedRef = useRef<string | null>(null);
   const sessionsGeneration = useRef(0);
@@ -230,13 +230,16 @@ export function TriageWorkspacePage() {
                 type="button"
                 className={styles.ghostButton}
                 disabled={triage.stage !== "VERDICT" || triage.streaming}
-                onClick={() => setHandoverOpen(true)}
+                onClick={() => setHandoverSessionId(sessionId)}
               >
                 Buat Handover Note
               </button>
             </div>
-            {handoverOpen ? (
-              <HandoverModal sessionId={sessionId} onClose={() => setHandoverOpen(false)} />
+            {handoverSessionId === sessionId ? (
+              <HandoverModal
+                sessionId={sessionId}
+                onClose={() => setHandoverSessionId(null)}
+              />
             ) : null}
             <MessageList
               messages={triage.messages}

@@ -26,15 +26,21 @@ const NOTICE_LABEL: Record<string, string> = {
   CONTEXT_COMPACTED: "Konteks diringkas",
 };
 
+function withRequestId(label: string, failure: StreamFailure): string {
+  return failure.requestId === undefined
+    ? label
+    : label + " (ID permintaan: " + failure.requestId + ")";
+}
+
 function describeFailure(failure: StreamFailure): string {
   if (failure.code === "STAGE_CONFLICT") {
     if (failure.reason === "TURN_IN_FLIGHT") {
-      return "Giliran sebelumnya masih diproses.";
+      return withRequestId("Giliran sebelumnya masih diproses.", failure);
     }
     if (failure.reason === "SESSION_CLOSED") {
-      return "Sesi sudah ditutup.";
+      return withRequestId("Sesi sudah ditutup.", failure);
     }
-    return "Konflik tahap: " + (failure.reason ?? failure.message);
+    return withRequestId("Konflik tahap: " + (failure.reason ?? failure.message), failure);
   }
   const label = ERROR_LABEL[failure.code] ?? failure.code;
   const suffix =
@@ -64,6 +70,9 @@ export function MessageList({
   verdictKind = null,
   onReload,
 }: MessageListProps) {
+  const hasGapBanner =
+    citations?.status === "no_sop_match" ||
+    messages.some((message) => message.citations?.status === "no_sop_match");
   return (
     <section aria-label="Percakapan triage">
       {notices.length === 0 ? null : (
@@ -122,7 +131,7 @@ export function MessageList({
           Asisten sedang menjawab...
         </p>
       ) : null}
-      {verdictKind === "no_sop_match" ? <GapBanner gap={null} /> : null}
+      {verdictKind === "no_sop_match" && !hasGapBanner ? <GapBanner gap={null} /> : null}
       {citations === null ? null : <CitationCardList citations={citations} />}
     </section>
   );

@@ -30,6 +30,9 @@ export function CitationCardList({ citations }: CitationCardListProps) {
   if (citations.status === "no_sop_match") {
     return <GapBanner gap={citations.gap ?? null} />;
   }
+  if (citations.status === "none") {
+    return null;
+  }
 
   const close = () => {
     setActive(null);
@@ -39,10 +42,23 @@ export function CitationCardList({ citations }: CitationCardListProps) {
   return (
     <>
       <ul className={styles.list} aria-label="Sitasi SOP">
-        {citations.hits.map((hit) => (
-          <li key={hit.doc_id + ":" + String(hit.doc_version)} className={styles.card}>
+        {citations.hits.map((hit, index) => (
+          <li
+            key={
+              hit.doc_id +
+              ":" +
+              String(hit.doc_version) +
+              ":" +
+              hit.content_sha256 +
+              ":" +
+              String(index)
+            }
+            className={styles.card}
+          >
             <div className={styles.header}>
-              <h4 className={styles.title}>{hit.source_filename}</h4>
+              <h4 className={styles.title} title={hit.doc_id}>
+                {hit.source_filename}
+              </h4>
               <span className={styles.badge}>{hit.segment}</span>
               <span className={styles.badge}>{"v" + String(hit.doc_version)}</span>
             </div>
@@ -59,7 +75,7 @@ export function CitationCardList({ citations }: CitationCardListProps) {
             </p>
             {hit.asset_ids.length === 0 ? null : (
               <ul className={styles.thumbs}>
-                {hit.asset_ids.map((assetId) => {
+                {hit.asset_ids.map((assetId, assetIndex) => {
                   const src = "/api/v1/assets/" + encodeURIComponent(assetId);
                   const caption = hit.source_filename + " — " + hit.section_heading;
                   return (
@@ -67,7 +83,15 @@ export function CitationCardList({ citations }: CitationCardListProps) {
                       <button
                         type="button"
                         className={styles.thumbButton}
-                        aria-label={"Buka screenshot " + hit.section_heading}
+                        aria-label={
+                          "Buka screenshot " +
+                          hit.section_heading +
+                          " (" +
+                          String(assetIndex + 1) +
+                          "/" +
+                          String(hit.asset_ids.length) +
+                          ")"
+                        }
                         onClick={(event) => {
                           triggerRef.current = event.currentTarget;
                           setActive({ src, caption });

@@ -16,7 +16,10 @@ export function GapBanner({ gap = null }: GapBannerProps) {
       </p>
       {gap === null ? null : (
         <p className={styles.gapMeta}>
-          <span>{"Gap: " + gap.gap_id}</span>
+          <span>
+            {"Gap: "}
+            <span className={styles.gapId}>{gap.gap_id}</span>
+          </span>
           <span>{"Segmen: " + gap.segment}</span>
           <span>{"Kemunculan: " + String(gap.occurrence_count)}</span>
         </p>

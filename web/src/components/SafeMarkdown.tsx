@@ -16,12 +16,15 @@ const components: Components = {
     }
     return <code className={styles.inlineCode}>{children}</code>;
   },
+  // Markdown images are never rendered: an external <img> would break the no-CDN rule.
+  img: ({ alt }) => <span>{alt ?? ""}</span>,
   a: ({ href, children }) => {
     const safe = safeUrlTransform(href ?? "");
     if (safe.length === 0 || safe.startsWith("#")) {
       return <span>{children}</span>;
     }
-    if (safe.startsWith("http")) {
+    const lower = safe.toLowerCase();
+    if (lower.startsWith("http://") || lower.startsWith("https://")) {
       return (
         <a href={safe} target="_blank" rel="noopener noreferrer">
           {children}

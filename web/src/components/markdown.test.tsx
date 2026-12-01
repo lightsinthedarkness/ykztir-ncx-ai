@@ -119,6 +119,20 @@ describe("SafeMarkdown", () => {
     expect(relative.getAttribute("target")).toBeNull();
   });
 
+  it("normalises an upper-case scheme and still opens it safely", () => {
+    render(<SafeMarkdown markdown={"[palsu](HTTPS://evil.test/phish)"} />);
+    const link = screen.getByRole("link", { name: "palsu" });
+    expect(link.getAttribute("href")).toBe("https://evil.test/phish");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
+  it("never renders external markdown images", () => {
+    render(<SafeMarkdown markdown={"![pixel](https://evil.test/leak.png)"} />);
+    expect(document.querySelectorAll("img")).toHaveLength(0);
+    expect(screen.getByText("pixel")).toBeTruthy();
+  });
+
   it("opens external links in a new tab with noopener", () => {
     render(<SafeMarkdown markdown={"[portal](https://portal.example/x)"} />);
     const link = screen.getByRole("link", { name: "portal" });
@@ -145,6 +159,11 @@ describe("SafeMarkdown", () => {
     expect(screen.getByText("text")).toBeTruthy();
   });
 
+  it("accepts an extra class name", () => {
+    const view = render(<SafeMarkdown markdown="teks" className="extra" />);
+    expect(view.container.querySelector(".extra")).not.toBeNull();
+  });
+
   it("exposes the URL allowlist helper", () => {
     expect(safeUrlTransform("https://x.test/a")).toBe("https://x.test/a");
     expect(safeUrlTransform("http://x.test/a")).toBe("http://x.test/a");
@@ -156,6 +175,12 @@ describe("SafeMarkdown", () => {
     expect(safeUrlTransform("//evil.test")).toBe("");
     expect(safeUrlTransform("/app/x\\y")).toBe("");
     expect(safeUrlTransform("/app/x\n")).toBe("");
+    expect(safeUrlTransform("HTTPS://evil.test/phish")).toBe("https://evil.test/phish");
+    expect(safeUrlTransform("https://user:pass@evil.test")).toBe("");
+    expect(safeUrlTransform("https://")).toBe("");
+    expect(safeUrlTransform("https://evil.test/a b")).toBe("");
+    expect(safeUrlTransform("/app/../../etc/passwd")).toBe("");
+    expect(safeUrlTransform("/app/triage?x=1#y")).toBe("/app/triage?x=1#y");
   });
 });
 
@@ -178,5 +203,31 @@ describe("ScreenshotLightbox", () => {
 
     fireEvent.click(dialog);
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it("traps Tab inside the dialog", () => {
+    render(
+      <ScreenshotLightbox src="/api/v1/assets/a-1" alt="SOP" caption="SOP" onClose={vi.fn()} />,
+    );
+    const close = screen.getByRole("button", { name: "Tutup" });
+    close.focus();
+    const forward = new KeyboardEvent("keydown", { key: "Tab", cancelable: true });
+    fireEvent(document, forward);
+    expect(forward.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(close);
+  });
+
+  it("ignores Escape while another modal is on top", async () => {
+    const { pushModal } = await import("../lib/modal-stack");
+    const onClose = vi.fn();
+    render(
+      <ScreenshotLightbox src="/api/v1/assets/a-1" alt="SOP" caption="SOP" onClose={onClose} />,
+    );
+    const outer = pushModal();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    outer.release();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

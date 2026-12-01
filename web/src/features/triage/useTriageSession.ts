@@ -186,6 +186,14 @@ export function toFailure(caught: unknown): StreamFailure {
     if (typeof reason === "string") {
       failure.reason = reason;
     }
+    const firstBrokenSeq = caught.details?.first_broken_seq;
+    if (typeof firstBrokenSeq === "number") {
+      failure.firstBrokenSeq = firstBrokenSeq;
+    }
+    const checked = caught.details?.checked;
+    if (typeof checked === "number") {
+      failure.checked = checked;
+    }
     return failure;
   }
   return { code: "INTERNAL", message: "Tidak dapat menghubungi server." };

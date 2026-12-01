@@ -121,12 +121,60 @@ describe("DocumentsPage", () => {
     render(<DocumentsPage />);
     await screen.findByText("SOP HTTPS.docx");
 
-    fireEvent.click(screen.getByRole("button", { name: "Cek Konsistensi" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cek konsistensi doc-1" }));
     expect((await screen.findByRole("status")).textContent).toBe("Konsisten: registry v2 = vektor v2.");
 
     consistency.mockResolvedValueOnce({ doc_id: "doc-1", consistent: false, registry_version: 3, vector_version: 2 });
-    fireEvent.click(screen.getByRole("button", { name: "Cek Konsistensi" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cek konsistensi doc-1" }));
     expect((await screen.findByText(/Drift Terdeteksi/)).textContent).toContain("registry v3 vs vektor v2");
+  });
+
+
+  it("shows 'belum ada' when no vector version exists yet", async () => {
+    vi.spyOn(api, "documentConsistency").mockResolvedValue({
+      doc_id: "doc-1",
+      consistent: true,
+      registry_version: 2,
+      vector_version: null,
+    });
+    render(<DocumentsPage />);
+    await screen.findByText("SOP HTTPS.docx");
+    fireEvent.click(screen.getByRole("button", { name: "Cek konsistensi doc-1" }));
+    expect((await screen.findByRole("status")).textContent).toBe(
+      "Konsisten: registry v2 = vektor belum ada.",
+    );
+  });
+
+  it("sends only one archive request on a double click and locks the dialog", async () => {
+    let resolveArchive: (value: { doc_id: string; archived: boolean; points_deactivated: number }) => void = () => undefined;
+    const archive = vi.spyOn(api, "archiveDocument").mockReturnValue(
+      new Promise((resolve) => {
+        resolveArchive = resolve;
+      }),
+    );
+    render(<DocumentsPage />);
+    await screen.findByText("SOP HTTPS.docx");
+    fireEvent.click(screen.getByRole("button", { name: "Arsipkan doc-1" }));
+    const confirm = screen.getByRole("button", { name: "Arsipkan sekarang" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    expect(archive).toHaveBeenCalledTimes(1);
+    expect(
+      screen
+        .getAllByRole("button", { name: "Mengarsipkan..." })
+        .every((button) => (button as HTMLButtonElement).disabled),
+    ).toBe(true);
+
+    resolveArchive({ doc_id: "doc-1", archived: true, points_deactivated: 2 });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+  });
+
+  it("shows an empty state when the registry has no rows", async () => {
+    vi.mocked(api.listDocuments).mockResolvedValue({ items: [], next_cursor: null });
+    render(<DocumentsPage />);
+    expect(await screen.findByText("Tidak ada dokumen pada filter ini.")).toBeTruthy();
   });
 
   it("archives after an accessible confirmation and shows deactivated points", async () => {
@@ -134,7 +182,7 @@ describe("DocumentsPage", () => {
     render(<DocumentsPage />);
     await screen.findByText("SOP HTTPS.docx");
 
-    fireEvent.click(screen.getByRole("button", { name: "Arsipkan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Arsipkan doc-1" }));
     expect(screen.getByRole("dialog", { name: "Konfirmasi arsip dokumen" })).toBeTruthy();
 
     fireEvent.keyDown(document, { key: "Escape" });
@@ -143,13 +191,14 @@ describe("DocumentsPage", () => {
     });
     expect(api.archiveDocument).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Arsipkan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Arsipkan doc-1" }));
     fireEvent.click(screen.getByRole("button", { name: "Arsipkan sekarang" }));
 
     expect(await screen.findByText(/7 point dinonaktifkan/)).toBeTruthy();
     expect(api.archiveDocument).toHaveBeenCalledWith("doc-1");
     expect(screen.getByText("arsip")).toBeTruthy();
-    expect((screen.getByRole("button", { name: "Arsipkan" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Arsipkan doc-1" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("reports an archive failure with the request id", async () => {
@@ -158,7 +207,7 @@ describe("DocumentsPage", () => {
     );
     render(<DocumentsPage />);
     await screen.findByText("SOP HTTPS.docx");
-    fireEvent.click(screen.getByRole("button", { name: "Arsipkan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Arsipkan doc-1" }));
     fireEvent.click(screen.getByRole("button", { name: "Arsipkan sekarang" }));
 
     const alert = await screen.findByRole("alert");

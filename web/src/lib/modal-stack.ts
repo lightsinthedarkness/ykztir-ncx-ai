@@ -41,6 +41,11 @@ export function trapTab(event: KeyboardEvent, container: HTMLElement | null): vo
   if (first === undefined || last === undefined) {
     return;
   }
+  if (!container.contains(document.activeElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return;
+  }
   if (event.shiftKey && document.activeElement === first) {
     event.preventDefault();
     last.focus();

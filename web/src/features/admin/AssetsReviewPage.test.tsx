@@ -112,7 +112,7 @@ describe("AssetsReviewPage", () => {
     render(<AssetsReviewPage />);
     await screen.findByText("asset-1");
 
-    fireEvent.click(screen.getByRole("button", { name: "Perbesar pratinjau Konfigurasi" }));
+    fireEvent.click(screen.getByRole("button", { name: "Perbesar pratinjau asset-1 (Konfigurasi)" }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog.getAttribute("aria-modal")).toBe("true");
 
@@ -131,18 +131,37 @@ describe("AssetsReviewPage", () => {
     render(<AssetsReviewPage />);
     await screen.findByText("asset-1");
 
-    fireEvent.click(screen.getByRole("button", { name: "Setujui" }));
+    fireEvent.click(screen.getByRole("button", { name: "Setujui asset-1" }));
     await waitFor(() => {
       expect(review).toHaveBeenCalledWith("asset-1", { decision: "approved" });
     });
 
     review.mockResolvedValue({ asset_id: "asset-1", review_status: "rejected", reviewed_at: null });
     fireEvent.change(screen.getByLabelText("Catatan review"), { target: { value: "  blur  " } });
-    fireEvent.click(screen.getByRole("button", { name: "Tolak" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tolak asset-1" }));
     await waitFor(() => {
       expect(review).toHaveBeenLastCalledWith("asset-1", { decision: "rejected", note: "blur" });
     });
     expect(screen.getByText(/ditandai rejected/)).toBeTruthy();
+  });
+
+  it("sends only one review request on a double click", async () => {
+    let resolveReview: (value: { asset_id: string; review_status: "approved" | "rejected"; reviewed_at: string | null }) => void = () => undefined;
+    const review = vi.spyOn(api, "reviewAsset").mockReturnValue(
+      new Promise((resolve) => {
+        resolveReview = resolve;
+      }),
+    );
+    render(<AssetsReviewPage />);
+    await screen.findByText("asset-1");
+    const approve = screen.getByRole("button", { name: "Setujui asset-1" });
+    fireEvent.click(approve);
+    fireEvent.click(approve);
+    expect(review).toHaveBeenCalledTimes(1);
+    resolveReview({ asset_id: "asset-1", review_status: "approved", reviewed_at: null });
+    await waitFor(() => {
+      expect(screen.getByText(/ditandai approved/)).toBeTruthy();
+    });
   });
 
   it("explains a REVIEW_CONFLICT and refreshes the list", async () => {
@@ -154,7 +173,7 @@ describe("AssetsReviewPage", () => {
     await screen.findByText("asset-1");
     expect(list).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "Setujui" }));
+    fireEvent.click(screen.getByRole("button", { name: "Setujui asset-1" }));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("REVIEW_CONFLICT");

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
+import { ASSET_REVIEW_STATUSES } from "../../lib/api/wire";
 import type { AssetListResponse, AssetReviewStatus, AssetSummaryDto } from "../../lib/api/types";
 import { AuthenticatedImage } from "../../components/AuthenticatedImage";
 import { ScreenshotLightbox } from "../../components/ScreenshotLightbox";
@@ -46,6 +47,7 @@ export function AssetsReviewPage() {
   const [serverStatus, setServerStatus] = useState<Record<string, AssetReviewStatus>>({});
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
+  const savingRef = useRef<string | null>(null);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
   const generation = useRef(0);
 
@@ -53,6 +55,7 @@ export function AssetsReviewPage() {
     async (cursor: string | null) => {
       const requestGeneration = ++generation.current;
       setLoading(true);
+      setFailure(null);
       try {
         const params: {
           reviewStatus?: AssetReviewStatus;
@@ -75,6 +78,9 @@ export function AssetsReviewPage() {
         }
         setItems((previous) => (cursor === null ? page.items : mergeAssets(previous, page.items)));
         setNextCursor(page.next_cursor);
+        if (cursor === null) {
+          setServerStatus({});
+        }
       } catch (caught) {
         if (generation.current === requestGeneration) {
           setFailure(toFailure(caught));
@@ -93,6 +99,10 @@ export function AssetsReviewPage() {
   }, [load]);
 
   const decide = async (asset: AssetSummaryDto, decision: "approved" | "rejected") => {
+    if (savingRef.current !== null) {
+      return;
+    }
+    savingRef.current = asset.asset_id;
     setSavingId(asset.asset_id);
     setFailure(null);
     setNotice(null);
@@ -114,15 +124,21 @@ export function AssetsReviewPage() {
     } catch (caught) {
       const conflict = toFailure(caught);
       if (conflict.code === "REVIEW_CONFLICT") {
+        setServerStatus((previous) => {
+          const next = { ...previous };
+          delete next[asset.asset_id];
+          return next;
+        });
+        await load(null);
         setFailure({
           ...conflict,
           message: "Aset sudah ditinjau dengan keputusan berbeda. Daftar dimuat ulang.",
         });
-        await load(null);
       } else {
         setFailure(conflict);
       }
     } finally {
+      savingRef.current = null;
       setSavingId(null);
     }
   };
@@ -195,7 +211,9 @@ export function AssetsReviewPage() {
               <button
                 type="button"
                 className={styles.previewButton}
-                aria-label={"Perbesar pratinjau " + asset.section_heading}
+                aria-label={
+                  "Perbesar pratinjau " + asset.asset_id + " (" + asset.section_heading + ")"
+                }
                 onClick={() =>
                   setLightbox({
                     src: previewSrc,
@@ -208,10 +226,11 @@ export function AssetsReviewPage() {
                   alt={asset.section_heading}
                   className={styles.previewImage}
                   onReviewStatus={(headerStatus) => {
-                    setServerStatus((previous) => ({
-                      ...previous,
-                      [asset.asset_id]: headerStatus as AssetReviewStatus,
-                    }));
+                    const parsed = ASSET_REVIEW_STATUSES.find((item) => item === headerStatus);
+                    if (parsed === undefined) {
+                      return;
+                    }
+                    setServerStatus((previous) => ({ ...previous, [asset.asset_id]: parsed }));
                   }}
                 />
               </button>
@@ -233,6 +252,7 @@ export function AssetsReviewPage() {
                 <button
                   type="button"
                   className={styles.buttonPrimary}
+                  aria-label={"Setujui " + asset.asset_id}
                   disabled={savingId !== null}
                   onClick={() => void decide(asset, "approved")}
                 >
@@ -241,6 +261,7 @@ export function AssetsReviewPage() {
                 <button
                   type="button"
                   className={styles.button}
+                  aria-label={"Tolak " + asset.asset_id}
                   disabled={savingId !== null}
                   onClick={() => void decide(asset, "rejected")}
                 >
@@ -251,7 +272,9 @@ export function AssetsReviewPage() {
           );
         })}
       </ul>
-      {items.length === 0 ? <p className={styles.muted}>Tidak ada aset pada filter ini.</p> : null}
+      {!loading && items.length === 0 ? (
+        <p className={styles.muted}>Tidak ada aset pada filter ini.</p>
+      ) : null}
       {nextCursor === null ? null : (
         <button
           type="button"

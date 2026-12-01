@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { api } from "../../lib/api/client";
+import { isTopModal, pushModal, trapTab } from "../../lib/modal-stack";
 import { SOP_SEGMENTS, SOURCE_TYPES } from "../../lib/api/wire";
 import type {
   ConsistencyResponse,
@@ -54,13 +55,18 @@ export function DocumentsPage() {
   } | null>(null);
   const [consistencyLoading, setConsistencyLoading] = useState<string | null>(null);
   const [archiveTarget, setArchiveTarget] = useState<DocumentSummaryDto | null>(null);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
   const generation = useRef(0);
   const archiveButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const archivingRef = useRef<string | null>(null);
+  const similarGeneration = useRef(0);
 
   const load = useCallback(
     async (cursor: string | null) => {
       const requestGeneration = ++generation.current;
       setLoading(true);
+      setFailure(null);
       try {
         const params: {
           segment?: SopSegment;
@@ -105,15 +111,31 @@ export function DocumentsPage() {
     if (archiveTarget === null) {
       return;
     }
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     archiveButtonRef.current?.focus();
+    const modal = pushModal();
     const onKey = (event: KeyboardEvent) => {
+      if (!isTopModal(modal.id)) {
+        return;
+      }
       if (event.key === "Escape") {
         event.stopPropagation();
-        setArchiveTarget(null);
+        if (archivingRef.current === null) {
+          setArchiveTarget(null);
+        }
+        return;
+      }
+      if (event.key === "Tab") {
+        trapTab(event, dialogRef.current);
       }
     };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      modal.release();
+      previouslyFocused?.focus();
+    };
   }, [archiveTarget]);
 
   const searchSimilar = async (event: FormEvent<HTMLFormElement>) => {
@@ -122,6 +144,7 @@ export function DocumentsPage() {
     if (title.length === 0) {
       return;
     }
+    const requestGeneration = ++similarGeneration.current;
     setSimilarFailure(null);
     try {
       const params: { title: string; segment?: SopSegment; limit: number } = {
@@ -132,9 +155,13 @@ export function DocumentsPage() {
         params.segment = similarSegment;
       }
       const response = await api.similarDocuments(params);
-      setSimilar(response.items);
+      if (similarGeneration.current === requestGeneration) {
+        setSimilar(response.items);
+      }
     } catch (caught) {
-      setSimilarFailure(toFailure(caught));
+      if (similarGeneration.current === requestGeneration) {
+        setSimilarFailure(toFailure(caught));
+      }
     }
   };
 
@@ -152,11 +179,14 @@ export function DocumentsPage() {
   };
 
   const confirmArchive = async () => {
-    if (archiveTarget === null) {
+    if (archiveTarget === null || archivingRef.current !== null) {
       return;
     }
     const target = archiveTarget;
-    setArchiveTarget(null);
+    archivingRef.current = target.doc_id;
+    setArchivingId(target.doc_id);
+    setFailure(null);
+    setNotice(null);
     try {
       const result = await api.archiveDocument(target.doc_id);
       setItems((previous) =>
@@ -173,6 +203,10 @@ export function DocumentsPage() {
       );
     } catch (caught) {
       setFailure(toFailure(caught));
+    } finally {
+      archivingRef.current = null;
+      setArchivingId(null);
+      setArchiveTarget(null);
     }
   };
 
@@ -236,15 +270,15 @@ export function DocumentsPage() {
         <table className={styles.table}>
           <thead>
             <tr>
-              <th>Doc ID</th>
-              <th>Berkas</th>
-              <th>Segmen</th>
-              <th>Sumber</th>
-              <th>Versi</th>
-              <th>Chunk</th>
-              <th>Status</th>
-              <th>Diperbarui</th>
-              <th>Aksi</th>
+              <th scope="col">Doc ID</th>
+              <th scope="col">Berkas</th>
+              <th scope="col">Segmen</th>
+              <th scope="col">Sumber</th>
+              <th scope="col">Versi</th>
+              <th scope="col">Chunk</th>
+              <th scope="col">Status</th>
+              <th scope="col">Diperbarui</th>
+              <th scope="col">Aksi</th>
             </tr>
           </thead>
           <tbody>
@@ -271,6 +305,7 @@ export function DocumentsPage() {
                     <button
                       type="button"
                       className={styles.button}
+                      aria-label={"Cek konsistensi " + doc.doc_id}
                       disabled={consistencyLoading !== null}
                       onClick={() => void checkConsistency(doc.doc_id)}
                     >
@@ -279,10 +314,11 @@ export function DocumentsPage() {
                     <button
                       type="button"
                       className={styles.button}
-                      disabled={doc.is_archived}
+                      aria-label={"Arsipkan " + doc.doc_id}
+                      disabled={doc.is_archived || archivingId === doc.doc_id}
                       onClick={() => setArchiveTarget(doc)}
                     >
-                      Arsipkan
+                      {archivingId === doc.doc_id ? "Mengarsipkan..." : "Arsipkan"}
                     </button>
                   </div>
                 </td>
@@ -294,10 +330,25 @@ export function DocumentsPage() {
       {consistency === null ? null : (
         <p role="status" className={styles.banner + " " + (consistency.data.consistent ? styles.bannerOk : styles.bannerError)}>
           {consistency.data.consistent
-            ? "Konsisten: registry v" + String(consistency.data.registry_version) + " = vektor v" + String(consistency.data.vector_version ?? 0) + "."
-            : "Drift Terdeteksi: registry v" + String(consistency.data.registry_version) + " vs vektor v" + String(consistency.data.vector_version ?? 0) + "."}
+            ? "Konsisten: registry v" +
+              String(consistency.data.registry_version) +
+              " = vektor " +
+              (consistency.data.vector_version === null
+                ? "belum ada"
+                : "v" + String(consistency.data.vector_version)) +
+              "."
+            : "Drift Terdeteksi: registry v" +
+              String(consistency.data.registry_version) +
+              " vs vektor " +
+              (consistency.data.vector_version === null
+                ? "belum ada"
+                : "v" + String(consistency.data.vector_version)) +
+              "."}
         </p>
       )}
+      {!loading && items.length === 0 ? (
+        <p className={styles.muted}>Tidak ada dokumen pada filter ini.</p>
+      ) : null}
       {nextCursor === null ? null : (
         <button
           type="button"
@@ -365,8 +416,17 @@ export function DocumentsPage() {
         )}
       </section>
       {archiveTarget === null ? null : (
-        <div className={styles.dialogBackdrop} role="presentation">
+        <div
+          className={styles.dialogBackdrop}
+          role="presentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && archivingRef.current === null) {
+              setArchiveTarget(null);
+            }
+          }}
+        >
           <div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-label="Konfirmasi arsip dokumen"
@@ -389,9 +449,10 @@ export function DocumentsPage() {
                 ref={archiveButtonRef}
                 type="button"
                 className={styles.buttonPrimary}
+                disabled={archivingId !== null}
                 onClick={() => void confirmArchive()}
               >
-                Arsipkan sekarang
+                {archivingId === null ? "Arsipkan sekarang" : "Mengarsipkan..."}
               </button>
             </div>
           </div>

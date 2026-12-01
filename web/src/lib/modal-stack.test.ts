@@ -66,6 +66,17 @@ describe("modal stack", () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
+  it("pulls focus back into the dialog when it escaped", () => {
+    const dialog = twoButtonDialog();
+    const outside = document.createElement("button");
+    document.body.appendChild(outside);
+    outside.focus();
+    const event = new KeyboardEvent("keydown", { key: "Tab", cancelable: true });
+    trapTab(event, dialog);
+    expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(dialog.querySelector("button"));
+  });
+
   it("ignores a null container and a container without focusables", () => {
     const event = new KeyboardEvent("keydown", { key: "Tab", cancelable: true });
     expect(() => trapTab(event, null)).not.toThrow();

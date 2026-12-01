@@ -7,6 +7,9 @@ export interface StreamFailure {
   requestId?: string;
   /** Server-side reason for STAGE_CONFLICT (TURN_IN_FLIGHT / SESSION_CLOSED). */
   reason?: string;
+  /** AUDIT_CHAIN_BROKEN details. */
+  firstBrokenSeq?: number;
+  checked?: number;
 }
 
 export interface Notice {

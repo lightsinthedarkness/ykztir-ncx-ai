@@ -44,6 +44,12 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Module F5 — evals/ (Promptfoo harness, Node-only)
+evals/node_modules/
+evals/.pnpm-store/
+evals/results/
+evals/*.log
+
 # Module 4 — web/ (opendesign-web-portal)
 web/node_modules/
 web/dist/

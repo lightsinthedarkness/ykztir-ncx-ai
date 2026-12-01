@@ -22,7 +22,7 @@
 - **TUJUAN:** Menyediakan (a) Domain Context Pack Siebel 16 / Oracle 12c yang ter-anonymize dan dapat di-ingest, (b) Golden Benchmark 80–100 kasus yang tervalidasi skema + privasi, (c) harness Promptfoo offline yang menguji `triage-engine` lewat HTTP/SSE aktual beserta ambang keras `CONSTRAINTS.md`, (d) CI GitHub Actions yang menjalankan gate secrets/schema/web/rust, dan (e) code-splitting `web/` agar setiap chunk `vite build` < 500 kB tanpa melanggar CSP/offline/coverage/Playwright.
 - **DELIVERABLE:** Dokumen ini + [plan](../tasks/plan-domain-pack-and-evals.md) + [todo](../tasks/todo-domain-pack-and-evals.md). Implementasi (Task 0–7) **belum** dimulai pada putaran ini.
 - **BATASAN:** Tidak menulis kode Rust/JS, data kasus, workflow, atau mengubah `web/` pada putaran ini; tidak mengubah `CONSTRAINTS.md`; tidak menambah driver Oracle/SSH; tidak menyimpan IP/kredensial/order/nama pelanggan asli; tidak masuk F6; tidak push.
-- **ASUMSI:** Semua keputusan desain **DECIDED** (bagian 8, D1–D10). Satu-satunya nilai yang ditunda ke implementasi adalah **versi eksak paket npm** (Promptfoo/`yaml` — dikunci di lockfile hari implementasi, bagian 5.2) dan **SHA commit action CI** (dikunci saat Task 5, bagian 6.3); keduanya dicatat sebagai risiko, bukan asumsi tersembunyi.
+- **ASUMSI:** Semua keputusan desain **DECIDED** (bagian 8, D1–D13). Satu-satunya nilai yang ditunda ke implementasi adalah **versi eksak paket npm** (Promptfoo/`yaml` — dikunci di lockfile hari implementasi, bagian 5.2) dan **SHA commit action CI** (dikunci saat Task 5, bagian 6.3); keduanya dicatat sebagai risiko, bukan asumsi tersembunyi.
 
 ### 0.1 Hasil verifikasi kode aktual (mengikat; ditemukan saat menulis spec)
 

@@ -1,0 +1,31 @@
+# Fixture sintetis untuk validate_ci.mjs (Task 0, F5). SHA di bawah adalah
+# placeholder 40 karakter, bukan commit aksi nyata.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  secrets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000001
+      - run: echo gate
+  evals-schema:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000001
+      - uses: pnpm/action-setup@0000000000000000000000000000000000000002
+      - run: echo evals-schema
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000001
+      - run: echo web
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000001
+      - run: echo rust

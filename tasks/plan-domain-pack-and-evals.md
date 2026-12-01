@@ -4,7 +4,7 @@
 
 - **Module ID:** `domain-pack-and-evals` (`F5-domain-pack-and-evals`)
 - **Revision:** v2 — 2026-12-02, menutup 3 Critical + 5 Important + 4 Minor audit Gate G1 (049d569c)
-- **Approved Spec:** [spec/SPEC-domain-pack-and-evals.md](../spec/SPEC-domain-pack-and-evals.md) — v1 (K1–K8, D1–D10)
+- **Approved Spec:** [spec/SPEC-domain-pack-and-evals.md](../spec/SPEC-domain-pack-and-evals.md) — v2 (K1–K15, D1–D13)
 - **Task Checklist:** [tasks/todo-domain-pack-and-evals.md](todo-domain-pack-and-evals.md)
 - **Quality Contract:** [CONSTRAINTS.md](../CONSTRAINTS.md) — bagian 2 blocking gates & bagian 3 eval thresholds
 - **Upstream (DONE, `main` `d1961ca`):** `crates/sop-ingestion` CLI + `CommandSafeChunker`; `crates/triage-engine` 25 endpoint + SSE aktual; `web/` F4 (265 test, Playwright 7/7, chunk 555.668 B)

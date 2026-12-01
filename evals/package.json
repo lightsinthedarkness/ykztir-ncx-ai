@@ -1,0 +1,22 @@
+{
+  "name": "mo-ncx-evals",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Offline eval tooling for MO NCX SOP Triage (F5): validators, Promptfoo harness, seed/ingest scripts. Node >= 24, zero Python runtime.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test tests",
+    "validate:cases": "node scripts/validate_cases.mjs",
+    "validate:domain-pack": "node scripts/validate_domain_pack.mjs",
+    "validate:ci": "node scripts/validate_ci.mjs"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "promptfoo": "0.126.0"
+  }
+}

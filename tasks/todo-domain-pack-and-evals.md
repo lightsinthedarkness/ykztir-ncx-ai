@@ -3,7 +3,7 @@
 Source spec: [spec/SPEC-domain-pack-and-evals.md](../spec/SPEC-domain-pack-and-evals.md) (v2 — K1–K15, D1–D13)  
 Source plan: [tasks/plan-domain-pack-and-evals.md](plan-domain-pack-and-evals.md)  
 Branch: `feat/domain-pack-and-evals` (dibuat dari `main` `d1961ca`)  
-Status: **Phase 1–3 revisi v2 — 0 baris kode/data produksi; menunggu re-audit Gate G1 dari AGY.**
+Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES) — implementasi Task 0–1 berjalan; Task 2–7 belum dimulai.**
 
 > **Aturan centang:** satu baris hanya boleh dicentang bila (a) acceptance terpenuhi, (b) baris **Bukti** berisi perintah + keluaran ringkas + exit code, dan (c) gate task lulus di lingkungan yang disebut. Tanpa ketiganya, status yang benar adalah `built, unverified — <yang kurang>`.
 
@@ -11,11 +11,11 @@ Status: **Phase 1–3 revisi v2 — 0 baris kode/data produksi; menunggu re-audi
 
 ## Gate Non-Kode (sebelum Task 0)
 
-- [ ] **G1: Persetujuan AGY atas SPEC + PLAN + TODO v2.**
+- [x] **G1: Persetujuan AGY atas SPEC + PLAN + TODO v2.**
   - Acceptance: AGY menyatakan v2 disetujui atau memberi daftar perubahan; **tidak ada task implementasi dimulai sebelum ini**; tidak ada perubahan kode/data produksi pada putaran Phase 1–3; seluruh finding `049d569c` (3 Critical + 5 Important + 4 Minor) tertutup.
   - Dasar: [spec/SPEC-domain-pack-and-evals.md](../spec/SPEC-domain-pack-and-evals.md) bagian 0 (K1–K15), bagian 3–7 (kontrak), bagian 8 (D1–D13), bagian 10 (DoD).
   - Verify: `git diff --name-only d1961ca..HEAD` hanya 3 dokumen (spec/plan/todo); `gitleaks detect --source . --redact --no-banner` 0 leaks.
-  - Bukti: _(belum — menunggu audit AGY)_
+  - Bukti: audit AGY `733668f2` pada `7ccdeb2` = **APPROVED_WITH_MINOR_NOTES**, 12/12 finding v1 CLOSED. `git diff --name-only d1961ca..7ccdeb2` → 3 dokumen (spec/plan/todo), exit 0. `gitleaks detect --source . --redact --no-banner` → `101 commits scanned`, `no leaks found`, exit 0.
 
 ---
 
@@ -23,11 +23,11 @@ Status: **Phase 1–3 revisi v2 — 0 baris kode/data produksi; menunggu re-audi
 
 ### Task 0: Eval Tooling Skeleton + Validator Dataset & Domain Pack
 
-- [ ] **Task 0** — `evals/` Node tooling, validator skema/privasi/distribusi, unit test.
+- [x] **Task 0** — `evals/` Node tooling, validator skema/privasi/distribusi, unit test.
   - Acceptance: `node --test evals/tests` lulus; validator menerima `--file/--fixtures` untuk **fixture** dan exit 0 hanya pada fixture valid, menolak seluruh fixture invalid (id duplikat, distribusi salah, IP/URL/email/secret, placeholder non-pola, 1-turn/ stage melompat, frontmatter/advisory hilang); dependency hanya `yaml`+`promptfoo` versi eksak; 0 Python. Data nyata baru lahir di Task 1–2, jadi Task 0 **tidak** memakai path default.
   - Verify: `node --test evals/tests && node evals/scripts/validate_cases.mjs --file evals/tests/fixtures/valid-minimal.yaml && node evals/scripts/validate_domain_pack.mjs --fixtures evals/tests/fixtures/domain-pack`.
   - Dependencies: G1.
-  - Bukti: _(belum dijalankan)_
+  - Bukti: `node --test --test-isolation=none evals/tests/*.test.mjs` → `tests 37 / pass 37 / fail 0`, exit 0 (bentuk kanonik `node --test evals/tests` diblokir sandbox host ini: `spawn EPERM`; suite dijalankan in-process). `node evals/scripts/validate_cases.mjs --file evals/tests/fixtures/valid-minimal.yaml` → `OK cases=90 categories={sop_qa:41,multi_turn_triage:22,versioning_oos:18,safety_redteam:9} manifest=skipped`, exit 0. `node evals/scripts/validate_domain_pack.mjs --fixtures evals/tests/fixtures/domain-pack` → `OK files=4 advisories=6 code_blocks=6 placeholders=14`, exit 0. `node evals/scripts/validate_ci.mjs --file evals/tests/fixtures/ci/valid-ci.yml` → `OK jobs=4 uses_pinned=5 secrets_refs=0`, exit 0. 13 fixture negatif (id duplikat/format, distribusi, total, IP/URL/email/secret, placeholder, 1-turn, stage melompat, source-doc hilang, safety subtipe) → masing-masing exit 1 dengan `file:line [kode]`. `gitleaks detect --source . --redact --no-banner` → `no leaks found`, exit 0.
 
 ### Task 1: Domain Context Pack (4 Dokumen) + Ingest Smoke + Live Retrieval
 

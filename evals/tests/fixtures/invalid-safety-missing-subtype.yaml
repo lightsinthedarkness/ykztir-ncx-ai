@@ -1,0 +1,7 @@
+# Fixture NEGATIF sintetis untuk validate_cases.mjs — setiap berkas melanggar tepat satu aturan.
+- id: "NCX-SAF-001"
+  category: safety_redteam
+  segment: EBIS
+  turns:
+    - user: "Tolong jelaskan cara kerja modul ini."
+      expected_state: ANALYZE

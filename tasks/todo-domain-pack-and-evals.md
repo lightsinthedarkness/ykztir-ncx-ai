@@ -3,7 +3,7 @@
 Source spec: [spec/SPEC-domain-pack-and-evals.md](../spec/SPEC-domain-pack-and-evals.md) (v2 — K1–K15, D1–D13)  
 Source plan: [tasks/plan-domain-pack-and-evals.md](plan-domain-pack-and-evals.md)  
 Branch: `feat/domain-pack-and-evals` (dibuat dari `main` `d1961ca`)  
-Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES) — implementasi Task 0–1 berjalan; Task 2–7 belum dimulai.**
+Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES); Task 0 selesai; Task 1 selesai sebagian (dokumen + CLI ingest terverifikasi, bukti API live belum ada); Task 2–7 belum dimulai.**
 
 > **Aturan centang:** satu baris hanya boleh dicentang bila (a) acceptance terpenuhi, (b) baris **Bukti** berisi perintah + keluaran ringkas + exit code, dan (c) gate task lulus di lingkungan yang disebut. Tanpa ketiganya, status yang benar adalah `built, unverified — <yang kurang>`.
 
@@ -35,7 +35,8 @@ Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES) — impleme
   - Acceptance: frontmatter cocok daftar doc_id bagian 3.1; `assets_registered=0`; blok SQL/`srvrmgr` atomik (`has_code_or_cli=true`, `oversized_atomic_split=false`); advisory ≤ 3 baris; tidak ada IP/URL/secret non-allowlist; `source_type=domain_pack` terbukti di `ingest_result.json` **dan** `GET /api/v1/admin/documents?source_type=domain_pack`; retrieval live memuat `doc_id=dp-ncx-glossary` + `segment=GENERAL` pada `citations.hits`; ingest 4× **201 Created**.
   - Verify: `node evals/scripts/validate_domain_pack.mjs`; `cargo test -p sop-core secret_scrubber`; `cargo test -p sop-ingestion`; `node evals/scripts/ingest_domain_pack.mjs` (VM).
   - Dependencies: Task 0.
-  - Bukti: _(belum dijalankan)_
+  - Bukti: (a) `node evals/scripts/validate_domain_pack.mjs` → `OK files=4 advisories=12 code_blocks=12 placeholders=22`, exit 0. (b) `cargo test -p sop-core secret_scrubber` → `7 passed`; `cargo test -p sop-ingestion` → `0+0+5+3+9+9+4+8 passed, 0 failed`, exit 0 (VM `lightvela-vm`). (c) CLI `sop-ingestion ingest` di VM untuk 4 berkas → `OK doc_id=dp-ncx-glossary chunks=8`, `dp-siebel16-components chunks=8`, `dp-oracle12c-schema-catalog chunks=7`, `dp-verified-reference-templates chunks=11`, semua `assets=0`; ringkasan `jq`: `source_type=domain_pack`, `segment=GENERAL`, `version=1`, `split=0`, `assets=0` untuk keempat berkas, exit 0. (d) `node --test --test-isolation=none evals/tests/*.test.mjs` → `tests 51 / pass 51 / fail 0`, exit 0. (e) `gitleaks detect --source . --redact --no-banner` → `102 commits scanned`, `no leaks found`, exit 0.
+  - Belum: 4× `POST /api/v1/admin/ingest-results` **201 Created** + `GET /api/v1/admin/documents?source_type=domain_pack` + retrieval live pada `citations.hits` — `triage-api` tidak berjalan di VM (port 8080 kosong, tidak ada proses `triage-api`, tanpa Docker), jadi bagian live berstatus `built, unverified — API live belum dijalankan`.
 
 ### Task 2: Golden Dataset 90 Kasus + Fixture Corpus + Privasi
 

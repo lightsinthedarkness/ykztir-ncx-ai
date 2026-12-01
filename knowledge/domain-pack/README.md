@@ -9,7 +9,7 @@ Direktori ini menyimpan **file pengetahuan domain statis (read-only Markdown/YAM
 
 ---
 
-## Struktur File yang Direncanakan (Diisi Bertahap oleh Tim MO NCX)
+## Struktur File (v1 — konten sintetis, lolos validator offline)
 
 | File | Isi & Tujuan |
 | :--- | :--- |
@@ -19,3 +19,5 @@ Direktori ini menyimpan **file pengetahuan domain statis (read-only Markdown/YAM
 | `verified-reference-templates.md` | Kumpulan *few-shot* contoh referensi query diagnostik Oracle 12c (sintaks valid 12c) & referensi perintah `srvrmgr` untuk **disalin dan dijalankan manual oleh Engineer** (selalu ditandai sebagai referensi non-eksekusi). |
 
 Seluruh file di folder ini di-ingest ke Qdrant melalui **Modul #1 (`sop-ingestion`)** dengan tag segmen `GENERAL` dan tipe sumber `domain_pack` sehingga tersedia sebagai konteks pendukung resmi di setiap sesi triage.
+
+Status v1: keempat berkas sudah terisi dengan konten sintetis (tanpa nama pelanggan, kredensial, IP, atau nilai produksi). Divalidasi oleh `node evals/scripts/validate_domain_pack.mjs` (exit 0) dan di-ingest lewat CLI `sop-ingestion` dengan `--source-type domain-pack --segment GENERAL --doc-id dp-...`; hasilnya `source_type=domain_pack`, `assets=0`, `oversized_atomic_split=false`.

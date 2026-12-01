@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use sop_core::{scrub_secrets, sha256_bytes};
+use uuid::Uuid;
 
 use crate::audit::AuditSink;
 use crate::config::AgentLoopConfig;
@@ -19,9 +20,10 @@ use crate::state::{Citation, TriageSlots, TriageStage};
 use super::compaction::{
     estimate_tokens, CompactionInput, ContextCompactor, ConversationTurn, SessionDigest, TurnRole,
 };
-use super::parser::{ParseOutcome, ToolCall, ToolCallParser};
+use super::parser::{ParseOutcome, ToolCall, ToolCallParser, ToolParseError};
 use super::provider::{ChatMessage, CompletionRequest, TriageModelClient};
 use super::receipts::{canonical_json, ReceiptChain, ReceiptInput};
+use super::stream_scrubber::SecretStreamScrubber;
 use super::{sanitized_message, truncate_utf8, ToolObservation};
 
 /// System instruction that marks both framed blocks as data, not instructions.
@@ -100,6 +102,102 @@ impl TurnInput {
 #[async_trait::async_trait]
 pub trait LoopToolExecutor: Send + Sync {
     async fn execute(&self, call: &ToolCall) -> Result<String, TriageError>;
+}
+
+/// Receives the final answer as incremental deltas while the model streams.
+#[async_trait::async_trait]
+pub trait TokenSink: Send {
+    async fn emit(&mut self, delta: &str);
+}
+
+/// Forwards streamed deltas through the secret scrubber, but only once the reply can no
+/// longer become a tool call: a partial tool-call payload must never reach the user.
+struct TokenForwarder<'a> {
+    sink: &'a mut dyn TokenSink,
+    scrubber: SecretStreamScrubber,
+    held: String,
+    active: bool,
+}
+
+impl<'a> TokenForwarder<'a> {
+    fn new(sink: &'a mut dyn TokenSink) -> Self {
+        Self {
+            sink,
+            scrubber: SecretStreamScrubber::new(),
+            held: String::new(),
+            active: false,
+        }
+    }
+
+    async fn observe(&mut self, delta: &str) {
+        if self.active {
+            let safe = self.scrubber.push(delta);
+            if !safe.is_empty() {
+                self.sink.emit(&safe).await;
+            }
+            return;
+        }
+        self.held.push_str(delta);
+        if !could_still_be_tool_call(&self.held) {
+            self.active = true;
+            let held = std::mem::take(&mut self.held);
+            let safe = self.scrubber.push(&held);
+            if !safe.is_empty() {
+                self.sink.emit(&safe).await;
+            }
+        }
+    }
+
+    /// Emits the last buffered text only when the reply parsed as a plain answer.
+    async fn finish(mut self, emit_rest: bool) {
+        if !self.active {
+            if !emit_rest {
+                return;
+            }
+            self.active = true;
+            let held = std::mem::take(&mut self.held);
+            let safe = self.scrubber.push(&held);
+            if !safe.is_empty() {
+                self.sink.emit(&safe).await;
+            }
+        }
+        let rest = self.scrubber.finish();
+        if !rest.is_empty() {
+            self.sink.emit(&rest).await;
+        }
+    }
+}
+
+/// Every tool-call wire shape the parser accepts starts with one of these characters, so a
+/// reply that starts elsewhere can be streamed immediately.
+fn could_still_be_tool_call(text: &str) -> bool {
+    match text.trim_start().chars().next() {
+        None => true,
+        Some(first) => matches!(first, '{' | '[' | '`' | '<'),
+    }
+}
+
+async fn streamed_reply(
+    model: &dyn TriageModelClient,
+    parser: &ToolCallParser,
+    request: CompletionRequest,
+    sink: &mut dyn TokenSink,
+) -> Result<(String, u32, Result<ParseOutcome, ToolParseError>), TriageError> {
+    let mut stream = model.complete_stream(request).await?;
+    let mut accumulated = String::new();
+    let mut forwarder = TokenForwarder::new(sink);
+    while let Some(chunk) = stream.next_chunk().await {
+        let delta = chunk?;
+        accumulated.push_str(&delta);
+        forwarder.observe(&delta).await;
+    }
+    let reply = scrub_secrets(&accumulated);
+    let parsed = parser.parse(&reply);
+    forwarder
+        .finish(matches!(&parsed, Ok(ParseOutcome::NoToolCall)))
+        .await;
+    let estimated = u32::try_from(estimate_tokens(&accumulated)).unwrap_or(u32::MAX);
+    Ok((reply, estimated, parsed))
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +314,8 @@ pub struct AgentLoop {
     digest: Option<SessionDigest>,
     next_turn_index: u32,
     session_tokens: u32,
+    /// Authenticated caller attributed to every TOOL_RECEIPT written by this loop.
+    actor: Option<Uuid>,
 }
 
 impl AgentLoop {
@@ -240,7 +340,20 @@ impl AgentLoop {
             digest: None,
             next_turn_index: 0,
             session_tokens: 0,
+            actor: None,
         })
+    }
+
+    /// Attributes every TOOL_RECEIPT written by this loop to the authenticated caller.
+    pub fn with_actor(mut self, actor_user_id: Uuid) -> Self {
+        self.actor = Some(actor_user_id);
+        self
+    }
+
+    /// Replays the persisted session turns before the next model call.
+    pub fn seed_history(&mut self, turns: Vec<ConversationTurn>) {
+        self.next_turn_index = turns.iter().map(|turn| turn.turn_index).max().unwrap_or(0);
+        self.history = turns;
     }
 
     pub fn session_tokens(&self) -> u32 {
@@ -332,8 +445,29 @@ impl AgentLoop {
         Ok(true)
     }
 
-    /// Runs one turn. Provider failures abort; every stop condition is a typed error.
+    /// Runs one turn without streaming. Provider failures abort; every stop condition is a
+    /// typed error.
     pub async fn run_turn(&mut self, input: &TurnInput) -> Result<LoopOutcome, TriageError> {
+        self.run_loop(input, None).await
+    }
+
+    /// Runs one turn and forwards the final answer as incremental deltas.
+    ///
+    /// Tool-call steps are never streamed: a reply that can still become a tool call is held
+    /// back, so a partial tool-call payload can never reach the user as an answer.
+    pub async fn run_turn_streaming(
+        &mut self,
+        input: &TurnInput,
+        sink: &mut dyn TokenSink,
+    ) -> Result<LoopOutcome, TriageError> {
+        self.run_loop(input, Some(sink)).await
+    }
+
+    async fn run_loop(
+        &mut self,
+        input: &TurnInput,
+        mut sink: Option<&mut dyn TokenSink>,
+    ) -> Result<LoopOutcome, TriageError> {
         let started_ms = self.clock.now_ms();
         let mut steps: u8 = 0;
         let mut observations: Vec<ToolObservation> = Vec::new();
@@ -368,7 +502,11 @@ impl AgentLoop {
             if self.compact_history(input).await? {
                 compacted = true;
             }
-            let system = self.system_prompt();
+            let mut system = self.system_prompt();
+            system.push_str(&format!(
+                "\nStage: {}. Segment: {:?}. Answer only from SOP citations.",
+                input.stage, input.slots.segment
+            ));
             let messages = self.render_messages();
             let request = CompletionRequest {
                 system,
@@ -376,11 +514,19 @@ impl AgentLoop {
                 max_tokens: super::provider::DEFAULT_MAX_TOKENS,
                 temperature: 0.0,
             };
-            let response = self.model.complete(request).await?;
+            let (reply, estimated_tokens, parsed) = match sink.as_deref_mut() {
+                Some(sink) => {
+                    streamed_reply(self.model.as_ref(), &self.parser, request, sink).await?
+                }
+                None => {
+                    let response = self.model.complete(request).await?;
+                    let reply = scrub_secrets(&response.content);
+                    let parsed = self.parser.parse(&reply);
+                    (reply, response.estimated_tokens, parsed)
+                }
+            };
             steps = steps.saturating_add(1);
-            self.session_tokens = self
-                .session_tokens
-                .saturating_add(response.estimated_tokens);
+            self.session_tokens = self.session_tokens.saturating_add(estimated_tokens);
             if self.session_tokens > self.config.max_session_tokens {
                 return Err(TriageError::new(
                     TriageErrorCode::SessionTokenBudgetExhausted,
@@ -393,9 +539,7 @@ impl AgentLoop {
                     "turn exceeded wall_clock_ms",
                 ));
             }
-            let reply = scrub_secrets(&response.content);
-
-            let parsed = match self.parser.parse(&reply) {
+            let parsed = match parsed {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     let observation = error.to_observation("tool_call");
@@ -471,7 +615,7 @@ impl AgentLoop {
                                 .record(ReceiptInput {
                                     tool_name: &call.name,
                                     step: u32::from(steps),
-                                    actor_user_id: None,
+                                    actor_user_id: self.actor,
                                     arguments: &call.arguments,
                                     observed_result: &observed,
                                     full_result: &scrubbed_full,
@@ -510,7 +654,7 @@ impl AgentLoop {
                                 .record(ReceiptInput {
                                     tool_name: &call.name,
                                     step: u32::from(steps),
-                                    actor_user_id: None,
+                                    actor_user_id: self.actor,
                                     arguments: &call.arguments,
                                     observed_result: &observed_message,
                                     full_result: &observation.message,

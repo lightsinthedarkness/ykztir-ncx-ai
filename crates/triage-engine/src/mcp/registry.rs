@@ -158,6 +158,31 @@ impl ToolRegistry {
         principal: &McpPrincipal,
         now: DateTime<Utc>,
     ) -> ToolCallResult {
+        self.run(name, arguments, principal, now, true).await
+    }
+
+    /// One in-process invocation for the agent loop.
+    ///
+    /// The loop owns its own receipt chain and records the TOOL_RECEIPT itself (with the
+    /// step number and the actor), so this path must not write a second receipt.
+    pub async fn invoke(
+        &self,
+        name: &str,
+        arguments: &Value,
+        principal: &McpPrincipal,
+        now: DateTime<Utc>,
+    ) -> ToolCallResult {
+        self.run(name, arguments, principal, now, false).await
+    }
+
+    async fn run(
+        &self,
+        name: &str,
+        arguments: &Value,
+        principal: &McpPrincipal,
+        now: DateTime<Utc>,
+        with_receipt: bool,
+    ) -> ToolCallResult {
         let started = Instant::now();
         let outcome = self.dispatch(name, arguments, principal, now).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -178,6 +203,28 @@ impl ToolRegistry {
         let payload = crate::agent::receipts::scrub_json(&payload);
         let full_text = sop_core::scrub_secrets(&payload.to_string());
         let (text, truncated) = crate::agent::truncate_utf8(&full_text, self.max_result_bytes);
+        if !with_receipt {
+            let full_result_sha256 = sop_core::sha256_bytes(full_text.as_bytes());
+            let observation = match failure {
+                Some(error) => ToolObservation::failure(
+                    name,
+                    error.code,
+                    &error.message,
+                    retryable(error.code),
+                ),
+                None => ToolObservation::success(name, &text, full_result_sha256, 0, truncated),
+            };
+            let structured = if truncated || observation.is_error() {
+                None
+            } else {
+                Some(payload)
+            };
+            return ToolCallResult {
+                observation,
+                text,
+                structured,
+            };
+        }
         let receipt = {
             let mut chain = self.receipts.lock().await;
             chain

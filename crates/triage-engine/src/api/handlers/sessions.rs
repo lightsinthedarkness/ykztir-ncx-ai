@@ -5,7 +5,9 @@
 //! same outcome. The LLM provider chain can replace the reply text without changing the
 //! event contract.
 
+use std::convert::Infallible;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -16,9 +18,14 @@ use chrono::Utc;
 use opentelemetry::trace::{Span, Tracer};
 use serde_json::json;
 use sop_core::{scrub_secrets, SopSegment};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-use crate::agent::provider::{ChatMessage, CompletionRequest};
+use crate::agent::agent_loop::{AgentLoop, PromptChunk, TokenSink, TurnInput};
+use crate::agent::compaction::{ConversationTurn, TurnRole};
+use crate::agent::parser::ToolCallParser;
 use crate::api::handlers::request_id_from;
 use crate::api::models::{
     CloseSessionResponse, CreateSessionRequest, HandoverResponse, MessageDto, MessageQuery,
@@ -26,17 +33,19 @@ use crate::api::models::{
     SessionListQuery, SessionListResponse, SessionSummaryDto, TurnResponse,
 };
 use crate::api::sse::{
-    encode_events, CitationHit, CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent,
-    SseEvent, StageEvent, TokenEvent,
+    CitationHit, CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent, SseEvent,
+    StageEvent, TokenEvent,
 };
-use crate::api::state::ApiState;
+use crate::api::state::{ApiState, InFlightTurnGuard};
 use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::AuthUser;
 use crate::auth::rbac::Principal;
+use crate::config::AgentLoopConfig;
 use crate::db::repositories::sessions::{
     NewHandover, NewMessage, NewSession, SessionRecord, StageAdvance, StoredMessage,
 };
 use crate::error::{TriageError, TriageErrorCode};
+use crate::mcp::{tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry};
 use crate::retrieval::TurnQuery;
 use crate::state::{
     Citation, Confirmation, ConfirmedAnalysis, HeuristicRouter, RecordedGap, RouterRequest,
@@ -365,6 +374,252 @@ async fn stored_analysis(
     Ok(None)
 }
 
+/// Longest persisted history replayed to the model; the compactor folds it further.
+pub const MAX_HISTORY_TURNS: usize = 40;
+/// Bounded SSE event channel: a slow client slows the producer instead of growing memory.
+pub const SSE_EVENT_BUFFER: usize = 64;
+
+/// Writes events to one streaming response; a `None` sender drops them (JSON path).
+struct TurnEmitter {
+    sender: Option<mpsc::Sender<SseEvent>>,
+}
+
+impl TurnEmitter {
+    fn streaming(sender: mpsc::Sender<SseEvent>) -> Self {
+        Self {
+            sender: Some(sender),
+        }
+    }
+
+    async fn emit(&mut self, event: SseEvent) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(event).await;
+        }
+    }
+}
+
+/// Bridges the agent loop's token sink to SSE `token` events.
+struct EmitterTokenSink<'a> {
+    emitter: &'a mut TurnEmitter,
+    emitted: &'a mut bool,
+}
+
+#[async_trait::async_trait]
+impl TokenSink for EmitterTokenSink<'_> {
+    async fn emit(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        *self.emitted = true;
+        self.emitter
+            .emit(SseEvent::Token(TokenEvent {
+                delta: delta.to_string(),
+            }))
+            .await;
+    }
+}
+
+async fn conversation_history(
+    state: &ApiState,
+    session_id: Uuid,
+    stage: TriageStage,
+) -> Result<Vec<ConversationTurn>, TriageError> {
+    let messages = state.sessions.list_messages(session_id, None).await?;
+    let start = messages.len().saturating_sub(MAX_HISTORY_TURNS);
+    Ok(messages[start..]
+        .iter()
+        .enumerate()
+        .map(|(offset, message)| ConversationTurn {
+            turn_index: u32::try_from(start + offset + 1).unwrap_or(u32::MAX),
+            stage,
+            role: match message.role.as_str() {
+                "assistant" => TurnRole::Assistant,
+                "tool" => TurnRole::Tool,
+                _ => TurnRole::User,
+            },
+            // A prior user turn may contain a pasted log, so it is replayed inside the
+            // same untrusted-data frame as the current one instead of as raw instructions.
+            content: match message.role.as_str() {
+                "user" => crate::agent::frame_untrusted_log_paste(
+                    &scrub_secrets(&message.content),
+                    "prior_turn",
+                ),
+                _ => scrub_secrets(&message.content),
+            },
+            tool_name: None,
+            tool_result_sha256: None,
+            slot_delta: Vec::new(),
+        })
+        .collect())
+}
+
+/// Runs one model turn through the bounded agent loop and returns its final reply.
+///
+/// The boolean reports whether at least one SSE token delta was already emitted, so the
+/// caller never repeats the answer as a second token.
+/// The API turn deadline is the outer bound; the loop must never time out earlier than the
+/// deadline the operator configured (60 s by default, at most 120 s per the config range).
+fn agent_loop_config(state: &ApiState) -> AgentLoopConfig {
+    let mut config = AgentLoopConfig::default();
+    let deadline_ms =
+        u64::try_from(state.turn_timeout().as_millis()).unwrap_or(config.wall_clock_ms);
+    config.wall_clock_ms = deadline_ms.clamp(1_000, 120_000);
+    config
+}
+
+async fn run_agent_turn(
+    state: &ApiState,
+    principal: &Principal,
+    session: &SessionRecord,
+    triage: &crate::state::TriageState,
+    input: TurnInput,
+    sink: Option<&mut TurnEmitter>,
+) -> Result<(String, bool), TriageError> {
+    let model = state.model().ok_or_else(|| {
+        TriageError::new(TriageErrorCode::Internal, "the turn has no model to call")
+    })?;
+    let config = agent_loop_config(state);
+    let registry = Arc::new(ToolRegistry::new(
+        state.retrieval_service(),
+        state.gaps.clone(),
+        state.sessions.clone(),
+        state.documents.clone(),
+        state.assets.clone(),
+        state.auth.audit.clone(),
+        config.max_tool_result_bytes,
+    )?);
+    let executor = Arc::new(RegistryToolExecutor::new(
+        registry.clone(),
+        McpPrincipal::new(
+            principal.user_id,
+            principal.username.clone(),
+            principal.role,
+        ),
+    ));
+    let parser = ToolCallParser::new(tool_specs(&registry));
+    let mut agent = AgentLoop::new(
+        config,
+        Arc::clone(model),
+        executor,
+        parser,
+        state.auth.audit.clone(),
+        Arc::new(crate::agent::MonotonicClock::new()),
+    )?
+    .with_actor(principal.user_id);
+    agent.seed_history(conversation_history(state, session.session_id, triage.stage).await?);
+
+    let mut streamed = false;
+    let outcome = match sink {
+        Some(emitter) => {
+            let mut emitted = false;
+            let mut token_sink = EmitterTokenSink {
+                emitter,
+                emitted: &mut emitted,
+            };
+            let outcome = agent.run_turn_streaming(&input, &mut token_sink).await?;
+            streamed = emitted;
+            outcome
+        }
+        None => agent.run_turn(&input).await?,
+    };
+    Ok((outcome.reply, streamed))
+}
+
+async fn emit_terminal(
+    emitter: &mut TurnEmitter,
+    request_id: &str,
+    stage: TriageStage,
+    error: &TriageError,
+) {
+    emitter
+        .emit(SseEvent::Error(ErrorEvent {
+            code: error.code,
+            message: scrub_secrets(&error.message),
+            request_id: request_id.to_string(),
+        }))
+        .await;
+    emitter
+        .emit(SseEvent::Done(DoneEvent {
+            request_id: request_id.to_string(),
+            trace_id: None,
+            stage,
+            verdict_kind: None,
+            audit_seq: None,
+            partial: true,
+        }))
+        .await;
+}
+
+/// Everything one streamed turn needs after the handler has validated the request.
+struct StreamingTurn {
+    state: ApiState,
+    principal: Principal,
+    session: SessionRecord,
+    request: MessageRequest,
+    log_paste: Option<String>,
+    request_id: String,
+    guard: InFlightTurnGuard,
+    timeout: std::time::Duration,
+}
+
+fn sse_stream_response(turn: StreamingTurn) -> Response {
+    let StreamingTurn {
+        state,
+        principal,
+        session,
+        request,
+        log_paste,
+        request_id,
+        guard,
+        timeout,
+    } = turn;
+    let (sender, receiver) = mpsc::channel::<SseEvent>(SSE_EVENT_BUFFER);
+    let stream =
+        ReceiverStream::new(receiver).map(|event| Ok::<String, Infallible>(event.encode()));
+    let body = Body::from_stream(stream);
+    tokio::spawn(async move {
+        let _guard = guard;
+        let mut emitter = TurnEmitter::streaming(sender);
+        let started = tokio::time::timeout(
+            timeout,
+            run_turn(
+                &state,
+                &principal,
+                &session,
+                &request,
+                log_paste.as_deref(),
+                &request_id,
+                Some(&mut emitter),
+            ),
+        )
+        .await;
+        match started {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                let stage = TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
+                emit_terminal(&mut emitter, &request_id, stage, &error).await;
+            }
+            Err(_) => {
+                let stage = TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
+                let error = TriageError::new(
+                    TriageErrorCode::TurnTimeout,
+                    "the turn exceeded the wall clock",
+                );
+                emit_terminal(&mut emitter, &request_id, stage, &error).await;
+            }
+        }
+    });
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+}
+
 async fn run_turn(
     state: &ApiState,
     principal: &Principal,
@@ -372,7 +627,8 @@ async fn run_turn(
     request: &MessageRequest,
     log_paste: Option<&str>,
     request_id: &str,
-) -> Result<(Vec<SseEvent>, TurnResponse), TriageError> {
+    mut sink: Option<&mut TurnEmitter>,
+) -> Result<TurnResponse, TriageError> {
     let machine = StateMachine::default();
     let router = HeuristicRouter::new();
     let retrieval = state.retrieval_service();
@@ -414,6 +670,7 @@ async fn run_turn(
         .await?;
 
     let mut citations: Vec<crate::state::Citation> = Vec::new();
+    let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
     let mut retrieval_status: Option<String> = None;
     let mut reply;
     if let Some(refusal) = decision.refusal {
@@ -460,6 +717,7 @@ async fn run_turn(
                     },
                 )?;
                 citations = triage.citations.clone();
+                prompt_chunks = outcome.prompt_chunks.clone();
                 retrieval_status = Some(
                     if outcome.is_match() {
                         "matched"
@@ -531,31 +789,54 @@ async fn run_turn(
             }
         }
     }
+    // Stage and slots are known before the model runs, so a streaming client receives them
+    // immediately; the refusal path below still never calls the model or the loop.
+    if let Some(emitter) = sink.as_deref_mut() {
+        let missing = triage
+            .missing_slots()
+            .into_iter()
+            .map(|slot| slot.as_str().to_string())
+            .collect::<Vec<_>>();
+        emitter
+            .emit(SseEvent::Stage(StageEvent {
+                stage: triage.stage,
+                previous_stage,
+                fast_path: triage.fast_path,
+                turn_index,
+            }))
+            .await;
+        emitter
+            .emit(SseEvent::Slots(SlotsEvent {
+                slots: serde_json::to_value(&triage.slots).unwrap_or(json!({})),
+                missing,
+            }))
+            .await;
+    }
     // A refusal is a deterministic answer: the hostile/execution prompt must never reach
     // the provider, which would otherwise overwrite it with model text.
-    if let (None, Some(model)) = (decision.refusal, state.model()) {
-        let system = format!(
-            "{} Stage: {}. Segment: {:?}. Answer only from SOP citations.",
-            crate::agent::agent_loop::SYSTEM_FRAME_RULE,
-            triage.stage,
-            triage.slots.segment
-        );
-        let model_user_message = match log_paste {
-            Some(paste) => format!(
-                "{scrubbed_request}\n{}",
-                crate::agent::frame_untrusted_log_paste(paste, "user_paste")
-            ),
-            None => scrubbed_request,
+    let mut tokens_streamed = false;
+    if decision.refusal.is_none() && state.model().is_some() {
+        let input = TurnInput {
+            // The paste is framed separately by the loop; repeating it inside the free-text
+            // message would send the same untrusted data twice.
+            user_message: scrubbed_request.clone(),
+            log_paste: log_paste.map(|paste| paste.to_string()),
+            chunks: prompt_chunks,
+            slots: triage.slots.clone(),
+            stage: triage.stage,
+            citations: citations.clone(),
         };
-        let completion = model
-            .complete(CompletionRequest {
-                system,
-                messages: vec![ChatMessage::user(model_user_message)],
-                max_tokens: 1_024,
-                temperature: 0.0,
-            })
-            .await?;
-        reply = completion.content;
+        let (model_reply, streamed) = run_agent_turn(
+            state,
+            principal,
+            session,
+            &triage,
+            input,
+            sink.as_deref_mut(),
+        )
+        .await?;
+        tokens_streamed = streamed;
+        reply = model_reply;
     }
     reply = scrub_secrets(&reply);
     triage.turn_count = triage.turn_count.saturating_add(1);
@@ -670,50 +951,47 @@ async fn run_turn(
             )
             .await?;
     }
-    let missing_slots = triage
-        .missing_slots()
-        .into_iter()
-        .map(|slot| slot.as_str().to_string())
-        .collect::<Vec<_>>();
-    let mut events = vec![
-        SseEvent::Stage(StageEvent {
-            stage,
-            previous_stage,
-            fast_path: triage.fast_path,
-            turn_index,
-        }),
-        SseEvent::Slots(SlotsEvent {
-            slots: advance.slots.clone(),
-            missing: missing_slots,
-        }),
-        SseEvent::Token(TokenEvent {
-            delta: reply.clone(),
-        }),
-    ];
-    if let Some(status) = &retrieval_status {
-        events.push(SseEvent::Citations(CitationsEvent {
-            status: status.clone(),
-            hits: hits.clone(),
-        }));
+    if let Some(emitter) = sink {
+        // A deterministic reply (no model, or an empty stream) still needs one token event,
+        // but a streamed answer must never be repeated here.
+        if !tokens_streamed && !reply.is_empty() {
+            emitter
+                .emit(SseEvent::Token(TokenEvent {
+                    delta: reply.clone(),
+                }))
+                .await;
+        }
+        if let Some(status) = &retrieval_status {
+            emitter
+                .emit(SseEvent::Citations(CitationsEvent {
+                    status: status.clone(),
+                    hits: hits.clone(),
+                }))
+                .await;
+        }
+        if let Some(refusal) = decision.refusal {
+            let code = match refusal {
+                crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
+                crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
+            };
+            emitter
+                .emit(SseEvent::Notice(NoticeEvent {
+                    code: code.to_string(),
+                    message: reply.clone(),
+                }))
+                .await;
+        }
+        emitter
+            .emit(SseEvent::Done(DoneEvent {
+                request_id: request_id.to_string(),
+                trace_id: trace_id.clone(),
+                stage,
+                verdict_kind: verdict_kind.clone(),
+                audit_seq: None,
+                partial: false,
+            }))
+            .await;
     }
-    if let Some(refusal) = decision.refusal {
-        let code = match refusal {
-            crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
-            crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
-        };
-        events.push(SseEvent::Notice(NoticeEvent {
-            code: code.to_string(),
-            message: reply.clone(),
-        }));
-    }
-    events.push(SseEvent::Done(DoneEvent {
-        request_id: request_id.to_string(),
-        trace_id: trace_id.clone(),
-        stage,
-        verdict_kind: verdict_kind.clone(),
-        audit_seq: None,
-        partial: false,
-    }));
 
     let response = TurnResponse {
         stage,
@@ -727,38 +1005,7 @@ async fn run_turn(
     if let Some(span) = turn_span.as_mut() {
         span.end();
     }
-    Ok((events, response))
-}
-
-fn sse_response(events: &[SseEvent]) -> Response {
-    let body = encode_events(events);
-    let mut response = Response::new(Body::from(body));
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    response
-}
-
-fn timeout_events(request_id: &str, stage: TriageStage, error: &TriageError) -> Vec<SseEvent> {
-    vec![
-        SseEvent::Error(ErrorEvent {
-            code: error.code,
-            message: scrub_secrets(&error.message),
-            request_id: request_id.to_string(),
-        }),
-        SseEvent::Done(DoneEvent {
-            request_id: request_id.to_string(),
-            trace_id: None,
-            stage,
-            verdict_kind: None,
-            audit_seq: None,
-            partial: true,
-        }),
-    ]
+    Ok(response)
 }
 
 pub async fn post_message(
@@ -790,7 +1037,7 @@ pub async fn post_message(
     if session.is_closed() {
         return Err(closed());
     }
-    let _guard = state.try_begin_turn(session_id).await?;
+    let guard = state.try_begin_turn(session_id).await?;
     if let (Some(original), Some(scrubbed)) = (request.log_paste.as_deref(), log_paste.as_deref()) {
         if original != scrubbed {
             state
@@ -824,56 +1071,40 @@ pub async fn post_message(
             .await?;
     }
     let timeout = state.turn_timeout();
-    let stream = query.stream.unwrap_or(true);
-    if stream {
-        match tokio::time::timeout(
+    if query.stream.unwrap_or(true) {
+        return Ok(sse_stream_response(StreamingTurn {
+            state,
+            principal,
+            session,
+            request,
+            log_paste,
+            request_id,
+            guard,
             timeout,
-            run_turn(
-                &state,
-                &principal,
-                &session,
-                &request,
-                log_paste.as_deref(),
-                &request_id,
-            ),
-        )
-        .await
-        {
-            Ok(Ok((events, _response))) => Ok(sse_response(&events)),
-            Ok(Err(error)) => {
-                let stage = TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
-                Ok(sse_response(&timeout_events(&request_id, stage, &error)))
-            }
-            Err(_) => {
-                let stage = TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
-                let error = TriageError::new(
-                    TriageErrorCode::TurnTimeout,
-                    "the turn exceeded the wall clock",
-                );
-                Ok(sse_response(&timeout_events(&request_id, stage, &error)))
-            }
-        }
-    } else {
-        match tokio::time::timeout(
-            timeout,
-            run_turn(
-                &state,
-                &principal,
-                &session,
-                &request,
-                log_paste.as_deref(),
-                &request_id,
-            ),
-        )
-        .await
-        {
-            Ok(Ok((_events, response))) => Ok(Json(response).into_response()),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(TriageError::new(
-                TriageErrorCode::TurnTimeout,
-                "the turn exceeded the wall clock",
-            )),
-        }
+        }));
+    }
+    // The JSON path keeps the in-flight guard for the whole await below; only the streaming
+    // path above moves it into the spawned task.
+    match tokio::time::timeout(
+        timeout,
+        run_turn(
+            &state,
+            &principal,
+            &session,
+            &request,
+            log_paste.as_deref(),
+            &request_id,
+            None,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(response)) => Ok(Json(response).into_response()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(TriageError::new(
+            TriageErrorCode::TurnTimeout,
+            "the turn exceeded the wall clock",
+        )),
     }
 }
 

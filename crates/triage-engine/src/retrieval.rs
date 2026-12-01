@@ -20,6 +20,7 @@ use sop_memory_rag::{
 };
 use uuid::Uuid;
 
+use crate::agent::PromptChunk;
 use crate::auth::rbac::Principal;
 use crate::db::repositories::assets::AssetRepository;
 use crate::db::repositories::gaps::GapRepository;
@@ -29,6 +30,8 @@ use crate::state::machine::{Citation, RecordedGap};
 pub const MIN_TOP_K: usize = 1;
 pub const MAX_TOP_K: usize = 10;
 pub const MAX_SIMILAR_LIMIT: usize = 20;
+/// Longest SOP chunk text injected into one prompt; the rest of the chunk is clipped.
+pub const MAX_PROMPT_CHUNK_CHARS: usize = 4_000;
 
 /// One turn's retrieval request (a struct keeps the guard rails without a lint suppression).
 pub struct TurnQuery<'a> {
@@ -46,6 +49,8 @@ pub struct TurnQuery<'a> {
 pub struct TurnRetrieval {
     pub status: MatchStatus,
     pub citations: Vec<Citation>,
+    /// Scrubbed chunk text ready for the model prompt (doc id, chunk id and hash kept).
+    pub prompt_chunks: Vec<PromptChunk>,
     pub recorded_gap: Option<RecordedGap>,
 }
 
@@ -82,6 +87,14 @@ pub fn map_memory_error(err: &SopMemoryError) -> TriageError {
         ),
         _ => TriageError::new(TriageErrorCode::Internal, "retrieval failed"),
     }
+}
+
+/// Scrubbed, bounded chunk text for the prompt. The frame is added by the agent loop.
+fn prompt_content(raw: &str) -> String {
+    scrub_secrets(raw)
+        .chars()
+        .take(MAX_PROMPT_CHUNK_CHARS)
+        .collect()
 }
 
 fn segment_label(segment: Option<SopSegment>) -> &'static str {
@@ -162,7 +175,8 @@ impl RetrievalService {
 
         match response.status {
             MatchStatus::Matched => {
-                let citations = self.citations_for(principal, response.hits).await?;
+                let (citations, prompt_chunks) =
+                    self.citations_for(principal, response.hits).await?;
                 if citations.is_empty() {
                     // Every hit lost its evidence (no approved assets / invalid payload):
                     // treat it as a miss so the caller cannot produce an ungrounded verdict.
@@ -171,6 +185,7 @@ impl RetrievalService {
                 Ok(TurnRetrieval {
                     status: MatchStatus::Matched,
                     citations,
+                    prompt_chunks,
                     recorded_gap: None,
                 })
             }
@@ -182,9 +197,10 @@ impl RetrievalService {
         &self,
         principal: &Principal,
         hits: Vec<RetrievedChunk>,
-    ) -> Result<Vec<Citation>, TriageError> {
+    ) -> Result<(Vec<Citation>, Vec<PromptChunk>), TriageError> {
         let role = principal.role.as_str().to_string();
         let mut citations = Vec::new();
+        let mut prompt_chunks = Vec::new();
         // Several hits usually share one document version: its approved set is fetched once.
         let mut approved_cache: HashMap<(String, i32), BTreeSet<String>> = HashMap::new();
         for hit in hits {
@@ -208,6 +224,8 @@ impl RetrievalService {
                     fetched
                 }
             };
+            let chunk_id = hit.chunk_id.clone();
+            let chunk_text = prompt_content(&hit.content);
             let asset_ids = hit
                 .asset_ids
                 .into_iter()
@@ -223,9 +241,16 @@ impl RetrievalService {
                 asset_ids,
             };
             citation.validate()?;
+            prompt_chunks.push(PromptChunk {
+                doc_id: citation.doc_id.clone(),
+                chunk_id,
+                doc_version: citation.doc_version.get(),
+                content_sha256: citation.content_sha256.clone(),
+                content: chunk_text,
+            });
             citations.push(citation);
         }
-        Ok(citations)
+        Ok((citations, prompt_chunks))
     }
 
     async fn record_gap(
@@ -250,6 +275,7 @@ impl RetrievalService {
         Ok(TurnRetrieval {
             status: MatchStatus::NoSopMatch,
             citations: Vec::new(),
+            prompt_chunks: Vec::new(),
             recorded_gap: Some(RecordedGap {
                 gap_id: gap.gap_id,
                 segment: gap.segment,

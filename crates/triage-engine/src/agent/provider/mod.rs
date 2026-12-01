@@ -13,6 +13,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::error::{TriageError, TriageErrorCode};
@@ -126,12 +127,77 @@ pub struct ProviderFallback {
     pub reason: String,
 }
 
+/// Bounded channel capacity for one streaming completion.
+pub const STREAM_CHANNEL_CAPACITY: usize = 32;
+
+/// A completion that arrives as incremental deltas.
+///
+/// The channel is bounded, so a provider that produces faster than the caller consumes is
+/// slowed down instead of growing memory without limit.
+#[derive(Debug)]
+pub struct CompletionStream {
+    provider_id: String,
+    receiver: mpsc::Receiver<Result<String, TriageError>>,
+}
+
+impl CompletionStream {
+    pub fn new(
+        provider_id: impl Into<String>,
+        receiver: mpsc::Receiver<Result<String, TriageError>>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            receiver,
+        }
+    }
+
+    /// Creates the bounded sender/receiver pair for one streamed completion.
+    pub fn channel(
+        provider_id: impl Into<String>,
+    ) -> (mpsc::Sender<Result<String, TriageError>>, Self) {
+        let (sender, receiver) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        (sender, Self::new(provider_id, receiver))
+    }
+
+    /// A single-chunk stream, used by the default `complete` fallback.
+    pub fn completed(provider_id: impl Into<String>, content: impl Into<String>) -> Self {
+        let (sender, stream) = Self::channel(provider_id);
+        let _ = sender.try_send(Ok(content.into()));
+        drop(sender);
+        stream
+    }
+
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    /// The next delta, or `None` once the provider closed the stream.
+    pub async fn next_chunk(&mut self) -> Option<Result<String, TriageError>> {
+        self.receiver.recv().await
+    }
+}
+
 /// The provider seam the agent loop talks to.
 #[async_trait::async_trait]
 pub trait TriageModelClient: Send + Sync {
     fn provider_id(&self) -> &'static str;
     async fn complete(&self, request: CompletionRequest)
         -> Result<CompletionResponse, TriageError>;
+    /// Streams the reply as incremental deltas.
+    ///
+    /// The default implementation falls back to [complete](Self::complete) and yields the
+    /// whole content as one chunk, so every existing provider and test double keeps working
+    /// without implementing streaming.
+    async fn complete_stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, TriageError> {
+        let response = self.complete(request).await?;
+        Ok(CompletionStream::completed(
+            response.provider_id,
+            response.content,
+        ))
+    }
     async fn health(&self) -> Result<(), TriageError>;
 }
 

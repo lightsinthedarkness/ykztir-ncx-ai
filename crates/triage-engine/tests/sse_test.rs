@@ -1,5 +1,6 @@
 //! Gate: SSE event contract, auth/session handlers, timeout, handover and health (spec §3).
 
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -16,7 +17,9 @@ use sop_memory_rag::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use triage_engine::agent::provider::{CompletionRequest, CompletionResponse, TriageModelClient};
+use triage_engine::agent::provider::{
+    CompletionRequest, CompletionResponse, CompletionStream, TriageModelClient,
+};
 use triage_engine::api::state::NoopVectorStore;
 use triage_engine::api::{router, ApiState};
 use triage_engine::auth::jwt::{JwtConfig, JwtSigner};
@@ -26,7 +29,7 @@ use triage_engine::auth::ratelimit::RateLimiter;
 use triage_engine::auth::{AuthService, AuthServiceConfig};
 use triage_engine::db::repositories::assets::AssetRecord;
 use triage_engine::db::repositories::documents::DocumentPromotion;
-use triage_engine::db::repositories::sessions::{NewSession, StageAdvance};
+use triage_engine::db::repositories::sessions::{NewMessage, NewSession, StageAdvance};
 use triage_engine::db::InMemoryUserRepository;
 use triage_engine::retrieval::StaticRetriever;
 use triage_engine::{
@@ -1554,4 +1557,514 @@ async fn admin_audit_cursor_pagination_works_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+type Transcript = Vec<(String, String)>;
+type Transcripts = Arc<std::sync::Mutex<Vec<Transcript>>>;
+
+/// Test-only model that records every request and replays a fixed reply script.
+#[derive(Clone)]
+struct TranscriptModel {
+    replies: Arc<std::sync::Mutex<VecDeque<String>>>,
+    calls: Arc<AtomicUsize>,
+    systems: Arc<std::sync::Mutex<Vec<String>>>,
+    transcripts: Transcripts,
+}
+
+impl TranscriptModel {
+    fn new(replies: &[&str]) -> Self {
+        Self {
+            replies: Arc::new(std::sync::Mutex::new(
+                replies.iter().map(|reply| (*reply).to_string()).collect(),
+            )),
+            calls: Arc::new(AtomicUsize::new(0)),
+            systems: Arc::new(std::sync::Mutex::new(Vec::new())),
+            transcripts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn last_system(&self) -> String {
+        self.systems
+            .lock()
+            .map(|guard| guard.last().cloned().unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    fn last_transcript(&self) -> Transcript {
+        self.transcripts
+            .lock()
+            .map(|guard| guard.last().cloned().unwrap_or_default())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait::async_trait]
+impl TriageModelClient for TranscriptModel {
+    fn provider_id(&self) -> &'static str {
+        "transcript-model"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.systems.lock() {
+            guard.push(request.system.clone());
+        }
+        if let Ok(mut guard) = self.transcripts.lock() {
+            guard.push(
+                request
+                    .messages
+                    .iter()
+                    .map(|message| (message.role.as_str().to_string(), message.content.clone()))
+                    .collect(),
+            );
+        }
+        let reply = self
+            .replies
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front())
+            .unwrap_or_else(|| "Selesai.".to_string());
+        Ok(CompletionResponse {
+            provider_id: "transcript-model".to_string(),
+            content: reply,
+            estimated_tokens: 8,
+            fallbacks: Vec::new(),
+        })
+    }
+
+    async fn health(&self) -> Result<(), TriageError> {
+        Ok(())
+    }
+}
+
+async fn seed_turn_messages(
+    harness: &Harness,
+    session_id: Uuid,
+    stage: &str,
+    final_turn_count: i32,
+    slots: Value,
+    messages: &[(&str, &str)],
+) {
+    // The repository accepts at most 8 messages per turn, so a long history is seeded as
+    // one user/assistant pair per persisted turn.
+    let batches: Vec<&[(&str, &str)]> = messages.chunks(2).collect();
+    let batch_count = i32::try_from(batches.len()).unwrap_or(i32::MAX);
+    for (batch_index, batch) in batches.iter().enumerate() {
+        let offset = i32::try_from(batch_index).unwrap_or(0);
+        let turn_index = final_turn_count - (batch_count - offset - 1);
+        let stored: Vec<NewMessage> = batch
+            .iter()
+            .map(|(role, content)| NewMessage {
+                message_id: Uuid::new_v4(),
+                session_id,
+                turn_index,
+                role: (*role).to_string(),
+                content: (*content).to_string(),
+                tool_name: None,
+                is_error: None,
+                citations: None,
+                created_at: Utc::now(),
+            })
+            .collect();
+        harness
+            .session_repo
+            .apply_turn(
+                session_id,
+                &StageAdvance {
+                    stage: stage.to_string(),
+                    fast_path: false,
+                    verdict_kind: None,
+                    slots: slots.clone(),
+                    turn_count: turn_index,
+                    hops: 0,
+                    ambiguous_confirmations: 0,
+                    updated_at: Utc::now(),
+                },
+                &stored,
+            )
+            .await
+            .expect("seed turn");
+    }
+    harness
+        .session_repo
+        .apply_turn(
+            session_id,
+            &StageAdvance {
+                stage: stage.to_string(),
+                fast_path: false,
+                verdict_kind: None,
+                slots,
+                turn_count: final_turn_count,
+                hops: 0,
+                ambiguous_confirmations: 0,
+                updated_at: Utc::now(),
+            },
+            &[],
+        )
+        .await
+        .expect("finalize seed");
+}
+
+fn complete_analyze_slots() -> Value {
+    json!({
+        "segment": "EBIS",
+        "environment": "prod",
+        "symptom": "workflow tidak bisa dibuka",
+        "component": "workflow",
+        "has_log_paste": false
+    })
+}
+
+/// Regression (P0 AI Runtime Wiring): the model prompt must carry the retrieved SOP
+/// chunk text inside a sop_chunk frame and the persisted prior turns of the session.
+#[tokio::test]
+async fn model_prompt_carries_grounded_sop_chunks_and_prior_turns() {
+    let model = TranscriptModel::new(&["Model reply one", "Model reply two", "Model reply three"]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(model.clone())),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    for content in [
+        "halo",
+        "workflow tidak bisa dibuka di production EBIS, ORA-00942",
+        "lanjut analisis",
+    ] {
+        let (status, _, _) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": content })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "turn for {content}");
+    }
+    assert_eq!(model.calls(), 3);
+
+    let transcript = model.last_transcript();
+    assert!(
+        transcript.len() >= 5,
+        "prior turns must be replayed to the model: {transcript:?}"
+    );
+    assert!(
+        transcript
+            .iter()
+            .any(|(_, text)| text.contains("Model reply two")),
+        "assistant history must be replayed: {transcript:?}"
+    );
+    let prompt = transcript
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        prompt.contains("<sop_chunk doc_id=\"ebis-doc-sse\""),
+        "SOP chunk frame is missing from the prompt: {prompt}"
+    );
+    assert!(prompt.contains("chunk_id=\"chunk-1\""));
+    assert!(
+        prompt.contains("restart the gateway"),
+        "retrieved SOP text must reach the model: {prompt}"
+    );
+}
+
+/// Regression (P0 AI Runtime Wiring): a long session history is folded by the
+/// ContextCompactor before it is sent, so the prompt stays inside the context window.
+#[tokio::test]
+async fn history_compaction_folds_old_turns_when_over_the_budget() {
+    let model = TranscriptModel::new(&["Compacted answer."]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(model.clone())),
+    )
+    .await;
+    let session_id = Uuid::new_v4();
+    harness
+        .session_repo
+        .create(&NewSession {
+            session_id,
+            user_id: harness.engineer_id,
+            segment: Some(SopSegment::Ebis),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("create");
+    let filler = "x".repeat(3_000);
+    let mut stored: Vec<(&str, String)> = Vec::new();
+    for turn in 0..10 {
+        stored.push(("user", format!("turn {turn} {filler}")));
+        stored.push(("assistant", format!("answer {turn} {filler}")));
+    }
+    let borrowed: Vec<(&str, &str)> = stored
+        .iter()
+        .map(|(role, content)| (*role, content.as_str()))
+        .collect();
+    seed_turn_messages(
+        &harness,
+        session_id,
+        "ANALYZE",
+        10,
+        complete_analyze_slots(),
+        &borrowed,
+    )
+    .await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lanjut analisis" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    let system = model.last_system();
+    assert!(
+        system.contains("<session_digest>"),
+        "compaction digest is missing from the system prompt: {system}"
+    );
+    let transcript = model.last_transcript();
+    assert!(
+        transcript.len() <= 8,
+        "older turns must be folded into the digest: {}",
+        transcript.len()
+    );
+}
+
+/// Regression (P0 AI Runtime Wiring): a model tool call on the HTTP path runs through the
+/// five-tool registry and appends a TOOL_RECEIPT to the audit log.
+#[tokio::test]
+async fn model_tool_call_runs_through_registry_and_writes_receipt() {
+    let tool_call = r#"{"name":"sop_search","arguments":{"query":"ORA-00942","top_k":1}}"#;
+    let model = TranscriptModel::new(&[tool_call, "Grounded answer from the tool result."]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(model.clone())),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        model.calls(),
+        2,
+        "the loop must call the model again after the tool result"
+    );
+    let body = String::from_utf8(bytes).expect("sse");
+    assert!(body.contains("Grounded answer from the tool result."));
+    assert!(
+        !body.contains(r#""name":"sop_search""#),
+        "the raw tool-call JSON must never be streamed as the answer"
+    );
+
+    let events = harness.audit.events().await;
+    let receipt = events
+        .iter()
+        .find(|event| {
+            event.kind == AuditEventKind::ToolReceipt && event.detail["tool_name"] == "sop_search"
+        })
+        .expect("a TOOL_RECEIPT for sop_search");
+    assert!(
+        receipt.detail["receipt_seq"].as_i64().unwrap_or(0) >= 1,
+        "receipt_seq must be assigned: {:?}",
+        receipt.detail
+    );
+    assert!(
+        receipt.detail["args_sha256"].as_str().unwrap_or("").len() == 64,
+        "the receipt must hash the arguments: {:?}",
+        receipt.detail
+    );
+}
+
+/// Regression (P0 AI Runtime Wiring): a tool outside the five-tool whitelist is rejected
+/// before execution and produces no TOOL_RECEIPT.
+#[tokio::test]
+async fn tool_calls_outside_the_whitelist_never_execute_or_receipt() {
+    let tool_call = r#"{"name":"run_oracle_sql","arguments":{"sql":"select 1 from dual"}}"#;
+    let model = TranscriptModel::new(&[tool_call, "No SQL was executed."]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::default()),
+        60_000,
+        Some(Arc::new(model.clone())),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(model.calls(), 2);
+    assert!(String::from_utf8(bytes)
+        .expect("sse")
+        .contains("No SQL was executed."));
+    let events = harness.audit.events().await;
+    assert!(
+        !events.iter().any(|event| {
+            event.kind == AuditEventKind::ToolReceipt
+                && event.detail["tool_name"] == "run_oracle_sql"
+        }),
+        "a non-whitelisted tool must never write a receipt"
+    );
+}
+
+/// Test-only model that streams a fixed script as incremental deltas.
+struct StreamingModel {
+    chunks: Vec<String>,
+}
+
+impl StreamingModel {
+    fn new(chunks: &[&str]) -> Self {
+        Self {
+            chunks: chunks.iter().map(|chunk| (*chunk).to_string()).collect(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TriageModelClient for StreamingModel {
+    fn provider_id(&self) -> &'static str {
+        "streaming-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        Ok(CompletionResponse {
+            provider_id: "streaming-model".to_string(),
+            content: self.chunks.concat(),
+            estimated_tokens: 8,
+            fallbacks: Vec::new(),
+        })
+    }
+
+    async fn complete_stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionStream, TriageError> {
+        let (sender, stream) = CompletionStream::channel("streaming-model");
+        for chunk in &self.chunks {
+            if sender.send(Ok(chunk.clone())).await.is_err() {
+                break;
+            }
+        }
+        drop(sender);
+        Ok(stream)
+    }
+
+    async fn health(&self) -> Result<(), TriageError> {
+        Ok(())
+    }
+}
+
+fn token_deltas(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|payload| serde_json::from_str::<Value>(payload).ok())
+        .filter_map(|value| {
+            value
+                .get("delta")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Regression (P0 AI Runtime Wiring): the SSE token event is now true streaming; several
+/// deltas arrive before done and their concatenation is the persisted reply.
+#[tokio::test]
+async fn streaming_model_emits_incremental_token_events() {
+    let model = StreamingModel::new(&[
+        "Langkah pertama: cek gateway. ",
+        "Langkah kedua: restart service. ",
+        "Selesai.",
+    ]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::default()),
+        60_000,
+        Some(Arc::new(model)),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    let names = event_names(&body);
+    assert_eq!(names.first().copied(), Some("stage"));
+    assert_eq!(names.last().copied(), Some("done"));
+    let deltas = token_deltas(&body);
+    assert!(
+        deltas.len() >= 2,
+        "tokens must arrive incrementally: {deltas:?}"
+    );
+    assert_eq!(
+        deltas.concat(),
+        "Langkah pertama: cek gateway. Langkah kedua: restart service. Selesai."
+    );
+}
+
+/// Regression (P0 AI Runtime Wiring): a secret split across two streamed deltas is scrubbed
+/// before the token leaves the server.
+#[tokio::test]
+async fn streamed_answer_never_leaks_a_secret_split_across_chunks() {
+    let model = StreamingModel::new(&["Catatan: password=hu", "nter2 dipakai. ", "Selesai."]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::default()),
+        60_000,
+        Some(Arc::new(model)),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    assert!(
+        !body.contains("hunter2"),
+        "the secret must never be streamed"
+    );
+    assert!(body.contains("<REDACTED_SECRET>"));
 }

@@ -262,6 +262,19 @@ fn event_names(events: &[(String, Value)]) -> Vec<&str> {
     events.iter().map(|(name, _)| name.as_str()).collect()
 }
 
+/// Collapses consecutive token events: true token streaming may emit any number of deltas,
+/// while the wire contract only fixes their position between slots and citations.
+fn event_shape(events: &[(String, Value)]) -> Vec<&str> {
+    let mut shape: Vec<&str> = Vec::new();
+    for name in event_names(events) {
+        if name == "token" && shape.last().copied() == Some("token") {
+            continue;
+        }
+        shape.push(name);
+    }
+    shape
+}
+
 fn event_data<'a>(events: &'a [(String, Value)], name: &str) -> &'a Value {
     events
         .iter()
@@ -607,7 +620,7 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
     .await;
     let events = sse_events(&String::from_utf8(bytes).expect("sse"));
     assert_eq!(
-        event_names(&events),
+        event_shape(&events),
         vec!["stage", "slots", "token", "done"]
     );
     assert_turn_events(&events, "ANALYZE");
@@ -622,8 +635,9 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
     .await;
     let events = sse_events(&String::from_utf8(bytes).expect("sse"));
     assert_eq!(
-        event_names(&events),
-        vec!["stage", "slots", "token", "citations", "done"]
+        event_shape(&events),
+        vec!["stage", "slots", "token", "citations", "done"],
+        "the grounded turn must not fail: {events:?}"
     );
     assert_turn_events(&events, "CONFIRM");
     let citations = event_data(&events, "citations");

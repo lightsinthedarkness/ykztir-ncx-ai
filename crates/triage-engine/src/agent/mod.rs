@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod parser;
 pub mod provider;
 pub mod receipts;
+pub mod stream_scrubber;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ use crate::error::TriageErrorCode;
 
 pub use agent_loop::{
     frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, LoopClock, LoopOutcome,
-    LoopToolExecutor, MonotonicClock, PromptChunk, TurnInput,
+    LoopToolExecutor, MonotonicClock, PromptChunk, TokenSink, TurnInput,
 };
 pub use compaction::{
     estimate_tokens, CompactionInput, CompactionOutcome, ContextCompactor, ConversationTurn,
@@ -31,11 +32,13 @@ pub use parser::{
     MAX_ARGUMENTS_BYTES, MAX_JSON_DEPTH, MAX_JSON_KEYS,
 };
 pub use provider::{
-    optional_jev_hop, ChatMessage, ChatRole, CompletionRequest, CompletionResponse, JevProvider,
-    LocalModelClient, OpenAiCompatConfig, ProviderChain, ProviderFallback, RigAdapter,
-    TriageModelClient, DEFAULT_MAX_TOKENS, PROVIDER_JEV, PROVIDER_LOCAL_OPENAI, PROVIDER_LOCAL_RIG,
+    optional_jev_hop, ChatMessage, ChatRole, CompletionRequest, CompletionResponse,
+    CompletionStream, JevProvider, LocalModelClient, OpenAiCompatConfig, ProviderChain,
+    ProviderFallback, RigAdapter, TriageModelClient, DEFAULT_MAX_TOKENS, PROVIDER_JEV,
+    PROVIDER_LOCAL_OPENAI, PROVIDER_LOCAL_RIG, STREAM_CHANNEL_CAPACITY,
 };
 pub use receipts::{ReceiptChain, ToolReceipt};
+pub use stream_scrubber::{SecretStreamScrubber, FLUSH_TAIL_GUARD_CHARS, MAX_PENDING_CHARS};
 
 /// A tool observation is always short, scrubbed and actionable (spec §6.4).
 pub const MAX_OBSERVATION_MESSAGE_CHARS: usize = 500;

@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use sop_memory_rag::{
-    HybridRetriever, LocalBgem3Config, LocalBgem3Embedder, NoopReranker, QdrantGrpcTransport,
-    QdrantSopStore, SopMemoryConfig, SopRetriever, SopVectorStore,
+    HybridRetriever, LocalBgem3Config, LocalBgem3Embedder, LocalOnnxReranker, LocalRerankerConfig,
+    NoopReranker, QdrantGrpcTransport, QdrantSopStore, Reranker, SopMemoryConfig, SopRetriever,
+    SopVectorStore,
 };
 use tokio::net::TcpListener;
 
@@ -43,6 +44,8 @@ pub use state::ApiState;
 pub const QDRANT_URL_ENV: &str = "TRIAGE_QDRANT_URL";
 pub const BGE_MODEL_PATH_ENV: &str = "TRIAGE_BGE_MODEL_PATH";
 pub const BGE_TOKENIZER_DIR_ENV: &str = "TRIAGE_BGE_TOKENIZER_DIR";
+pub const RERANKER_MODEL_PATH_ENV: &str = "TRIAGE_RERANKER_MODEL_PATH";
+pub const RERANKER_TOKENIZER_DIR_ENV: &str = "TRIAGE_RERANKER_TOKENIZER_DIR";
 pub const MODEL_BASE_URL_ENV: &str = "TRIAGE_MODEL_BASE_URL";
 pub const MODEL_NAME_ENV: &str = "TRIAGE_MODEL_NAME";
 pub const DEFAULT_MODEL_NAME: &str = "local-model";
@@ -167,27 +170,106 @@ fn env_nonempty(name: &str) -> Option<String> {
 }
 
 /// Qdrant + local BGE-M3 when all three env vars are present. A partial set is a hard
-/// `CONFIG_INVALID`: silently serving a fake empty index would make `/readyz` lie and turn
+/// CONFIG_INVALID: silently serving a fake empty index would make /readyz lie and turn
 /// ingest/archive/consistency into no-ops.
-pub(crate) type RetrievalStack = (Arc<dyn SopRetriever>, Arc<dyn SopVectorStore>);
+pub type RetrievalStack = (Arc<dyn SopRetriever>, Arc<dyn SopVectorStore>);
 
-pub(crate) fn build_retrieval_stack() -> Result<RetrievalStack, TriageError> {
-    let qdrant_url = env_nonempty(QDRANT_URL_ENV);
-    let model_path = env_nonempty(BGE_MODEL_PATH_ENV);
-    let tokenizer_dir = env_nonempty(BGE_TOKENIZER_DIR_ENV);
-    let configured = [&qdrant_url, &model_path, &tokenizer_dir]
+/// Retrieval settings read from the process environment, kept as data so the resolver can
+/// be tested without mutating process globals (the workspace forbids env mutation).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RetrievalEnv {
+    pub qdrant_url: Option<String>,
+    pub bge_model_path: Option<String>,
+    pub bge_tokenizer_dir: Option<String>,
+    pub reranker_model_path: Option<String>,
+    pub reranker_tokenizer_dir: Option<String>,
+}
+
+impl RetrievalEnv {
+    pub(crate) fn from_process_env() -> Self {
+        Self {
+            qdrant_url: env_nonempty(QDRANT_URL_ENV),
+            bge_model_path: env_nonempty(BGE_MODEL_PATH_ENV),
+            bge_tokenizer_dir: env_nonempty(BGE_TOKENIZER_DIR_ENV),
+            reranker_model_path: env_nonempty(RERANKER_MODEL_PATH_ENV),
+            reranker_tokenizer_dir: env_nonempty(RERANKER_TOKENIZER_DIR_ENV),
+        }
+    }
+}
+
+fn config_invalid(message: impl Into<String>) -> TriageError {
+    TriageError::new(TriageErrorCode::ConfigInvalid, message)
+}
+
+/// Loads the optional local cross-encoder. The default stack keeps NoopReranker; a
+/// half-configured pair is a hard CONFIG_INVALID instead of a silent downgrade, and a
+/// model that fails to load fails closed.
+pub(crate) fn configure_reranker(
+    model_path: Option<&str>,
+    tokenizer_dir: Option<&str>,
+) -> Result<Option<LocalOnnxReranker>, TriageError> {
+    match (model_path, tokenizer_dir) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(config_invalid(
+            "TRIAGE_RERANKER_MODEL_PATH and TRIAGE_RERANKER_TOKENIZER_DIR must be set together",
+        )),
+        (Some(model), Some(tokenizer)) => {
+            let reranker = LocalOnnxReranker::try_new(LocalRerankerConfig::new(
+                std::path::PathBuf::from(model),
+                std::path::PathBuf::from(tokenizer),
+            ))
+            .map_err(|_| config_invalid("failed to load the local ONNX reranker"))?;
+            Ok(Some(reranker))
+        }
+    }
+}
+
+fn hybrid_retriever<R: Reranker + 'static>(
+    memory_config: SopMemoryConfig,
+    transport: Arc<QdrantGrpcTransport>,
+    embedder: Arc<LocalBgem3Embedder>,
+    reranker: Arc<R>,
+) -> Result<HybridRetriever<QdrantGrpcTransport, LocalBgem3Embedder, R>, TriageError> {
+    HybridRetriever::new(memory_config, transport, embedder, reranker)
+        .map_err(|_| config_invalid("failed to build the hybrid retriever"))
+}
+
+/// Builds the production retrieval stack from the process environment.
+///
+/// Public so the configuration gate can exercise the env-reading path in an integration
+/// test; a partial setting is a hard `CONFIG_INVALID`.
+pub fn build_retrieval_stack() -> Result<RetrievalStack, TriageError> {
+    build_retrieval_stack_from(&RetrievalEnv::from_process_env())
+}
+
+pub(crate) fn build_retrieval_stack_from(
+    env: &RetrievalEnv,
+) -> Result<RetrievalStack, TriageError> {
+    let reranker = configure_reranker(
+        env.reranker_model_path.as_deref(),
+        env.reranker_tokenizer_dir.as_deref(),
+    )?;
+    let configured = [&env.qdrant_url, &env.bge_model_path, &env.bge_tokenizer_dir]
         .iter()
         .filter(|value| value.is_some())
         .count();
     if configured == 0 {
+        if reranker.is_some() {
+            return Err(config_invalid(
+                "the local reranker requires TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR",
+            ));
+        }
         return Ok((
             Arc::new(StaticRetriever::default()),
             Arc::new(state::NoopVectorStore),
         ));
     }
-    let (Some(url), Some(model), Some(tokenizer)) = (qdrant_url, model_path, tokenizer_dir) else {
-        return Err(TriageError::new(
-            TriageErrorCode::ConfigInvalid,
+    let (Some(url), Some(model), Some(tokenizer)) = (
+        env.qdrant_url.clone(),
+        env.bge_model_path.clone(),
+        env.bge_tokenizer_dir.clone(),
+    ) else {
+        return Err(config_invalid(
             "TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR must be set together",
         ));
     };
@@ -213,28 +295,83 @@ pub(crate) fn build_retrieval_stack() -> Result<RetrievalStack, TriageError> {
             )
         })?,
     );
-    let retriever = HybridRetriever::new(
-        memory_config.clone(),
-        transport.clone(),
-        embedder.clone(),
-        Arc::new(NoopReranker),
-    )
-    .map_err(|_| {
-        TriageError::new(
-            TriageErrorCode::ConfigInvalid,
-            "failed to build the hybrid retriever",
-        )
-    })?;
-    let store = QdrantSopStore::new(memory_config, transport, embedder).map_err(|_| {
-        TriageError::new(
-            TriageErrorCode::ConfigInvalid,
-            "failed to build the Qdrant vector store",
-        )
-    })?;
-    Ok((Arc::new(retriever), Arc::new(store)))
+    let retriever: Arc<dyn SopRetriever> = match reranker {
+        Some(reranker) => Arc::new(hybrid_retriever(
+            memory_config.clone(),
+            transport.clone(),
+            embedder.clone(),
+            Arc::new(reranker),
+        )?),
+        None => Arc::new(hybrid_retriever(
+            memory_config.clone(),
+            transport.clone(),
+            embedder.clone(),
+            Arc::new(NoopReranker),
+        )?),
+    };
+    let store = QdrantSopStore::new(memory_config, transport, embedder)
+        .map_err(|_| config_invalid("failed to build the Qdrant vector store"))?;
+    Ok((retriever, Arc::new(store)))
 }
 
 /// The router is exposed for tests and for embedding the API in another process.
 pub fn build_router(state: ApiState) -> Router {
     router(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_retrieval_stack_from, configure_reranker, RetrievalEnv};
+    use crate::error::TriageErrorCode;
+
+    fn env(
+        reranker_model_path: Option<&str>,
+        reranker_tokenizer_dir: Option<&str>,
+    ) -> RetrievalEnv {
+        RetrievalEnv {
+            reranker_model_path: reranker_model_path.map(str::to_string),
+            reranker_tokenizer_dir: reranker_tokenizer_dir.map(str::to_string),
+            ..RetrievalEnv::default()
+        }
+    }
+
+    #[test]
+    fn no_reranker_env_keeps_the_offline_default_stack() {
+        assert!(build_retrieval_stack_from(&RetrievalEnv::default()).is_ok());
+    }
+
+    #[test]
+    fn a_partial_reranker_pair_is_config_invalid() {
+        assert!(matches!(
+            build_retrieval_stack_from(&env(Some("models/reranker.onnx"), None)),
+            Err(error) if error.code == TriageErrorCode::ConfigInvalid
+        ));
+        assert!(matches!(
+            build_retrieval_stack_from(&env(None, Some("models/tokenizer"))),
+            Err(error) if error.code == TriageErrorCode::ConfigInvalid
+        ));
+        assert!(matches!(
+            configure_reranker(None, Some("models/tokenizer")),
+            Err(error) if error.code == TriageErrorCode::ConfigInvalid
+        ));
+    }
+
+    #[test]
+    fn a_complete_reranker_pair_without_qdrant_is_config_invalid() {
+        assert!(matches!(
+            build_retrieval_stack_from(&env(
+                Some("models/reranker.onnx"),
+                Some("models/tokenizer")
+            )),
+            Err(error) if error.code == TriageErrorCode::ConfigInvalid
+        ));
+    }
+
+    #[test]
+    fn a_reranker_model_that_cannot_load_fails_closed() {
+        assert!(matches!(
+            configure_reranker(Some("/nonexistent/reranker.onnx"), Some("/nonexistent")),
+            Err(error) if error.code == TriageErrorCode::ConfigInvalid
+        ));
+    }
 }

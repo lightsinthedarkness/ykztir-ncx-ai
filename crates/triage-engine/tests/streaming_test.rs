@@ -1,0 +1,216 @@
+//! Gate: true token streaming for the OpenAI-compatible local model client and the
+//! cross-chunk secret scrubber used by the SSE token path (P0 AI Runtime Wiring).
+
+use triage_engine::agent::provider::{
+    CompletionRequest, LocalModelClient, OpenAiCompatConfig, TriageModelClient,
+};
+use triage_engine::{OutboundClientConfig, SecretStreamScrubber, TriageErrorCode};
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn local_client(server: &MockServer) -> LocalModelClient {
+    LocalModelClient::new(
+        OpenAiCompatConfig::new(server.uri(), "local-model"),
+        &OutboundClientConfig::default(),
+    )
+    .expect("local client")
+}
+
+async fn drain(mut stream: triage_engine::CompletionStream) -> Vec<Result<String, String>> {
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next_chunk().await {
+        chunks.push(chunk.map_err(|error| error.code.as_str().to_string()));
+    }
+    chunks
+}
+
+const NORMAL_STREAM: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"Halo \"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"dunia\"}}]}\n\n",
+    "data: [DONE]\n\n"
+);
+
+#[tokio::test]
+async fn streamed_completion_yields_each_delta_and_ends_at_done() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(NORMAL_STREAM),
+        )
+        .mount(&server)
+        .await;
+
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream");
+    let chunks = drain(stream).await;
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].as_ref().ok().map(String::as_str), Some("Halo "));
+    assert_eq!(chunks[1].as_ref().ok().map(String::as_str), Some("dunia"));
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1, "streaming must not repair-retry");
+    let body = String::from_utf8(requests[0].body.clone()).expect("utf8");
+    assert!(
+        body.contains("\"stream\":true"),
+        "the request must ask for SSE streaming: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_truncated_before_done_is_a_typed_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let chunks = drain(stream).await;
+    assert_eq!(chunks.len(), 2);
+    assert!(chunks[0].is_ok());
+    assert_eq!(
+        chunks[1].as_ref().err().map(String::as_str),
+        Some("MODEL_UNAVAILABLE")
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_never_sends_done_or_content_is_an_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("data: [DONE]\n\n"))
+        .mount(&server)
+        .await;
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let chunks = drain(stream).await;
+    assert_eq!(
+        chunks
+            .first()
+            .and_then(|chunk| chunk.as_ref().err())
+            .map(String::as_str),
+        Some("MODEL_UNAVAILABLE")
+    );
+}
+
+#[tokio::test]
+async fn an_http_error_fails_the_stream_before_any_delta() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let error = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect_err("503");
+    assert_eq!(error.code, TriageErrorCode::ModelUnavailable);
+}
+
+#[tokio::test]
+async fn an_invalid_json_frame_is_a_typed_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("data: not-json\n\n"))
+        .mount(&server)
+        .await;
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let chunks = drain(stream).await;
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].is_err());
+}
+
+#[tokio::test]
+async fn a_stream_whose_content_exceeds_the_response_bound_is_rejected() {
+    let server = MockServer::start().await;
+    let chunk = "x".repeat(7 * 1024);
+    let mut body = String::new();
+    for _ in 0..40 {
+        body.push_str(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{chunk}\"}}}}]}}\n\n"
+        ));
+    }
+    body.push_str("data: [DONE]\n\n");
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let chunks = drain(stream).await;
+    assert!(
+        chunks.last().map(|chunk| chunk.is_err()).unwrap_or(false),
+        "the content bound must end the stream with an error"
+    );
+    assert!(chunks.iter().filter(|chunk| chunk.is_ok()).count() >= 30);
+}
+
+#[tokio::test]
+async fn an_overlong_sse_line_is_rejected() {
+    let server = MockServer::start().await;
+    let long_line = format!("data: {}\n\n", "x".repeat(9 * 1024));
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(long_line))
+        .mount(&server)
+        .await;
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let chunks = drain(stream).await;
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].is_err());
+}
+
+#[test]
+fn a_secret_split_across_deltas_is_scrubbed_before_it_is_emitted() {
+    let mut scrubber = SecretStreamScrubber::new();
+    assert_eq!(scrubber.push("password=hu"), "");
+    let emitted = scrubber.push("nter2 is the value. ");
+    assert!(!emitted.contains("hunter2"));
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+    let tail = scrubber.finish();
+    assert!(
+        tail.trim().is_empty(),
+        "no secret may survive the flush: {tail}"
+    );
+
+    let mut bearer = SecretStreamScrubber::new();
+    assert_eq!(bearer.push("Authorization: Bearer abc"), "");
+    let emitted = bearer.push("123.\n");
+    assert!(!emitted.contains("abc123"));
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+}
+
+#[test]
+fn the_scrubber_buffer_is_bounded_with_a_guarded_tail() {
+    let mut scrubber = SecretStreamScrubber::new();
+    let emitted = scrubber.push(&"a".repeat(600));
+    assert_eq!(emitted.chars().count(), 472);
+    let rest = scrubber.finish();
+    assert_eq!(rest.chars().count(), 128);
+}
+
+#[test]
+fn a_short_answer_is_flushed_by_finish() {
+    let mut scrubber = SecretStreamScrubber::new();
+    assert_eq!(scrubber.push("jawaban singkat"), "");
+    assert_eq!(scrubber.finish(), "jawaban singkat");
+}

@@ -4,6 +4,7 @@
 //! in-process agent loop will use. Nothing here opens a socket, spawns a process, or talks
 //! to Oracle/Siebel.
 
+pub mod loop_executor;
 pub mod registry;
 pub mod tools;
 
@@ -33,6 +34,7 @@ use crate::db::UserRepository;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::retrieval::RetrievalService;
 
+pub use loop_executor::{tool_specs, RegistryToolExecutor};
 pub use registry::{
     ToolCallResult, ToolContext, ToolRegistry, TOOL_ASSET_METADATA, TOOL_DOCUMENT_LIST,
     TOOL_HANDOVER_NOTE_GENERATE, TOOL_SOP_GAP_RECORD, TOOL_SOP_SEARCH, TOOL_WHITELIST,

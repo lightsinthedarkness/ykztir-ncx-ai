@@ -24,12 +24,13 @@ pub mod telemetry;
 
 pub use agent::{
     estimate_tokens, frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, ChatMessage, ChatRole,
-    CompactionInput, CompactionOutcome, CompletionRequest, CompletionResponse, ContextCompactor,
-    ConversationTurn, LocalModelClient, LoopClock, LoopOutcome, LoopToolExecutor, MonotonicClock,
-    OpenAiCompatConfig, ParseOutcome, ParsedToolCall, PromptChunk, ProviderChain, ProviderFallback,
-    ReceiptChain, SessionDigest, ToolCall, ToolCallParser, ToolObservation, ToolParseError,
-    ToolReceipt, ToolSpec, TriageModelClient, TurnInput, TurnRole, MAX_ARGUMENTS_BYTES,
-    MAX_JSON_DEPTH, MAX_JSON_KEYS,
+    CompactionInput, CompactionOutcome, CompletionRequest, CompletionResponse, CompletionStream,
+    ContextCompactor, ConversationTurn, LocalModelClient, LoopClock, LoopOutcome, LoopToolExecutor,
+    MonotonicClock, OpenAiCompatConfig, ParseOutcome, ParsedToolCall, PromptChunk, ProviderChain,
+    ProviderFallback, ReceiptChain, SecretStreamScrubber, SessionDigest, TokenSink, ToolCall,
+    ToolCallParser, ToolObservation, ToolParseError, ToolReceipt, ToolSpec, TriageModelClient,
+    TurnInput, TurnRole, MAX_ARGUMENTS_BYTES, MAX_JSON_DEPTH, MAX_JSON_KEYS, MAX_PENDING_CHARS,
+    STREAM_CHANNEL_CAPACITY,
 };
 pub use api::{run_api, ApiState};
 pub use assets::{
@@ -79,7 +80,10 @@ pub use db::{
 pub use error::{TriageError, TriageErrorCode};
 pub use http_client::{build_outbound_client, OutboundClientConfig};
 pub use jev::{JevAnswer, JevClient, JevConfig, JevPayload, QuestionType, SlotPresenceFlags};
-pub use mcp::{run_mcp, McpPrincipal, ToolRegistry, TriageMcpServer, TOOL_WHITELIST};
+pub use mcp::{
+    run_mcp, tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry, TriageMcpServer,
+    TOOL_WHITELIST,
+};
 pub use models::{ErrorBody, ErrorEnvelope, HealthResponse, IngestRegisterRequest};
 pub use retrieval::{
     gap_query_hash, map_memory_error, RetrievalService, StaticRetriever, TurnRetrieval,

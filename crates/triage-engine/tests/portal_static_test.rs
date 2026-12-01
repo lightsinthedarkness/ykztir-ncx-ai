@@ -146,7 +146,7 @@ async fn hashed_assets_are_served_immutable() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         header(&response, "content-type"),
-        "application/javascript; charset=utf-8"
+        "text/javascript; charset=utf-8"
     );
     assert_eq!(
         header(&response, "cache-control"),

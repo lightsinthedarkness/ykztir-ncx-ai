@@ -257,7 +257,7 @@ fn mime_for(path: &Path) -> &'static str {
         .to_ascii_lowercase();
     match extension.as_str() {
         "html" | "htm" => HTML_CONTENT_TYPE,
-        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" | "map" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",

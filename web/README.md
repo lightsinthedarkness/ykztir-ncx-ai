@@ -6,9 +6,10 @@ tokens. See [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-por
 
 ## Status
 
-Task 1 (scaffold) only: Vite + React 19 + TypeScript strict, ESLint (flat), Vitest,
-OpenDesign tokens, and the offline bundle check. Routing, auth and every feature page arrive
-in later tasks; this tree intentionally has no API client yet.
+Features complete through Task 7 (login, triage workspace, SOP citations and screenshots,
+handover, admin documents/assets/gaps/audit). Task 8 is the final integration gate: the real
+`web/dist` bundle is served by the hardened `/app` handler and exercised end-to-end by
+`crates/triage-engine/tests/portal_dist_e2e_test.rs`.
 
 ## Commands
 
@@ -18,20 +19,62 @@ in later tasks; this tree intentionally has no API client yet.
 | `pnpm run typecheck` | `tsc --noEmit` |
 | `pnpm run lint` | `eslint . --max-warnings 0` |
 | `pnpm run test` | `vitest run` (fast; no coverage thresholds) |
-| `pnpm run test:cov` | coverage gate (>= 80% for `src/lib`, `src/components`, `src/features`) |
+| `pnpm run test:cov` | coverage gate (>= 80% per file for `src/lib`, `src/components`, `src/features`) |
 | `pnpm run build` | `vite build` into `web/dist` |
 | `pnpm run check:offline` | static scan for third-party URLs in `dist` |
+
+## Security model (spec D1)
+
+- Access and refresh tokens live in memory only. Nothing is written to
+  `localStorage`/`sessionStorage`/`indexedDB`/cookies; a reload needs a fresh login.
+- Every request is same-origin (`authFetch` rejects absolute URLs, backslashes and control
+  characters); the bearer header never rides on `img` tags, so images go through
+  `AuthenticatedImage` and blob URLs.
+- Zero CDN. Fonts are bundled locally, and the production CSP is
+  `style-src 'self'` with `base-uri 'none'` and `frame-ancestors 'none'`; no inline styles
+  or `dangerouslySetInnerHTML` exist in the tree.
+- Markdown answers render through `SafeMarkdown` (react-markdown + remark-gfm, **no**
+  `rehype-raw`): raw HTML is escaped to text, images are dropped, and links must be
+  `http(s)` (normalised, no userinfo), `/app…` (no traversal) or `#fragment`.
+- Refreshes are single-flight and epoch-guarded; a reused refresh token terminates the
+  session with a visible security notice.
+
+## Inert allowlist (`scripts/check-offline-bundle.mjs`)
+
+The gate tolerates only identifiers that are never fetched:
+
+- the five `www.w3.org` namespace paths (including MathML);
+- `https://react.dev/errors/` (React 19 error-decoder text);
+- exactly four `github.com` documentation paths:
+  `/ungap/url-search-params` (and its sentence-final `.` form),
+  `/syntax-tree/hast-util-to-jsx-runtime`, `/remarkjs/react-markdown/blob/main/changelog.md`;
+- `https://reactrouter.com/en/main/…` (console-warning links);
+- the `http://localhost` base origin react-router and `SafeMarkdown` use to parse relative
+  URLs.
+
+Any other host fails the gate. No wildcard is allowed; new entries need review.
+
+## Production serving
+
+Build first, then point the API at the bundle (absolute path):
+
+```bash
+cd web && pnpm run build && pnpm run check:offline
+TRIAGE_PORTAL_STATIC_DIR="$(pwd)/dist" cargo run -p triage-engine
+```
+
+The API serves the bundle at `/app` (deep links fall back to `index.html`), hashed assets
+under `/app/assets/` with `immutable` caching, and `no-store` for HTML. A missing asset is
+a plain 404, never HTML. To exercise this path in CI:
+
+```bash
+TRIAGE_PORTAL_DIST_DIR="$(pwd)/web/dist" \
+  cargo test -p triage-engine --test portal_dist_e2e_test
+```
 
 ## Notes
 
 - `base: "/app/"` and `basename="/app"` are load-bearing: the Rust API serves `web/dist` at
   `/app` (spec §2.3). Changing one without the other breaks deep links.
-- Fonts are bundled from `@fontsource-variable/*` (OFL) into `/app/assets/*`, so they inherit
-  the immutable cache rule and never touch a CDN.
 - The pnpm store used on this workstation lives at `web/.pnpm-store` because the default store
   directory is outside the sandboxed workspace; it is git-ignored.
-- `scripts/check-offline-bundle.mjs` tolerates only inert identifiers: the `www.w3.org`
-  namespace paths, React 19's `react.dev/errors/` messages, react-router's documentation and
-  IE11-polyfill warning links, and the `http://localhost` origin react-router uses to parse
-  relative URLs. None is ever fetched; the runtime Playwright check is the authoritative gate.
-  Any other host fails the build gate.

@@ -1,0 +1,366 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { RouterProvider, createMemoryRouter } from "react-router-dom";
+import { TriageWorkspacePage } from "./TriageWorkspacePage";
+import { api } from "../../lib/api/client";
+import { ApiError } from "../../lib/api/types";
+import type { SessionDetailResponse, SessionSummaryDto } from "../../lib/api/types";
+import { streamMessage } from "../../lib/api/sse";
+import { clearSession } from "../../lib/auth/store";
+
+vi.mock("../../lib/api/sse", () => ({ streamMessage: vi.fn() }));
+const streamMock = vi.mocked(streamMessage);
+
+const SESSION_ID = "11111111-1111-1111-1111-111111111111";
+
+const summary = (over: Partial<SessionSummaryDto> = {}): SessionSummaryDto => ({
+  session_id: SESSION_ID,
+  stage: "INTERVIEW",
+  segment: "EBIS",
+  turn_count: 1,
+  created_at: "2026-12-01T00:00:00Z",
+  updated_at: "2026-12-01T00:00:00Z",
+  closed_at: null,
+  ...over,
+});
+
+const detail = (over: Partial<SessionDetailResponse> = {}): SessionDetailResponse => ({
+  session_id: SESSION_ID,
+  segment: "EBIS",
+  stage: "INTERVIEW",
+  verdict_kind: null,
+  slots: { segment: "EBIS" },
+  fast_path: false,
+  closed_at: null,
+  messages: [
+    { turn_index: 1, role: "user", content: "Halo", citations: null, created_at: "2026-12-01T00:00:00Z" },
+  ],
+  ...over,
+});
+
+const hit = {
+  doc_id: "d-1",
+  source_filename: "SOP EBIS.docx",
+  segment: "EBIS" as const,
+  doc_version: 2,
+  section_heading: "Konfigurasi",
+  content_sha256: "a".repeat(64),
+  asset_ids: [],
+};
+
+function renderAt(path: string) {
+  const router = createMemoryRouter(
+    [
+      { path: "/triage", element: <TriageWorkspacePage /> },
+      { path: "/triage/:sessionId", element: <TriageWorkspacePage /> },
+    ],
+    { initialEntries: [path] },
+  );
+  render(<RouterProvider router={router} />);
+  return router;
+}
+
+async function sendMessage(text: string) {
+  fireEvent.change(screen.getByLabelText("Pesan triage"), { target: { value: text } });
+  fireEvent.click(screen.getByRole("button", { name: "Kirim" }));
+}
+
+describe("TriageWorkspacePage", () => {
+  beforeEach(() => {
+    clearSession();
+    vi.restoreAllMocks();
+    streamMock.mockReset();
+    vi.spyOn(api, "listSessions").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "getSession").mockResolvedValue(detail());
+    vi.spyOn(api, "closeSession").mockResolvedValue({
+      session_id: SESSION_ID,
+      closed_at: "2026-12-01T01:00:00Z",
+      already_closed: false,
+    });
+    vi.spyOn(api, "createSession").mockResolvedValue({
+      session_id: "new-session-id",
+      stage: "INTERVIEW",
+      slots: {},
+      created_at: "2026-12-01T00:00:00Z",
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("lists sessions, toggles the filter and paginates by cursor", async () => {
+    const list = vi.mocked(api.listSessions);
+    list
+      .mockResolvedValueOnce({ items: [summary()], next_cursor: "c2" })
+      .mockResolvedValue({ items: [summary({ session_id: "other" })], next_cursor: "c2" });
+
+    renderAt("/triage");
+    await screen.findByText("Sesi 11111111");
+    expect(screen.getByRole("heading", { name: "Mulai Triage SOP" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Semua" }));
+    await waitFor(() => {
+      expect(list).toHaveBeenCalledWith(expect.objectContaining({ includeClosed: true }));
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Muat lebih banyak" }));
+    await waitFor(() => {
+      expect(list).toHaveBeenCalledWith(expect.objectContaining({ cursor: "c2" }));
+    });
+  });
+
+  it("creates a session from a segment chip", async () => {
+    const create = vi.mocked(api.createSession);
+    const router = renderAt("/triage");
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
+
+    fireEvent.click(screen.getByRole("button", { name: "EBIS" }));
+    fireEvent.click(screen.getByRole("button", { name: "Mulai sesi" }));
+
+    await waitFor(() => {
+      expect(create).toHaveBeenCalledWith("EBIS");
+    });
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/triage/new-session-id");
+    });
+  });
+
+  it("sends the first message of a sample symptom after creating the session", async () => {
+    vi.mocked(api.getSession).mockResolvedValue(detail({ session_id: "new-session-id" }));
+    streamMock.mockResolvedValue({ sawDone: false });
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
+
+    fireEvent.click(screen.getByRole("button", { name: "EBIS" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Error ORA-00942 saat membuka form EBIS di prod" }),
+    );
+
+    await waitFor(() => {
+      expect(streamMock).toHaveBeenCalledWith(
+        "new-session-id",
+        { content: "Error ORA-00942 saat membuka form EBIS di prod" },
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+  });
+
+  it("surfaces the 429 SESSION_LIMIT notice", async () => {
+    vi.mocked(api.createSession).mockRejectedValue(
+      new ApiError({ status: 429, code: "SESSION_LIMIT", message: "at most 3 sessions may stay open" }),
+    );
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
+
+    fireEvent.click(screen.getByRole("button", { name: "RETAIL" }));
+    fireEvent.click(screen.getByRole("button", { name: "Mulai sesi" }));
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.some((alert) => (alert.textContent ?? "").includes("Batas 3 sesi aktif"))).toBe(true);
+  });
+
+  it("renders a live turn: stage, slots, tokens, citations and notices", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByRole("list", { name: "Slot terisi" });
+
+    streamMock.mockImplementation(async (_id, _body, handlers) => {
+      handlers.onStage?.({ stage: "ANALYZE", previous_stage: "INTERVIEW", fast_path: true, turn_index: 2 });
+      handlers.onSlots?.({
+        slots: { segment: "EBIS", environment: "prod", symptom: "gejala" },
+        missing: ["component"],
+      });
+      handlers.onToken?.({ delta: "Halo " });
+      handlers.onToken?.({ delta: "dunia" });
+      handlers.onCitations?.({ status: "matched", hits: [hit] });
+      handlers.onNotice?.({ code: "ZERO_DB_REFUSAL", message: "ditolak" });
+      handlers.onDone?.({
+        request_id: "r-1",
+        trace_id: null,
+        stage: "VERDICT",
+        verdict_kind: "grounded",
+        audit_seq: null,
+        partial: false,
+      });
+      return { sawDone: true };
+    });
+
+    await sendMessage("gejala EBIS");
+
+    await screen.findByText("Halo dunia");
+    expect(screen.getByText("Fast Path")).toBeTruthy();
+    expect(screen.getByText("Bersitasi SOP")).toBeTruthy();
+    expect(screen.getByText("Environment: prod")).toBeTruthy();
+    expect(screen.getByText("Komponen")).toBeTruthy();
+    expect(screen.getByText(/advisory-only/)).toBeTruthy();
+    expect(screen.getByText(/Sitasi terbaru: cocok/)).toBeTruthy();
+    expect(streamMock).toHaveBeenCalledWith(
+      SESSION_ID,
+      { content: "gejala EBIS" },
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it("marks a partial reply and shows the in-turn error", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+
+    streamMock.mockImplementation(async (_id, _body, handlers) => {
+      handlers.onError?.({ code: "TURN_TIMEOUT", message: "slow", request_id: "r-2" });
+      handlers.onDone?.({ request_id: "r-2", trace_id: null, stage: "ANALYZE", verdict_kind: null, audit_seq: null, partial: true });
+      return { sawDone: true };
+    });
+
+    await sendMessage("halo");
+
+    expect((await screen.findByRole("alert")).textContent).toContain("r-2");
+    expect(screen.getByText("Jawaban terpotong — turn bisa diulang.")).toBeTruthy();
+  });
+
+  it("explains a pre-turn TURN_IN_FLIGHT conflict", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    streamMock.mockRejectedValue(
+      new ApiError({
+        status: 409,
+        code: "STAGE_CONFLICT",
+        message: "turn in flight",
+        details: { reason: "TURN_IN_FLIGHT" },
+      }),
+    );
+
+    await sendMessage("halo");
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Giliran sebelumnya masih diproses.",
+    );
+  });
+
+  it("locks the composer when the session is already closed", async () => {
+    vi.mocked(api.getSession).mockResolvedValue(detail({ closed_at: "2026-12-01T01:00:00Z" }));
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+
+    expect((screen.getByLabelText("Pesan triage") as HTMLTextAreaElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Kirim" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("stops a running turn with the AbortController", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    streamMock.mockImplementation(
+      (_id, _body, _handlers, options) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        }),
+    );
+
+    await sendMessage("halo");
+    fireEvent.click(await screen.findByRole("button", { name: "Hentikan" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Hentikan" })).toBeNull();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("attaches the paste log to the next turn and clears it", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    streamMock.mockResolvedValue({ sawDone: false });
+
+    fireEvent.click(screen.getByRole("button", { name: "Buka Paste Log" }));
+    fireEvent.change(screen.getByLabelText("Paste log"), { target: { value: "ORA-00942 stack" } });
+    await sendMessage("tolong analisa log");
+
+    await waitFor(() => {
+      expect(streamMock).toHaveBeenCalledWith(
+        SESSION_ID,
+        { content: "tolong analisa log", log_paste: "ORA-00942 stack" },
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Paste log")).toBeNull();
+    });
+  });
+
+  it("closes a session and reloads it when it is the open one", async () => {
+    const close = vi.mocked(api.closeSession);
+    vi.mocked(api.listSessions).mockResolvedValue({ items: [summary()], next_cursor: null });
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+
+    fireEvent.click(screen.getByRole("button", { name: "Tutup sesi" }));
+
+    await waitFor(() => {
+      expect(close).toHaveBeenCalledWith(SESSION_ID);
+    });
+    await waitFor(() => {
+      expect(vi.mocked(api.getSession).mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it("shows a failed session load", async () => {
+    vi.mocked(api.getSession).mockRejectedValue(
+      new ApiError({ status: 404, code: "SESSION_NOT_FOUND", message: "session not found", requestId: "r-3" }),
+    );
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText(/SESSION_NOT_FOUND/);
+  });
+
+
+  it("navigates from the sidebar to a session and back to a new one", async () => {
+    vi.mocked(api.listSessions).mockResolvedValue({ items: [summary()], next_cursor: null });
+    const router = renderAt("/triage");
+    await screen.findByText("Sesi 11111111");
+
+    fireEvent.click(screen.getByRole("button", { name: "Sesi 11111111" }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/triage/" + SESSION_ID);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Sesi Baru" }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/triage");
+    });
+  });
+
+  it("clears the paste log without sending", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+
+    fireEvent.click(screen.getByRole("button", { name: "Buka Paste Log" }));
+    fireEvent.change(screen.getByLabelText("Paste log"), { target: { value: "log" } });
+    fireEvent.click(screen.getByRole("button", { name: "Kosongkan" }));
+
+    expect((screen.getByLabelText("Paste log") as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("creates only one session on a double click", async () => {
+    let resolveCreate: (value: { session_id: string; stage: "INTERVIEW"; slots: Record<string, never>; created_at: string }) => void = () => undefined;
+    const create = vi.mocked(api.createSession).mockReturnValue(
+      new Promise((resolve) => {
+        resolveCreate = resolve;
+      }),
+    );
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
+
+    fireEvent.click(screen.getByRole("button", { name: "EBIS" }));
+    const start = screen.getByRole("button", { name: "Mulai sesi" });
+    fireEvent.click(start);
+    fireEvent.click(start);
+
+    expect(create).toHaveBeenCalledTimes(1);
+    resolveCreate({ session_id: "new-session-id", stage: "INTERVIEW", slots: {}, created_at: "2026-12-01T00:00:00Z" });
+    await waitFor(() => {
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+  });
+});

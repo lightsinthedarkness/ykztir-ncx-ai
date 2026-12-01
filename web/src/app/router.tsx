@@ -5,6 +5,7 @@ import { AppShell } from "../components/AppShell";
 import { PlaceholderPage } from "../components/PlaceholderPage";
 import { ProtectedRoute } from "../components/ProtectedRoute";
 import { LoginPage } from "../features/auth/LoginPage";
+import { TriageWorkspacePage } from "../features/triage/TriageWorkspacePage";
 
 /** The single route table; tests build a memory router from it. */
 export const routes: RouteObject[] = [
@@ -17,24 +18,8 @@ export const routes: RouteObject[] = [
         element: <AppShell />,
         children: [
           { index: true, element: <Navigate to="/triage" replace /> },
-          {
-            path: "triage",
-            element: (
-              <PlaceholderPage
-                title="Workspace Triage"
-                description="Percakapan triage empat tahap akan tampil di sini."
-              />
-            ),
-          },
-          {
-            path: "triage/:sessionId",
-            element: (
-              <PlaceholderPage
-                title="Workspace Triage"
-                description="Sesi triage terpilih akan tampil di sini."
-              />
-            ),
-          },
+          { path: "triage", element: <TriageWorkspacePage /> },
+          { path: "triage/:sessionId", element: <TriageWorkspacePage /> },
           {
             path: "admin",
             element: <AdminRoute />,

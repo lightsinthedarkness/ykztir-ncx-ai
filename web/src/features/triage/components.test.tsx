@@ -1,0 +1,359 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ChatComposer } from "./ChatComposer";
+import { GuidedEmptyState } from "./GuidedEmptyState";
+import { MessageList } from "./MessageList";
+import { PasteLogDrawer } from "./PasteLogDrawer";
+import { SessionSidebar } from "./SessionSidebar";
+import { SlotTracker } from "./SlotTracker";
+import { StageProgressBar } from "./StageProgressBar";
+import type { SessionSummaryDto } from "../../lib/api/types";
+
+afterEach(cleanup);
+
+const summary = (over: Partial<SessionSummaryDto> = {}): SessionSummaryDto => ({
+  session_id: "11111111-1111-1111-1111-111111111111",
+  stage: "INTERVIEW",
+  segment: "EBIS",
+  turn_count: 2,
+  created_at: "2026-12-01T00:00:00Z",
+  updated_at: "2026-12-01T00:00:00Z",
+  closed_at: null,
+  ...over,
+});
+
+describe("StageProgressBar", () => {
+  it("marks the current stage and shows fast path plus verdict badge", () => {
+    render(<StageProgressBar stage="CONFIRM" fastPath verdictKind="grounded" />);
+    const current = screen.getByText("Konfirmasi").closest("li");
+    expect(current?.getAttribute("aria-current")).toBe("step");
+    expect(screen.getByText("Fast Path")).toBeTruthy();
+    expect(screen.getByText("Bersitasi SOP")).toBeTruthy();
+  });
+
+  it("omits optional badges", () => {
+    render(<StageProgressBar stage="INTERVIEW" fastPath={false} verdictKind={null} />);
+    expect(screen.queryByText("Fast Path")).toBeNull();
+    expect(screen.queryByText("Bersitasi SOP")).toBeNull();
+    expect(screen.queryByText("Tanpa SOP (Gap)")).toBeNull();
+  });
+
+  it("labels a no-sop-match verdict", () => {
+    render(<StageProgressBar stage="VERDICT" fastPath={false} verdictKind="no_sop_match" />);
+    expect(screen.getByText("Tanpa SOP (Gap)")).toBeTruthy();
+  });
+});
+
+describe("SlotTracker", () => {
+  it("renders filled values and missing chips", () => {
+    render(
+      <SlotTracker
+        slots={{ segment: "EBIS", environment: "prod", symptom: "error", has_log_paste: true }}
+        missing={["symptom", "component"]}
+      />,
+    );
+    expect(screen.getByText("Segment: EBIS")).toBeTruthy();
+    expect(screen.getByText("Paste log: ada")).toBeTruthy();
+    expect(screen.getByText("Gejala: error")).toBeTruthy();
+    expect(screen.getByText("Komponen")).toBeTruthy();
+  });
+
+  it("copes with non-object slots and empty missing list", () => {
+    render(<SlotTracker slots={"teks"} missing={[]} />);
+    expect(screen.getByText("Segment: —")).toBeTruthy();
+    expect(screen.getByText("Paste log: tidak")).toBeTruthy();
+    expect(screen.queryByLabelText("Slot kurang")).toBeNull();
+  });
+});
+
+describe("ChatComposer", () => {
+  it("counts UTF-8 bytes, not characters", () => {
+    render(<ChatComposer disabled={false} streaming={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Pesan triage"), { target: { value: "é" } });
+    expect(screen.getByText("16382 byte tersisa dari 16384")).toBeTruthy();
+  });
+
+  it("sends on Enter but not on Shift+Enter", () => {
+    const onSend = vi.fn();
+    render(<ChatComposer disabled={false} streaming={false} onSend={onSend} onStop={vi.fn()} />);
+    const textarea = screen.getByLabelText("Pesan triage");
+    fireEvent.change(textarea, { target: { value: "gejala" } });
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith("gejala");
+  });
+
+  it("refuses an empty message and blocks over-limit input", () => {
+    const onSend = vi.fn();
+    render(<ChatComposer disabled={false} streaming={false} onSend={onSend} onStop={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Kirim" }));
+    expect(onSend).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("Pesan triage"), { target: { value: "x".repeat(16385) } });
+    expect(screen.getByRole("alert").textContent).toContain("melebihi 16 KiB");
+    expect((screen.getByRole("button", { name: "Kirim" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("offers stop while streaming and disables the textarea when closed", () => {
+    const onStop = vi.fn();
+    const { rerender } = render(
+      <ChatComposer disabled={false} streaming onSend={vi.fn()} onStop={onStop} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Hentikan" }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect((screen.getByLabelText("Pesan triage") as HTMLTextAreaElement).disabled).toBe(true);
+
+    rerender(<ChatComposer disabled streaming={false} onSend={vi.fn()} onStop={onStop} />);
+    expect((screen.getByLabelText("Pesan triage") as HTMLTextAreaElement).disabled).toBe(true);
+  });
+});
+
+describe("PasteLogDrawer", () => {
+  const base = {
+    open: true,
+    value: "",
+    disabled: false,
+    onToggle: vi.fn(),
+    onChange: vi.fn(),
+    onClear: vi.fn(),
+  };
+
+  it("shows the scrub banner and the 200 KiB counter", () => {
+    render(<PasteLogDrawer {...base} />);
+    expect(screen.getByText(/otomatis di-scrub dari password\/token/)).toBeTruthy();
+    expect(screen.getByText("204800 byte tersisa dari 204800")).toBeTruthy();
+  });
+
+  it("toggles, edits and clears", () => {
+    const onToggle = vi.fn();
+    const onChange = vi.fn();
+    const onClear = vi.fn();
+    const view = render(
+      <PasteLogDrawer {...base} onToggle={onToggle} onChange={onChange} onClear={onClear} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Tutup Paste Log" }));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText("Paste log"), { target: { value: "ORA-00942" } });
+    expect(onChange).toHaveBeenCalledWith("ORA-00942");
+    fireEvent.click(screen.getByRole("button", { name: "Kosongkan" }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    view.rerender(
+      <PasteLogDrawer {...base} value={"y".repeat(204801)} onToggle={onToggle} onChange={onChange} onClear={onClear} />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("melebihi 200 KiB");
+  });
+
+  it("renders only the toggle when closed", () => {
+    render(<PasteLogDrawer {...base} open={false} />);
+    expect(screen.getByRole("button", { name: "Buka Paste Log" })).toBeTruthy();
+    expect(screen.queryByLabelText("Paste log")).toBeNull();
+  });
+});
+
+describe("MessageList", () => {
+  const message = (over: Record<string, unknown> = {}) => ({
+    turn_index: 1,
+    role: "user",
+    content: "Halo",
+    citations: null,
+    created_at: "2026-12-01T00:00:00Z",
+    ...over,
+  });
+
+  it("renders user and assistant messages as text only", () => {
+    render(
+      <MessageList
+        messages={[
+          message(),
+          message({ turn_index: 2, role: "assistant", content: "<img src=x onerror=alert(1)>" }),
+        ]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={null}
+      />,
+    );
+    expect(screen.getByText("Anda")).toBeTruthy();
+    expect(screen.getByText("Asisten")).toBeTruthy();
+    expect(screen.getByText("<img src=x onerror=alert(1)>")).toBeTruthy();
+  });
+
+  it("describes citation envelopes", () => {
+    const hit = {
+      doc_id: "d",
+      source_filename: "SOP.docx",
+      segment: "EBIS" as const,
+      doc_version: 2,
+      section_heading: "Konfigurasi",
+      content_sha256: "a".repeat(64),
+      asset_ids: [],
+    };
+    render(
+      <MessageList
+        messages={[
+          message({ turn_index: 2, role: "assistant", citations: { status: "matched", hits: [hit], gap: null } }),
+          message({ turn_index: 3, role: "assistant", citations: { status: "no_sop_match", hits: [], gap: null } }),
+          message({ turn_index: 4, role: "assistant", citations: { status: "matched", hits: [], gap: null } }),
+        ]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={null}
+      />,
+    );
+    expect(screen.getByText("1 sitasi SOP — Konfigurasi")).toBeTruthy();
+    expect(screen.getByText(/tercatat sebagai SOP-Gap/)).toBeTruthy();
+    expect(screen.getByText("Tidak ada sitasi.")).toBeTruthy();
+  });
+
+  it("maps notices, failures and partial replies", () => {
+    render(
+      <MessageList
+        messages={[]}
+        notices={[{ code: "ZERO_DB_REFUSAL", message: "ditolak" }, { code: "OTHER", message: "info" }]}
+        failure={{ code: "STAGE_CONFLICT", message: "x", reason: "TURN_IN_FLIGHT" }}
+        partial
+        streaming
+        citations={{ status: "matched", hits: [] }}
+      />,
+    );
+    expect(screen.getByText(/advisory-only/)).toBeTruthy();
+    expect(screen.getByText(/OTHER: info/)).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toBe("Giliran sebelumnya masih diproses.");
+    expect(screen.getByText("Jawaban terpotong — turn bisa diulang.")).toBeTruthy();
+    expect(screen.getByText("Asisten sedang menjawab...")).toBeTruthy();
+    expect(screen.getByText(/Sitasi terbaru: cocok/)).toBeTruthy();
+  });
+
+  it("maps timeout failures with the request id and session-closed reasons", () => {
+    const { rerender } = render(
+      <MessageList
+        messages={[]}
+        notices={[]}
+        failure={{ code: "TURN_TIMEOUT", message: "slow", requestId: "r-9" }}
+        partial={false}
+        streaming={false}
+        citations={{ status: "no_sop_match", hits: [] }}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("Jawaban melewati batas waktu");
+    expect(screen.getByRole("alert").textContent).toContain("r-9");
+    expect(screen.getByText(/Sitasi terbaru: tanpa SOP/)).toBeTruthy();
+
+    rerender(
+      <MessageList
+        messages={[]}
+        notices={[]}
+        failure={{ code: "STAGE_CONFLICT", message: "x", reason: "SESSION_CLOSED" }}
+        partial={false}
+        streaming={false}
+        citations={null}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toBe("Sesi sudah ditutup.");
+
+    rerender(
+      <MessageList
+        messages={[]}
+        notices={[]}
+        failure={{ code: "STAGE_CONFLICT", message: "x" }}
+        partial={false}
+        streaming={false}
+        citations={null}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toBe("Konflik tahap: x");
+  });
+});
+
+describe("SessionSidebar", () => {
+  const base = {
+    sessions: [] as SessionSummaryDto[],
+    nextCursor: null as string | null,
+    includeClosed: false,
+    selectedSessionId: undefined as string | undefined,
+    loading: false,
+    limitNotice: null as string | null,
+    onToggleIncludeClosed: vi.fn(),
+    onLoadMore: vi.fn(),
+    onSelect: vi.fn(),
+    onNewSession: vi.fn(),
+    onCloseSession: vi.fn(),
+  };
+
+  it("shows the empty state and filter buttons", () => {
+    render(<SessionSidebar {...base} />);
+    expect(screen.getByText(/Belum ada sesi/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Aktif" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByText("Memuat sesi...")).toBeNull();
+  });
+
+  it("lists sessions, marks the selected one and closes them", () => {
+    const onCloseSession = vi.fn();
+    render(
+      <SessionSidebar
+        {...base}
+        sessions={[summary(), summary({ session_id: "22222222-2222-2222-2222-222222222222", closed_at: "x", segment: null })]}
+        selectedSessionId="11111111-1111-1111-1111-111111111111"
+        onCloseSession={onCloseSession}
+      />,
+    );
+    expect(screen.getByText("Sesi 11111111")).toBeTruthy();
+    const closedButton = screen.getByRole("button", { name: "Sudah tertutup" }) as HTMLButtonElement;
+    expect(closedButton.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Tutup sesi" }));
+    expect(onCloseSession).toHaveBeenCalledWith("11111111-1111-1111-1111-111111111111");
+  });
+
+  it("switches filters once each and paginates", () => {
+    const onToggleIncludeClosed = vi.fn();
+    const onLoadMore = vi.fn();
+    const { rerender } = render(
+      <SessionSidebar {...base} onToggleIncludeClosed={onToggleIncludeClosed} onLoadMore={onLoadMore} nextCursor="c2" />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Aktif" }));
+    expect(onToggleIncludeClosed).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Semua" }));
+    expect(onToggleIncludeClosed).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Muat lebih banyak" }));
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+
+    rerender(<SessionSidebar {...base} includeClosed onToggleIncludeClosed={onToggleIncludeClosed} />);
+    fireEvent.click(screen.getByRole("button", { name: "Aktif" }));
+    expect(onToggleIncludeClosed).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the session-limit notice and loading state", () => {
+    render(<SessionSidebar {...base} loading limitNotice="Batas 3 sesi aktif tercapai" />);
+    expect(screen.getByRole("alert").textContent).toBe("Batas 3 sesi aktif tercapai");
+    expect(screen.getByText("Memuat sesi...")).toBeTruthy();
+  });
+});
+
+describe("GuidedEmptyState", () => {
+  it("reveals examples after choosing a segment and starts a session", () => {
+    const onCreate = vi.fn();
+    render(<GuidedEmptyState busy={false} limitNotice={null} onCreate={onCreate} />);
+
+    expect((screen.getByRole("button", { name: "Mulai sesi" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "EBIS" }));
+    expect(screen.getByLabelText("Contoh gejala")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Mulai sesi" }));
+    expect(onCreate).toHaveBeenCalledWith("EBIS");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Error ORA-00942 saat membuka form EBIS di prod" }),
+    );
+    expect(onCreate).toHaveBeenCalledWith("EBIS", "Error ORA-00942 saat membuka form EBIS di prod");
+  });
+
+  it("disables controls while busy and shows the limit notice", () => {
+    render(<GuidedEmptyState busy limitNotice="Batas sesi" onCreate={vi.fn()} />);
+    expect(screen.getByRole("alert").textContent).toBe("Batas sesi");
+    expect((screen.getByRole("button", { name: "EBIS" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});

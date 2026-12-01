@@ -29,6 +29,7 @@ function renderAt(path: string) {
 describe("routes", () => {
   beforeEach(() => {
     clearSession();
+    vi.spyOn(api, "listSessions").mockResolvedValue({ items: [], next_cursor: null });
     document.documentElement.dataset.theme = "light";
     vi.restoreAllMocks();
   });
@@ -57,7 +58,7 @@ describe("routes", () => {
     setSession(engineer, 0);
     renderAt("/triage");
 
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
     expect(screen.getByRole("link", { name: "Triage SOP" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Dokumen SOP" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Audit Log" })).toBeNull();
@@ -88,7 +89,7 @@ describe("routes", () => {
   it("redirects the index route and /admin to their defaults", async () => {
     setSession(admin, 0);
     const router = renderAt("/");
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
     expect(router.state.location.pathname).toBe("/triage");
 
     const adminRouter = renderAt("/admin");
@@ -100,7 +101,7 @@ describe("routes", () => {
     setSession(engineer, 0);
     const logout = vi.spyOn(api, "logout").mockResolvedValue(undefined);
     const router = renderAt("/triage");
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
 
     fireEvent.click(screen.getByRole("button", { name: "Keluar" }));
 
@@ -114,7 +115,7 @@ describe("routes", () => {
     setSession(engineer, 0);
     vi.spyOn(api, "logout").mockRejectedValue(new Error("network down"));
     renderAt("/triage");
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
 
     fireEvent.click(screen.getByRole("button", { name: "Keluar" }));
 
@@ -125,7 +126,7 @@ describe("routes", () => {
   it("sends the visitor back to /login when the session is revoked", async () => {
     setSession(engineer, 0);
     renderAt("/triage");
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
 
     act(() => {
       revokeSession();
@@ -138,7 +139,7 @@ describe("routes", () => {
   it("toggles the theme through the document attribute only", async () => {
     setSession(engineer, 0);
     renderAt("/triage");
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
 
     fireEvent.click(screen.getByRole("button", { name: "Mode Gelap" }));
     expect(document.documentElement.dataset.theme).toBe("dark");
@@ -163,7 +164,7 @@ describe("routes", () => {
       }),
     );
     renderAt("/triage");
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
 
     const button = screen.getByRole("button", { name: "Keluar" });
     fireEvent.click(button);
@@ -183,7 +184,7 @@ describe("routes", () => {
       }),
     );
     const router = renderAt("/triage");
-    await screen.findByRole("heading", { name: "Workspace Triage" });
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
 
     fireEvent.click(screen.getByRole("button", { name: "Keluar" }));
     act(() => {

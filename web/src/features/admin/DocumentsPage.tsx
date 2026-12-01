@@ -441,6 +441,7 @@ export function DocumentsPage() {
               <button
                 type="button"
                 className={styles.button}
+                disabled={archivingId !== null}
                 onClick={() => setArchiveTarget(null)}
               >
                 Batal

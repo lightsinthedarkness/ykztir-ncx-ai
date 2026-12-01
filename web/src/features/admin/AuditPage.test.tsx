@@ -29,7 +29,7 @@ describe("parseRange", () => {
   });
 
   it("rejects zero, negatives, decimals, letters and reversed ranges", () => {
-    for (const value of ["0", "-1", "1.5", "abc"]) {
+    for (const value of ["0", "-1", "1.5", "abc", "1e5", "9007199254740992"]) {
       expect(parseRange(value, "").error).toContain("from_seq");
     }
     expect(parseRange("", "0").error).toContain("to_seq");
@@ -73,6 +73,72 @@ describe("AuditPage", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("from_seq");
     expect(api.listAudit).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText("from_seq").getAttribute("aria-invalid")).toBe("true");
+  });
+
+  it("keeps the active range when a new range is invalid", async () => {
+    const list = vi.mocked(api.listAudit);
+    render(<AuditPage />);
+    await screen.findByText("login");
+
+    fireEvent.change(screen.getByLabelText("from_seq"), { target: { value: "1" } });
+    fireEvent.change(screen.getByLabelText("to_seq"), { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Terapkan rentang" }));
+    await waitFor(() => {
+      expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ fromSeq: 1, toSeq: 10 }));
+    });
+    const callsAfterValidRange = list.mock.calls.length;
+
+    fireEvent.change(screen.getByLabelText("from_seq"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Terapkan rentang" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("from_seq");
+    expect(list.mock.calls.length).toBe(callsAfterValidRange);
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ fromSeq: 1, toSeq: 10 }));
+  });
+
+  it("refetches without emptying the table when the same range is re-applied", async () => {
+    const list = vi.mocked(api.listAudit);
+    render(<AuditPage />);
+    await screen.findByText("login");
+
+    fireEvent.change(screen.getByLabelText("from_seq"), { target: { value: "1" } });
+    fireEvent.change(screen.getByLabelText("to_seq"), { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("button", { name: "Terapkan rentang" }));
+    await waitFor(() => {
+      expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ fromSeq: 1, toSeq: 10 }));
+    });
+    const afterFirstApply = list.mock.calls.length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Terapkan rentang" }));
+    await waitFor(() => {
+      expect(list.mock.calls.length).toBe(afterFirstApply + 1);
+    });
+    expect(screen.getByText("login")).toBeTruthy();
+    expect(screen.queryByText("Tidak ada record audit pada rentang ini.")).toBeNull();
+  });
+
+  it("drops a stale verification result after the input changes", async () => {
+    let resolveVerify: (value: { checked: number; first_broken_seq: null; head_hash: string }) => void = () => undefined;
+    const verify = vi.spyOn(api, "verifyAudit").mockReturnValue(
+      new Promise((resolve) => {
+        resolveVerify = resolve;
+      }),
+    );
+    render(<AuditPage />);
+    await screen.findByText("login");
+
+    fireEvent.click(screen.getByRole("button", { name: "Verifikasi Integritas Rantai" }));
+    await waitFor(() => {
+      expect(verify).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.change(screen.getByLabelText("from_seq"), { target: { value: "5" } });
+
+    resolveVerify({ checked: 12, first_broken_seq: null, head_hash: "c".repeat(64) });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/12 record terverifikasi/)).toBeNull();
+    });
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("rejects from_seq greater than to_seq", async () => {

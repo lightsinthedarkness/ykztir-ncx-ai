@@ -38,6 +38,7 @@ export function GapsPage() {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [failure, setFailure] = useState<StreamFailure | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [draftStatus, setDraftStatus] = useState<Record<string, GapStatus>>({});
   const generation = useRef(0);
@@ -69,6 +70,9 @@ export function GapsPage() {
           return;
         }
         setItems((previous) => (cursor === null ? page.items : mergeGaps(previous, page.items)));
+        if (cursor === null) {
+          setDraftStatus({});
+        }
         setNextCursor(page.next_cursor);
       } catch (caught) {
         if (generation.current === requestGeneration) {
@@ -95,6 +99,7 @@ export function GapsPage() {
     savingRef.current = gap.gap_id;
     setSavingId(gap.gap_id);
     setFailure(null);
+    setNotice(null);
     try {
       const updated = await api.updateGap(gap.gap_id, nextStatus);
       setItems((previous) =>
@@ -104,6 +109,12 @@ export function GapsPage() {
             : item,
         ),
       );
+      setDraftStatus((previous) => {
+        const next = { ...previous };
+        delete next[updated.gap_id];
+        return next;
+      });
+      setNotice("Status " + updated.gap_id + " disimpan sebagai " + updated.status + ".");
     } catch (caught) {
       setFailure(toFailure(caught));
     } finally {
@@ -118,6 +129,11 @@ export function GapsPage() {
       {failure === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerError}>
           {failureText(failure)}
+        </p>
+      )}
+      {notice === null ? null : (
+        <p role="status" className={styles.banner + " " + styles.bannerOk}>
+          {notice}
         </p>
       )}
       <div className={styles.filters}>

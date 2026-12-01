@@ -7,7 +7,6 @@ import { toFailure } from "../triage/useTriageSession";
 import styles from "./admin.module.css";
 
 import { parseRange } from "./audit-range";
-import type { RangeInput } from "./audit-range";
 
 function mergeAudit(existing: AuditRecordDto[], incoming: AuditRecordDto[]): AuditRecordDto[] {
   const seen = new Set(existing.map((item) => item.seq));
@@ -35,7 +34,11 @@ type VerifyState =
 export function AuditPage() {
   const [fromText, setFromText] = useState("");
   const [toText, setToText] = useState("");
-  const [range, setRange] = useState<RangeInput>({ fromSeq: null, toSeq: null, error: null });
+  const [range, setRange] = useState<{ fromSeq: number | null; toSeq: number | null }>({
+    fromSeq: null,
+    toSeq: null,
+  });
+  const [rangeError, setRangeError] = useState<string | null>(null);
   const [items, setItems] = useState<AuditRecordDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -44,6 +47,7 @@ export function AuditPage() {
   const [verifying, setVerifying] = useState(false);
   const generation = useRef(0);
   const verifyingRef = useRef(false);
+  const verifyGeneration = useRef(0);
 
   const load = useCallback(
     async (cursor: string | null) => {
@@ -88,22 +92,36 @@ export function AuditPage() {
 
   const applyRange = () => {
     const next = parseRange(fromText, toText);
-    setRange(next);
-    if (next.error === null) {
-      setItems([]);
-      setNextCursor(null);
+    setVerify(null);
+    if (next.error !== null) {
+      setRangeError(next.error);
+      return;
     }
+    setRangeError(null);
+    const unchanged =
+      next.fromSeq === range.fromSeq && next.toSeq === range.toSeq;
+    if (unchanged) {
+      void load(null);
+      return;
+    }
+    verifyGeneration.current += 1;
+    setRange({ fromSeq: next.fromSeq, toSeq: next.toSeq });
   };
 
   const runVerify = async () => {
     const next = parseRange(fromText, toText);
-    setRange(next);
-    if (next.error !== null || verifyingRef.current) {
+    setVerify(null);
+    if (next.error !== null) {
+      setRangeError(next.error);
       return;
     }
+    setRangeError(null);
+    if (verifyingRef.current) {
+      return;
+    }
+    const verifyGenerationValue = ++verifyGeneration.current;
     verifyingRef.current = true;
     setVerifying(true);
-    setVerify(null);
     setFailure(null);
     try {
       const data = await api.verifyAudit(
@@ -115,8 +133,13 @@ export function AuditPage() {
               ? { toSeq: next.toSeq }
               : {},
       );
-      setVerify({ kind: "ok", data });
+      if (verifyGeneration.current === verifyGenerationValue) {
+        setVerify({ kind: "ok", data });
+      }
     } catch (caught) {
+      if (verifyGeneration.current !== verifyGenerationValue) {
+        return;
+      }
       if (caught instanceof ApiError && caught.code === "AUDIT_CHAIN_BROKEN") {
         setVerify({ kind: "broken", failure: toFailure(caught) });
       } else {
@@ -124,7 +147,9 @@ export function AuditPage() {
       }
     } finally {
       verifyingRef.current = false;
-      setVerifying(false);
+      if (verifyGeneration.current === verifyGenerationValue) {
+        setVerifying(false);
+      }
     }
   };
 
@@ -144,9 +169,13 @@ export function AuditPage() {
             className={styles.input}
             inputMode="numeric"
             value={fromText}
-            aria-invalid={range.error !== null}
-            aria-describedby="audit-range-error"
-            onChange={(event) => setFromText(event.target.value)}
+            aria-invalid={rangeError !== null}
+            aria-describedby={rangeError === null ? undefined : "audit-range-error"}
+            onChange={(event) => {
+              verifyGeneration.current += 1;
+              setFromText(event.target.value);
+              setVerify(null);
+            }}
           />
         </div>
         <div className={styles.field}>
@@ -156,9 +185,13 @@ export function AuditPage() {
             className={styles.input}
             inputMode="numeric"
             value={toText}
-            aria-invalid={range.error !== null}
-            aria-describedby="audit-range-error"
-            onChange={(event) => setToText(event.target.value)}
+            aria-invalid={rangeError !== null}
+            aria-describedby={rangeError === null ? undefined : "audit-range-error"}
+            onChange={(event) => {
+              verifyGeneration.current += 1;
+              setToText(event.target.value);
+              setVerify(null);
+            }}
           />
         </div>
         <button type="button" className={styles.button} onClick={applyRange}>
@@ -173,9 +206,9 @@ export function AuditPage() {
           {verifying ? "Memverifikasi..." : "Verifikasi Integritas Rantai"}
         </button>
       </div>
-      {range.error === null ? null : (
+      {rangeError === null ? null : (
         <p id="audit-range-error" role="alert" className={styles.banner + " " + styles.bannerError}>
-          {range.error}
+          {rangeError}
         </p>
       )}
       {verify === null ? null : verify.kind === "ok" ? (

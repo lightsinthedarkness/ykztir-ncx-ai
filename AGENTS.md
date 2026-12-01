@@ -60,6 +60,12 @@ gitleaks detect --source . --redact --no-banner
 - **Never weaken `CONSTRAINTS.md`** or skip failing tests to reach green.
 - **No production deploy without explicit Owner approval.**
 
+## Strict Step & Phase Discipline (Non-Negotiable)
+1. **Review, Audit, Debug & Zero-Error Gate:** Never advance to the next step or task without completing review, adversarial audit, debugging, and verifying **zero errors** on the current step.
+2. **No Next Step While Current Step Is Incomplete:** Never start the next step if any acceptance criterion, test, or verification gate of the current step is still incomplete or unverified.
+3. **No Next Phase or Step Skipping:** Never advance to the next phase, merge a module as "done", or skip any step if a preceding step in the checklist/spec was not executed. If a skipped step is discovered, **immediately return to that step/phase** and complete it before moving forward.
+4. **Strict Sequential Execution:** Every process has an explicit step-by-step checklist and phase order (`spec/` → `tasks/plan-*.md` → `tasks/todo-*.md` → `feature_list.json`); skipping any step or downgrading a required acceptance criterion to "optional" is forbidden.
+
 ## Definition of Done
 A feature is **done only when**:
 - Target behavior meets all acceptance criteria in its `spec/SPEC-<module>.md`.

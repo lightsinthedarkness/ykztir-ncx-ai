@@ -193,8 +193,8 @@ describe("TriageWorkspacePage", () => {
     expect(screen.getByText("Bersitasi SOP")).toBeTruthy();
     expect(screen.getByText("Environment: prod")).toBeTruthy();
     expect(screen.getByText("Belum diisi: Komponen")).toBeTruthy();
-    expect(screen.getByText(/advisory-only/)).toBeTruthy();
-    expect(screen.getByText(/Sitasi terbaru: cocok/)).toBeTruthy();
+    expect(screen.getByText("SOP EBIS.docx")).toBeTruthy();
+    expect(screen.getByText("Konfigurasi")).toBeTruthy();
     expect(streamMock).toHaveBeenCalledWith(
       SESSION_ID,
       { content: "gejala EBIS" },
@@ -476,6 +476,37 @@ describe("TriageWorkspacePage", () => {
       expect(list).toHaveBeenCalledTimes(2);
     });
     expect(screen.getAllByText("Sesi 11111111")).toHaveLength(1);
+  });
+
+
+  it("enables the handover button only at VERDICT and opens the modal", async () => {
+    vi.mocked(api.getSession).mockResolvedValue(detail({ stage: "INTERVIEW" }));
+    const handover = vi.spyOn(api, "createHandover").mockResolvedValue({
+      handover_id: "h-1",
+      markdown: "## Ringkasan handover",
+      citations: [],
+    });
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    expect(
+      (screen.getByRole("button", { name: "Buat Handover Note" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    cleanup();
+
+    vi.mocked(api.getSession).mockResolvedValue(detail({ stage: "VERDICT", verdict_kind: "grounded" }));
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    const button = screen.getByRole("button", { name: "Buat Handover Note" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+
+    fireEvent.click(button);
+
+    expect(await screen.findByRole("heading", { name: "Ringkasan handover" })).toBeTruthy();
+    expect(handover).toHaveBeenCalledWith(SESSION_ID);
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Handover Note" }), { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
   });
 
   it("creates only one session on a double click", async () => {

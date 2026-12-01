@@ -5,6 +5,7 @@ import { byteLength, LOG_PASTE_MAX_BYTES } from "../../lib/api/limits";
 import type { SessionSummaryDto, SopSegment } from "../../lib/api/types";
 import { ChatComposer } from "./ChatComposer";
 import { GuidedEmptyState } from "./GuidedEmptyState";
+import { HandoverModal } from "./HandoverModal";
 import { MessageList } from "./MessageList";
 import { PasteLogDrawer } from "./PasteLogDrawer";
 import { SessionSidebar } from "./SessionSidebar";
@@ -55,6 +56,7 @@ export function TriageWorkspacePage() {
   const [sidebarFailure, setSidebarFailure] = useState<StreamFailure | null>(null);
   const [creating, setCreating] = useState(false);
   const [pasteOpen, setPasteOpen] = useState(false);
+  const [handoverOpen, setHandoverOpen] = useState(false);
   const [logPaste, setLogPaste] = useState("");
   const consumedRef = useRef<string | null>(null);
   const sessionsGeneration = useRef(0);
@@ -218,6 +220,24 @@ export function TriageWorkspacePage() {
               verdictKind={triage.verdictKind}
             />
             <SlotTracker slots={triage.slots} missing={triage.missing} />
+            <div className={styles.composerRow}>
+              <span className={styles.counter}>
+                {triage.stage === "VERDICT"
+                  ? "Vonis sudah tersedia. Handover note siap dibuat."
+                  : "Handover note tersedia setelah tahap VERDICT."}
+              </span>
+              <button
+                type="button"
+                className={styles.ghostButton}
+                disabled={triage.stage !== "VERDICT" || triage.streaming}
+                onClick={() => setHandoverOpen(true)}
+              >
+                Buat Handover Note
+              </button>
+            </div>
+            {handoverOpen ? (
+              <HandoverModal sessionId={sessionId} onClose={() => setHandoverOpen(false)} />
+            ) : null}
             <MessageList
               messages={triage.messages}
               notices={triage.notices}
@@ -225,6 +245,7 @@ export function TriageWorkspacePage() {
               partial={triage.partial}
               streaming={triage.streaming}
               citations={triage.citations}
+              verdictKind={triage.verdictKind}
               onReload={triage.reload}
             />
             <PasteLogDrawer

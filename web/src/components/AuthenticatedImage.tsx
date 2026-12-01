@@ -8,7 +8,7 @@ export type ImageState = "loading" | "ready" | "error";
 interface AuthenticatedImageProps {
   src: string;
   alt: string;
-  className?: string;
+  className?: string | undefined;
   onReviewStatus?: (status: string) => void;
   onStateChange?: (state: ImageState) => void;
 }

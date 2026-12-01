@@ -181,7 +181,8 @@ describe("MessageList", () => {
     );
     expect(screen.getByText("Anda")).toBeTruthy();
     expect(screen.getByText("Asisten")).toBeTruthy();
-    expect(screen.getByText("<img src=x onerror=alert(1)>")).toBeTruthy();
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(document.querySelector("script")).toBeNull();
   });
 
   it("describes citation envelopes", () => {
@@ -208,9 +209,9 @@ describe("MessageList", () => {
         citations={null}
       />,
     );
-    expect(screen.getByText("1 sitasi SOP — Konfigurasi")).toBeTruthy();
-    expect(screen.getByText(/tercatat sebagai SOP-Gap/)).toBeTruthy();
-    expect(screen.getByText("Tidak ada sitasi.")).toBeTruthy();
+    expect(screen.getAllByText("SOP.docx").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Konfigurasi").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole("status", { name: "SOP-Gap" })).toBeTruthy();
   });
 
   it("maps notices, failures and partial replies", () => {
@@ -229,7 +230,7 @@ describe("MessageList", () => {
     expect(screen.getByRole("alert").textContent).toBe("Giliran sebelumnya masih diproses.");
     expect(screen.getByText("Jawaban terpotong — turn bisa diulang.")).toBeTruthy();
     expect(screen.getByText("Asisten sedang menjawab...")).toBeTruthy();
-    expect(screen.getByText(/Sitasi terbaru: cocok/)).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Sitasi SOP" })).toBeTruthy();
   });
 
   it("maps timeout failures with the request id and session-closed reasons", () => {
@@ -245,7 +246,7 @@ describe("MessageList", () => {
     );
     expect(screen.getByRole("alert").textContent).toContain("Jawaban melewati batas waktu");
     expect(screen.getByRole("alert").textContent).toContain("r-9");
-    expect(screen.getByText(/Sitasi terbaru: tanpa SOP/)).toBeTruthy();
+    expect(screen.getByText("Tidak ada SOP yang cocok")).toBeTruthy();
 
     rerender(
       <MessageList

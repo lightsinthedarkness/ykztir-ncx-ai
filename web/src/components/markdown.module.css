@@ -1,0 +1,119 @@
+.markdown {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.markdown p {
+  margin: 0 0 var(--space-3);
+}
+
+.markdown h3,
+.markdown h4 {
+  margin: var(--space-4) 0 var(--space-2);
+}
+
+.markdown ul {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+}
+
+.inlineCode {
+  padding: 1px var(--space-1);
+  color: var(--code-fg);
+  background: var(--code-bg);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.codeBlock {
+  margin: 0 0 var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.codeHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-sunken);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.codeLanguage {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  text-transform: lowercase;
+}
+
+.copyButton {
+  min-height: 24px;
+  padding: var(--space-1) var(--space-3);
+  font: inherit;
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.copyStatus {
+  font-size: var(--text-xs);
+  color: var(--ok-fg);
+}
+
+.codePre {
+  margin: 0;
+  padding: var(--space-3);
+  overflow-x: auto;
+  background: var(--code-bg);
+  color: var(--code-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.advisory {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--warn-fg);
+  background: var(--warn-bg);
+}
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-5);
+  background: rgba(16, 24, 40, 0.72);
+  z-index: 50;
+}
+
+.dialog {
+  max-width: min(96vw, 960px);
+  max-height: 90vh;
+  overflow: auto;
+  padding: var(--space-4);
+  background: var(--surface-raised);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-2);
+}
+
+.dialogActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.lightboxImage {
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+}

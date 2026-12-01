@@ -41,6 +41,14 @@ const NAMESPACE_PATHS = new Set([
  * URL parsing: exactly four entries, each pinned by scheme, host, empty port and path.
  * None of them is ever fetched; the runtime Playwright check is authoritative.
  */
+/** Exact github.com paths that third-party code embeds as documentation text. */
+const GITHUB_INERT_PATHS = new Set([
+  "/ungap/url-search-params",
+  "/ungap/url-search-params.",
+  "/syntax-tree/hast-util-to-jsx-runtime",
+  "/remarkjs/react-markdown/blob/main/changelog.md",
+]);
+
 const INERT_SCRIPT_URLS = [
   // React 19 error-decoder links inside messages.
   {
@@ -48,15 +56,12 @@ const INERT_SCRIPT_URLS = [
     host: "react.dev",
     matches: (url) => url.port === "" && url.pathname.startsWith("/errors/"),
   },
-  // react-router v7 warning about an IE11 polyfill (the sentence ends with a period, which
-  // becomes part of the pathname, so both exact forms are accepted).
+  // Exact documentation/notice paths only (never a wildcard). The react-router warning
+  // ends with a period, which becomes part of the pathname, so both forms are listed.
   {
     protocol: "https:",
     host: "github.com",
-    matches: (url) =>
-      url.port === "" &&
-      (url.pathname === "/ungap/url-search-params" ||
-        url.pathname === "/ungap/url-search-params."),
+    matches: (url) => url.port === "" && GITHUB_INERT_PATHS.has(url.pathname),
   },
   // react-router v7 documentation links inside console warnings.
   {

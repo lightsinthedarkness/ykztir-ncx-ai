@@ -1,4 +1,7 @@
-import type { CitationsEvent, MessageCitationsEnvelope, MessageDto } from "../../lib/api/types";
+import { SafeMarkdown } from "../../components/SafeMarkdown";
+import type { CitationsEvent, MessageDto, VerdictKind } from "../../lib/api/types";
+import { CitationCardList } from "./CitationCardList";
+import { GapBanner } from "./GapBanner";
 import type { Notice, StreamFailure } from "./types";
 import styles from "./triage.module.css";
 
@@ -39,18 +42,6 @@ function describeFailure(failure: StreamFailure): string {
   return label + suffix;
 }
 
-function describeCitations(citations: MessageCitationsEnvelope): string {
-  if (citations.status === "no_sop_match") {
-    return "Tidak ada SOP yang cocok — tercatat sebagai SOP-Gap.";
-  }
-  if (citations.hits.length === 0) {
-    return "Tidak ada sitasi.";
-  }
-  const first = citations.hits[0];
-  const heading = first === undefined ? "" : " — " + first.section_heading;
-  return String(citations.hits.length) + " sitasi SOP" + heading;
-}
-
 interface MessageListProps {
   messages: MessageDto[];
   notices: Notice[];
@@ -58,6 +49,7 @@ interface MessageListProps {
   partial: boolean;
   streaming: boolean;
   citations: CitationsEvent | null;
+  verdictKind?: VerdictKind | null;
   onReload?: () => void;
 }
 
@@ -69,6 +61,7 @@ export function MessageList({
   partial,
   streaming,
   citations,
+  verdictKind = null,
   onReload,
 }: MessageListProps) {
   return (
@@ -112,9 +105,13 @@ export function MessageList({
               }
             >
               <span className={styles.messageRole}>{assistant ? "Asisten" : "Anda"}</span>
-              <p className={styles.messageText}>{message.content}</p>
+              {assistant ? (
+                <SafeMarkdown markdown={message.content} />
+              ) : (
+                <p className={styles.messageText}>{message.content}</p>
+              )}
               {message.citations === null ? null : (
-                <p className={styles.citationSummary}>{describeCitations(message.citations)}</p>
+                <CitationCardList citations={message.citations} />
               )}
             </li>
           );
@@ -125,12 +122,8 @@ export function MessageList({
           Asisten sedang menjawab...
         </p>
       ) : null}
-      {citations === null ? null : (
-        <p className={styles.citationSummary}>
-          Sitasi terbaru: {citations.status === "matched" ? "cocok" : "tanpa SOP"} (
-          {String(citations.hits.length)} hit)
-        </p>
-      )}
+      {verdictKind === "no_sop_match" ? <GapBanner gap={null} /> : null}
+      {citations === null ? null : <CitationCardList citations={citations} />}
     </section>
   );
 }

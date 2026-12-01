@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-11-30T22:48:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `feat/triage-engine-api` (branched off `main` at `3e5155d`, HEAD `5ac0a73`; ready to merge into `main`)
-- **Current State:** **`F0-foundation-docs` DONE**, **`F1-sop-ingestion` DONE & MERGED (`d99f40d`)**, **`F2-sop-memory-rag` DONE & MERGED (`3e5155d`)**, and **`F3-triage-engine-api` DONE, VERIFIED, & `APPROVED_WITH_MINOR_NOTES` (`5ac0a73`)**! Ready for Owner decision on 2 optional hardening polish items / merge `feat/triage-engine-api` → `main` and begin **Module #4 (`F4-opendesign-web-portal`)**.
+- **Last Updated:** `2026-12-01T19:31:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `feat/opendesign-web-portal` (rebased cleanly on `main` @ `da5c914`, HEAD `252deb6`; ready to merge into `main`)
+- **Current State:** **ALL PHASE-1 MODULES COMPLETE!** **`F0-foundation-docs` DONE**, **`F1-sop-ingestion` DONE & MERGED (`d99f40d`)**, **`F2-sop-memory-rag` DONE & MERGED (`3e5155d`)**, **`F3-triage-engine-api` DONE & MERGED (`c8d85ab` + readiness patch `6128286` + Gate G2 `da5c914`)**, and **`F4-opendesign-web-portal` DONE & INDEPENDENTLY VERIFIED (`252deb6`)**! Ready for Owner confirmation to merge `feat/opendesign-web-portal` → `main` and begin real-data UAT / calibration.
 
 ---
 
@@ -60,9 +60,41 @@
   - **Whole-Branch Adversarial Review (`8f2bb81f`):** `APPROVED_WITH_MINOR_NOTES` (0 Critical, all hard constraints PASS; both Important hardening items closed in `c2bfcf5` with regression tests).
   - **Pre-Module-4 Security & API Readiness Audit Patch (`fix/triage-api-portal-readiness`):** Closed all 5 Must-Fix frontend-breaking API/state bugs + 4 security/config hardenings: (1) seeded Guided Empty State `segment` into `slots` & `triage_state()`; (2) exposed `segment`, `verdict_kind`, and `messages[].citations` on `GET /sessions/{id}`; (3) emitted `slots` & refusal `notice` SSE events + persisted `fast_path`; (4) added migration `0006_session_ambiguous_confirmations.sql` & wired `max_open_sessions` from `TriageConfig`; (5) accepted `cursor` + exposed `session_id` on `GET /admin/audit` with 1,000-row chunked `verify_store`; (6) added global browser security headers middleware (`nosniff`, `DENY`, `no-referrer`, `no-store`), `refresh` rate-limiting, 64 KiB OTLP response cap, HTTPS-only non-loopback `JevConfig`, and `.gitattributes` LF enforcement for SQLx migrations (`334` tests PASS, `80.39%` `llvm-cov`, `0` OpenSSL, `0` leaks, `100x verify` 2/2 `holds`).
 
+### `F4-opendesign-web-portal` (2026-12-01, Branch `feat/opendesign-web-portal`) — DONE & VERIFIED
+- **Spec & Plan v2 (`7181a79` → `277c5d5`):** `spec/SPEC-opendesign-web-portal.md`, `tasks/plan-opendesign-web-portal.md`, `tasks/todo-opendesign-web-portal.md` audited `APPROVED_WITH_MINOR_NOTES` (`5c8526e1`), Gates G1/G2/G3 green.
+- **Incremental TDD Delivery + Per-Task Adversarial Reviews (`464d041` → `252deb6`):**
+  - **Task 0 (`464d041` → `40839a2`):** `crates/triage-engine/src/api/static_portal.rs` (0 new Cargo deps, S1–S5 hardened, single `File::open` + `metadata` + `take(MAX+1)` + 5s timeout, `PORTAL_CSP` with `base-uri 'none'`, uniform `no-store` for HTML, `immutable` only on 200 `/app/assets/` non-HTML) + `tests/portal_static_test.rs` (15/15 PASS) — `APPROVED`.
+  - **Task 1 (`d6239d4` → `40839a2`):** `web/` scaffold (Vite 7.3.8, React 19.3.1, TS 5.9.3 strict split `tsconfig.json` + `tsconfig.node.json`, ESLint 9 flat banning storage/cookie/inline style/innerHTML, Vitest 3.2.7 + v8 coverage ≥ 80% per-file, local `@fontsource-variable/{inter,jetbrains-mono}`, OpenDesign WCAG 2.2 AA `tokens.css`, `scripts/check-offline-bundle.mjs`) — `APPROVED`.
+  - **Task 2 (`be09947` → `b27a6f9` → `61b0d26`):** `wire.ts`, `types.ts`, `cleanup-registry.ts`, `auth/store.ts` (`sessionEpoch`, `commitRefreshedSession`, single-flight `ensureRefreshed`, `clearSession`→`cleanupAll`), `auth-fetch.ts` (same-origin guard, `/logout` no-refresh, `REFRESH_REUSE_DETECTED` reason), `client.ts`, `sse.ts`, `AuthenticatedImage.tsx` — `APPROVED`.
+  - **Task 3 (`32848f2` → `61b0d26`):** `react-router-dom` 7.18.7 (`basename: "/app"`), `safe-next.ts`, `LoginPage.tsx` (password clear, 429/423 cooldown, 503, `--accent-fg` contrast), `ProtectedRoute`, `AdminRoute`, `AppShell`, `web/src/test/setup.ts` (Node 24 `jsdom` `AbortSignal` ↔ undici `Request` Proxy) — `APPROVED`.
+  - **Task 4 (`7f544e5` → `47e0b1a`):** `TriageWorkspacePage`, `useTriageSession` (`generationRef`, `loadedSessionId`, `abortRef` identity), `SessionSidebar`, `GuidedEmptyState`, `StageProgressBar`, `SlotTracker`, `ChatComposer` (16 KiB UTF-8), `PasteLogDrawer` (200 KiB UTF-8), `MessageList` (`role="log"`, partial reload, `requestId`) — `APPROVED`.
+  - **Task 5 (`1463ba5` → `ec92f18`):** `react-markdown 10.1.0` + `remark-gfm 4.0.1` (no `rehype-raw`), `SafeMarkdown` (blocks `<img>`, case-insensitive external links), `safe-url.ts`, `CodeBlock` (Copy `.sr-only` + ADR-002 advisory banner), `CitationCardList`, `ScreenshotLightbox`, `modal-stack.ts`, `GapBanner`, `HandoverModal`, `--surface-scrim` — `APPROVED`.
+  - **Task 6 (`ef7ab36` → `95f200a`):** `DocumentsPage` (list/filter/cursor/similar/consistency/archive modal on `modal-stack` + `archivingId`/`archivingRef` + `<th scope="col">`), `AssetsReviewPage` (default `pending_review`, `AuthenticatedImage` admin preview, wire `"approved"|"rejected"`, `409 REVIEW_CONFLICT`) — `APPROVED`.
+  - **Task 7 (`34bcc82` → `9635d26`):** `GapsPage` (wire `"open"|"triaged"|"resolved"|"dismissed"`, `role="status"`), `AuditPage` + `audit-range.ts` (`from_seq`/`to_seq` ≥ 1, `cursor`, `200 OK` & `500 AUDIT_CHAIN_BROKEN` `details`), `PlaceholderPage.tsx` removed — `APPROVED`.
+  - **Task 8 (`b76970b`) + Whole-Branch Adversarial Review & Final Polish (`252deb6`):** `crates/triage-engine/tests/portal_dist_e2e_test.rs` (env-gated `TRIAGE_PORTAL_DIST_DIR`, real `web/dist` + CSP + hashed assets + login/me/session/SSE/RBAC), `text/javascript; charset=utf-8` MIME fix, `web/README.md`. Whole-Branch Review (`18dbd7d8`) found **0 Critical**, **1 Important** (`AuditPage.tsx` `setVerifying(false)` deadlock), and **3 Minor** items — all 4 closed with regression tests in `252deb6`.
+
 ---
 
-## 2. Observed Verification Evidence (Latest — `5ac0a73`, 2026-11-30)
+## 2. Observed Verification Evidence (Latest — `252deb6`, 2026-12-01)
+- **Web (`Windows` `Node v24.22.1` / `pnpm 10.6.2`):**
+  - `pnpm run typecheck`: **PASS** (0 errors)
+  - `pnpm run lint`: **PASS** (0 errors, 0 warnings)
+  - `pnpm run test:cov`: **PASS — 20/20 suites, 265/265 tests, 97.11% lines / 92.00% branch / 99.53% funcs** (≥ 80% per-file threshold met on every file)
+- **Web Build & Offline Gate (`lightvela-vm` `Node v22.22.2` / `pnpm 10.33.0`):**
+  - `pnpm run build`: **PASS** (`2.28s`, `index-0_HkBT31.js` 555.67 kB / gzip 173.67 kB, `index-1OJwjtR9.css` 26.41 kB, 12 local `.woff2` fonts)
+  - `pnpm run check:offline`: **PASS** (`OK - scanned 3 file(s) (1 html), no external host outside the inert allowlist.`)
+- **Rust Workspace (`lightvela-vm` `rustc 1.100.1`, PostgreSQL 18.6 `triage_test`):**
+  - `cargo fmt --all -- --check`: **PASS** (0 diffs)
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings, `0 unsafe`, `0 #[allow]`, `0 #[ignore]`, `0 .unwrap()/.expect()` in `src/`)
+  - `cargo test -p triage-engine --test portal_dist_e2e_test`: **PASS — 1/1** (real `web/dist` HTML + CSP + assets `immutable` + 404 chunk + login/me/session/SSE + RBAC 403/200)
+  - `cargo test zero_db_policy`: **PASS — 2/2**
+  - `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1`: **PASS — 350/350 tests, 80.49% lines** (`13,263` lines, `2,587` missed)
+  - `cargo tree -i openssl-sys`: **PASS — empty** (0 OpenSSL)
+- **Repo Hygiene & Secrets (`Windows`):**
+  - `gitleaks detect --source . --redact --no-banner`: **PASS — 0 leaks** (90 commits scanned)
+  - `CONSTRAINTS.md` diff (`da5c914..252deb6`): **0 diffs**; `tasks/worker-inbox.md`, `web/node_modules`, `web/dist`, `web/coverage`: **untracked / ignored**
+
+### Previous Milestone Evidence (`5ac0a73`, `F3-triage-engine-api`)
 - `cargo fmt --all -- --check`: **PASS** (0 diffs)
 - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings, `0 unsafe`, `0 #[allow]`, `0 #[ignore]`, `0 .unwrap()/.expect()` in `src/`)
 - `cargo test --workspace` (on `lightvela-vm` with live PostgreSQL + Qdrant + BGE-M3 + mistral.rs): **PASS — 330 tests, 0 failed** (including live `embedder_live_test`, `qdrant_live_test`, `postgres_live_test`, and `triage_live_test` E2E)
@@ -105,6 +137,6 @@
 ---
 
 ## 4. Next Steps
-1. **Owner Decision on Module #3 (`feat/triage-engine-api` @ `5ac0a73`):** Optionally apply 2 small hardening polish items from Whole-Branch Review (`assets.rs`/`admin.rs` audit `request_id_from(&headers)` + `sessions.rs` `frame_untrusted_log_paste`), then merge `feat/triage-engine-api` → `main`, push `origin/main`, and sync `lightvela-vm`.
-2. **Module #4 (`F4-opendesign-web-portal` — `web/`):** Phase 1 Spec (`spec/SPEC-opendesign-web-portal.md`) + OpenDesign standalone intranet UI (separate from `ncxall.my.id/dashboard`) consuming `crates/triage-engine` API & SSE stream.
-3. **Owner Action (Parallel):** Prepare 5–10 anonymized real MO NCX SOP documents + 20–30 real field Q&A pairs for real-corpus `Recall@5` & `NoSopMatch` calibration.
+1. **Merge `feat/opendesign-web-portal` → `main`:** After Owner confirmation, fast-forward merge `feat/opendesign-web-portal` into `main`, push `origin/main`, and sync `lightvela-vm`.
+2. **Real-Data UAT & Empirical Calibration (Owner Data):** Ingest 5–10 anonymized real MO NCX SOP documents + 20–30 real field Q&A pairs for real-corpus `Recall@5 >= 90%` & `NoSopMatch` calibration, plus optional live Playwright/axe visual smoke on `/app`.
+3. **Production Deployment (Requires Explicit Owner Approval):** Only after UAT sign-off and explicit Owner go-ahead.

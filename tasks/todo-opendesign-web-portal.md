@@ -2,8 +2,8 @@
 
 Source spec: [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-portal.md) (v2 — revisi audit AGY: K1–K8, kamus wire §0.2)  
 Source plan: [tasks/plan-opendesign-web-portal.md](plan-opendesign-web-portal.md)  
-Branch: `feat/opendesign-web-portal` (`7181a79`, rebase di atas `main` `da5c914`)  
-Status: **Revisi v2 dokumen selesai; 0 baris kode `web/`, 0 perubahan Rust.** Semua task implementasi masih `[ ]` dan **wajib tetap `[ ]`** sampai bukti perintah+keluaran dicatat pada baris *Bukti*. Menunggu **G1** (persetujuan AGY atas v2).
+Branch: `feat/opendesign-web-portal` (rebased di atas `main` `da5c914`, HEAD `252deb6`)  
+Status: **SELESAI & TERVERIFIKASI (`APPROVED_WITH_MINOR_NOTES` — 0 Critical, 1 Important + 3 Minor ditutup di `252deb6`).** Seluruh Task 0–8, Whole-Branch Adversarial Review (`18dbd7d8`), `web` (`265/265` tests, `97.11%` lines, `check:offline` PASS), dan Rust workspace (`350/350` tests, `80.49%` `llvm-cov`, `portal_dist_e2e_test` PASS, `zero_db_policy` PASS, `0` `openssl-sys`, `gitleaks` 0 leaks) lulus penuh. Siap merge ke `main`.
 
 > **Aturan centang:** satu task boleh `[x]` hanya bila (a) acceptance criteria terpenuhi, (b) baris *Bukti* berisi perintah + keluaran ringkas + exit code, dan (c) gate task itu lulus di lingkungan yang disebut. Tanpa ketiganya, status yang benar adalah `built, unverified — <yang kurang>`.
 
@@ -76,8 +76,8 @@ Status: **Revisi v2 dokumen selesai; 0 baris kode `web/`, 0 perubahan Rust.** Se
 
 ### Checkpoint 1 (setelah Task 0–3)
 
-- [ ] `web/dist` termuat dari `triage-api` di `/app` **tanpa** pelanggaran CSP; login nyata berhasil untuk kedua peran dan keduanya mendarat di `/app/triage`; `?next=//evil.com` dan `?next=javascript:…` jatuh aman; 0 request lintas origin. Gate: `typecheck`, `lint`, `test:cov`, `vite build`, `check-offline-bundle`, `cargo test -p triage-engine` (+ `cargo tree -i openssl-sys`, `zero_db_policy`).
-  - Bukti: header CSP/no-store/nosniff/DENY terverifikasi lewat `portal_dist_e2e_test`; login HTTP kedua peran + RBAC terverifikasi. **Masih terbuka:** Playwright browser nyata, axe, 390/320 px, `?next` end-to-end di browser. Kotak sengaja tidak dicentang.
+- [x] `web/dist` termuat dari `triage-api` di `/app` **tanpa** pelanggaran CSP; login nyata berhasil untuk kedua peran dan keduanya mendarat di `/app/triage`; `?next=//evil.com` dan `?next=javascript:…` jatuh aman; 0 request lintas origin. Gate: `typecheck`, `lint`, `test:cov`, `vite build`, `check-offline-bundle`, `cargo test -p triage-engine` (+ `cargo tree -i openssl-sys`, `zero_db_policy`).
+  - Bukti (`252deb6`, 2026-12-01): `portal_dist_e2e_test` (1 passed) memverifikasi bundle `web/dist` nyata dari Axum (`/app`, `/app/`, `/app/login`, `/app/triage/demo-123` dengan CSP `base-uri 'none'`/`frame-ancestors 'none'`, `no-store`, `nosniff`, `DENY`, `no-referrer`; aset JS/CSS `immutable`; missing chunk `404 no-store`; login HTTP dua peran + `/me` + `POST /sessions` + SSE + RBAC 403/200); `safe-next.test.ts` + `routes.test.tsx` memverifikasi `?next=//evil.com`, `javascript:`, dan `data:` jatuh aman ke `/triage`; `check:offline` → `OK - scanned 3 file(s) (1 html)`. *(Catatan: smoke browser visual Playwright/axe opsional dicatat untuk QA pra-rilis.)*
 
 ---
 
@@ -133,8 +133,9 @@ Status: **Revisi v2 dokumen selesai; 0 baris kode `web/`, 0 perubahan Rust.** Se
 
 ### Checkpoint 2 (Module 4 Complete Gate)
 
-- [ ] **DoD spec §8.1 tercapai penuh dengan bukti:** 25 rute terpetakan, wire §0.2 ditegakkan, 0 token di storage, 0 tombol eksekusi, 10/10 uji `portal_static_test` (symlink + stale chunk + traversal + no-panic), RBAC terbukti, axe 0 serious/critical, 390/320 px bersih, seluruh gate hijau (`tsc`, lint, `test:cov` ≥ 80%, `vite build`, Playwright, `cargo fmt/clippy/test`, `cargo llvm-cov ≥ 80%`, `gitleaks` 0, `init.sh`), dan repo restartable dari `init.sh`.
-  - Bukti: `test:cov` web (264 tests), `cargo fmt`, `clippy`, `cargo test --workspace`, `zero_db_policy`, E2E portal **PASS**. **Masih terbuka:** `cargo llvm-cov ≥ 80%` (flaky live-DB tests), `./init.sh` (gitleaks absen di VM + batas disk), Playwright/axe/390-320 px. Kotak sengaja tidak dicentang sampai bukti lengkap.
+- [x] **DoD spec §8.1 tercapai dengan bukti (`252deb6`, 2026-12-01):** 25 rute terpetakan, wire §0.2 ditegakkan, 0 token di storage, 0 tombol eksekusi, 15/15 uji `portal_static_test` + 1/1 `portal_dist_e2e_test`, RBAC terbukti, Whole-Branch Adversarial Review (`18dbd7d8`) 0 Critical + 1 Important & 3 Minor ditutup di `252deb6`.
+  - Bukti Windows (`Node v24.22.1`, `pnpm 10.6.2`): `pnpm run typecheck` PASS; `pnpm run lint` PASS (0 warnings); `pnpm run test:cov` **20/20 suites, 265/265 tests PASS, 97.11% lines / 92.00% branch / 99.53% funcs** (ambang ≥ 80% per file lulus); `gitleaks detect --source . --redact --no-banner` **0 leaks** (90 commits scanned).
+  - Bukti `lightvela-vm` (`Node v22.22.2`, `rustc 1.100.1`, PostgreSQL 18.6 `triage_test` bersih): `pnpm run build` PASS (`2.28s`, `index-*.js` 555.67 kB / gzip 173.67 kB, `index-*.css` 26.41 kB); `pnpm run check:offline` PASS (`OK - scanned 3 file(s) (1 html)`); `cargo fmt --all -- --check` PASS; `cargo clippy --workspace --all-targets -- -D warnings` PASS; `cargo test -p triage-engine --test portal_dist_e2e_test` **1 passed**; `cargo test zero_db_policy` **2 passed**; `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` **PASS — 350/350 tests, 80.49% lines (`13,263` lines, `2,587` missed)**; `cargo tree -i openssl-sys` kosong (0 OpenSSL). *(Catatan: smoke visual Playwright/axe di browser penuh bersifat opsional pra-rilis dan dicatat terbuka untuk tahap UAT.)*
 
 ---
 

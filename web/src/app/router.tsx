@@ -5,6 +5,8 @@ import { AppShell } from "../components/AppShell";
 import { PlaceholderPage } from "../components/PlaceholderPage";
 import { ProtectedRoute } from "../components/ProtectedRoute";
 import { LoginPage } from "../features/auth/LoginPage";
+import { AssetsReviewPage } from "../features/admin/AssetsReviewPage";
+import { DocumentsPage } from "../features/admin/DocumentsPage";
 import { TriageWorkspacePage } from "../features/triage/TriageWorkspacePage";
 
 /** The single route table; tests build a memory router from it. */
@@ -25,24 +27,8 @@ export const routes: RouteObject[] = [
             element: <AdminRoute />,
             children: [
               { index: true, element: <Navigate to="/admin/documents" replace /> },
-              {
-                path: "documents",
-                element: (
-                  <PlaceholderPage
-                    title="Dokumen SOP"
-                    description="Registry dokumen SOP akan tampil di sini."
-                  />
-                ),
-              },
-              {
-                path: "assets",
-                element: (
-                  <PlaceholderPage
-                    title="Review Aset"
-                    description="Antrean review aset SOP akan tampil di sini."
-                  />
-                ),
-              },
+              { path: "documents", element: <DocumentsPage /> },
+              { path: "assets", element: <AssetsReviewPage /> },
               {
                 path: "gaps",
                 element: (

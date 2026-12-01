@@ -1,0 +1,275 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "../../lib/api/client";
+import type { AssetListResponse, AssetReviewStatus, AssetSummaryDto } from "../../lib/api/types";
+import { AuthenticatedImage } from "../../components/AuthenticatedImage";
+import { ScreenshotLightbox } from "../../components/ScreenshotLightbox";
+import type { StreamFailure } from "../triage/types";
+import { toFailure } from "../triage/useTriageSession";
+import styles from "./admin.module.css";
+
+type ReviewFilter = "pending_review" | "approved" | "rejected" | "";
+
+const FILTER_OPTIONS: Array<{ value: ReviewFilter; label: string }> = [
+  { value: "pending_review", label: "Menunggu review" },
+  { value: "approved", label: "Disetujui" },
+  { value: "rejected", label: "Ditolak" },
+  { value: "", label: "Semua" },
+];
+
+function mergeAssets(existing: AssetSummaryDto[], incoming: AssetSummaryDto[]): AssetSummaryDto[] {
+  const seen = new Set(existing.map((item) => item.asset_id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.asset_id)) {
+      seen.add(item.asset_id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function failureText(failure: StreamFailure): string {
+  const suffix =
+    failure.requestId === undefined ? "" : " (ID permintaan: " + failure.requestId + ")";
+  return failure.code + ": " + failure.message + suffix;
+}
+
+export function AssetsReviewPage() {
+  const [reviewStatus, setReviewStatus] = useState<ReviewFilter>("pending_review");
+  const [docIdInput, setDocIdInput] = useState("");
+  const [docId, setDocId] = useState("");
+  const [items, setItems] = useState<AssetSummaryDto[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failure, setFailure] = useState<StreamFailure | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [serverStatus, setServerStatus] = useState<Record<string, AssetReviewStatus>>({});
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
+  const generation = useRef(0);
+
+  const load = useCallback(
+    async (cursor: string | null) => {
+      const requestGeneration = ++generation.current;
+      setLoading(true);
+      try {
+        const params: {
+          reviewStatus?: AssetReviewStatus;
+          docId?: string;
+          limit: number;
+          cursor?: string;
+        } = { limit: 25 };
+        if (reviewStatus !== "") {
+          params.reviewStatus = reviewStatus;
+        }
+        if (docId.trim() !== "") {
+          params.docId = docId.trim();
+        }
+        if (cursor !== null) {
+          params.cursor = cursor;
+        }
+        const page: AssetListResponse = await api.listAssets(params);
+        if (generation.current !== requestGeneration) {
+          return;
+        }
+        setItems((previous) => (cursor === null ? page.items : mergeAssets(previous, page.items)));
+        setNextCursor(page.next_cursor);
+      } catch (caught) {
+        if (generation.current === requestGeneration) {
+          setFailure(toFailure(caught));
+        }
+      } finally {
+        if (generation.current === requestGeneration) {
+          setLoading(false);
+        }
+      }
+    },
+    [docId, reviewStatus],
+  );
+
+  useEffect(() => {
+    void load(null);
+  }, [load]);
+
+  const decide = async (asset: AssetSummaryDto, decision: "approved" | "rejected") => {
+    setSavingId(asset.asset_id);
+    setFailure(null);
+    setNotice(null);
+    const note = (notes[asset.asset_id] ?? "").trim();
+    try {
+      const result = await api.reviewAsset(
+        asset.asset_id,
+        note.length === 0 ? { decision } : { decision, note },
+      );
+      setItems((previous) =>
+        previous.map((item) =>
+          item.asset_id === asset.asset_id
+            ? { ...item, review_status: result.review_status }
+            : item,
+        ),
+      );
+      setServerStatus((previous) => ({ ...previous, [asset.asset_id]: result.review_status }));
+      setNotice("Aset " + asset.asset_id + " ditandai " + result.review_status + ".");
+    } catch (caught) {
+      const conflict = toFailure(caught);
+      if (conflict.code === "REVIEW_CONFLICT") {
+        setFailure({
+          ...conflict,
+          message: "Aset sudah ditinjau dengan keputusan berbeda. Daftar dimuat ulang.",
+        });
+        await load(null);
+      } else {
+        setFailure(conflict);
+      }
+    } finally {
+      setSavingId(null);
+    }
+  };
+
+  return (
+    <div className={styles.page}>
+      <h1>Review Aset</h1>
+      {failure === null ? null : (
+        <p role="alert" className={styles.banner + " " + styles.bannerError}>
+          {failureText(failure)}
+        </p>
+      )}
+      {notice === null ? null : (
+        <p role="status" className={styles.banner + " " + styles.bannerOk}>
+          {notice}
+        </p>
+      )}
+      <div className={styles.filters}>
+        <div className={styles.field}>
+          <label htmlFor="asset-status">Status review</label>
+          <select
+            id="asset-status"
+            className={styles.select}
+            value={reviewStatus}
+            onChange={(event) => setReviewStatus(event.target.value as ReviewFilter)}
+          >
+            {FILTER_OPTIONS.map((option) => (
+              <option key={option.label} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className={styles.field}>
+          <label htmlFor="asset-doc">Doc ID</label>
+          <input
+            id="asset-doc"
+            className={styles.input}
+            value={docIdInput}
+            onChange={(event) => setDocIdInput(event.target.value)}
+          />
+        </div>
+        <button
+          type="button"
+          className={styles.button}
+          onClick={() => setDocId(docIdInput)}
+        >
+          Terapkan filter
+        </button>
+      </div>
+      <ul className={styles.cards}>
+        {items.map((asset) => {
+          const status = serverStatus[asset.asset_id] ?? asset.review_status;
+          const previewSrc =
+            "/api/v1/admin/assets/" + encodeURIComponent(asset.asset_id) + "/preview";
+          return (
+            <li key={asset.asset_id} className={styles.card}>
+              <span className={styles.mono} title={asset.asset_id}>
+                {asset.asset_id}
+              </span>
+              <span className={styles.muted}>
+                {asset.doc_id + " · v" + String(asset.doc_version)}
+              </span>
+              <span>{asset.section_heading}</span>
+              <span className={styles.muted}>{asset.caption}</span>
+              <span className={styles.badge}>{status}</span>
+              <span className={styles.mono} title={asset.content_sha256}>
+                {"sha: " + asset.content_sha256.slice(0, 12) + "..."}
+              </span>
+              <button
+                type="button"
+                className={styles.previewButton}
+                aria-label={"Perbesar pratinjau " + asset.section_heading}
+                onClick={() =>
+                  setLightbox({
+                    src: previewSrc,
+                    caption: asset.section_heading + " — " + asset.caption,
+                  })
+                }
+              >
+                <AuthenticatedImage
+                  src={previewSrc}
+                  alt={asset.section_heading}
+                  className={styles.previewImage}
+                  onReviewStatus={(headerStatus) => {
+                    setServerStatus((previous) => ({
+                      ...previous,
+                      [asset.asset_id]: headerStatus as AssetReviewStatus,
+                    }));
+                  }}
+                />
+              </button>
+              <div className={styles.field}>
+                <label htmlFor={"note-" + asset.asset_id}>Catatan review</label>
+                <input
+                  id={"note-" + asset.asset_id}
+                  className={styles.input}
+                  value={notes[asset.asset_id] ?? ""}
+                  onChange={(event) =>
+                    setNotes((previous) => ({
+                      ...previous,
+                      [asset.asset_id]: event.target.value,
+                    }))
+                  }
+                />
+              </div>
+              <div className={styles.actions}>
+                <button
+                  type="button"
+                  className={styles.buttonPrimary}
+                  disabled={savingId !== null}
+                  onClick={() => void decide(asset, "approved")}
+                >
+                  Setujui
+                </button>
+                <button
+                  type="button"
+                  className={styles.button}
+                  disabled={savingId !== null}
+                  onClick={() => void decide(asset, "rejected")}
+                >
+                  Tolak
+                </button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      {items.length === 0 ? <p className={styles.muted}>Tidak ada aset pada filter ini.</p> : null}
+      {nextCursor === null ? null : (
+        <button
+          type="button"
+          className={styles.button}
+          disabled={loading}
+          onClick={() => void load(nextCursor)}
+        >
+          Muat lebih banyak
+        </button>
+      )}
+      {lightbox === null ? null : (
+        <ScreenshotLightbox
+          src={lightbox.src}
+          alt={lightbox.caption}
+          caption={lightbox.caption}
+          onClose={() => setLightbox(null)}
+        />
+      )}
+    </div>
+  );
+}

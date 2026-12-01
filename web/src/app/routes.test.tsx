@@ -29,9 +29,19 @@ function renderAt(path: string) {
 describe("routes", () => {
   beforeEach(() => {
     clearSession();
-    vi.spyOn(api, "listSessions").mockResolvedValue({ items: [], next_cursor: null });
-    document.documentElement.dataset.theme = "light";
     vi.restoreAllMocks();
+    vi.spyOn(api, "listSessions").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listDocuments").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listAssets").mockResolvedValue({ items: [], next_cursor: null });
+    document.documentElement.dataset.theme = "light";
+  });
+
+  it("renders the remaining admin placeholder for an admin", async () => {
+    setSession(admin, 0);
+    const router = renderAt("/admin/gaps");
+
+    expect(await screen.findByRole("heading")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/admin/gaps");
   });
 
   afterEach(() => {

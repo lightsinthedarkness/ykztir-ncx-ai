@@ -5,6 +5,8 @@ import styles from "./triage.module.css";
 interface ChatComposerProps {
   disabled: boolean;
   streaming: boolean;
+  /** The paste log is over its own limit, so sending is blocked until it is fixed. */
+  blocked?: boolean;
   onSend: (content: string) => void;
   onStop: () => void;
 }
@@ -13,12 +15,12 @@ interface ChatComposerProps {
  * Message composer. The limit is UTF-8 bytes (backend String::len), not characters, so a
  * multi-byte character counts for its full encoded width.
  */
-export function ChatComposer({ disabled, streaming, onSend, onStop }: ChatComposerProps) {
+export function ChatComposer({ disabled, streaming, blocked = false, onSend, onStop }: ChatComposerProps) {
   const [value, setValue] = useState("");
   const remaining = bytesRemaining(value, MESSAGE_MAX_BYTES);
   const overLimit = remaining < 0;
   const empty = value.trim().length === 0;
-  const canSend = !disabled && !streaming && !overLimit && !empty;
+  const canSend = !disabled && !streaming && !overLimit && !empty && !blocked;
 
   const submit = () => {
     if (!canSend) {
@@ -38,6 +40,8 @@ export function ChatComposer({ disabled, streaming, onSend, onStop }: ChatCompos
         className={styles.textarea}
         value={value}
         disabled={disabled || streaming}
+        aria-invalid={overLimit}
+        aria-describedby="composer-counter"
         onChange={(event) => setValue(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !event.shiftKey) {
@@ -47,7 +51,7 @@ export function ChatComposer({ disabled, streaming, onSend, onStop }: ChatCompos
         }}
       />
       <div className={styles.composerRow}>
-        <span className={overLimit ? styles.counterOver : styles.counter}>
+        <span id="composer-counter" className={overLimit ? styles.counterOver : styles.counter}>
           {String(bytesRemaining(value, MESSAGE_MAX_BYTES))} byte tersisa dari{" "}
           {String(MESSAGE_MAX_BYTES)}
         </span>

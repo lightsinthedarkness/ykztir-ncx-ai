@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
+import { byteLength, LOG_PASTE_MAX_BYTES } from "../../lib/api/limits";
 import type { SessionSummaryDto, SopSegment } from "../../lib/api/types";
 import { ChatComposer } from "./ChatComposer";
 import { GuidedEmptyState } from "./GuidedEmptyState";
@@ -12,6 +13,22 @@ import { StageProgressBar } from "./StageProgressBar";
 import { useTriageSession, toFailure } from "./useTriageSession";
 import type { StreamFailure } from "./types";
 import styles from "./triage.module.css";
+
+function mergeSessions(
+  existing: SessionSummaryDto[],
+  incoming: SessionSummaryDto[],
+  append: boolean,
+): SessionSummaryDto[] {
+  const merged = append ? [...existing] : [];
+  const seen = new Set(merged.map((item) => item.session_id));
+  for (const item of incoming) {
+    if (!seen.has(item.session_id)) {
+      seen.add(item.session_id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
 
 const SESSION_LIMIT_NOTICE =
   "Batas 3 sesi aktif tercapai. Tutup salah satu sesi di sidebar lalu coba lagi.";
@@ -40,9 +57,12 @@ export function TriageWorkspacePage() {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [logPaste, setLogPaste] = useState("");
   const consumedRef = useRef<string | null>(null);
+  const sessionsGeneration = useRef(0);
+  const logOverLimit = byteLength(logPaste) > LOG_PASTE_MAX_BYTES;
 
   const loadSessions = useCallback(
     async (cursor: string | null, includeClosedValue: boolean) => {
+      const generation = ++sessionsGeneration.current;
       setSessionsLoading(true);
       try {
         const params: { limit: number; cursor?: string; includeClosed: boolean } = {
@@ -53,12 +73,19 @@ export function TriageWorkspacePage() {
           params.cursor = cursor;
         }
         const page = await api.listSessions(params);
-        setSessions((previous) => (cursor === null ? page.items : [...previous, ...page.items]));
+        if (sessionsGeneration.current !== generation) {
+          return;
+        }
+        setSessions((previous) => mergeSessions(previous, page.items, cursor !== null));
         setNextCursor(page.next_cursor);
       } catch (caught) {
-        setSidebarFailure(toFailure(caught));
+        if (sessionsGeneration.current === generation) {
+          setSidebarFailure(toFailure(caught));
+        }
       } finally {
-        setSessionsLoading(false);
+        if (sessionsGeneration.current === generation) {
+          setSessionsLoading(false);
+        }
       }
     },
     [],
@@ -94,8 +121,12 @@ export function TriageWorkspacePage() {
   };
 
   const pendingFirstMessage = firstMessageFromState(location.state);
+  const { loadedSessionId, failure: sessionFailure, sendTurn } = triage;
   useEffect(() => {
-    if (pendingFirstMessage === undefined || sessionId === undefined || !triage.loaded) {
+    if (pendingFirstMessage === undefined || sessionId === undefined) {
+      return;
+    }
+    if (loadedSessionId !== sessionId || sessionFailure !== null) {
       return;
     }
     const key = sessionId + ":" + pendingFirstMessage;
@@ -104,8 +135,16 @@ export function TriageWorkspacePage() {
     }
     consumedRef.current = key;
     navigate(location.pathname, { replace: true, state: null });
-    void triage.sendTurn(pendingFirstMessage);
-  }, [pendingFirstMessage, sessionId, triage, navigate, location.pathname]);
+    void sendTurn(pendingFirstMessage);
+  }, [
+    pendingFirstMessage,
+    sessionId,
+    loadedSessionId,
+    sessionFailure,
+    sendTurn,
+    navigate,
+    location.pathname,
+  ]);
 
   const closeSession = async (id: string) => {
     setSidebarFailure(null);
@@ -115,6 +154,7 @@ export function TriageWorkspacePage() {
       setSidebarFailure(toFailure(caught));
       return;
     }
+    setLimitNotice(null);
     await loadSessions(null, includeClosed);
     if (id === sessionId) {
       triage.reload();
@@ -122,7 +162,10 @@ export function TriageWorkspacePage() {
   };
 
   const send = (content: string) => {
-    const paste = logPaste.length > 0 ? logPaste : undefined;
+    if (logOverLimit) {
+      return;
+    }
+    const paste = logPaste.trim().length === 0 ? undefined : logPaste;
     void triage.sendTurn(content, paste);
     setLogPaste("");
     setPasteOpen(false);
@@ -147,6 +190,9 @@ export function TriageWorkspacePage() {
         {sidebarFailure === null ? null : (
           <p role="alert" className={styles.banner + " " + styles.bannerDanger}>
             {sidebarFailure.code}: {sidebarFailure.message}
+            {sidebarFailure.requestId === undefined
+              ? ""
+              : " (ID permintaan: " + sidebarFailure.requestId + ")"}
           </p>
         )}
         {sessionId === undefined ? (
@@ -160,6 +206,9 @@ export function TriageWorkspacePage() {
         ) : triage.failure !== null && triage.messages.length === 0 ? (
           <p role="alert" className={styles.banner + " " + styles.bannerDanger}>
             {triage.failure.code}: {triage.failure.message}
+            {triage.failure.requestId === undefined
+              ? ""
+              : " (ID permintaan: " + triage.failure.requestId + ")"}
           </p>
         ) : (
           <>
@@ -176,6 +225,7 @@ export function TriageWorkspacePage() {
               partial={triage.partial}
               streaming={triage.streaming}
               citations={triage.citations}
+              onReload={triage.reload}
             />
             <PasteLogDrawer
               open={pasteOpen}
@@ -188,6 +238,7 @@ export function TriageWorkspacePage() {
             <ChatComposer
               disabled={triage.closedAt !== null}
               streaming={triage.streaming}
+              blocked={logOverLimit}
               onSend={send}
               onStop={triage.stop}
             />

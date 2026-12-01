@@ -55,7 +55,7 @@ describe("SlotTracker", () => {
     expect(screen.getByText("Segment: EBIS")).toBeTruthy();
     expect(screen.getByText("Paste log: ada")).toBeTruthy();
     expect(screen.getByText("Gejala: error")).toBeTruthy();
-    expect(screen.getByText("Komponen")).toBeTruthy();
+    expect(screen.getByText("Belum diisi: Komponen")).toBeTruthy();
   });
 
   it("copes with non-object slots and empty missing list", () => {
@@ -137,6 +137,9 @@ describe("PasteLogDrawer", () => {
     expect(onToggle).toHaveBeenCalledTimes(1);
     fireEvent.change(screen.getByLabelText("Paste log"), { target: { value: "ORA-00942" } });
     expect(onChange).toHaveBeenCalledWith("ORA-00942");
+    view.rerender(
+      <PasteLogDrawer {...base} value="ORA-00942" onToggle={onToggle} onChange={onChange} onClear={onClear} />,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Kosongkan" }));
     expect(onClear).toHaveBeenCalledTimes(1);
     view.rerender(
@@ -303,9 +306,9 @@ describe("SessionSidebar", () => {
       />,
     );
     expect(screen.getByText("Sesi 11111111")).toBeTruthy();
-    const closedButton = screen.getByRole("button", { name: "Sudah tertutup" }) as HTMLButtonElement;
+    const closedButton = screen.getByRole("button", { name: /^Tutup sesi 22222222$/ }) as HTMLButtonElement;
     expect(closedButton.disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Tutup sesi" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tutup sesi 11111111" }));
     expect(onCloseSession).toHaveBeenCalledWith("11111111-1111-1111-1111-111111111111");
   });
 

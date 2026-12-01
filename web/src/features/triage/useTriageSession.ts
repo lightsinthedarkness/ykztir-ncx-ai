@@ -6,6 +6,7 @@ import type {
   JsonValue,
   MessageDto,
   SessionDetailResponse,
+  SopSegment,
   TriageStage,
   VerdictKind,
 } from "../../lib/api/types";
@@ -14,7 +15,7 @@ import { toNotice } from "./types";
 import type { Notice, StreamFailure } from "./types";
 
 interface TriageState {
-  loaded: boolean;
+  loadedSessionId: string | null;
   loading: boolean;
   failure: StreamFailure | null;
   messages: MessageDto[];
@@ -49,7 +50,7 @@ type Action =
   | { type: "finish" };
 
 const initialState = (): TriageState => ({
-  loaded: false,
+  loadedSessionId: null,
   loading: false,
   failure: null,
   messages: [],
@@ -70,6 +71,19 @@ function nextTurn(messages: MessageDto[]): number {
   return messages.reduce((max, message) => Math.max(max, message.turn_index), 0) + 1;
 }
 
+/** Keeps the segment from the session detail when the slots payload does not carry it. */
+function slotsWithSegment(slots: JsonValue, segment: SopSegment | null): JsonValue {
+  const base =
+    slots !== null && typeof slots === "object" && !Array.isArray(slots)
+      ? { ...(slots as Record<string, JsonValue>) }
+      : {};
+  const current = base["segment"];
+  if (segment !== null && (current === undefined || current === null || current === "")) {
+    base["segment"] = segment;
+  }
+  return base;
+}
+
 function reducer(state: TriageState, action: Action): TriageState {
   switch (action.type) {
     case "reset":
@@ -79,16 +93,16 @@ function reducer(state: TriageState, action: Action): TriageState {
     case "loaded":
       return {
         ...initialState(),
-        loaded: true,
+        loadedSessionId: action.detail.session_id,
         messages: action.detail.messages,
         stage: action.detail.stage,
-        slots: action.detail.slots,
+        slots: slotsWithSegment(action.detail.slots, action.detail.segment),
         fastPath: action.detail.fast_path,
         verdictKind: action.detail.verdict_kind,
         closedAt: action.detail.closed_at,
       };
     case "failed":
-      return { ...initialState(), loaded: true, failure: action.failure };
+      return { ...initialState(), failure: action.failure };
     case "sendStart":
       return {
         ...state,
@@ -96,6 +110,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         failure: null,
         notices: [],
         partial: false,
+        citations: null,
         draftTurn: null,
         messages: [
           ...state.messages,
@@ -181,7 +196,7 @@ function isAbort(caught: unknown): boolean {
 }
 
 export interface TriageSession {
-  loaded: boolean;
+  loadedSessionId: string | null;
   loading: boolean;
   failure: StreamFailure | null;
   messages: MessageDto[];
@@ -200,12 +215,20 @@ export interface TriageSession {
   reload: () => void;
 }
 
+/**
+ * Owns one loaded session plus its live turn. A generation counter invalidates everything
+ * that belongs to a previous session or a previous reload: stale SSE callbacks, a late
+ * getSession response, and a finally block from an aborted stream can never mutate the
+ * session the user is looking at now.
+ */
 export function useTriageSession(sessionId: string | undefined): TriageSession {
   const [state, dispatch] = useReducer(reducer, undefined, initialState);
   const abortRef = useRef<AbortController | null>(null);
+  const generationRef = useRef(0);
   const loadRef = useRef<() => void>(() => undefined);
 
   useEffect(() => {
+    generationRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     if (sessionId === undefined) {
@@ -214,15 +237,18 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
     }
     let cancelled = false;
     const load = () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      const generation = ++generationRef.current;
       dispatch({ type: "loading" });
       void (async () => {
         try {
           const detail = await api.getSession(sessionId);
-          if (!cancelled) {
+          if (!cancelled && generationRef.current === generation) {
             dispatch({ type: "loaded", detail });
           }
         } catch (caught) {
-          if (!cancelled) {
+          if (!cancelled && generationRef.current === generation) {
             dispatch({ type: "failed", failure: toFailure(caught) });
           }
         }
@@ -232,7 +258,9 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
     load();
     return () => {
       cancelled = true;
+      generationRef.current += 1;
       abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, [sessionId]);
 
@@ -242,11 +270,17 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
 
   const sendTurn = useCallback(
     async (content: string, logPaste?: string) => {
-      if (sessionId === undefined) {
+      if (sessionId === undefined || abortRef.current !== null) {
         return;
       }
       const controller = new AbortController();
+      const generation = generationRef.current;
       abortRef.current = controller;
+      const guarded = (action: Action) => {
+        if (generationRef.current === generation) {
+          dispatch(action);
+        }
+      };
       dispatch({ type: "sendStart", content });
       const body =
         logPaste === undefined || logPaste.length === 0
@@ -258,22 +292,22 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
           body,
           {
             onStage: (event) => {
-              dispatch({ type: "stage", stage: event.stage, fastPath: event.fast_path });
+              guarded({ type: "stage", stage: event.stage, fastPath: event.fast_path });
             },
             onSlots: (event) => {
-              dispatch({ type: "slots", slots: event.slots, missing: event.missing });
+              guarded({ type: "slots", slots: event.slots, missing: event.missing });
             },
             onToken: (event) => {
-              dispatch({ type: "token", delta: event.delta });
+              guarded({ type: "token", delta: event.delta });
             },
             onCitations: (event) => {
-              dispatch({ type: "citations", citations: event });
+              guarded({ type: "citations", citations: event });
             },
             onNotice: (event) => {
-              dispatch({ type: "notice", notice: toNotice(event) });
+              guarded({ type: "notice", notice: toNotice(event) });
             },
             onError: (event) => {
-              dispatch({
+              guarded({
                 type: "error",
                 failure: {
                   code: event.code,
@@ -283,7 +317,7 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
               });
             },
             onDone: (event) => {
-              dispatch({
+              guarded({
                 type: "done",
                 stage: event.stage,
                 verdictKind: event.verdict_kind,
@@ -294,19 +328,21 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
           { signal: controller.signal },
         );
         if (!result.sawDone) {
-          dispatch({ type: "partial" });
+          guarded({ type: "partial" });
         }
       } catch (caught) {
         if (!isAbort(caught)) {
           const failure = toFailure(caught);
-          dispatch({ type: "error", failure });
+          guarded({ type: "error", failure });
           if (failure.code === "STAGE_CONFLICT" && failure.reason === "SESSION_CLOSED") {
-            dispatch({ type: "closed" });
+            guarded({ type: "closed" });
           }
         }
       } finally {
-        abortRef.current = null;
-        dispatch({ type: "finish" });
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
+        guarded({ type: "finish" });
       }
     },
     [sessionId],

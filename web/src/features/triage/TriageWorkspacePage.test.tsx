@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { TriageWorkspacePage } from "./TriageWorkspacePage";
@@ -192,7 +192,7 @@ describe("TriageWorkspacePage", () => {
     expect(screen.getByText("Fast Path")).toBeTruthy();
     expect(screen.getByText("Bersitasi SOP")).toBeTruthy();
     expect(screen.getByText("Environment: prod")).toBeTruthy();
-    expect(screen.getByText("Komponen")).toBeTruthy();
+    expect(screen.getByText("Belum diisi: Komponen")).toBeTruthy();
     expect(screen.getByText(/advisory-only/)).toBeTruthy();
     expect(screen.getByText(/Sitasi terbaru: cocok/)).toBeTruthy();
     expect(streamMock).toHaveBeenCalledWith(
@@ -296,7 +296,7 @@ describe("TriageWorkspacePage", () => {
     renderAt("/triage/" + SESSION_ID);
     await screen.findByText("Halo");
 
-    fireEvent.click(screen.getByRole("button", { name: "Tutup sesi" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tutup sesi 11111111" }));
 
     await waitFor(() => {
       expect(close).toHaveBeenCalledWith(SESSION_ID);
@@ -340,6 +340,142 @@ describe("TriageWorkspacePage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Kosongkan" }));
 
     expect((screen.getByLabelText("Paste log") as HTMLTextAreaElement).value).toBe("");
+  });
+
+
+  it("aborts the previous stream when switching sessions", async () => {
+    const other = "22222222-2222-2222-2222-222222222222";
+    vi.mocked(api.getSession).mockImplementation((id: string) =>
+      Promise.resolve(
+        id === SESSION_ID
+          ? detail()
+          : detail({
+              session_id: other,
+              messages: [
+                { turn_index: 1, role: "user", content: "Hanya sesi B", citations: null, created_at: "2026-12-01T00:00:00Z" },
+              ],
+            }),
+      ),
+    );
+    let aborted = false;
+    streamMock.mockImplementation(
+      (_id, _body, _handlers, options) =>
+        new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            aborted = true;
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        }),
+    );
+    const router = renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    await sendMessage("halo");
+
+    await act(async () => {
+      await router.navigate("/triage/" + other);
+    });
+
+    await waitFor(() => {
+      expect(aborted).toBe(true);
+    });
+    expect(await screen.findByText("Hanya sesi B")).toBeTruthy();
+    expect(screen.queryByText("Asisten sedang menjawab...")).toBeNull();
+  });
+
+  it("locks the composer after a pre-turn SESSION_CLOSED conflict", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    streamMock.mockRejectedValue(
+      new ApiError({
+        status: 409,
+        code: "STAGE_CONFLICT",
+        message: "the session is closed",
+        details: { reason: "SESSION_CLOSED" },
+      }),
+    );
+
+    await sendMessage("halo");
+
+    await screen.findByText("Sesi sudah ditutup.");
+    expect((screen.getByLabelText("Pesan triage") as HTMLTextAreaElement).disabled).toBe(true);
+  });
+
+  it("reports a 413 payload rejection", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    streamMock.mockRejectedValue(
+      new ApiError({ status: 413, code: "PAYLOAD_TOO_LARGE", message: "content exceeds 16 KiB" }),
+    );
+
+    await sendMessage("halo");
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Pesan melebihi batas ukuran");
+  });
+
+  it("blocks sending while the paste log exceeds 200 KiB and keeps the log", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    fireEvent.click(screen.getByRole("button", { name: "Buka Paste Log" }));
+    fireEvent.change(screen.getByLabelText("Paste log"), { target: { value: "y".repeat(204801) } });
+
+    fireEvent.change(screen.getByLabelText("Pesan triage"), { target: { value: "halo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Kirim" }));
+
+    expect(streamMock).not.toHaveBeenCalled();
+    expect((screen.getByLabelText("Paste log") as HTMLTextAreaElement).value.length).toBe(204801);
+  });
+
+  it("does not send a whitespace-only paste log", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    streamMock.mockResolvedValue({ sawDone: false });
+    fireEvent.click(screen.getByRole("button", { name: "Buka Paste Log" }));
+    fireEvent.change(screen.getByLabelText("Paste log"), { target: { value: "   " } });
+
+    await sendMessage("halo");
+
+    await waitFor(() => {
+      expect(streamMock).toHaveBeenCalledWith(
+        SESSION_ID,
+        { content: "halo" },
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+  });
+
+  it("offers a session reload on a partial reply", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    streamMock.mockImplementation(async (_id, _body, handlers) => {
+      handlers.onDone?.({ request_id: "r", trace_id: null, stage: "ANALYZE", verdict_kind: null, audit_seq: null, partial: true });
+      return { sawDone: true };
+    });
+
+    await sendMessage("halo");
+    const reload = await screen.findByRole("button", { name: "Muat ulang sesi" });
+    const before = vi.mocked(api.getSession).mock.calls.length;
+    fireEvent.click(reload);
+
+    await waitFor(() => {
+      expect(vi.mocked(api.getSession).mock.calls.length).toBeGreaterThan(before);
+    });
+  });
+
+  it("deduplicates sessions appended by pagination", async () => {
+    const list = vi.mocked(api.listSessions);
+    list
+      .mockResolvedValueOnce({ items: [summary()], next_cursor: "c2" })
+      .mockResolvedValue({ items: [summary()], next_cursor: null });
+    renderAt("/triage");
+    await screen.findByText("Sesi 11111111");
+
+    fireEvent.click(screen.getByRole("button", { name: "Muat lebih banyak" }));
+
+    await waitFor(() => {
+      expect(list).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getAllByText("Sesi 11111111")).toHaveLength(1);
   });
 
   it("creates only one session on a double click", async () => {

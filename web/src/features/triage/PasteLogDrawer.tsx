@@ -26,11 +26,17 @@ export function PasteLogDrawer({
   const overLimit = remaining < 0;
   return (
     <div>
-      <button type="button" className={styles.ghostButton} onClick={onToggle}>
+      <button
+        type="button"
+        className={styles.ghostButton}
+        aria-expanded={open}
+        aria-controls="paste-log-panel"
+        onClick={onToggle}
+      >
         {open ? "Tutup Paste Log" : "Buka Paste Log"}
       </button>
       {open ? (
-        <div className={styles.drawer}>
+        <div className={styles.drawer} id="paste-log-panel">
           <p className={styles.banner + " " + styles.bannerInfo}>
             Log yang ditempel akan otomatis di-scrub dari password/token sebelum diproses.
           </p>
@@ -42,13 +48,20 @@ export function PasteLogDrawer({
             className={styles.textarea}
             value={value}
             disabled={disabled}
+            aria-invalid={overLimit}
+            aria-describedby="paste-log-counter"
             onChange={(event) => onChange(event.target.value)}
           />
           <div className={styles.composerRow}>
-            <span className={overLimit ? styles.counterOver : styles.counter}>
+            <span id="paste-log-counter" className={overLimit ? styles.counterOver : styles.counter}>
               {String(remaining)} byte tersisa dari {String(LOG_PASTE_MAX_BYTES)}
             </span>
-            <button type="button" className={styles.ghostButton} onClick={onClear}>
+            <button
+              type="button"
+              className={styles.ghostButton}
+              disabled={disabled || value.length === 0}
+              onClick={onClear}
+            >
               Kosongkan
             </button>
           </div>

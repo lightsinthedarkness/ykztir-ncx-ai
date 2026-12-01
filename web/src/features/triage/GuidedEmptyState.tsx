@@ -60,11 +60,7 @@ export function GuidedEmptyState({ busy, limitNotice, onCreate }: GuidedEmptySta
             <button
               key={item}
               type="button"
-              className={
-                active
-                  ? styles.primaryButton + " " + styles.filterActive
-                  : styles.primaryButton
-              }
+              className={active ? styles.primaryButton : styles.filterButton}
               aria-pressed={active}
               disabled={busy}
               onClick={() => setSegment(item)}

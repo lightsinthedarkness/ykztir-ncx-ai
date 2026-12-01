@@ -58,6 +58,7 @@ interface MessageListProps {
   partial: boolean;
   streaming: boolean;
   citations: CitationsEvent | null;
+  onReload?: () => void;
 }
 
 /** Conversation log. Everything renders as text: no raw HTML reaches this tree. */
@@ -68,6 +69,7 @@ export function MessageList({
   partial,
   streaming,
   citations,
+  onReload,
 }: MessageListProps) {
   return (
     <section aria-label="Percakapan triage">
@@ -91,7 +93,12 @@ export function MessageList({
       )}
       {partial ? (
         <p role="status" className={styles.banner + " " + styles.bannerWarn}>
-          Jawaban terpotong — turn bisa diulang.
+          Jawaban terpotong — turn bisa diulang.{" "}
+          {onReload === undefined ? null : (
+            <button type="button" className={styles.ghostButton} onClick={onReload}>
+              Muat ulang sesi
+            </button>
+          )}
         </p>
       ) : null}
       <ol className={styles.messages} role="log" aria-live="polite" aria-atomic="false">

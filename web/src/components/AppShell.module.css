@@ -97,7 +97,7 @@
 
 .main {
   flex: 1;
-  width: min(100%, 72ch);
+  width: min(100%, 1280px);
   margin: 0 auto;
   padding: var(--space-6) var(--space-5);
 }

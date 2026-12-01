@@ -81,6 +81,10 @@ export async function streamMessage(
     let buffer = "";
     for (;;) {
       const chunk = await reader.read();
+      if (controller.signal.aborted) {
+        await reader.cancel().catch(() => undefined);
+        return { sawDone: false };
+      }
       if (chunk.done) {
         buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
         if (buffer.trim().length === 0) {

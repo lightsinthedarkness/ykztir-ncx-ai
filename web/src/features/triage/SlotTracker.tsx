@@ -53,7 +53,7 @@ export function SlotTracker({ slots, missing }: SlotTrackerProps) {
         <ul className={styles.slots} aria-label="Slot kurang">
           {missing.map((name) => (
             <li key={name} className={styles.chip + " " + styles.chipMissing}>
-              {labelForMissing(name)}
+              {"Belum diisi: " + labelForMissing(name)}
             </li>
           ))}
         </ul>

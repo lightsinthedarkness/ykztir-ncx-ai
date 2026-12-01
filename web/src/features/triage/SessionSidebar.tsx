@@ -98,6 +98,7 @@ export function SessionSidebar({
                 <button
                   type="button"
                   className={styles.sessionLink}
+                  aria-current={selected ? "true" : undefined}
                   onClick={() => onSelect(session.session_id)}
                 >
                   Sesi {shortId(session.session_id)}
@@ -113,6 +114,7 @@ export function SessionSidebar({
                 <button
                   type="button"
                   className={styles.linkButton}
+                  aria-label={"Tutup sesi " + shortId(session.session_id)}
                   disabled={closed}
                   onClick={() => onCloseSession(session.session_id)}
                 >
@@ -124,7 +126,12 @@ export function SessionSidebar({
         </ul>
       )}
       {nextCursor === null ? null : (
-        <button type="button" className={styles.ghostButton} onClick={onLoadMore}>
+        <button
+          type="button"
+          className={styles.ghostButton}
+          disabled={loading}
+          onClick={onLoadMore}
+        >
           Muat lebih banyak
         </button>
       )}

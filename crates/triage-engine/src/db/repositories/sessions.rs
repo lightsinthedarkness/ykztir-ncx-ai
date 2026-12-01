@@ -174,6 +174,16 @@ pub trait SessionRepository: Send + Sync {
     ) -> Result<Page<SessionSummary>, TriageError>;
 }
 
+/// Deterministic role order for messages that share a turn and timestamp.
+fn role_rank(role: &str) -> u8 {
+    match role {
+        "user" => 0,
+        "tool" => 1,
+        "assistant" => 2,
+        _ => 3,
+    }
+}
+
 fn turn_in_flight() -> TriageError {
     TriageError::new(
         TriageErrorCode::StageConflict,
@@ -426,7 +436,7 @@ impl SessionRepository for SqlxSessionRepository {
         after_turn: Option<i32>,
     ) -> Result<Vec<StoredMessage>, TriageError> {
         let rows = sqlx::query(
-            "SELECT message_id, session_id, turn_index, role, content, citations, created_at              FROM triage_messages              WHERE session_id = $1 AND ($2::int IS NULL OR turn_index > $2)              ORDER BY turn_index ASC, created_at ASC",
+            "SELECT message_id, session_id, turn_index, role, content, citations, created_at              FROM triage_messages              WHERE session_id = $1 AND ($2::int IS NULL OR turn_index > $2)              ORDER BY turn_index ASC, CASE role WHEN 'user' THEN 0 WHEN 'tool' THEN 1 WHEN 'assistant' THEN 2 ELSE 3 END ASC, created_at ASC",
         )
         .bind(session_id)
         .bind(after_turn)
@@ -680,7 +690,13 @@ impl SessionRepository for InMemorySessionRepository {
                 created_at: message.created_at,
             })
             .collect();
-        messages.sort_by_key(|message| (message.turn_index, message.created_at));
+        messages.sort_by_key(|message| {
+            (
+                message.turn_index,
+                role_rank(&message.role),
+                message.created_at,
+            )
+        });
         Ok(messages)
     }
 

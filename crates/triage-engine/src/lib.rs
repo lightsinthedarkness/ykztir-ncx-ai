@@ -26,11 +26,11 @@ pub use agent::{
     estimate_tokens, frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, ChatMessage, ChatRole,
     CompactionInput, CompactionOutcome, CompletionRequest, CompletionResponse, CompletionStream,
     ContextCompactor, ConversationTurn, LocalModelClient, LoopClock, LoopOutcome, LoopToolExecutor,
-    MonotonicClock, OpenAiCompatConfig, ParseOutcome, ParsedToolCall, PromptChunk, ProviderChain,
-    ProviderFallback, ReceiptChain, SecretStreamScrubber, SessionDigest, TokenSink, ToolCall,
-    ToolCallParser, ToolObservation, ToolParseError, ToolReceipt, ToolSpec, TriageModelClient,
-    TurnInput, TurnRole, MAX_ARGUMENTS_BYTES, MAX_JSON_DEPTH, MAX_JSON_KEYS, MAX_PENDING_CHARS,
-    STREAM_CHANNEL_CAPACITY,
+    LoopToolResult, MonotonicClock, OpenAiCompatConfig, ParseOutcome, ParsedToolCall, PromptChunk,
+    ProviderChain, ProviderFallback, ReceiptChain, SecretStreamScrubber, SessionDigest, TokenSink,
+    ToolCall, ToolCallParser, ToolObservation, ToolParseError, ToolReceipt, ToolSpec,
+    TriageModelClient, TurnInput, TurnRole, MAX_ARGUMENTS_BYTES, MAX_DIGEST_BULLETS,
+    MAX_JSON_DEPTH, MAX_JSON_KEYS, MAX_PENDING_CHARS, STREAM_CHANNEL_CAPACITY,
 };
 pub use api::{run_api, ApiState};
 pub use assets::{

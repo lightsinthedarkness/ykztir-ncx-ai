@@ -214,3 +214,148 @@ fn a_short_answer_is_flushed_by_finish() {
     assert_eq!(scrubber.push("jawaban singkat"), "");
     assert_eq!(scrubber.finish(), "jawaban singkat");
 }
+
+async fn drain_full(
+    mut stream: triage_engine::CompletionStream,
+) -> Vec<Result<String, triage_engine::TriageError>> {
+    let mut chunks = Vec::new();
+    while let Some(chunk) = stream.next_chunk().await {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+#[test]
+fn a_multiline_pem_key_is_never_flushed_before_its_end_marker() {
+    // Built at runtime so the fixture never looks like a real private key to secret scanners.
+    let begin = ["-----BEGIN", "PRIVATE KEY-----"].join(" ");
+    let end = ["-----END", "PRIVATE KEY-----"].join(" ");
+    let lines = [
+        format!("{begin}\n"),
+        "MIIEowIBAAKCAQEAsecretbody\n".to_string(),
+        "topsecretbody\n".to_string(),
+        format!("{end}\n"),
+    ];
+    let mut scrubber = SecretStreamScrubber::new();
+    let mut emitted = String::new();
+    for line in &lines {
+        emitted.push_str(&scrubber.push(line));
+    }
+    emitted.push_str(&scrubber.finish());
+    assert!(
+        !emitted.contains("MIIEowIBAAKCAQEAsecretbody"),
+        "the PEM body leaked: {emitted}"
+    );
+    assert!(!emitted.contains("topsecretbody"));
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+}
+
+#[test]
+fn a_multiline_password_element_is_never_flushed_before_its_close_tag() {
+    let mut scrubber = SecretStreamScrubber::new();
+    let mut emitted = String::new();
+    for line in ["<Password>\n", "s3cr3t-value\n", "</Password>\n"] {
+        emitted.push_str(&scrubber.push(line));
+    }
+    emitted.push_str(&scrubber.finish());
+    assert!(
+        !emitted.contains("s3cr3t-value"),
+        "the XML password leaked: {emitted}"
+    );
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+}
+
+#[test]
+fn a_bearer_token_split_at_a_period_is_redacted() {
+    let mut scrubber = SecretStreamScrubber::new();
+    let mut emitted = String::new();
+    emitted.push_str(&scrubber.push("Authorization: Bearer eyJabc."));
+    emitted.push_str(&scrubber.push("def.ghi"));
+    emitted.push_str(&scrubber.finish());
+    assert!(!emitted.contains("eyJabc"), "the token leaked: {emitted}");
+    assert!(
+        !emitted.contains("def.ghi"),
+        "the token suffix leaked: {emitted}"
+    );
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+}
+
+#[test]
+fn a_password_split_at_an_exclamation_mark_is_redacted() {
+    let mut scrubber = SecretStreamScrubber::new();
+    let mut emitted = String::new();
+    emitted.push_str(&scrubber.push("password=foo!"));
+    emitted.push_str(&scrubber.push("xyz tail"));
+    emitted.push_str(&scrubber.finish());
+    assert!(
+        !emitted.contains("xyz"),
+        "the password suffix leaked: {emitted}"
+    );
+    assert!(emitted.contains("<REDACTED_SECRET>"));
+}
+
+#[test]
+fn multibyte_whitespace_does_not_panic_the_size_boundary() {
+    let mut scrubber = SecretStreamScrubber::new();
+    let text = format!("{}{}{}", "a".repeat(300), "\u{3000}", "b".repeat(400));
+    let emitted = scrubber.push(&text);
+    let rest = scrubber.finish();
+    let combined = format!("{emitted}{rest}");
+    assert_eq!(combined.chars().count(), 701);
+    assert!(combined.is_char_boundary(combined.len()));
+
+    let mut nbsp = SecretStreamScrubber::new();
+    let text = format!("{}{}{}", "c".repeat(300), "\u{00A0}", "d".repeat(400));
+    let emitted = nbsp.push(&text);
+    let rest = nbsp.finish();
+    assert_eq!(format!("{emitted}{rest}").chars().count(), 701);
+}
+
+#[tokio::test]
+async fn an_oversized_line_without_newline_fails_fast() {
+    let server = MockServer::start().await;
+    let body = format!("data: {}", "x".repeat(9 * 1024));
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let chunks = drain_full(stream).await;
+    let message = chunks
+        .last()
+        .and_then(|chunk| chunk.as_ref().err())
+        .map(|error| error.message.clone())
+        .unwrap_or_default();
+    assert!(
+        message.contains("line exceeded"),
+        "an oversized line must fail fast: {message}"
+    );
+}
+
+#[tokio::test]
+async fn whitespace_only_content_is_not_an_answer() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"   \"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .mount(&server)
+        .await;
+    let stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let chunks = drain_full(stream).await;
+    let message = chunks
+        .last()
+        .and_then(|chunk| chunk.as_ref().err())
+        .map(|error| error.message.clone())
+        .unwrap_or_default();
+    assert!(
+        message.contains("no assistant content"),
+        "whitespace-only content must not count: {message}"
+    );
+}

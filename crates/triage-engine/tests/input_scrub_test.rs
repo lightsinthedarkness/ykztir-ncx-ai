@@ -4,9 +4,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use serde_json::json;
+use sop_core::sha256_bytes;
 use tokio::sync::Mutex;
 use triage_engine::agent::agent_loop::{
-    frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, LoopToolExecutor, PromptChunk,
+    frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, LoopToolExecutor, LoopToolResult,
+    PromptChunk,
 };
 use triage_engine::agent::parser::{ToolCall, ToolCallParser, ToolSpec};
 use triage_engine::agent::provider::{CompletionRequest, CompletionResponse, TriageModelClient};
@@ -65,8 +67,12 @@ struct FixedTool {
 
 #[async_trait::async_trait]
 impl LoopToolExecutor for FixedTool {
-    async fn execute(&self, _call: &ToolCall) -> Result<String, TriageError> {
-        Ok(self.result.clone())
+    async fn execute(&self, _call: &ToolCall) -> Result<LoopToolResult, TriageError> {
+        Ok(LoopToolResult {
+            full_result_sha256: sha256_bytes(self.result.as_bytes()),
+            text: self.result.clone(),
+            truncated: false,
+        })
     }
 }
 

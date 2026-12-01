@@ -33,7 +33,7 @@ use triage_engine::db::repositories::sessions::{NewMessage, NewSession, StageAdv
 use triage_engine::db::InMemoryUserRepository;
 use triage_engine::retrieval::StaticRetriever;
 use triage_engine::{
-    AuditAppend, AuditChain, AuditEventKind, DocumentRepository, GapRepository,
+    AgentLoopConfig, AuditAppend, AuditChain, AuditEventKind, DocumentRepository, GapRepository,
     InMemoryAssetRepository, InMemoryAuditSink, InMemoryAuditStore, InMemoryDocumentRepository,
     InMemoryGapRepository, InMemoryRefreshTokenRepository, InMemorySessionRepository,
     LockoutConfig, RateLimitConfig, Role, SessionRepository, TriageError, UserRecord,
@@ -129,6 +129,21 @@ async fn harness_with(
     turn_timeout_ms: u64,
     model: Option<Arc<dyn TriageModelClient>>,
 ) -> Harness {
+    harness_with_agent(
+        retriever,
+        turn_timeout_ms,
+        model,
+        AgentLoopConfig::default(),
+    )
+    .await
+}
+
+async fn harness_with_agent(
+    retriever: Arc<dyn SopRetriever>,
+    turn_timeout_ms: u64,
+    model: Option<Arc<dyn TriageModelClient>>,
+    agent: AgentLoopConfig,
+) -> Harness {
     let password = Argon2Config::fast();
     let engineer = UserRecord::new(
         Uuid::new_v4(),
@@ -216,7 +231,8 @@ async fn harness_with(
         .with_retrieval(retriever, Arc::new(NoopVectorStore))
         .with_auth_service(auth_service)
         .with_audit_store(audit_store.clone())
-        .with_turn_timeout(std::time::Duration::from_millis(turn_timeout_ms));
+        .with_turn_timeout(std::time::Duration::from_millis(turn_timeout_ms))
+        .with_agent_config(agent);
     if let Some(model) = model {
         state = state.with_model(model);
     }
@@ -2067,4 +2083,184 @@ async fn streamed_answer_never_leaks_a_secret_split_across_chunks() {
         "the secret must never be streamed"
     );
     assert!(body.contains("<REDACTED_SECRET>"));
+}
+
+/// Test-only model with one chunk script per completion step, so a turn can stream a
+/// preamble plus a tool call and then a clean final answer.
+struct ScriptedStreamModel {
+    scripts: Arc<std::sync::Mutex<VecDeque<Vec<String>>>>,
+}
+
+impl ScriptedStreamModel {
+    fn new(scripts: Vec<Vec<&str>>) -> Self {
+        Self {
+            scripts: Arc::new(std::sync::Mutex::new(
+                scripts
+                    .into_iter()
+                    .map(|script| script.into_iter().map(str::to_string).collect())
+                    .collect(),
+            )),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TriageModelClient for ScriptedStreamModel {
+    fn provider_id(&self) -> &'static str {
+        "scripted-stream-model"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        let script = self
+            .scripts
+            .lock()
+            .ok()
+            .and_then(|mut scripts| scripts.pop_front())
+            .unwrap_or_default();
+        Ok(CompletionResponse {
+            provider_id: "scripted-stream-model".to_string(),
+            content: script.concat(),
+            estimated_tokens: 8,
+            fallbacks: Vec::new(),
+        })
+    }
+
+    async fn complete_stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionStream, TriageError> {
+        let script = self
+            .scripts
+            .lock()
+            .ok()
+            .and_then(|mut scripts| scripts.pop_front())
+            .unwrap_or_default();
+        let (sender, stream) = CompletionStream::channel("scripted-stream-model");
+        for chunk in script {
+            if sender.send(Ok(chunk)).await.is_err() {
+                break;
+            }
+        }
+        drop(sender);
+        Ok(stream)
+    }
+
+    async fn health(&self) -> Result<(), TriageError> {
+        Ok(())
+    }
+}
+
+/// Regression (AGY C3): a tool call that follows a prose preamble must never reach the SSE
+/// token stream, while the tool still runs and the next step answer streams.
+#[tokio::test]
+async fn streamed_xml_tool_call_after_preamble_never_reaches_tokens() {
+    let tool_call = "<tool_call>{\"name\":\"sop_search\",\"arguments\":{\"query\":\"ORA-00942\",\"top_k\":1}}</tool_call>";
+    let model = ScriptedStreamModel::new(vec![
+        vec!["Saya cek SOP dulu.\n", tool_call],
+        vec!["Jawaban akhir yang bersih."],
+    ]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(model)),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    let streamed = token_deltas(&body).concat();
+    assert!(
+        !streamed.contains("<tool_call>"),
+        "the raw tool call leaked into SSE tokens: {streamed}"
+    );
+    assert!(
+        !streamed.contains("\"name\":\"sop_search\""),
+        "the raw tool payload leaked into SSE tokens: {streamed}"
+    );
+    assert!(streamed.contains("Jawaban akhir yang bersih."));
+    assert!(harness.audit.events().await.iter().any(|event| {
+        event.kind == AuditEventKind::ToolReceipt && event.detail["tool_name"] == "sop_search"
+    }));
+}
+
+/// Regression (AGY C3): the same guarantee for a fenced JSON tool call after a preamble.
+#[tokio::test]
+async fn streamed_fenced_tool_call_after_preamble_never_reaches_tokens() {
+    let fenced = "\u{60}\u{60}\u{60}json\n{\"name\":\"sop_search\",\"arguments\":{\"query\":\"ORA-00942\",\"top_k\":1}}\n\u{60}\u{60}\u{60}";
+    let model = ScriptedStreamModel::new(vec![
+        vec!["Siap, saya cek.\n", fenced],
+        vec!["Selesai tanpa kebocoran."],
+    ]);
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(model)),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    let streamed = token_deltas(&body).concat();
+    assert!(!streamed.contains("\"name\":\"sop_search\""));
+    assert!(!streamed.contains("\u{60}\u{60}\u{60}"));
+    assert!(streamed.contains("Selesai tanpa kebocoran."));
+}
+
+/// Regression (AGY I5): the agent caps installed on ApiState drive the HTTP loop; the
+/// default config would have allowed a second step.
+#[tokio::test]
+async fn api_state_agent_config_caps_the_http_loop() {
+    let tool_call = r#"{"name":"sop_search","arguments":{"query":"ORA-00942","top_k":1}}"#;
+    let model = Arc::new(TranscriptModel::new(&[tool_call, "must not run"]));
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model.clone()),
+        AgentLoopConfig {
+            max_steps_per_turn: 1,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    assert!(
+        body.contains("LOOP_BUDGET_EXHAUSTED"),
+        "the configured max_steps_per_turn must apply: {body}"
+    );
+    assert_eq!(model.calls(), 1, "the loop must stop after the first step");
 }

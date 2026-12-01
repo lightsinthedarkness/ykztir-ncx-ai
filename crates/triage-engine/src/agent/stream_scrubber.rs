@@ -2,7 +2,9 @@
 //!
 //! A streamed delta can split a secret across two deltas ("password=hu" then "nter2"), so
 //! the scrubber buffers until a sentence boundary and only then runs `scrub_secrets` over the
-//! whole sentence. A size cap keeps the buffer bounded when the model never ends a sentence.
+//! whole sentence. Punctuation only flushes when the next character is real whitespace, and
+//! an unclosed multi-line block (PEM, XML Password) blocks every flush until its closer
+//! arrives, because scrubbing it line by line would let the body through.
 
 use sop_core::scrub_secrets;
 
@@ -45,6 +47,11 @@ impl SecretStreamScrubber {
     }
 
     fn boundary(&self) -> Option<usize> {
+        // A line-by-line flush would make the PEM/XML body visible to the regex engine as
+        // separate fragments, so hold everything until the block closes or the stream ends.
+        if self.has_unclosed_block() {
+            return None;
+        }
         if let Some(cut) = self.sentence_boundary() {
             return Some(cut);
         }
@@ -54,14 +61,36 @@ impl SecretStreamScrubber {
         Some(self.size_boundary())
     }
 
-    /// End of the last complete sentence (punctuation followed by whitespace or end).
+    /// True while a PEM or XML Password opener still has no matching closer.
+    fn has_unclosed_block(&self) -> bool {
+        let lower = self.pending.to_ascii_lowercase();
+        match (lower.rfind("-----begin "), lower.rfind("-----end ")) {
+            (Some(open), Some(close)) if open > close => return true,
+            (Some(_), None) => return true,
+            _ => {}
+        }
+        match (lower.rfind("<password"), lower.rfind("</password")) {
+            (Some(open), Some(close)) if open > close => true,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    /// End of the last complete sentence or line.
+    ///
+    /// Punctuation only counts when a real whitespace follows it: at the end of the current
+    /// buffer the next delta may still continue the secret ("password=abc!" + "def").
     fn sentence_boundary(&self) -> Option<usize> {
         let mut boundary = None;
         let mut chars = self.pending.char_indices().peekable();
         while let Some((index, ch)) = chars.next() {
-            if matches!(ch, '\n' | '.' | '!' | '?' | ';') {
+            if ch == '\n' {
+                boundary = Some(index + ch.len_utf8());
+                continue;
+            }
+            if matches!(ch, '.' | '!' | '?' | ';') {
                 let next = chars.peek().map(|(_, next)| *next);
-                if next.is_none_or(char::is_whitespace) {
+                if next.is_some_and(char::is_whitespace) {
                     boundary = Some(index + ch.len_utf8());
                 }
             }
@@ -81,9 +110,13 @@ impl SecretStreamScrubber {
                 break;
             }
         }
-        match self.pending[..byte_cut].rfind(char::is_whitespace) {
-            Some(index) => index + 1,
-            None => byte_cut,
-        }
+        // char_indices().rev() keeps multi-byte whitespace (NBSP, ideographic space) aligned
+        // so the drain below can never split a codepoint.
+        self.pending[..byte_cut]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(index, ch)| index + ch.len_utf8())
+            .unwrap_or(byte_cut)
     }
 }

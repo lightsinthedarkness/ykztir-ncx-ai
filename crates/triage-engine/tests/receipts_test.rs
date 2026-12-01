@@ -21,6 +21,7 @@ async fn receipt_hashes_are_deterministic_and_chained() {
             arguments: &args,
             observed_result: "two chunks",
             full_result: "two chunks",
+            full_result_sha256: None,
             duration_ms: 12,
             is_error: false,
             truncated: false,
@@ -43,6 +44,7 @@ async fn receipt_hashes_are_deterministic_and_chained() {
             arguments: &json!({ "query": "next" }),
             observed_result: "one chunk",
             full_result: "one chunk",
+            full_result_sha256: None,
             duration_ms: 3,
             is_error: false,
             truncated: false,
@@ -69,6 +71,7 @@ async fn receipt_hashes_are_deterministic_and_chained() {
             arguments: &args,
             observed_result: "two chunks",
             full_result: "two chunks",
+            full_result_sha256: None,
             duration_ms: 12,
             is_error: false,
             truncated: false,
@@ -92,6 +95,7 @@ async fn receipts_audit_hashes_not_secrets() {
             arguments: &args,
             observed_result: "result with token=abc123",
             full_result: "result with token=abc123 and more",
+            full_result_sha256: None,
             duration_ms: 1,
             is_error: true,
             truncated: true,
@@ -123,6 +127,7 @@ async fn truncated_and_full_results_hash_separately() {
             arguments: &json!({ "query": "x" }),
             observed_result: "first 8 KiB",
             full_result: "first 8 KiB plus the truncated tail",
+            full_result_sha256: None,
             duration_ms: 5,
             is_error: false,
             truncated: true,
@@ -132,4 +137,29 @@ async fn truncated_and_full_results_hash_separately() {
     assert_ne!(receipt.result_sha256, receipt.full_result_sha256);
     assert!(receipt.truncated);
     assert!(!receipt.is_error);
+}
+
+#[tokio::test]
+async fn a_provided_full_result_hash_is_used_verbatim() {
+    let full = "x".repeat(4_096);
+    let full_hash = sha256_bytes(full.as_bytes());
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let mut chain = ReceiptChain::new(audit);
+    let receipt = chain
+        .record(ReceiptInput {
+            tool_name: "sop_search",
+            step: 1,
+            actor_user_id: None,
+            arguments: &json!({ "query": "x" }),
+            observed_result: "first 8 KiB",
+            full_result: "first 8 KiB",
+            full_result_sha256: Some(&full_hash),
+            duration_ms: 5,
+            is_error: false,
+            truncated: true,
+        })
+        .await
+        .expect("receipt");
+    assert_eq!(receipt.full_result_sha256, full_hash);
+    assert!(receipt.truncated);
 }

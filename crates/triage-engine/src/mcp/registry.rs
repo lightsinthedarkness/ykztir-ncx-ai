@@ -235,6 +235,7 @@ impl ToolRegistry {
                     arguments,
                     observed_result: &text,
                     full_result: &full_text,
+                    full_result_sha256: None,
                     duration_ms,
                     is_error: failure.is_some(),
                     truncated,

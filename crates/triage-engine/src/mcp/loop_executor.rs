@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::agent::agent_loop::LoopToolExecutor;
+use crate::agent::agent_loop::{LoopToolExecutor, LoopToolResult};
 use crate::agent::parser::{ToolCall, ToolSpec};
 use crate::error::{TriageError, TriageErrorCode};
 use crate::mcp::registry::{is_allowed_tool, ToolRegistry};
@@ -35,7 +35,7 @@ impl RegistryToolExecutor {
 
 #[async_trait::async_trait]
 impl LoopToolExecutor for RegistryToolExecutor {
-    async fn execute(&self, call: &ToolCall) -> Result<String, TriageError> {
+    async fn execute(&self, call: &ToolCall) -> Result<LoopToolResult, TriageError> {
         // Defense in depth: the parser already rejects anything outside the allow-list.
         if !is_allowed_tool(&call.name) {
             return Err(TriageError::new(
@@ -54,7 +54,11 @@ impl LoopToolExecutor for RegistryToolExecutor {
             .await;
         match result.observation.error_code {
             Some(code) => Err(TriageError::new(code, result.observation.message)),
-            None => Ok(result.text),
+            None => Ok(LoopToolResult {
+                text: result.text,
+                full_result_sha256: result.observation.full_result_sha256,
+                truncated: result.observation.truncated,
+            }),
         }
     }
 }

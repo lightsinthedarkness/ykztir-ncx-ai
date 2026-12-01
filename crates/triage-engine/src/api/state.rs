@@ -15,7 +15,7 @@ use crate::auth::jwt::JwtSigner;
 use crate::auth::middleware::{AppState, AuthContext};
 use crate::auth::ratelimit::RateLimiter;
 use crate::auth::AuthService;
-use crate::config::RateLimitConfig;
+use crate::config::{AgentLoopConfig, RateLimitConfig};
 use crate::db::pool::Database;
 use crate::db::repositories::assets::AssetRepository;
 use crate::db::repositories::documents::DocumentRepository;
@@ -51,6 +51,8 @@ pub struct ApiState {
     pub model: Option<Arc<dyn TriageModelClient>>,
     /// True when an OTLP provider is installed, so turns can emit a real trace id.
     pub telemetry_active: bool,
+    /// Agent-loop caps from `TriageConfig.agent`; the HTTP turn must honour them.
+    pub agent: AgentLoopConfig,
     in_flight: Arc<Mutex<HashMap<Uuid, Instant>>>,
     turn_timeout: Duration,
 }
@@ -75,6 +77,7 @@ impl ApiState {
             audit_store: None,
             model: None,
             telemetry_active: false,
+            agent: AgentLoopConfig::default(),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
         }
@@ -115,6 +118,16 @@ impl ApiState {
     pub fn with_turn_timeout(mut self, turn_timeout: Duration) -> Self {
         self.turn_timeout = turn_timeout;
         self
+    }
+
+    /// Installs the agent-loop caps from `TriageConfig.agent`.
+    pub fn with_agent_config(mut self, agent: AgentLoopConfig) -> Self {
+        self.agent = agent;
+        self
+    }
+
+    pub fn agent_config(&self) -> &AgentLoopConfig {
+        &self.agent
     }
 
     /// Enables the same-origin portal mount; `None` (the default) leaves `/app` absent.

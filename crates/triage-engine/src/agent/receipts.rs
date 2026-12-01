@@ -47,6 +47,10 @@ pub struct ReceiptInput<'a> {
     pub observed_result: &'a str,
     /// The untouched result, before the 8 KB truncation.
     pub full_result: &'a str,
+    /// Hash of a full result the caller still holds separately (the executor already
+    /// truncated the text handed to the loop). When absent the hash is derived from
+    /// `full_result`.
+    pub full_result_sha256: Option<&'a str>,
     pub duration_ms: u64,
     pub is_error: bool,
     pub truncated: bool,
@@ -96,7 +100,10 @@ impl ReceiptChain {
         let observed = scrub_secrets(input.observed_result);
         let full = scrub_secrets(input.full_result);
         let result_sha256 = sha256_bytes(observed.as_bytes());
-        let full_result_sha256 = sha256_bytes(full.as_bytes());
+        let full_result_sha256 = match input.full_result_sha256 {
+            Some(hash) => hash.to_string(),
+            None => sha256_bytes(full.as_bytes()),
+        };
         let receipt_seq = self.next_seq;
         let prev_hash = self.prev_hash.clone();
         let material = ReceiptMaterial {

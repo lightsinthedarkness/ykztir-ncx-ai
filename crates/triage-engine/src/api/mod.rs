@@ -101,7 +101,9 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_audit_store(audit_reader)
         .with_database(database)
         .with_portal_static_dir(config.portal_static_dir.clone())
-        .with_telemetry_active(telemetry.is_active());
+        .with_telemetry_active(telemetry.is_active())
+        .with_agent_config(config.agent.clone())
+        .with_turn_timeout(std::time::Duration::from_millis(config.agent.wall_clock_ms));
     if let Some(model) = build_model(&config)? {
         state = state.with_model(model);
     }
@@ -245,16 +247,24 @@ pub fn build_retrieval_stack() -> Result<RetrievalStack, TriageError> {
 pub(crate) fn build_retrieval_stack_from(
     env: &RetrievalEnv,
 ) -> Result<RetrievalStack, TriageError> {
-    let reranker = configure_reranker(
-        env.reranker_model_path.as_deref(),
-        env.reranker_tokenizer_dir.as_deref(),
-    )?;
+    let reranker_model = env.reranker_model_path.as_deref();
+    let reranker_tokenizer = env.reranker_tokenizer_dir.as_deref();
+    // Validate the cheap, pure settings before touching the filesystem: a misconfigured
+    // Qdrant stack must be reported as such, not as a failed ONNX model load.
+    match (reranker_model, reranker_tokenizer) {
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(config_invalid(
+                "TRIAGE_RERANKER_MODEL_PATH and TRIAGE_RERANKER_TOKENIZER_DIR must be set together",
+            ));
+        }
+        _ => {}
+    }
     let configured = [&env.qdrant_url, &env.bge_model_path, &env.bge_tokenizer_dir]
         .iter()
         .filter(|value| value.is_some())
         .count();
     if configured == 0 {
-        if reranker.is_some() {
+        if reranker_model.is_some() {
             return Err(config_invalid(
                 "the local reranker requires TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR",
             ));
@@ -273,6 +283,7 @@ pub(crate) fn build_retrieval_stack_from(
             "TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR must be set together",
         ));
     };
+    let reranker = configure_reranker(reranker_model, reranker_tokenizer)?;
     let memory_config = SopMemoryConfig {
         qdrant_url: url,
         ..SopMemoryConfig::default()
@@ -342,14 +353,31 @@ mod tests {
 
     #[test]
     fn a_partial_reranker_pair_is_config_invalid() {
-        assert!(matches!(
-            build_retrieval_stack_from(&env(Some("models/reranker.onnx"), None)),
-            Err(error) if error.code == TriageErrorCode::ConfigInvalid
-        ));
-        assert!(matches!(
-            build_retrieval_stack_from(&env(None, Some("models/tokenizer"))),
-            Err(error) if error.code == TriageErrorCode::ConfigInvalid
-        ));
+        let model_only = build_retrieval_stack_from(&env(Some("models/reranker.onnx"), None)).err();
+        assert!(
+            model_only.is_some(),
+            "a partial reranker pair must not boot"
+        );
+        if let Some(error) = model_only {
+            assert_eq!(error.code, TriageErrorCode::ConfigInvalid);
+            assert!(
+                error.message.contains("TRIAGE_RERANKER_MODEL_PATH"),
+                "the missing pair must be named: {}",
+                error.message
+            );
+        }
+
+        let tokenizer_only = build_retrieval_stack_from(&env(None, Some("models/tokenizer"))).err();
+        assert!(tokenizer_only.is_some());
+        if let Some(error) = tokenizer_only {
+            assert_eq!(error.code, TriageErrorCode::ConfigInvalid);
+            assert!(
+                error.message.contains("TRIAGE_RERANKER_TOKENIZER_DIR"),
+                "the missing pair must be named: {}",
+                error.message
+            );
+        }
+
         assert!(matches!(
             configure_reranker(None, Some("models/tokenizer")),
             Err(error) if error.code == TriageErrorCode::ConfigInvalid
@@ -358,13 +386,20 @@ mod tests {
 
     #[test]
     fn a_complete_reranker_pair_without_qdrant_is_config_invalid() {
-        assert!(matches!(
-            build_retrieval_stack_from(&env(
-                Some("models/reranker.onnx"),
-                Some("models/tokenizer")
-            )),
-            Err(error) if error.code == TriageErrorCode::ConfigInvalid
-        ));
+        let error = build_retrieval_stack_from(&env(
+            Some("models/reranker.onnx"),
+            Some("models/tokenizer"),
+        ))
+        .err();
+        assert!(error.is_some(), "the reranker requires the Qdrant stack");
+        if let Some(error) = error {
+            assert_eq!(error.code, TriageErrorCode::ConfigInvalid);
+            assert!(
+                error.message.contains("TRIAGE_QDRANT_URL"),
+                "the Qdrant requirement must be reported before any model load: {}",
+                error.message
+            );
+        }
     }
 
     #[test]

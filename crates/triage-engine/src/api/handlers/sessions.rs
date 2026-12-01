@@ -460,10 +460,12 @@ async fn conversation_history(
 /// The API turn deadline is the outer bound; the loop must never time out earlier than the
 /// deadline the operator configured (60 s by default, at most 120 s per the config range).
 fn agent_loop_config(state: &ApiState) -> AgentLoopConfig {
-    let mut config = AgentLoopConfig::default();
+    let mut config = state.agent_config().clone();
     let deadline_ms =
         u64::try_from(state.turn_timeout().as_millis()).unwrap_or(config.wall_clock_ms);
-    config.wall_clock_ms = deadline_ms.clamp(1_000, 120_000);
+    // The API turn deadline is the outer bound; the loop must never stop earlier than the
+    // deadline the operator configured, and never later than the supported maximum.
+    config.wall_clock_ms = config.wall_clock_ms.max(deadline_ms).clamp(1_000, 120_000);
     config
 }
 

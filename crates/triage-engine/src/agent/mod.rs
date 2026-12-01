@@ -21,7 +21,8 @@ use crate::error::TriageErrorCode;
 
 pub use agent_loop::{
     frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, LoopClock, LoopOutcome,
-    LoopToolExecutor, MonotonicClock, PromptChunk, TokenSink, TurnInput,
+    LoopToolExecutor, LoopToolResult, MonotonicClock, PromptChunk, TokenSink, TurnInput,
+    MAX_DIGEST_BULLETS,
 };
 pub use compaction::{
     estimate_tokens, CompactionInput, CompactionOutcome, ContextCompactor, ConversationTurn,

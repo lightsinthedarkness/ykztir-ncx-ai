@@ -825,3 +825,32 @@ async fn stale_promotion_is_rejected_and_reingest_unarchives() {
         "a re-ingested document must be visible again"
     );
 }
+
+/// Regression (AGY I6): messages that share a turn and a timestamp must still come back in
+/// the deterministic role order user -> tool -> assistant.
+#[tokio::test]
+async fn list_messages_uses_a_deterministic_role_tie_breaker() {
+    let repo = InMemorySessionRepository::new();
+    let session_id = Uuid::new_v4();
+    repo.create(&NewSession {
+        session_id,
+        user_id: Uuid::new_v4(),
+        segment: None,
+        created_at: Utc::now(),
+    })
+    .await
+    .expect("create");
+
+    let messages = vec![
+        new_message(session_id, 0, "assistant"),
+        new_message(session_id, 0, "tool"),
+        new_message(session_id, 0, "user"),
+    ];
+    repo.apply_turn(session_id, &advance("ANALYZE", 1), &messages)
+        .await
+        .expect("seed turn");
+
+    let listed = repo.list_messages(session_id, None).await.expect("list");
+    let roles: Vec<&str> = listed.iter().map(|message| message.role.as_str()).collect();
+    assert_eq!(roles, vec!["user", "tool", "assistant"]);
+}

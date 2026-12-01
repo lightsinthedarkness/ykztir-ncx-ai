@@ -426,8 +426,10 @@ async fn pump_sse(
                 .first()
                 .and_then(|choice| choice.delta.content.as_deref())
             {
-                if !content.is_empty() {
+                if !content.trim().is_empty() {
                     saw_content = true;
+                }
+                if !content.is_empty() {
                     content_bytes = content_bytes.saturating_add(content.len());
                     if content_bytes > MAX_MODEL_REPLY_BYTES {
                         stream_failure(&sender, "local model stream exceeded the response bound")
@@ -439,6 +441,12 @@ async fn pump_sse(
                     }
                 }
             }
+        }
+        // Fail fast on a line that never terminates instead of buffering up to the wire
+        // bound before noticing it is not a valid SSE line.
+        if buffer.len() > MAX_STREAM_LINE_BYTES {
+            stream_failure(&sender, "local model stream line exceeded the bound").await;
+            return;
         }
     }
 

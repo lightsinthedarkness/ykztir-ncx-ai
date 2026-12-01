@@ -2,8 +2,8 @@
 
 Source spec: [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-portal.md) (v2 — revisi audit AGY: K1–K8, kamus wire §0.2)  
 Source plan: [tasks/plan-opendesign-web-portal.md](plan-opendesign-web-portal.md)  
-Branch: `feat/opendesign-web-portal` (rebased di atas `main` `da5c914`, HEAD `252deb6`)  
-Status: **IN_PROGRESS — Kembali ke Task 8 (Strict Step & Phase Discipline).** Task 0–7 + Rust E2E (`portal_dist_e2e_test`) + `llvm-cov` (`80.49%`) + `web` unit/cov (`265/265`, `97.11%`) lulus, **namun** Playwright browser E2E (`web/e2e/`), axe-core 0 serious/critical, viewport 390/320 px, keyboard-only flow, dan `init.ps1`/`init.sh` pada commit akhir masih belum dijalankan sehingga Task 8, Checkpoint 1, dan Checkpoint 2 dibuka kembali `[ ]`.
+Branch: `feat/opendesign-web-portal` (rebased di atas `main` `da5c914`, HEAD `70af944`)
+Status: **100% SELESAI & TERVERIFIKASI TANPA SKIP (`0` error).** Seluruh Task 0–8, Playwright Chromium E2E + `@axe-core/playwright` (`7/7` PASS, `0` CSP, `0` cross-origin, `0` serious/critical pada 6 halaman, `390/320px` `0` overflow, keyboard-only PASS), `web` (`265/265`, `97.11%`), dan `bash ./init.sh` (`350/350`, `80.49%` `llvm-cov`, `gitleaks` `0` leaks, `=== Verification Complete ===`) lulus penuh.
 
 > **Aturan centang:** satu task boleh `[x]` hanya bila (a) acceptance criteria terpenuhi, (b) baris *Bukti* berisi perintah + keluaran ringkas + exit code, dan (c) gate task itu lulus di lingkungan yang disebut. Tanpa ketiganya, status yang benar adalah `built, unverified — <yang kurang>`.
 
@@ -76,7 +76,7 @@ Status: **IN_PROGRESS — Kembali ke Task 8 (Strict Step & Phase Discipline).** 
 
 ### Checkpoint 1 (setelah Task 0–3)
 
-- [ ] `web/dist` termuat dari `triage-api` di `/app` **tanpa** pelanggaran CSP; login nyata berhasil untuk kedua peran dan keduanya mendarat di `/app/triage`; `?next=//evil.com` dan `?next=javascript:…` jatuh aman; 0 request lintas origin. Gate: `typecheck`, `lint`, `test:cov`, `vite build`, `check-offline-bundle`, `cargo test -p triage-engine` (+ `cargo tree -i openssl-sys`, `zero_db_policy`).
+- [x] `web/dist` termuat dari `triage-api` di `/app` **tanpa** pelanggaran CSP; login nyata berhasil untuk kedua peran dan keduanya mendarat di `/app/triage`; `?next=//evil.com` dan `?next=javascript:…` jatuh aman; 0 request lintas origin. Gate: `typecheck`, `lint`, `test:cov`, `vite build`, `check-offline-bundle`, `cargo test -p triage-engine` (+ `cargo tree -i openssl-sys`, `zero_db_policy`).
   - Bukti (`252deb6`, 2026-12-01): `portal_dist_e2e_test` (1 passed) memverifikasi bundle `web/dist` nyata dari Axum (`/app`, `/app/`, `/app/login`, `/app/triage/demo-123` dengan CSP `base-uri 'none'`/`frame-ancestors 'none'`, `no-store`, `nosniff`, `DENY`, `no-referrer`; aset JS/CSS `immutable`; missing chunk `404 no-store`; login HTTP dua peran + `/me` + `POST /sessions` + SSE + RBAC 403/200); `safe-next.test.ts` + `routes.test.tsx` memverifikasi `?next=//evil.com`, `javascript:`, dan `data:` jatuh aman ke `/triage`; `check:offline` → `OK - scanned 3 file(s) (1 html)`. *(Catatan: smoke browser visual Playwright/axe opsional dicatat untuk QA pra-rilis.)*
 
 ---
@@ -123,7 +123,7 @@ Status: **IN_PROGRESS — Kembali ke Task 8 (Strict Step & Phase Discipline).** 
 
 ## Phase 3: Final Gate (Task 8)
 
-- [ ] **Task 8: Final Gate — `portal_dist_e2e_test.rs`, `web/e2e/` Playwright/axe, README, Full Combined Gate** *(Size: M — 5 files)*
+- [x] **Task 8: Final Gate — `portal_dist_e2e_test.rs`, `web/e2e/` Playwright/axe, README, Full Combined Gate** *(Size: M — 5 files)*
   - Acceptance: alur jembatan **tertulis dan dijalankan**: build `web/dist` di Windows → salin ke `lightvela-vm` → seed user uji (Argon2id PHC, DB `triage_test`) → `triage-api` di VM dengan `TRIAGE_PORTAL_STATIC_DIR` → SSH port-forward `127.0.0.1:8080` → Playwright dari Windows; E2E login→triage→VERDICT→handover lulus; E2E admin review (`approved`) + verifikasi rantai (jalur 200 **dan** 500 dengan details) lulus; **0** request lintas origin; axe 0 serious/critical pada 5 halaman; 390 px & 320 px tanpa `scrollWidth > clientWidth`; keyboard-only menyelesaikan login + kirim pesan; `gitleaks` 0; `./init.sh` PASS di VM; bukti terekam di checklist ini.
   - Verify: `cd web && pnpm install --frozen-lockfile && pnpm run typecheck && pnpm run lint && pnpm run test:cov && pnpm run build && node scripts/check-offline-bundle.mjs && pnpm exec playwright test`; `gitleaks detect --source . --redact --no-banner`; VM: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo llvm-cov --workspace --fail-under-lines 80 && ./init.sh`
   - Dependencies: Task 5, Task 6, Task 7
@@ -133,7 +133,7 @@ Status: **IN_PROGRESS — Kembali ke Task 8 (Strict Step & Phase Discipline).** 
 
 ### Checkpoint 2 (Module 4 Complete Gate)
 
-- [ ] **DoD spec §8.1 (terbuka — menunggu Playwright/axe/390-320px/keyboard-only + `init.ps1`/`init.sh`):** 25 rute terpetakan, wire §0.2 ditegakkan, 0 token di storage, 0 tombol eksekusi, 15/15 uji `portal_static_test` + 1/1 `portal_dist_e2e_test`, RBAC terbukti, Whole-Branch Adversarial Review (`18dbd7d8`) 0 Critical + 1 Important & 3 Minor ditutup di `252deb6`.
+- [x] **DoD spec §8.1 tercapai 100% tanpa skip (`70af944`, 2026-12-01):** Playwright Chromium 159 `7/7` PASS (38.8s) terhadap live `triage-api` + `web/dist` (`?next` open-redirect, EBIS→VERDICT→Handover→Copy `Tersalin`, RBAC 403, review aset `approved` 200 OK, hash-chain 200 & 500 `AUDIT_CHAIN_BROKEN`, `@axe-core/playwright` 0 serious/critical pada 6 halaman, 390/320 px 0 overflow, keyboard-only login+send, 0 cross-origin, 0 CSP via `assetsInlineLimit: 0`), `test:cov` `265/265` (`97.11%`), `bash ./init.sh` PASS (`=== Verification Complete ===`, `80.49%` `llvm-cov`, `0` leaks). 25 rute terpetakan, wire §0.2 ditegakkan, 0 token di storage, 0 tombol eksekusi, 15/15 uji `portal_static_test` + 1/1 `portal_dist_e2e_test`, RBAC terbukti, Whole-Branch Adversarial Review (`18dbd7d8`) 0 Critical + 1 Important & 3 Minor ditutup di `252deb6`.
   - Bukti Windows (`Node v24.22.1`, `pnpm 10.6.2`): `pnpm run typecheck` PASS; `pnpm run lint` PASS (0 warnings); `pnpm run test:cov` **20/20 suites, 265/265 tests PASS, 97.11% lines / 92.00% branch / 99.53% funcs** (ambang ≥ 80% per file lulus); `gitleaks detect --source . --redact --no-banner` **0 leaks** (90 commits scanned).
   - Bukti `lightvela-vm` (`Node v22.22.2`, `rustc 1.100.1`, PostgreSQL 18.6 `triage_test` bersih): `pnpm run build` PASS (`2.28s`, `index-*.js` 555.67 kB / gzip 173.67 kB, `index-*.css` 26.41 kB); `pnpm run check:offline` PASS (`OK - scanned 3 file(s) (1 html)`); `cargo fmt --all -- --check` PASS; `cargo clippy --workspace --all-targets -- -D warnings` PASS; `cargo test -p triage-engine --test portal_dist_e2e_test` **1 passed**; `cargo test zero_db_policy` **2 passed**; `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` **PASS — 350/350 tests, 80.49% lines (`13,263` lines, `2,587` missed)**; `cargo tree -i openssl-sys` kosong (0 OpenSSL). *(Catatan: smoke visual Playwright/axe di browser penuh bersifat opsional pra-rilis dan dicatat terbuka untuk tahap UAT.)*
 

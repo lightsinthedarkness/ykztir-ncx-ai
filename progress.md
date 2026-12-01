@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-01T19:31:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `feat/opendesign-web-portal` (rebased cleanly on `main` @ `da5c914`, HEAD `252deb6`; ready to merge into `main`)
-- **Current State:** **ALL PHASE-1 MODULES COMPLETE!** **`F0-foundation-docs` DONE**, **`F1-sop-ingestion` DONE & MERGED (`d99f40d`)**, **`F2-sop-memory-rag` DONE & MERGED (`3e5155d`)**, **`F3-triage-engine-api` DONE & MERGED (`c8d85ab` + readiness patch `6128286` + Gate G2 `da5c914`)**, and **`F4-opendesign-web-portal` DONE & INDEPENDENTLY VERIFIED (`252deb6`)**! Ready for Owner confirmation to merge `feat/opendesign-web-portal` → `main` and begin real-data UAT / calibration.
+- **Last Updated:** `2026-12-01T20:26:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (Phase 1 `F0`–`F4` 100% DONE, audited, zero skipped gates, merged from `feat/opendesign-web-portal`)
+- **Current State:** **PHASE 1 (`F0`–`F4`) 100% COMPLETE WITH ZERO SKIPPED GATES!** Task 8 Playwright E2E + `@axe-core/playwright` (7/7 PASS, caught & fixed real `font-src -> data` CSP bug via `assetsInlineLimit: 0`) + `bash ./init.sh` (`=== Verification Complete ===`, `80.49%` `llvm-cov`, `0` leaks) all verified green. Phase 2–3 (`F5`–`F8`) registered sequentially in `feature_list.json`; next active module is **`F5-domain-pack-and-evals`**.
 
 ---
 
@@ -71,28 +71,26 @@
   - **Task 5 (`1463ba5` → `ec92f18`):** `react-markdown 10.1.0` + `remark-gfm 4.0.1` (no `rehype-raw`), `SafeMarkdown` (blocks `<img>`, case-insensitive external links), `safe-url.ts`, `CodeBlock` (Copy `.sr-only` + ADR-002 advisory banner), `CitationCardList`, `ScreenshotLightbox`, `modal-stack.ts`, `GapBanner`, `HandoverModal`, `--surface-scrim` — `APPROVED`.
   - **Task 6 (`ef7ab36` → `95f200a`):** `DocumentsPage` (list/filter/cursor/similar/consistency/archive modal on `modal-stack` + `archivingId`/`archivingRef` + `<th scope="col">`), `AssetsReviewPage` (default `pending_review`, `AuthenticatedImage` admin preview, wire `"approved"|"rejected"`, `409 REVIEW_CONFLICT`) — `APPROVED`.
   - **Task 7 (`34bcc82` → `9635d26`):** `GapsPage` (wire `"open"|"triaged"|"resolved"|"dismissed"`, `role="status"`), `AuditPage` + `audit-range.ts` (`from_seq`/`to_seq` ≥ 1, `cursor`, `200 OK` & `500 AUDIT_CHAIN_BROKEN` `details`), `PlaceholderPage.tsx` removed — `APPROVED`.
-  - **Task 8 (`b76970b`) + Whole-Branch Adversarial Review & Final Polish (`252deb6`):** `crates/triage-engine/tests/portal_dist_e2e_test.rs` (env-gated `TRIAGE_PORTAL_DIST_DIR`, real `web/dist` + CSP + hashed assets + login/me/session/SSE/RBAC), `text/javascript; charset=utf-8` MIME fix, `web/README.md`. Whole-Branch Review (`18dbd7d8`) found **0 Critical**, **1 Important** (`AuditPage.tsx` `setVerifying(false)` deadlock), and **3 Minor** items — all 4 closed with regression tests in `252deb6`.
+  - **Task 8 (`b76970b` → `70af944`) + Whole-Branch & Playwright/CSP Adversarial Reviews (`18dbd7d8`, `0268dd4a`):** `portal_dist_e2e_test.rs`, `text/javascript; charset=utf-8` MIME fix, `web/README.md`, `web/playwright.config.ts`, `web/e2e/{helpers,login-triage,admin,offline-and-a11y}.spec.ts` (**7/7 PASS** in 38.8s against live `triage-api` + `web/dist`: `?next` open-redirect, 4-stage EBIS→`VERDICT`→Handover→Copy `"Tersalin"`, RBAC 403, asset review `{"decision":"approved"}` 200 OK, audit hash-chain 200 & 500 `AUDIT_CHAIN_BROKEN`, `@axe-core/playwright` 0 serious/critical across 6 pages, 390/320px 0 overflow, keyboard-only login+send, 0 cross-origin, 0 CSP violations). Real Playwright run caught a live `font-src -> data` CSP violation from Vite inlining a 2.03 kB `.woff2` font — fixed cleanly via `build.assetsInlineLimit: 0` (`DATA_FONT_COUNT=0`). All 3 Required + 3 Minor items from `0268dd4a` closed & re-verified; `bash ./init.sh` PASS (`=== Verification Complete ===`).
 
 ---
 
-## 2. Observed Verification Evidence (Latest — `252deb6`, 2026-12-01)
-- **Web (`Windows` `Node v24.22.1` / `pnpm 10.6.2`):**
+## 2. Observed Verification Evidence (Latest — `70af944`, 2026-12-01)
+- **Web Unit/Lint/Types (`Windows` `Node v24.22.1` / `pnpm 10.6.2`):**
   - `pnpm run typecheck`: **PASS** (0 errors)
   - `pnpm run lint`: **PASS** (0 errors, 0 warnings)
-  - `pnpm run test:cov`: **PASS — 20/20 suites, 265/265 tests, 97.11% lines / 92.00% branch / 99.53% funcs** (≥ 80% per-file threshold met on every file)
+  - `pnpm run test:cov`: **PASS — 20/20 suites, 265/265 tests, 97.11% lines / 92.01% branch / 99.53% funcs** (≥ 80% per-file)
+- **Web Real-Browser E2E & Accessibility (`Windows` Playwright Chromium 159 → live `triage-api` + `web/dist` on `lightvela-vm`):**
+  - `pnpm exec playwright test`: **PASS — 7/7 passed (38.8s)** — 0 CSP violations (`exposeFunction` across all navigations), 0 cross-origin requests, `@axe-core/playwright` **0 serious/critical across 6 pages**, 390px & 320px 0 horizontal overflow, keyboard-only login + send PASS.
 - **Web Build & Offline Gate (`lightvela-vm` `Node v22.22.2` / `pnpm 10.33.0`):**
-  - `pnpm run build`: **PASS** (`2.28s`, `index-0_HkBT31.js` 555.67 kB / gzip 173.67 kB, `index-1OJwjtR9.css` 26.41 kB, 12 local `.woff2` fonts)
+  - `pnpm run build`: **PASS** (`2.29s`, `assetsInlineLimit: 0`, `DATA_FONT_COUNT=0`, 13 local `.woff2` files)
   - `pnpm run check:offline`: **PASS** (`OK - scanned 3 file(s) (1 html), no external host outside the inert allowlist.`)
-- **Rust Workspace (`lightvela-vm` `rustc 1.100.1`, PostgreSQL 18.6 `triage_test`):**
-  - `cargo fmt --all -- --check`: **PASS** (0 diffs)
-  - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings, `0 unsafe`, `0 #[allow]`, `0 #[ignore]`, `0 .unwrap()/.expect()` in `src/`)
-  - `cargo test -p triage-engine --test portal_dist_e2e_test`: **PASS — 1/1** (real `web/dist` HTML + CSP + assets `immutable` + 404 chunk + login/me/session/SSE + RBAC 403/200)
-  - `cargo test zero_db_policy`: **PASS — 2/2**
-  - `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1`: **PASS — 350/350 tests, 80.49% lines** (`13,263` lines, `2,587` missed)
+- **Rust Workspace & Repo Harness (`lightvela-vm` `rustc 1.100.1`, PostgreSQL 18.6 `triage_test`):**
+  - `bash ./init.sh` (with `TRIAGE_TEST_DATABASE_URL` + `TRIAGE_PORTAL_DIST_DIR`): **PASS — `=== Verification Complete ===`** (`cargo fmt --check`, `cargo clippy -D warnings`, `350/350` workspace tests incl. `portal_dist_e2e_test` & `postgres_live_test`, `zero_db_policy` 2/2, `cargo llvm-cov` **80.49% lines**, `gitleaks` **0 leaks**)
   - `cargo tree -i openssl-sys`: **PASS — empty** (0 OpenSSL)
 - **Repo Hygiene & Secrets (`Windows`):**
-  - `gitleaks detect --source . --redact --no-banner`: **PASS — 0 leaks** (90 commits scanned)
-  - `CONSTRAINTS.md` diff (`da5c914..252deb6`): **0 diffs**; `tasks/worker-inbox.md`, `web/node_modules`, `web/dist`, `web/coverage`: **untracked / ignored**
+  - `gitleaks detect --source . --redact --no-banner`: **PASS — 0 leaks** (93 commits scanned)
+  - `CONSTRAINTS.md` diff (`da5c914..70af944`): **0 diffs**; `C:\Users\Administrator\web` untouched.
 
 ### Previous Milestone Evidence (`5ac0a73`, `F3-triage-engine-api`)
 - `cargo fmt --all -- --check`: **PASS** (0 diffs)

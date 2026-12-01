@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-01T20:26:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (Phase 1 `F0`–`F4` 100% DONE, audited, zero skipped gates, merged from `feat/opendesign-web-portal`)
-- **Current State:** **PHASE 1 (`F0`–`F4`) 100% COMPLETE WITH ZERO SKIPPED GATES!** Task 8 Playwright E2E + `@axe-core/playwright` (7/7 PASS, caught & fixed real `font-src -> data` CSP bug via `assetsInlineLimit: 0`) + `bash ./init.sh` (`=== Verification Complete ===`, `80.49%` `llvm-cov`, `0` leaks) all verified green. Phase 2–3 (`F5`–`F8`) registered sequentially in `feature_list.json`; next active module is **`F5-domain-pack-and-evals`**.
+- **Last Updated:** `2026-12-02T00:16:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (Phase 1 `F0`–`F4` + **P0 AI Runtime Wiring** 100% DONE, audited, zero skipped gates, merged from `feat/p0-ai-runtime-wiring`)
+- **Current State:** **PHASE 1 (`F0`–`F4`) + P0 AI RUNTIME WIRING 100% COMPLETE WITH ZERO SKIPPED GATES!** Grounded `<sop_chunk>` injection, multi-turn `triage_messages` + `ContextCompactor`, `AgentLoop` + `RegistryToolExecutor` (`TOOL_RECEIPT`), true SSE streaming (`LocalModelClient` + hardened `SecretStreamScrubber` + `TokenForwarder`), and `TRIAGE_RERANKER_*` env support all verified green (`81.49%` `llvm-cov`, live E2E `255.68s` PASS, `bash ./init.sh` PASS, `0` leaks). Next active module: **`F5-domain-pack-and-evals`**.
 
 ---
 
@@ -72,6 +72,16 @@
   - **Task 6 (`ef7ab36` → `95f200a`):** `DocumentsPage` (list/filter/cursor/similar/consistency/archive modal on `modal-stack` + `archivingId`/`archivingRef` + `<th scope="col">`), `AssetsReviewPage` (default `pending_review`, `AuthenticatedImage` admin preview, wire `"approved"|"rejected"`, `409 REVIEW_CONFLICT`) — `APPROVED`.
   - **Task 7 (`34bcc82` → `9635d26`):** `GapsPage` (wire `"open"|"triaged"|"resolved"|"dismissed"`, `role="status"`), `AuditPage` + `audit-range.ts` (`from_seq`/`to_seq` ≥ 1, `cursor`, `200 OK` & `500 AUDIT_CHAIN_BROKEN` `details`), `PlaceholderPage.tsx` removed — `APPROVED`.
   - **Task 8 (`b76970b` → `70af944`) + Whole-Branch & Playwright/CSP Adversarial Reviews (`18dbd7d8`, `0268dd4a`):** `portal_dist_e2e_test.rs`, `text/javascript; charset=utf-8` MIME fix, `web/README.md`, `web/playwright.config.ts`, `web/e2e/{helpers,login-triage,admin,offline-and-a11y}.spec.ts` (**7/7 PASS** in 38.8s against live `triage-api` + `web/dist`: `?next` open-redirect, 4-stage EBIS→`VERDICT`→Handover→Copy `"Tersalin"`, RBAC 403, asset review `{"decision":"approved"}` 200 OK, audit hash-chain 200 & 500 `AUDIT_CHAIN_BROKEN`, `@axe-core/playwright` 0 serious/critical across 6 pages, 390/320px 0 overflow, keyboard-only login+send, 0 cross-origin, 0 CSP violations). Real Playwright run caught a live `font-src -> data` CSP violation from Vite inlining a 2.03 kB `.woff2` font — fixed cleanly via `build.assetsInlineLimit: 0` (`DATA_FONT_COUNT=0`). All 3 Required + 3 Minor items from `0268dd4a` closed & re-verified; `bash ./init.sh` PASS (`=== Verification Complete ===`).
+
+### `P0-ai-runtime-wiring` (2026-12-01 — 2026-12-02, Branch `feat/p0-ai-runtime-wiring`) — DONE & VERIFIED
+- **Implementation (`4607d1f`):** Wired grounded `<sop_chunk>` text from `RetrievalService` + multi-turn `triage_messages` with `ContextCompactor` + `AgentLoop` + `RegistryToolExecutor` (`TOOL_RECEIPT` in `audit_log`) into HTTP `POST /api/v1/sessions/{id}/messages`, added true SSE token streaming (`LocalModelClient::complete_stream` + `SecretStreamScrubber` + `TokenForwarder`), and added `TRIAGE_RERANKER_MODEL_PATH`/`TRIAGE_RERANKER_TOKENIZER_DIR` env support (`NoopReranker` default; partial/no-Qdrant = `CONFIG_INVALID`).
+- **Two-Pass Fresh-Context Adversarial Review & Fix (`c3a519fb` → `2aab663` → `5145eeb9` → final C1 fix):** Closed all 3 Critical (`SecretStreamScrubber` punctuation/multi-line PEM/XML split-closer/`<ns:Password>`/`<Password/>`, UTF-8 multi-byte whitespace `size_boundary`, `TokenForwarder` preamble tool-call hold) + 4 Important (`LoopToolResult` pre-truncation `full_result_sha256`/`truncated`, `ApiState` `TriageConfig.agent` wiring, deterministic role tie-breaker in `list_messages`, reranker/Qdrant validation order) + 3 Minor (`pump_sse` fail-fast line cap & whitespace-only content, `SessionDigest` merge cap 64, `<session_digest>` framing escape).
+- **Observed Verification Evidence (`lightvela-vm` `rustc 1.100.1`, PG 18.6 `triage_test`):**
+  - `cargo fmt --all -- --check`: **PASS**
+  - `cargo clippy --workspace --all-targets -- -D warnings`: **PASS** (0 warnings, `0 unsafe`, `0 #[allow]`, `0 #[ignore]`, `0 .unwrap()/.expect()` in `src/`)
+  - `bash ./init.sh` (with `TRIAGE_TEST_DATABASE_URL` + `TRIAGE_PORTAL_DIST_DIR`): **PASS — `=== Verification Complete ===`** (`cargo llvm-cov` **81.49% lines**, `14,076` lines, `2,605` missed; `zero_db_policy` 2/2; `portal_dist_e2e_test` PASS; `postgres_live_test` 9/9 PASS; `streaming_test` PASS)
+  - Live E2E (`mistral.rs` Qwen3 + Qdrant + PostgreSQL): **PASS (`255.68s`)**
+  - `cargo tree -i openssl-sys`: **PASS — empty**; `gitleaks`: **PASS — 0 leaks**; `CONSTRAINTS.md` **0 diffs**.
 
 ---
 

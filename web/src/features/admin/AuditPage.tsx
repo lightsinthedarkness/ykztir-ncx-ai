@@ -147,9 +147,7 @@ export function AuditPage() {
       }
     } finally {
       verifyingRef.current = false;
-      if (verifyGeneration.current === verifyGenerationValue) {
-        setVerifying(false);
-      }
+      setVerifying(false);
     }
   };
 

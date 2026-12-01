@@ -154,4 +154,24 @@ describe("GapsPage", () => {
     render(<GapsPage />);
     expect(await screen.findByText("Tidak ada gap pada filter ini.")).toBeTruthy();
   });
+
+  it("removes the deleted row when updateGap returns 404 GAP_NOT_FOUND", async () => {
+    vi.spyOn(api, "updateGap").mockRejectedValue(
+      new ApiError({
+        status: 404,
+        code: "GAP_NOT_FOUND",
+        message: "gap sudah dihapus",
+        requestId: "req-gap-404",
+      }),
+    );
+    render(<GapsPage />);
+    await screen.findByText("gap-1");
+
+    fireEvent.change(screen.getByLabelText("Ubah status gap gap-1"), {
+      target: { value: "triaged" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Simpan status gap-1" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("req-gap-404");
+    expect(screen.queryByText("gap-1")).toBeNull();
+  });
 });

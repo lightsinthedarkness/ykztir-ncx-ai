@@ -42,12 +42,16 @@ struct Harness {
 
 fn portal_dist() -> Option<PathBuf> {
     let raw = std::env::var("TRIAGE_PORTAL_DIST_DIR").ok()?;
-    let path = PathBuf::from(raw);
-    if path.join("index.html").is_file() {
-        Some(path)
-    } else {
-        None
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    let path = PathBuf::from(trimmed);
+    assert!(
+        path.join("index.html").is_file(),
+        "TRIAGE_PORTAL_DIST_DIR={trimmed} does not contain index.html"
+    );
+    Some(path)
 }
 
 fn hash_password(password: &str) -> String {

@@ -136,8 +136,12 @@ describe("AuditPage", () => {
     resolveVerify({ checked: 12, first_broken_seq: null, head_hash: "c".repeat(64) });
 
     await waitFor(() => {
-      expect(screen.queryByText(/12 record terverifikasi/)).toBeNull();
+      const button = screen.getByRole("button", {
+        name: "Verifikasi Integritas Rantai",
+      }) as HTMLButtonElement;
+      expect(button.disabled).toBe(false);
     });
+    expect(screen.queryByText(/12 record terverifikasi/)).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
   });
 

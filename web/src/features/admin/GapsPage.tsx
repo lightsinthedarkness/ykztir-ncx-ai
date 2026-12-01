@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { GAP_STATUSES, SOP_SEGMENTS } from "../../lib/api/wire";
+import { ApiError } from "../../lib/api/types";
 import type { GapListResponse, GapStatus, GapSummaryDto, SopSegment } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
@@ -116,6 +117,14 @@ export function GapsPage() {
       });
       setNotice("Status " + updated.gap_id + " disimpan sebagai " + updated.status + ".");
     } catch (caught) {
+      if (caught instanceof ApiError && caught.code === "GAP_NOT_FOUND") {
+        setItems((previous) => previous.filter((item) => item.gap_id !== gap.gap_id));
+        setDraftStatus((previous) => {
+          const next = { ...previous };
+          delete next[gap.gap_id];
+          return next;
+        });
+      }
       setFailure(toFailure(caught));
     } finally {
       savingRef.current = null;

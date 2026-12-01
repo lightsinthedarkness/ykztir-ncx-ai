@@ -164,6 +164,9 @@ describe("DocumentsPage", () => {
         .getAllByRole("button", { name: "Mengarsipkan..." })
         .every((button) => (button as HTMLButtonElement).disabled),
     ).toBe(true);
+    expect((screen.getByRole("button", { name: "Batal" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
 
     resolveArchive({ doc_id: "doc-1", archived: true, points_deactivated: 2 });
     await waitFor(() => {

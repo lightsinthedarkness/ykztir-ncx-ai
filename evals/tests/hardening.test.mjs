@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { validateCasesFile, validateCasesText } from "../scripts/validate_cases.mjs";
+import { main as casesMain, validateCasesFile, validateCasesText } from "../scripts/validate_cases.mjs";
 import { main as ciMain, validateCiText } from "../scripts/validate_ci.mjs";
 import { findPrivacyViolation } from "../scripts/lib/common.mjs";
 import { validateDomainPackDir, validateDomainPackDoc } from "../scripts/validate_domain_pack.mjs";
@@ -144,6 +144,34 @@ test("I4 manifest menolak path yang keluar dari direktori SOP", () => {
     .replaceAll('"eval-retail-order-attachment.md"', '"../evil.md"');
   writeFileSync(join(dir, "cases.yaml"), cases);
   assert.equal(codeOf(() => validateCasesFile(join(dir, "cases.yaml"))), "manifest_traversal");
+});
+
+test("C2 --manifest benar-benar diteruskan oleh CLI", () => {
+  const dir = tempDir();
+  mkdirSync(join(dir, "sop"), { recursive: true });
+  writeFileSync(join(dir, "sop", "sop-a.md"), "# SOP A\n");
+  writeFileSync(join(dir, "ok.yaml"), 'sop_dir: sop\ndocuments:\n  - filename: "sop-a.md"\n');
+  writeFileSync(join(dir, "bad.yaml"), 'sop_dir: sop\ndocuments:\n  - filename: "sop-b.md"\n');
+  const cases = readFixture("valid-minimal.yaml")
+    .replaceAll('"eval-ebis-https-handover.md"', '"sop-a.md"')
+    .replaceAll('"eval-retail-order-attachment.md"', '"sop-a.md"');
+  writeFileSync(join(dir, "cases.yaml"), cases);
+
+  const okOut = [];
+  const okCode = casesMain(["--file", join(dir, "cases.yaml"), "--manifest", join(dir, "ok.yaml")], {
+    out: (line) => okOut.push(line),
+    err: (line) => okOut.push(line)
+  });
+  assert.equal(okCode, 0);
+  assert.match(okOut[0], /manifest=.*ok\.yaml$/);
+
+  const badOut = [];
+  const badCode = casesMain(["--file", join(dir, "cases.yaml"), "--manifest", join(dir, "bad.yaml")], {
+    out: (line) => badOut.push(line),
+    err: (line) => badOut.push(line)
+  });
+  assert.equal(badCode, 1);
+  assert.match(badOut[0], /manifest_doc_missing/);
 });
 
 // ------------------------------------------------------------- C2/C3/I2: CI

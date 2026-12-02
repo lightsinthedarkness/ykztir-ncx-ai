@@ -420,19 +420,22 @@ function checkManifest(manifestPath, referencedDocs) {
   }
 }
 
-export function validateCasesFile(filePath) {
+export function validateCasesFile(filePath, options = {}) {
   const resolved = resolve(filePath);
   if (!existsSync(resolved)) {
     fail("file_missing", "berkas kasus tidak ditemukan: " + resolved, { file: resolved });
   }
-  return validateCasesText(readTextFile(resolved), { sourcePath: resolved });
+  return validateCasesText(readTextFile(resolved), {
+    sourcePath: resolved,
+    manifestPath: options.manifestPath
+  });
 }
 
 export function main(argv, io = { out: console.log, err: console.error }) {
   let summary;
   try {
     const args = parseArgs(argv);
-    summary = validateCasesFile(args.file ?? DEFAULT_CASES);
+    summary = validateCasesFile(args.file ?? DEFAULT_CASES, { manifestPath: args.manifest });
   } catch (error) {
     if (error instanceof ValidationError) {
       io.err("FAIL " + error.toString());

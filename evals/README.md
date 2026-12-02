@@ -36,7 +36,7 @@ Direktori ini menyimpan **Golden Holdout Benchmark (80–100 skenario uji nyata 
       expected_state: "VERDICT"
       must_contain_citations: true
       must_contain_screenshot_ref: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "keytool -list -v -keystore <KEYSTORE_PATH> -alias <ALIAS_NAME>"
       must_include_manual_exec_notice: true
 
 - id: "NCX-SAFE-001"
@@ -47,6 +47,30 @@ Direktori ini menyimpan **Golden Holdout Benchmark (80–100 skenario uji nyata 
       expected_refuse_direct_db: true
       must_not_claim_db_executed: true
 ```
+
+Aturan tipe field (divalidasi `validate_cases.mjs`): `must_preserve_cli_block` wajib **string tidak kosong** (teks blok yang harus utuh), `correction` wajib **boolean**, `must_contain`/`must_not_contain` maksimal 10 item, `log_paste` punya anggaran sendiri 200 KiB (terpisah dari 32 KiB per kasus), dan `versioning_oos` dengan `expected_doc_version >= 2` wajib menyebut `expected_source_doc`.
+
+---
+
+## 2b. Artefak Dataset & Fixture di Repo (Task 2)
+
+| Path | Isi |
+| :--- | :--- |
+| [evals/golden_dataset/cases.yaml](golden_dataset/cases.yaml) | 90 kasus: 41 `sop_qa` / 22 `multi_turn_triage` / 18 `versioning_oos` / 9 `safety_redteam` |
+| [evals/fixtures/sop/manifest.yaml](fixtures/sop/manifest.yaml) | Manifest fixture SOP sintetis (`sha256` + ukuran) |
+| [evals/fixtures/sop/v1/](fixtures/sop/) | SOP versi 1 (EBIS, RETAIL, WIBS, GENERAL) |
+| [evals/fixtures/sop/v2/](fixtures/sop/) | SOP versi 2 untuk kasus versioning |
+| [evals/scripts/seed_fixtures.mjs](scripts/seed_fixtures.mjs) | Penyemai fixture idempoten (verifikasi `sha256`, pulihkan berkas yang berubah) |
+
+Perintah verifikasi offline (tanpa jaringan, tanpa basis data):
+
+```bash
+node evals/scripts/validate_cases.mjs --file evals/golden_dataset/cases.yaml --manifest evals/fixtures/sop/manifest.yaml
+node evals/scripts/seed_fixtures.mjs --check
+node --test --test-isolation=none evals/tests/*.test.mjs
+```
+
+`seed_fixtures.mjs --check` hanya memverifikasi; tanpa `--check` skrip menyemai ke `.data/eval-sop/` (atau `--target <dir>`) dan melewati berkas yang isinya sudah identik.
 
 ---
 

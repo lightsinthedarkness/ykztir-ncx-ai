@@ -1,24 +1,26 @@
-# SOP RETAIL — Lampiran Pesanan Tidak Terbuka (versi 1)
+# SOP RETAIL — Lampiran Pesanan
 
-Berlaku untuk segmen RETAIL. Seluruh nilai ditulis sebagai placeholder sintetis.
+Berlaku untuk segmen RETAIL. Dokumen ini adalah **versi 1** dan menyimpan lampiran pesanan
+pada share folder berkas jaringan.
 
-## Cakupan
+## 1. Prasyarat
 
-Dipakai ketika lampiran pesanan tidak dapat dibuka dari layar pesanan, baik karena berkas hilang maupun karena layanan berkas tidak menjawab.
+- Peran RETAIL dengan hak tulis ke share folder lampiran.
+- Ukuran berkas maksimum 5 MB per lampiran.
+- Nama berkas wajib unik di dalam share folder.
 
-## Langkah pemeriksaan
+## 2. Prosedur
 
-1. Periksa status layanan berkas pada server yang dituju.
-2. Pastikan berkas lampiran benar-benar terdaftar pada pesanan yang dilaporkan.
-3. Bandingkan waktu unggah lampiran dengan jendela waktu kejadian.
-4. Bila berkas tidak ditemukan, minta pengguna mengunggah ulang melalui kanal resmi.
+1. Simpan lampiran ke share folder `\\fs01\retail\attach`.
+2. Catat nama berkas pada kolom keterangan pesanan.
+3. Bila unggahan gagal, ulangi unggah manual ke share folder yang sama.
+4. Bila muncul `SBL-DAT-00467`, periksa izin tulis pada share folder.
 
-## Perintah pemeriksaan
+## 3. Verifikasi
 
-```bash
-systemctl status <SERVICE_NAME>
-```
+- Buka share folder dan pastikan lampiran terlihat.
+- Pastikan tidak ada berkas ganda dengan nama sama.
 
-## Eskalasi
+## 4. Rollback
 
-Bila layanan berkas berhenti berulang dalam satu hari, eskalasi ke tim aplikasi dengan menyertakan potongan log.
+- Hapus lampiran dari share folder lalu unggah ulang berkas versi sebelumnya.

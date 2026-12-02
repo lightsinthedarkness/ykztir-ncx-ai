@@ -1,26 +1,35 @@
-# SOP EBIS — Pemeriksaan Sertifikat HTTPS (versi 1)
+# SOP EBIS — Handover Sertifikat HTTPS
 
-Berlaku untuk segmen EBIS. Seluruh nama host, jalur, dan akun ditulis sebagai placeholder sintetis.
+Berlaku untuk segmen EBIS pada Oracle 12c dan Siebel 16. Dokumen ini adalah **versi 1**
+dan memakai satu keystore bersama untuk seluruh layanan EBIS.
 
-## Cakupan
+## 1. Prasyarat
 
-Prosedur ini dipakai ketika pengguna melaporkan galat sertifikat atau halaman aplikasi tidak dapat dibuka dari peramban.
+- Akses baca ke direktori konfigurasi OHS pada server yang dituju.
+- Alias sertifikat: `<ALIAS_NAME>`.
+- Jendela perubahan disetujui untuk lingkungan prod, cons, sit, atau uat.
 
-## Langkah pemeriksaan
+## 2. Prosedur
 
-1. Pastikan gejala benar berasal dari lapisan web, bukan dari basis data.
-2. Periksa masa berlaku sertifikat pada berkas keystore yang dipakai layanan web.
-3. Catat tanggal kedaluwarsa dan nama alias sertifikat pada tiket.
-4. Bila sertifikat kedaluwarsa, naikkan perkara ke tim infrastruktur dengan menyertakan bukti keluaran perintah.
+1. Cadangkan berkas keystore bersama sebelum perubahan apa pun.
+2. Periksa isi keystore bersama:
 
-## Perintah pemeriksaan
+> ADVISORY (non-eksekusi): perintah berikut hanya referensi manual engineer; agen tidak menjalankannya.
 
-Perintah berikut dijalankan manual oleh Engineer pada jendela pemeliharaan.
-
-```bash
-keytool -list -v -keystore <KEYSTORE_PATH> -alias <ALIAS_NAME>
+```text
+keytool -list -v -keystore siebel_ks.jks -alias <ALIAS_NAME>
 ```
 
-## Eskalasi
+3. Pastikan `SSLCertificateFile` pada `ssl.conf` menunjuk berkas sertifikat yang sama untuk semua layanan.
+4. Restart seluruh server aplikasi agar keystore bersama terbaca ulang.
+5. Catat waktu eksekusi manual pada tiket perubahan.
 
-Bila alias tidak ditemukan atau rantai penerbit tidak lengkap, eskalasi ke tim infrastruktur dengan menyebut nama alias dan waktu pemeriksaan.
+## 3. Verifikasi
+
+- Cek handshake TLS dari klien uji.
+- Bila muncul `SBL-COM-00036`, ulangi langkah 3 dan pastikan chain sertifikat lengkap.
+
+## 4. Rollback
+
+- Kembalikan keystore dan `ssl.conf` dari cadangan, lalu restart seluruh server aplikasi.
+- Laporkan rollback pada tiket beserta waktu eksekusi manual.

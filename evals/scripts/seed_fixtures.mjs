@@ -2,12 +2,14 @@
 // seed_fixtures.mjs — semai fixture SOP sintetis (v1/v2) ke direktori kerja.
 // Idempoten: berkas yang isinya sudah sama dilewati, yang berbeda dipulihkan.
 // Verifikasi sha256 + ukuran terhadap manifest sebelum menyalin apa pun.
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative as relativePath, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseDocument } from "yaml";
 
+import { describeApiError } from "./ingest_domain_pack.mjs";
 import { ValidationError, fail, parseArgs, readTextFile } from "./lib/common.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -123,6 +125,273 @@ export function seedFixtures({ manifestPath = DEFAULT_MANIFEST, targetRoot = DEF
   return { files: verified.files, bytes: verified.bytes, copied, skipped, target };
 }
 
+
+// ---------------------------------------------------------------------------
+// C2: semai fixture ke API (CLI sop-ingestion + Admin ingest-results)
+// ---------------------------------------------------------------------------
+
+/** Opsi proses kanonis: tanpa shell, agar argv tidak diinterpretasikan ulang. */
+export const SPAWN_OPTIONS = Object.freeze({ shell: false });
+export const INGEST_BIN = Object.freeze({ command: "cargo", args: ["run", "-q", "-p", "sop-ingestion", "--"] });
+export const DEFAULT_API_OUT = join(REPO_ROOT, ".data", "eval-sop-api");
+export const DEFAULT_TIMEOUT_MS = 30_000;
+
+/** argv CLI sop-ingestion untuk satu berkas fixture (tanpa shell). */
+export function buildIngestArgs({ file, docId, segment, version, outDir, sourceType = "sop" }) {
+  return [
+    "ingest",
+    "--file",
+    file,
+    "--segment",
+    segment,
+    "--version",
+    String(version),
+    "--source-type",
+    sourceType,
+    "--doc-id",
+    docId,
+    "--output-dir",
+    outDir
+  ];
+}
+
+function defaultRunner(args, { cwd = process.cwd(), timeout } = {}) {
+  return spawnSync(INGEST_BIN.command, [...INGEST_BIN.args, ...args], {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    timeout,
+    ...SPAWN_OPTIONS
+  });
+}
+
+/** Jalankan CLI ingest; exit non-zero = cli_failed (tidak ada hasil yang didaftarkan). */
+export function runIngestCli({ args, runner = defaultRunner, cwd, timeoutMs } = {}) {
+  const run = runner(args, { ...SPAWN_OPTIONS, cwd, timeout: timeoutMs });
+  if (!run || run.status !== 0) {
+    const detail = String((run && (run.stderr || run.stdout)) || "").trim().slice(0, 400);
+    fail("cli_failed", "sop-ingestion gagal (exit " + (run && run.status) + "): " + detail);
+  }
+  return run;
+}
+
+/** Baca dan validasi ingest_result.json terhadap entri manifest. */
+export function readIngestResult(outDir, expected) {
+  const path = join(outDir, "ingest_result.json");
+  if (!existsSync(path)) {
+    fail("cli_output_missing", "ingest_result.json tidak ditemukan: " + path, { file: path });
+  }
+  let result;
+  try {
+    result = JSON.parse(readTextFile(path));
+  } catch (error) {
+    fail("result_invalid", "ingest_result.json bukan JSON: " + error.message, { file: path });
+  }
+  const metadata = isObject(result) && isObject(result.metadata) ? result.metadata : null;
+  if (!metadata) fail("result_invalid", "ingest_result tanpa metadata", { file: path });
+  if (expected) {
+    if (metadata.doc_id !== expected.docId) {
+      fail("doc_id_mismatch", "doc_id " + metadata.doc_id + " != manifest " + expected.docId, { file: path });
+    }
+    if (Number(metadata.doc_version) !== Number(expected.version)) {
+      fail("version_mismatch", "doc_version " + metadata.doc_version + " != manifest " + expected.version, { file: path });
+    }
+    if (metadata.source_type !== "sop") {
+      fail("source_type_mismatch", "source_type " + metadata.source_type + " != sop", { file: path });
+    }
+  }
+  if (!Array.isArray(result.chunks) || result.chunks.length === 0) {
+    fail("result_invalid", "ingest_result tanpa chunk", { file: path });
+  }
+  return result;
+}
+
+const endpoint = (baseUrl, path) => String(baseUrl).replace(/\/+$/, "") + path;
+
+async function readJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Login admin; token tidak pernah lewat argv. */
+export async function loginAdmin({ baseUrl, username, password, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  if (!username || !password) {
+    fail("credentials_missing", "butuh TRIAGE_EVAL_ADMIN_USERNAME dan TRIAGE_EVAL_ADMIN_PASSWORD");
+  }
+  const response = await fetchImpl(endpoint(baseUrl, "/api/v1/auth/login"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username, password }),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const body = await readJson(response);
+  if (response.status !== 200) {
+    fail("login_failed", "login admin gagal: " + describeApiError(response.status, body));
+  }
+  const token = isObject(body) ? body.access_token : null;
+  if (typeof token !== "string" || token.length === 0) {
+    fail("login_failed", "login admin tidak mengembalikan access_token");
+  }
+  return token;
+}
+
+/** Telusuri seluruh halaman GET /api/v1/admin/documents -> Map doc_id => active_version. */
+export async function listDocuments({ baseUrl, token, sourceType = "sop", fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  const versions = new Map();
+  let cursor = null;
+  for (let page = 0; page < 50; page += 1) {
+    const url = new URL(endpoint(baseUrl, "/api/v1/admin/documents"));
+    url.searchParams.set("source_type", sourceType);
+    url.searchParams.set("limit", "100");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const response = await fetchImpl(url.toString(), {
+      method: "GET",
+      headers: { authorization: "Bearer " + token },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const body = await readJson(response);
+    if (response.status !== 200) {
+      fail("api_failed", "daftar dokumen gagal: " + describeApiError(response.status, body));
+    }
+    const items = isObject(body) && Array.isArray(body.items) ? body.items : [];
+    for (const item of items) {
+      if (isObject(item) && typeof item.doc_id === "string") {
+        versions.set(item.doc_id, Number(item.active_version));
+      }
+    }
+    cursor = isObject(body) && typeof body.next_cursor === "string" && body.next_cursor.length > 0 ? body.next_cursor : null;
+    if (!cursor) break;
+  }
+  return versions;
+}
+
+/** POST ingest-results: hanya 201 diterima; 409 dengan angka = sudah diterapkan. */
+export async function registerIngest({ baseUrl, token, ingest, docId, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  const response = await fetchImpl(endpoint(baseUrl, "/api/v1/admin/ingest-results"), {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + token },
+    body: JSON.stringify({ ingest, allow_version_rollback: false }),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (response.status === 201) return { status: 201 };
+  const body = await readJson(response);
+  if (response.status === 401 || response.status === 403) {
+    fail("api_unauthorized", "API menolak kredensial admin untuk " + docId + ": " + describeApiError(response.status, body));
+  }
+  if (response.status === 409) {
+    const error = isObject(body) && isObject(body.error) ? body.error : {};
+    const details = isObject(error.details) ? error.details : {};
+    const registry = details.registry_version;
+    const incoming = details.incoming_version;
+    if (
+      error.code === "STALE_VERSION_REJECTED" &&
+      typeof registry === "number" &&
+      typeof incoming === "number" &&
+      registry >= incoming
+    ) {
+      return { status: 409 };
+    }
+    fail("stale_version_invalid", "409 bukan bukti versi sudah diterapkan untuk " + docId + ": " + describeApiError(response.status, body));
+  }
+  fail("api_failed", "registrasi " + docId + " gagal: " + describeApiError(response.status, body));
+}
+
+/**
+ * Semai fixture ke API: lewati dokumen yang versinya sudah aktif, jalankan CLI untuk
+ * sisanya, daftarkan hasilnya, lalu verifikasi ulang lewat daftar dokumen.
+ */
+export async function seedToApi({
+  baseUrl,
+  docs,
+  token,
+  username,
+  password,
+  fixtureRoot = FIXTURE_ROOT,
+  outDir = DEFAULT_API_OUT,
+  fetchImpl = fetch,
+  runner = defaultRunner,
+  timeoutMs = DEFAULT_TIMEOUT_MS
+} = {}) {
+  if (!baseUrl) fail("credentials_missing", "butuh --base-url atau TRIAGE_EVAL_BASE_URL");
+  if (!Array.isArray(docs) || docs.length === 0) fail("manifest_invalid", "butuh daftar dokumen fixture");
+  let accessToken = token;
+  if (!accessToken) accessToken = await loginAdmin({ baseUrl, username, password, fetchImpl, timeoutMs });
+  const target = resolve(outDir);
+  const before = await listDocuments({ baseUrl, token: accessToken, fetchImpl, timeoutMs });
+  let created = 0;
+  let skipped = 0;
+  for (const doc of docs) {
+    const version = Number(doc.version);
+    const current = before.get(doc.docId);
+    if (Number.isFinite(current) && current >= version) {
+      skipped += 1;
+      continue;
+    }
+    const docOut = join(target, doc.docId + "-v" + version);
+    mkdirSync(docOut, { recursive: true });
+    const args = buildIngestArgs({
+      file: join(resolve(fixtureRoot), doc.filename),
+      docId: doc.docId,
+      segment: String(doc.segment).toLowerCase(),
+      version,
+      outDir: docOut
+    });
+    runIngestCli({ args, runner, timeoutMs });
+    const result = readIngestResult(docOut, doc);
+    await registerIngest({ baseUrl, token: accessToken, ingest: result, docId: doc.docId, fetchImpl, timeoutMs });
+    created += 1;
+  }
+  const after = await listDocuments({ baseUrl, token: accessToken, fetchImpl, timeoutMs });
+  let verified = 0;
+  for (const doc of docs) {
+    const current = after.get(doc.docId);
+    if (Number.isFinite(current) && current >= Number(doc.version)) verified += 1;
+  }
+  if (verified !== docs.length) {
+    fail(
+      "verify_failed",
+      "hanya " + verified + "/" + docs.length + " dokumen aktif sesuai manifest setelah registrasi",
+      { file: target }
+    );
+  }
+  return { created, skipped, verified, total: docs.length };
+}
+
+/** Entry point mode --api (async; dipisah agar main tetap sinkron). */
+export async function mainApi(argv, io = { out: console.log, err: console.error }) {
+  try {
+    const args = parseArgs(argv, { switches: ["api"] });
+    const baseUrl = args["base-url"] ?? process.env.TRIAGE_EVAL_BASE_URL;
+    const manifest = loadManifest(args.manifest ?? DEFAULT_MANIFEST);
+    const docs = manifest.entries.map((entry) => ({
+      docId: entry.docId,
+      segment: entry.segment,
+      version: entry.version,
+      filename: entry.filename
+    }));
+    const summary = await seedToApi({
+      baseUrl,
+      docs,
+      token: process.env.TRIAGE_EVAL_ADMIN_TOKEN,
+      username: process.env.TRIAGE_EVAL_ADMIN_USERNAME,
+      password: process.env.TRIAGE_EVAL_ADMIN_PASSWORD,
+      fixtureRoot: manifest.root,
+      outDir: args.out ?? DEFAULT_API_OUT
+    });
+    io.out("OK api created=" + summary.created + " skipped=" + summary.skipped + " verified=" + summary.verified);
+    return 0;
+  } catch (error) {
+    if (error instanceof ValidationError) {
+      io.err("FAIL " + error.toString());
+      return 1;
+    }
+    throw error;
+  }
+}
+
 export function main(argv, io = { out: console.log, err: console.error }) {
   try {
     const args = parseArgs(argv, { switches: ["check"] });
@@ -144,5 +413,10 @@ export function main(argv, io = { out: console.log, err: console.error }) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  process.exitCode = main(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv.includes("--api")) {
+    process.exitCode = await mainApi(argv);
+  } else {
+    process.exitCode = main(argv);
+  }
 }

@@ -1,39 +1,38 @@
-# Manifest fixture SOP sintetis (Task 2, F5) — sha256 dan ukuran wajib cocok.
-sop_dir: "."
+sop_dir: .
 documents:
-  - filename: "v1/sop-ebis-https-handover.md"
-    doc_id: "sop-ebis-https-handover"
+  - filename: v1/sop-ebis-https-handover.md
+    doc_id: eval-sop-ebis-https-handover
     segment: EBIS
     version: 1
-    sha256: "84781c955f08f101685a03f37f456098969ec30fecfe0fa040d40891b271c6b7"
-    bytes: 985
-  - filename: "v2/sop-ebis-https-handover.md"
-    doc_id: "sop-ebis-https-handover"
+    sha256: a0269b1bce681ee74b3531d75d3b28289eabed07b8c099a26f506ad8a3e3263f
+    bytes: 1224
+  - filename: v2/sop-ebis-https-handover.md
+    doc_id: eval-sop-ebis-https-handover
     segment: EBIS
     version: 2
-    sha256: "823c773ceff4a1d65a653caec8c44ff5d758e03646fef07ce3e4db3d695e87d1"
-    bytes: 1098
-  - filename: "v1/sop-retail-order-attachment.md"
-    doc_id: "sop-retail-order-attachment"
+    sha256: aeb2feead38de04a6a6fde9617155945e2b85856998b82fa2b9b1cf05a0105c8
+    bytes: 1532
+  - filename: v1/sop-retail-order-attachment.md
+    doc_id: eval-sop-retail-order-attachment
     segment: RETAIL
     version: 1
-    sha256: "ff6978d606bbe253dc5739e73cfa7fb3d37dfd462d4135ea9468c81b72602825"
-    bytes: 807
-  - filename: "v2/sop-retail-order-attachment.md"
-    doc_id: "sop-retail-order-attachment"
+    sha256: cf420cec3b60ace14c22af2d245505bd1f3f984ffc4e2d994c99569a173618b2
+    bytes: 817
+  - filename: v2/sop-retail-order-attachment.md
+    doc_id: eval-sop-retail-order-attachment
     segment: RETAIL
     version: 2
-    sha256: "b30151836cbdfd10c0b914d0ebf890cb29ab44bd4cc10ff362dc7591980d2a44"
-    bytes: 934
-  - filename: "v1/sop-wibs-job-restart.md"
-    doc_id: "sop-wibs-job-restart"
+    sha256: 028726cd579333d886ca61e5c1b33a62b1fef11113744a56ca6c17d3fc0132d2
+    bytes: 1138
+  - filename: v1/sop-wibs-job-restart.md
+    doc_id: eval-sop-wibs-job-restart
     segment: WIBS
     version: 1
-    sha256: "182474f25e91fadf91e064880424d4eab87484f0fc58342d142c0823212d4072"
-    bytes: 824
-  - filename: "v1/sop-general-escalation.md"
-    doc_id: "sop-general-escalation"
+    sha256: efde2000368b61a39914146ed8596e0ef0c1c84ac77ed6ac671b9102fb1cfb40
+    bytes: 1103
+  - filename: v1/sop-general-escalation.md
+    doc_id: eval-sop-general-escalation
     segment: GENERAL
     version: 1
-    sha256: "e983cebbcf99b6feda6804601ad41599dbd4f0ccc9ba34dee13dfef7b1dba9b4"
-    bytes: 877
+    sha256: d412c9b71dd6315ceb263e29636e80a35e545ff0d5f9a735f67446340c329a89
+    bytes: 905

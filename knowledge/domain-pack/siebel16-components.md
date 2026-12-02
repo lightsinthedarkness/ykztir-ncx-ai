@@ -19,7 +19,7 @@ Rujukan komponen server yang paling sering muncul pada tiket operasi. Istilah me
 | Enterprise Server | Menjalankan konfigurasi tingkat enterprise | Perubahan konfigurasi tidak terbaca komponen lain |
 | Server Manager (srvrmgr) | Menyediakan kanal perintah administratif | Perintah srvrmgr gagal terhubung |
 | Application Object Manager | Melayani sesi pengguna aplikasi | Login lambat atau gagal, sesi menggantung |
-| eCommunicationsObjMgr_enu | Melayani kanal surat elektronik masuk dan keluar | Pesan tidak terkirim, antrean keluar menumpuk |
+| eCommunicationsObjMgr_enu | Application Object Manager untuk aplikasi industri Communications (Telco); bukan kanal surat elektronik, yang ditangani CommInboundRcvr/CommOutboundMgr | Sesi aplikasi Communications gagal dibuka, konteks industri tidak termuat |
 | EAIObjMgr_enu | Menjalankan pemrosesan integrasi berbasis pesan | Antrean integrasi berhenti, pesan gagal terpetakan |
 | WfProcMgr | Menjalankan definisi workflow Process Manager | Otomasi bisnis tidak berjalan, proses tertahan di satu langkah |
 | Workflow Monitor Agent | Memantau antrean dan memicu aturan waktu | Tiket tidak berpindah status sesuai jadwal |

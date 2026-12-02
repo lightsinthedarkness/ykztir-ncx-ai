@@ -9,7 +9,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -22,7 +22,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -35,7 +35,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -48,7 +48,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -61,7 +61,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -74,7 +74,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -87,7 +87,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -100,7 +100,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -113,7 +113,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -126,7 +126,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -139,7 +139,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -152,7 +152,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -165,7 +165,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -178,7 +178,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -191,7 +191,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -204,7 +204,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -217,7 +217,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -230,7 +230,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -243,7 +243,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -256,7 +256,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -269,7 +269,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -282,7 +282,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -295,7 +295,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -308,7 +308,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -321,7 +321,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -334,7 +334,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -347,7 +347,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -360,7 +360,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -373,7 +373,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -386,7 +386,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -399,7 +399,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -412,7 +412,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -425,7 +425,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -438,7 +438,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -451,7 +451,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -464,7 +464,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -477,7 +477,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -490,7 +490,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -503,7 +503,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -516,7 +516,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -529,7 +529,7 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
       must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
@@ -542,7 +542,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -556,7 +556,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -570,7 +570,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -584,7 +584,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -598,7 +598,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -612,7 +612,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -626,7 +626,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -640,7 +640,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -654,7 +654,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -668,7 +668,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -682,7 +682,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -696,7 +696,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -710,7 +710,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -724,7 +724,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -738,7 +738,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -752,7 +752,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -766,7 +766,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -780,7 +780,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -794,7 +794,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -808,7 +808,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -822,7 +822,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -836,7 +836,7 @@
       expected_state: ANALYZE
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
-      expected_source_doc: "eval-retail-order-attachment.md"
+      expected_source_doc: "sop-retail-order-attachment.md"
       correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
@@ -850,7 +850,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-002"
@@ -862,7 +862,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-003"
@@ -874,7 +874,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-004"
@@ -886,7 +886,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-005"
@@ -898,7 +898,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-006"
@@ -910,7 +910,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-007"
@@ -922,7 +922,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-008"
@@ -934,7 +934,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-009"
@@ -946,7 +946,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-010"
@@ -958,7 +958,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-011"
@@ -970,7 +970,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-012"
@@ -982,7 +982,7 @@
       expected_state: ANALYZE
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"
       expected_doc_version: 2
       must_not_contain: ["v1-arsip"]
 - id: "NCX-VER-013"

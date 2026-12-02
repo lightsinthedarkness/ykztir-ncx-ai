@@ -1,26 +1,29 @@
-# SOP GENERAL — Matriks Eskalasi Triage (versi 1)
+# SOP GENERAL — Jalur Eskalasi Lintas Segmen
 
-Berlaku untuk semua segmen sebagai rujukan netral.
+Berlaku untuk segmen GENERAL. Dokumen ini adalah **versi 1**.
 
-## Cakupan
+## 1. Matriks Severity
 
-Dipakai ketika gejala belum dapat dipetakan ke segmen tertentu, atau ketika pengguna meminta kejelasan tentang jalur eskalasi.
+| Severity | Dampak | Waktu Respons |
+| --- | --- | --- |
+| P1 | layanan berhenti total | 15 menit |
+| P2 | fungsi utama terganggu | 60 menit |
+| P3 | fungsi sebagian terganggu | 4 jam |
+| P4 | kosmetik | 1 hari kerja |
 
-## Tingkat eskalasi
+## 2. Prosedur
 
-1. Tingkat 1 — pengguna dapat menyelesaikan sendiri dengan panduan langkah.
-2. Tingkat 2 — Engineer memeriksa log dan konfigurasi pada jendela pemeliharaan.
-3. Tingkat 3 — tim aplikasi memeriksa perubahan konfigurasi dan repositori.
-4. Tingkat 4 — tim infrastruktur memeriksa basis data dan layanan dasar.
+1. Tentukan severity bersama on-call sebelum membuka tiket.
+2. Buka tiket pada antrean eskalasi dan cantumkan bukti pendukung.
+3. Untuk P1, jadwalkan bridge call dan undang on-call kedua segmen.
+4. Perbarui tiket setiap 30 menit sampai SLA terpenuhi.
 
-## Aturan pencatatan
+## 3. Verifikasi
 
-- Setiap eskalasi wajib menyebut waktu kejadian, komponen, dan pesan galat.
-- Jangan menyertakan data pelanggan pada catatan tiket.
-- Bila tidak ada SOP yang cocok, catat sebagai gap dan hentikan dugaan.
+- Pastikan tiket memuat bukti dan severity akhir.
+- Pastikan handover ditulis sebelum shift berakhir.
 
-## Perintah pemeriksaan
+## 4. Rollback
 
-```bash
-systemctl status <SERVICE_NAME>
-```
+- Bila eskalasi salah sasaran, turunkan severity dan catat alasan pada tiket.
+- Post-mortem wajib untuk P1 dan dilakukan sebelum tiket ditutup.

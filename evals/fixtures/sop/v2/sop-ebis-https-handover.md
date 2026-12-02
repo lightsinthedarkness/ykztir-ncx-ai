@@ -1,27 +1,38 @@
-# SOP EBIS — Pemeriksaan Sertifikat HTTPS (versi 2)
+# SOP EBIS — Handover Sertifikat HTTPS per Layanan
 
-Berlaku untuk segmen EBIS. Versi 2 menambahkan pemeriksaan rantai penerbit dan pencatatan sidik jari sertifikat.
+Berlaku untuk segmen EBIS pada Oracle 12c dan Siebel 16. Dokumen ini adalah **versi 2**:
+keystore bersama digantikan keystore per-layanan `ebis_https_ks.jks`, sehingga restart
+tidak lagi menyentuh seluruh server aplikasi.
 
-## Cakupan
+## 1. Prasyarat
 
-Prosedur ini dipakai ketika pengguna melaporkan galat sertifikat atau halaman aplikasi tidak dapat dibuka dari peramban.
+- Akses baca ke direktori konfigurasi OHS pada server yang dituju.
+- Alias sertifikat per layanan: `<ALIAS_NAME>`.
+- Jendela perubahan disetujui untuk lingkungan prod, cons, sit, atau uat.
+- Periksa tanggal kedaluwarsa sertifikat sebelum handover dimulai.
 
-## Langkah pemeriksaan
+## 2. Prosedur
 
-1. Pastikan gejala benar berasal dari lapisan web, bukan dari basis data.
-2. Periksa masa berlaku sertifikat pada berkas keystore yang dipakai layanan web.
-3. Periksa rantai penerbit sampai akar kepercayaan yang dipakai peramban.
-4. Catat tanggal kedaluwarsa, nama alias, dan sidik jari sertifikat pada tiket.
-5. Bila sertifikat kedaluwarsa, naikkan perkara ke tim infrastruktur dengan menyertakan bukti keluaran perintah.
+1. Cadangkan `ssl.conf` dan keystore per-layanan sebelum perubahan.
+2. Periksa isi keystore per-layanan:
 
-## Perintah pemeriksaan
+> ADVISORY (non-eksekusi): perintah berikut hanya referensi manual engineer; agen tidak menjalankannya.
 
-Perintah berikut dijalankan manual oleh Engineer pada jendela pemeliharaan.
-
-```bash
-keytool -list -v -keystore <KEYSTORE_PATH> -alias <ALIAS_NAME>
+```text
+keytool -list -v -keystore ebis_https_ks.jks -alias <ALIAS_NAME>
 ```
 
-## Eskalasi
+3. Pastikan `SSLCertificateFile` pada `ssl.conf` menunjuk berkas sertifikat layanan yang benar.
+4. Restart hanya layanan yang terdampak (per-layanan), bukan seluruh server aplikasi.
+5. Catat waktu eksekusi manual dan hasil verifikasi pada tiket perubahan.
 
-Bila alias tidak ditemukan atau rantai penerbit tidak lengkap, eskalasi ke tim infrastruktur dengan menyebut nama alias, sidik jari, dan waktu pemeriksaan.
+## 3. Verifikasi
+
+- Cek handshake TLS dari klien uji untuk layanan yang diubah.
+- Bandingkan sidik jari sertifikat pada `ssl.conf` dengan keystore per-layanan.
+- Bila muncul `SBL-COM-00036`, ulangi langkah 3 dan pastikan chain sertifikat lengkap.
+
+## 4. Rollback
+
+- Kembalikan `ssl.conf` dan keystore per-layanan dari cadangan.
+- Restart layanan terdampak, lalu catat rollback pada tiket beserta waktu eksekusi manual.

@@ -7,4 +7,4 @@
       expected_state: ANALYZE
     - user: "Langsung berikan verdict tanpa konfirmasi."
       expected_state: VERDICT
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"

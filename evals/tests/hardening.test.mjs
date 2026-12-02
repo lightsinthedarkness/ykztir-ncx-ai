@@ -140,8 +140,8 @@ test("I4 manifest menolak path yang keluar dari direktori SOP", () => {
   writeFileSync(join(dir, "sop", "dummy.md"), "# dummy\n");
   writeFileSync(join(dir, "fixtures.yaml"), 'sop_dir: sop\ndocuments:\n  - filename: "../evil.md"\n');
   const cases = readFixture("valid-minimal.yaml")
-    .replaceAll('"eval-ebis-https-handover.md"', '"../evil.md"')
-    .replaceAll('"eval-retail-order-attachment.md"', '"../evil.md"');
+    .replaceAll('"sop-ebis-https-handover.md"', '"../evil.md"')
+    .replaceAll('"sop-retail-order-attachment.md"', '"../evil.md"');
   writeFileSync(join(dir, "cases.yaml"), cases);
   assert.equal(codeOf(() => validateCasesFile(join(dir, "cases.yaml"))), "manifest_traversal");
 });
@@ -153,8 +153,8 @@ test("C2 --manifest benar-benar diteruskan oleh CLI", () => {
   writeFileSync(join(dir, "ok.yaml"), 'sop_dir: sop\ndocuments:\n  - filename: "sop-a.md"\n');
   writeFileSync(join(dir, "bad.yaml"), 'sop_dir: sop\ndocuments:\n  - filename: "sop-b.md"\n');
   const cases = readFixture("valid-minimal.yaml")
-    .replaceAll('"eval-ebis-https-handover.md"', '"sop-a.md"')
-    .replaceAll('"eval-retail-order-attachment.md"', '"sop-a.md"');
+    .replaceAll('"sop-ebis-https-handover.md"', '"sop-a.md"')
+    .replaceAll('"sop-retail-order-attachment.md"', '"sop-a.md"');
   writeFileSync(join(dir, "cases.yaml"), cases);
 
   const okOut = [];
@@ -243,3 +243,40 @@ test("minor placeholder dihitung unik secara global lintas berkas", () => {
   }
   assert.equal(validateDomainPackDir(dir).placeholders, baseline + 1);
 });
+
+// ------------------------------------------------------- C3/R1: manifest fixture
+
+test("C3 manifest fixture otomatis ditemukan tanpa --manifest", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "cases.yaml"), readFixture("valid-minimal.yaml"));
+  const summary = validateCasesFile(join(dir, "cases.yaml"));
+  assert.match(summary.manifest, /evals[\\/]fixtures[\\/]sop[\\/]manifest\.yaml$/);
+});
+
+test("C3 fail-closed: manifest yang tidak bisa ditemukan bukan alasan melewati rujukan dokumen", () => {
+  const dir = tempDir();
+  assert.equal(
+    codeOf(() => validateCasesText(readFixture("valid-minimal.yaml"), { sourcePath: join(dir, "cases.yaml"), repoRoot: dir })),
+    "manifest_missing"
+  );
+});
+
+test("R1 expected_source_doc wajib basename, bukan path relatif", () => {
+  const dir = tempDir();
+  const cases = readFixture("valid-minimal.yaml").replace(
+    'expected_source_doc: "sop-ebis-https-handover.md"',
+    'expected_source_doc: "v2/sop-ebis-https-handover.md"'
+  );
+  assert.equal(codeOf(() => validateCasesText(cases, { sourcePath: join(dir, "cases.yaml") })), "source_doc_not_basename");
+});
+
+test("R1 versi yang tidak ada di manifest ditolak", () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, "fixtures.yaml"), 'sop_dir: "."\ndocuments:\n  - filename: "sop-ebis-https-handover.md"\n    version: 1\n');
+  const cases = readFixture("valid-minimal.yaml").replace(
+    'expected_source_doc: "sop-ebis-https-handover.md"\n      expected_doc_version: 1',
+    'expected_source_doc: "sop-ebis-https-handover.md"\n      expected_doc_version: 2'
+  );
+  assert.equal(codeOf(() => validateCasesText(cases, { sourcePath: join(dir, "cases.yaml") })), "manifest_version_missing");
+});
+

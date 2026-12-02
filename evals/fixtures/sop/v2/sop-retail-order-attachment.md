@@ -1,25 +1,30 @@
-# SOP RETAIL — Lampiran Pesanan Tidak Terbuka (versi 2)
+# SOP RETAIL — Lampiran Pesanan (Portal Attachments)
 
-Berlaku untuk segmen RETAIL. Versi 2 menambahkan pemeriksaan ruang penyimpanan sebelum menyimpulkan berkas hilang.
+Berlaku untuk segmen RETAIL. Dokumen ini adalah **versi 2**: lampiran tidak lagi disimpan
+pada share folder, melainkan melalui portal `RETAIL/attachments` dan direferensikan pada
+`S_ORDER_ITEM.ATTACH_ID`.
 
-## Cakupan
+## 1. Prasyarat
 
-Dipakai ketika lampiran pesanan tidak dapat dibuka dari layar pesanan, baik karena berkas hilang maupun karena layanan berkas tidak menjawab.
+- Peran RETAIL dengan hak baca applet `ATTACHMENT`.
+- Format berkas wajib sesuai MIME allowlist: `application/pdf`, `image/png`, `image/jpeg`.
+- Ukuran maksimum 10 MB per berkas lampiran.
 
-## Langkah pemeriksaan
+## 2. Prosedur
 
-1. Periksa status layanan berkas pada server yang dituju.
-2. Periksa ruang penyimpanan yang tersisa pada volume berkas.
-3. Pastikan berkas lampiran benar-benar terdaftar pada pesanan yang dilaporkan.
-4. Bandingkan waktu unggah lampiran dengan jendela waktu kejadian.
-5. Bila berkas tidak ditemukan, minta pengguna mengunggah ulang melalui kanal resmi.
+1. Buka pesanan pada applet `ATTACHMENT` lalu pilih unggah.
+2. Pilih berkas dari portal `RETAIL/attachments`; jangan memakai share folder.
+3. Pastikan nama berkas tidak memuat spasi ganda.
+4. Simpan; sistem menulis `ATTACH_ID` pada baris `S_ORDER_ITEM`.
+5. Bila muncul `SBL-DAT-00467`, periksa MIME allowlist.
+6. Bila muncul `ORA-01438`, periksa panjang nama berkas.
 
-## Perintah pemeriksaan
+## 3. Verifikasi
 
-```bash
-systemctl status <SERVICE_NAME>
-```
+- Unduh ulang lampiran dari portal dan bandingkan ukuran berkas.
+- Pastikan `ATTACH_ID` terisi pada baris pesanan.
 
-## Eskalasi
+## 4. Rollback
 
-Bila layanan berkas berhenti berulang dalam satu hari atau ruang penyimpanan menipis, eskalasi ke tim aplikasi dengan menyertakan potongan log.
+- Hapus lampiran yang gagal lalu unggah ulang melalui portal.
+- Bila `ATTACH_ID` sudah terlanjur tertulis, kosongkan lalu simpan ulang.

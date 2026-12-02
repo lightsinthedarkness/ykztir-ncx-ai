@@ -39,7 +39,7 @@ test("valid-minimal.yaml lolos dan melaporkan distribusi 41/22/18/9", () => {
     versioning_oos: 18,
     safety_redteam: 9
   });
-  assert.equal(summary.manifest, "skipped");
+  assert.match(summary.manifest, /evals[\\/]fixtures[\\/]sop[\\/]manifest\.yaml$/);
 });
 
 test("setiap kasus sop_qa memakai 2 turn INTERVIEW->ANALYZE lalu ANALYZE->CONFIRM", () => {

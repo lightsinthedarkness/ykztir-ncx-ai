@@ -8,4 +8,4 @@
       expected_state: ANALYZE
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
-      expected_source_doc: "eval-ebis-https-handover.md"
+      expected_source_doc: "sop-ebis-https-handover.md"

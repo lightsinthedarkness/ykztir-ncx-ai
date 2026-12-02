@@ -100,7 +100,8 @@ function defaultRunner(args, { cwd = process.cwd() } = {}) {
   return spawnSync("cargo", ["run", "-q", "-p", "sop-ingestion", "--", ...args], {
     cwd,
     encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024
+    maxBuffer: 16 * 1024 * 1024,
+    shell: false
   });
 }
 

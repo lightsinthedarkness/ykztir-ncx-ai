@@ -1,25 +1,34 @@
-# SOP WIBS — Job Terjadwal Tidak Berjalan (versi 1)
+# SOP WIBS — Restart Job Terjadwal
 
-Berlaku untuk segmen WIBS. Seluruh nilai ditulis sebagai placeholder sintetis.
+Berlaku untuk segmen WIBS. Dokumen ini adalah **versi 1**.
 
-## Cakupan
+## 1. Prasyarat
 
-Dipakai ketika job malam tidak menghasilkan keluaran sesuai jadwal.
+- Alias komponen `WfProcMgr` dan `EAIObjMgr_enu` pada `<GATEWAY_ALIAS>`.
+- Akses ke `srvrmgr` dari server administrasi.
+- Jendela perubahan disetujui untuk prod, cons, sit, atau uat.
 
-## Langkah pemeriksaan
+## 2. Prosedur
 
-1. Periksa status komponen penjadwal pada server yang dituju.
-2. Periksa daftar tugas aktif dan waktu mulai terakhir.
-3. Baca log komponen pada jendela waktu jadwal.
-4. Bila job berhenti di tengah jalan, catat langkah terakhir yang tercatat sebelum menjalankan ulang.
+1. Daftar tugas aktif pada komponen workflow:
 
-## Perintah pemeriksaan
+> ADVISORY (non-eksekusi): perintah berikut hanya referensi manual engineer; agen tidak menjalankannya.
 
 ```text
-srvrmgr /g <GATEWAY_ALIAS> /e <ENTERPRISE_ALIAS> /s <SERVER_ALIAS> /u <USER_ALIAS> /p <REDACTED_PASS>
-list tasks for comp <COMPONENT_ALIAS>
+srvrmgr /g <GATEWAY_ALIAS> list tasks for comp WfProcMgr
 ```
 
-## Eskalasi
+2. Hentikan tugas yang macet dengan `restart task` pada task yang sama.
+3. Periksa `S_WFA_INST_LOG` untuk jejak langkah terakhir.
+4. Bandingkan definisi pada `S_WF_PROC_DEFN` dengan versi terakhir yang disetujui.
+5. Bila muncul `SBL-SVR-01022`, tunggu 5 menit lalu ulangi langkah 2.
 
-Bila job gagal dua malam berturut-turut, eskalasi ke tim aplikasi dengan menyertakan potongan log dan waktu mulai terakhir.
+## 3. Verifikasi
+
+- Pastikan berkas keluaran job muncul sesuai jadwal.
+- Pastikan workflow policy tidak berubah setelah restart.
+
+## 4. Rollback
+
+- Kembalikan definisi workflow dari cadangan, lalu restart task sekali lagi.
+- Catat rollback pada tiket beserta waktu eksekusi manual.

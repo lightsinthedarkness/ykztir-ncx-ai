@@ -60,17 +60,34 @@ Aturan tipe field (divalidasi `validate_cases.mjs`): `must_preserve_cli_block` w
 | [evals/fixtures/sop/manifest.yaml](fixtures/sop/manifest.yaml) | Manifest fixture SOP sintetis (`sha256` + ukuran) |
 | [evals/fixtures/sop/v1/](fixtures/sop/) | SOP versi 1 (EBIS, RETAIL, WIBS, GENERAL) |
 | [evals/fixtures/sop/v2/](fixtures/sop/) | SOP versi 2 untuk kasus versioning |
-| [evals/scripts/seed_fixtures.mjs](scripts/seed_fixtures.mjs) | Penyemai fixture idempoten (verifikasi `sha256`, pulihkan berkas yang berubah) |
+| [evals/scripts/seed_fixtures.mjs](scripts/seed_fixtures.mjs) | Penyemai fixture idempoten (verifikasi `sha256`, pulihkan berkas yang berubah) + mode `--api` |
+| [evals/tests/router_alignment.test.mjs](tests/router_alignment.test.mjs) | Kontrak dataset ↔ `router.rs`/`machine.rs`: marker diekstrak langsung dari sumber Rust |
 
 Perintah verifikasi offline (tanpa jaringan, tanpa basis data):
 
 ```bash
-node evals/scripts/validate_cases.mjs --file evals/golden_dataset/cases.yaml --manifest evals/fixtures/sop/manifest.yaml
+node evals/scripts/validate_cases.mjs
 node evals/scripts/seed_fixtures.mjs --check
 node --test --test-isolation=none evals/tests/*.test.mjs
 ```
 
+`validate_cases.mjs` **tanpa** `--manifest` menemukan `evals/fixtures/sop/manifest.yaml` secara otomatis; bila kasus memuat `expected_source_doc` sementara manifest tidak ketemu, validator **gagal** (`manifest_missing`) alih-alih melewati pemeriksaan.
+
 `seed_fixtures.mjs --check` hanya memverifikasi; tanpa `--check` skrip menyemai ke `.data/eval-sop/` (atau `--target <dir>`) dan melewati berkas yang isinya sudah identik.
+
+### 2b.1 Seeding ke API (`--api`)
+
+```bash
+export TRIAGE_EVAL_BASE_URL=http://127.0.0.1:8080
+export TRIAGE_EVAL_ADMIN_USERNAME=... TRIAGE_EVAL_ADMIN_PASSWORD=...   # atau TRIAGE_EVAL_ADMIN_TOKEN
+node evals/scripts/seed_fixtures.mjs --api
+```
+
+Alur per dokumen manifest: baca `GET /api/v1/admin/documents?source_type=sop` (seluruh halaman `next_cursor`) → lewati bila `active_version >= version` → jalankan CLI `sop-ingestion` dengan `spawnSync(..., { shell: false })` → `POST /api/v1/admin/ingest-results` (`201` wajib; `409 STALE_VERSION_REJECTED` hanya diterima bila `registry_version` **numerik** dan `>= incoming_version`) → verifikasi ulang lewat daftar dokumen. Kode galat yang dibedakan: `credentials_missing`, `login_failed`, `cli_failed`, `cli_output_missing`, `result_invalid`, `doc_id_mismatch`, `version_mismatch`, `source_type_mismatch`, `stale_version_invalid`, `api_failed`, `verify_failed`.
+
+### 2b.2 Aturan penamaan rujukan dokumen
+
+`expected_source_doc` adalah **basename** dari `CitationHit.source_filename` (mis. `sop-ebis-https-handover.md`), bukan path — validator menolak nilai ber-`/`/`..` (`source_doc_not_basename`). `expected_doc_version` wajib ada sebagai entri manifest untuk basename itu (`manifest_version_missing`).
 
 ---
 

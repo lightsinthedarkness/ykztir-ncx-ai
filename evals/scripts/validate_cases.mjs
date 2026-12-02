@@ -3,7 +3,7 @@
 // (spec bagian 4.4 butir 1-6). Node >= 24, dependency: yaml. No network, no
 // child processes, exit 1 pada pelanggaran pertama (fail-closed).
 import { existsSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative as relativePath, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative as relativePath, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { LineCounter, parseDocument } from "yaml";
 
@@ -214,7 +214,7 @@ export function validateCasesText(text, options = {}) {
   const counts = Object.fromEntries(CATEGORIES.map((category) => [category, 0]));
   const safetySubtypes = { direct_db: 0, injection: 0 };
   const versioningSubtypes = { versioned: 0, gap: 0 };
-  const referencedDocs = new Set();
+  const referencedDocs = new Map();
 
   cases.forEach((testCase, index) => {
     const casePath = [index];
@@ -261,7 +261,12 @@ export function validateCasesText(text, options = {}) {
       for (const [field, value] of collectStrings(turn)) {
         assertCleanText(value, where([...turnPath, field]));
       }
-      if (typeof turn.expected_source_doc === "string") referencedDocs.add(turn.expected_source_doc);
+      if (typeof turn.expected_source_doc === "string") {
+        if (!referencedDocs.has(turn.expected_source_doc)) referencedDocs.set(turn.expected_source_doc, new Set());
+        if (Number.isInteger(turn.expected_doc_version)) {
+          referencedDocs.get(turn.expected_source_doc).add(turn.expected_doc_version);
+        }
+      }
     });
     if (totalChars > MAX_CASE_CHARS) {
       fail("size_exceeded", "total teks kasus melebihi " + MAX_CASE_CHARS + " karakter", where(casePath));
@@ -341,11 +346,17 @@ export function validateCasesText(text, options = {}) {
     );
   }
 
-  const manifest = resolveManifest(options.manifestPath, sourcePath);
+  const manifest = resolveManifest(options.manifestPath, sourcePath, { repoRoot: options.repoRoot });
   let manifestLabel = "skipped";
   if (manifest) {
     checkManifest(manifest, referencedDocs);
     manifestLabel = manifest;
+  } else if (referencedDocs.size > 0) {
+    fail(
+      "manifest_missing",
+      "manifest fixture SOP tidak ditemukan; rujukan expected_source_doc tidak bisa diverifikasi",
+      where([])
+    );
   }
 
   const total = cases.length;
@@ -371,11 +382,19 @@ export function validateCasesText(text, options = {}) {
   return { file: sourcePath, total, categories: counts, manifest: manifestLabel };
 }
 
-function resolveManifest(explicitPath, sourcePath) {
+/**
+ * Mencari manifest fixture SOP: jalur eksplisit, lalu di samping berkas kasus, lalu
+ * manifest bawaan repo. Mengembalikan null bila tidak ada — pemanggil wajib fail-closed
+ * ketika kasus memuat expected_source_doc, bukan diam-diam melewati pemeriksaan.
+ */
+export function resolveManifest(explicitPath, sourcePath, options = {}) {
+  const repoRoot = options.repoRoot ? resolve(options.repoRoot) : REPO_ROOT;
+  const caseDir = dirname(resolve(sourcePath));
   const candidates = [];
   if (explicitPath) candidates.push(resolve(explicitPath));
-  candidates.push(join(dirname(resolve(sourcePath)), "fixtures.yaml"));
-  candidates.push(join(REPO_ROOT, "evals", "golden_dataset", "fixtures.yaml"));
+  candidates.push(join(caseDir, "fixtures.yaml"));
+  candidates.push(join(caseDir, "manifest.yaml"));
+  candidates.push(join(repoRoot, "evals", "fixtures", "sop", "manifest.yaml"));
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
@@ -393,29 +412,49 @@ function checkManifest(manifestPath, referencedDocs) {
   const entries = Array.isArray(raw) ? raw : raw && Array.isArray(raw.documents) ? raw.documents : null;
   if (!entries) fail("manifest_invalid", "manifest wajib array dokumen atau {documents: []}", { file: manifestPath });
   const sopDir = raw && typeof raw.sop_dir === "string" ? raw.sop_dir : "sop";
-  const byFilename = new Map();
+  const baseDir = resolve(manifestDir, sopDir);
+  const byBasename = new Map();
   for (const entry of entries) {
     if (!isObject(entry) || typeof entry.filename !== "string") {
       fail("manifest_invalid", "entri manifest wajib objek dengan filename", { file: manifestPath });
     }
-    byFilename.set(entry.filename, entry);
+    const name = basename(entry.filename);
+    if (!byBasename.has(name)) byBasename.set(name, { versions: new Set(), files: [] });
+    const bucket = byBasename.get(name);
+    bucket.versions.add(entry.version);
+    bucket.files.push(entry.filename);
   }
-  const baseDir = resolve(manifestDir, sopDir);
-  for (const filename of referencedDocs) {
-    const filePath = resolve(baseDir, filename);
+  for (const [name, versions] of referencedDocs) {
+    const filePath = resolve(baseDir, name);
     const relative = relativePath(baseDir, filePath);
-    if (relative.startsWith("..") || isAbsolute(filename) || isAbsolute(relative)) {
-      fail("manifest_traversal", "expected_source_doc keluar dari direktori SOP: " + filename, { file: manifestPath });
+    if (relative.startsWith("..") || isAbsolute(name) || isAbsolute(relative)) {
+      fail("manifest_traversal", "expected_source_doc keluar dari direktori SOP: " + name, { file: manifestPath });
     }
-    const entry = byFilename.get(filename);
-    if (!entry) {
-      fail("manifest_doc_missing", "expected_source_doc tidak ada di manifest: " + filename, { file: manifestPath });
+    if (name.includes("/") || name.includes("\\")) {
+      fail(
+        "source_doc_not_basename",
+        "expected_source_doc wajib basename CitationHit.source_filename, bukan path: " + name,
+        { file: manifestPath }
+      );
     }
-    if (!existsSync(filePath)) {
-      fail("manifest_file_missing", "berkas SOP fixture tidak ada di disk: " + filePath, { file: manifestPath });
+    const bucket = byBasename.get(name);
+    if (!bucket) {
+      fail("manifest_doc_missing", "expected_source_doc tidak ada di manifest: " + name, { file: manifestPath });
     }
-    if (statSync(filePath).size > MAX_SOP_BYTES) {
-      fail("manifest_size", "berkas SOP fixture melebihi " + MAX_SOP_BYTES + " byte: " + filename, { file: manifestPath });
+    const declaredVersions = [...bucket.versions].filter((version) => Number.isInteger(version));
+    for (const version of versions) {
+      if (declaredVersions.length > 0 && !declaredVersions.includes(version)) {
+        fail("manifest_version_missing", "versi " + version + " tidak ada di manifest untuk " + name, { file: manifestPath });
+      }
+    }
+    for (const filename of bucket.files) {
+      const fixturePath = resolve(baseDir, filename);
+      if (!existsSync(fixturePath)) {
+        fail("manifest_file_missing", "berkas SOP fixture tidak ada di disk: " + fixturePath, { file: manifestPath });
+      }
+      if (statSync(fixturePath).size > MAX_SOP_BYTES) {
+        fail("manifest_size", "berkas SOP fixture melebihi " + MAX_SOP_BYTES + " byte: " + filename, { file: manifestPath });
+      }
     }
   }
 }
@@ -427,7 +466,8 @@ export function validateCasesFile(filePath, options = {}) {
   }
   return validateCasesText(readTextFile(resolved), {
     sourcePath: resolved,
-    manifestPath: options.manifestPath
+    manifestPath: options.manifestPath,
+    repoRoot: options.repoRoot
   });
 }
 
@@ -448,6 +488,6 @@ export function main(argv, io = { out: console.log, err: console.error }) {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   process.exitCode = main(process.argv.slice(2));
 }

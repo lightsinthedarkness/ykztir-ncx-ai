@@ -34,7 +34,7 @@ export const MAX_FENCE_CHARS = 4800;
 export const MAX_ADVISORY_DISTANCE = 3;
 
 const REQUIRED_FENCE_KEYWORDS = /\b(?:srvrmgr|SELECT|keytool|systemctl)\b/;
-const DML_RE = /\b(?:UPDATE|DELETE|INSERT)\b/;
+const DML_RE = /\b(?:UPDATE|DELETE|INSERT)\b/i;
 const LIMITS = {
   "ncx-glossary.md": { tableRows: 80 },
   "siebel16-components.md": { tableRows: 40 },
@@ -212,7 +212,8 @@ export function validateDomainPackDoc(filename, text) {
     advisories: stats.advisories,
     codeBlocks: stats.codeBlocks,
     tableRows: stats.tableRows,
-    placeholders: placeholders.size
+    placeholders: placeholders.size,
+    placeholderNames: [...placeholders]
   };
 }
 
@@ -235,12 +236,13 @@ export function validateDomainPackDir(dirPath) {
   }
 
   const docs = [];
-  let placeholders = 0;
+  const uniquePlaceholders = new Set();
   for (const filename of Object.keys(PACK_FILES)) {
     const summary = validateDomainPackDoc(filename, readTextFile(join(resolved, filename)));
     docs.push(summary);
-    placeholders += summary.placeholders;
+    for (const name of summary.placeholderNames) uniquePlaceholders.add(name);
   }
+  const placeholders = uniquePlaceholders.size;
   return {
     dir: resolved,
     files: docs.length,

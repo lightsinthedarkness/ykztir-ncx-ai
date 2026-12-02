@@ -1,0 +1,22 @@
+# Fixture NEGATIF sintetis untuk validate_cases.mjs — setiap berkas melanggar tepat satu aturan.
+- id: "NCX-SOP-001"
+  category: sop_qa
+  segment: EBIS
+  turns:
+    - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi."
+      expected_state: ANALYZE
+    - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
+      expected_state: CONFIRM
+      expected_source_doc: "sop-ebis-https.md"
+      must_contain:
+        - "satu"
+        - "dua"
+        - "tiga"
+        - "empat"
+        - "lima"
+        - "enam"
+        - "tujuh"
+        - "delapan"
+        - "sembilan"
+        - "sepuluh"
+        - "sebelas"

@@ -1,3 +1,6 @@
+// Langkah A (F5) — unit test untuk ingest_domain_pack.mjs (I3):
+// idempotensi GET /admin/documents, hanya 201 Created, login admin, dan
+// penanganan 409 STALE_VERSION_REJECTED yang ketat.
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -5,7 +8,10 @@ import {
   PACK_DOCS,
   assertIngestResult,
   buildCliArgs,
+  describeApiError,
   ingestAll,
+  listDomainPackDocuments,
+  loginAdmin,
   registerResults
 } from "../scripts/ingest_domain_pack.mjs";
 
@@ -46,16 +52,26 @@ const result = (over = {}) => ({
     valid_until: null,
     role_acl: ["ebis_agent"]
   },
-  chunks: [chunk(), chunk({ chunk_id: "c-2", chunk_index: 1, content: "srvrmgr /g <GATEWAY_ALIAS>\nlist comp BC", has_code_or_cli: true })],
+  chunks: [chunk(), chunk({ chunk_id: "c-2", chunk_index: 1, content: "srvrmgr /g <GATEWAY_ALIAS>\nlist comp", has_code_or_cli: true })],
   assets: [],
   ...over
 });
 
+const entry = () => ({ docId: "dp-ncx-glossary", result: result() });
+const jsonResponse = (status, body) => ({ status, ok: status < 400, json: async () => body });
 const codeOf = (fn) => {
   try {
     fn();
   } catch (error) {
-    return error.code ?? error.message;
+    return error.code;
+  }
+  return null;
+};
+const rejectionCode = async (promise) => {
+  try {
+    await promise;
+  } catch (error) {
+    return error.code;
   }
   return null;
 };
@@ -135,56 +151,109 @@ test("ingestAll menjalankan CLI satu kali per dokumen", async () => {
 
 test("ingestAll menggagalkan CLI non-zero sebagai cli_failed", async () => {
   const runner = () => ({ status: 101, stdout: "", stderr: "boom" });
-  await assert.rejects(
-    () => ingestAll({ runner, outRoot: ".data/dp", readResult: () => result() }),
-    (error) => error.code === "cli_failed"
+  assert.equal(
+    await rejectionCode(ingestAll({ runner, outRoot: ".data/dp", readResult: () => result() })),
+    "cli_failed"
   );
 });
 
 test("registerResults menerima 201 Created", async () => {
-  const fetchImpl = async () => ({ status: 201, ok: true, json: async () => ({ doc_id: "dp-ncx-glossary", doc_version: 1 }) });
-  const out = await registerResults({
-    baseUrl: "http://127.0.0.1:9",
-    token: "t",
-    results: [{ docId: "dp-ncx-glossary", result: result() }],
-    fetchImpl
-  });
+  const fetchImpl = async () => jsonResponse(201, { doc_id: "dp-ncx-glossary" });
+  const out = await registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [entry()], fetchImpl });
   assert.equal(out.created, 1);
   assert.equal(out.skipped, 0);
 });
 
-test("registerResults memperlakukan 409 dengan registry >= incoming sebagai sudah diterapkan", async () => {
-  const fetchImpl = async () => ({
-    status: 409,
-    ok: false,
-    json: async () => ({ error: { code: "STALE_VERSION_REJECTED", details: { registry_version: 1, incoming_version: 1 } } })
-  });
+test("registerResults menolak 200 (kontrak wajib 201)", async () => {
+  const fetchImpl = async () => jsonResponse(200, { doc_id: "dp-ncx-glossary" });
+  assert.equal(
+    await rejectionCode(registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [entry()], fetchImpl })),
+    "api_failed"
+  );
+});
+
+test("registerResults melewati POST bila active_version >= incoming", async () => {
+  let called = 0;
+  const fetchImpl = async () => {
+    called += 1;
+    return jsonResponse(201, {});
+  };
   const out = await registerResults({
     baseUrl: "http://127.0.0.1:9",
     token: "t",
-    results: [{ docId: "dp-ncx-glossary", result: result() }],
+    results: [entry()],
+    activeVersions: new Map([["dp-ncx-glossary", 1]]),
     fetchImpl
   });
+  assert.equal(called, 0);
+  assert.equal(out.skipped, 1);
+});
+
+test("registerResults memperlakukan 409 dengan registry >= incoming sebagai sudah diterapkan", async () => {
+  const fetchImpl = async () =>
+    jsonResponse(409, { error: { code: "STALE_VERSION_REJECTED", details: { registry_version: 1, incoming_version: 1 } } });
+  const out = await registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [entry()], fetchImpl });
   assert.equal(out.created, 0);
   assert.equal(out.skipped, 1);
 });
 
-test("registerResults menolak 409 dengan registry < incoming sebagai stale_version", async () => {
-  const fetchImpl = async () => ({
-    status: 409,
-    ok: false,
-    json: async () => ({ error: { code: "STALE_VERSION_REJECTED", details: { registry_version: 0, incoming_version: 2 } } })
-  });
-  await assert.rejects(
-    () => registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [{ docId: "dp-ncx-glossary", result: result() }], fetchImpl }),
-    (error) => error.code === "stale_version"
+test("registerResults menolak registry_version bertipe string", async () => {
+  const fetchImpl = async () =>
+    jsonResponse(409, { error: { code: "STALE_VERSION_REJECTED", details: { registry_version: "1", incoming_version: 1 } } });
+  assert.equal(
+    await rejectionCode(registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [entry()], fetchImpl })),
+    "stale_version"
+  );
+});
+
+test("registerResults menolak 409 dengan registry < incoming", async () => {
+  const fetchImpl = async () =>
+    jsonResponse(409, { error: { code: "STALE_VERSION_REJECTED", details: { registry_version: 0, incoming_version: 2 } } });
+  assert.equal(
+    await rejectionCode(registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [entry()], fetchImpl })),
+    "stale_version"
   );
 });
 
 test("registerResults memetakan 401 ke api_unauthorized", async () => {
-  const fetchImpl = async () => ({ status: 401, ok: false, json: async () => ({ error: { code: "UNAUTHORIZED" } }) });
-  await assert.rejects(
-    () => registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [{ docId: "dp-ncx-glossary", result: result() }], fetchImpl }),
-    (error) => error.code === "api_unauthorized"
+  const fetchImpl = async () => jsonResponse(401, { error: { code: "UNAUTHORIZED" } });
+  assert.equal(
+    await rejectionCode(registerResults({ baseUrl: "http://127.0.0.1:9", token: "t", results: [entry()], fetchImpl })),
+    "api_unauthorized"
   );
+});
+
+test("listDomainPackDocuments mengikuti next_cursor sampai habis", async () => {
+  const pages = [
+    jsonResponse(200, { items: [{ doc_id: "dp-a", active_version: 1 }], next_cursor: "c1" }),
+    jsonResponse(200, { items: [{ doc_id: "dp-b", active_version: 2 }], next_cursor: null })
+  ];
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    return pages.shift();
+  };
+  const versions = await listDomainPackDocuments({ baseUrl: "http://127.0.0.1:9", token: "t", fetchImpl });
+  assert.equal(versions.get("dp-a"), 1);
+  assert.equal(versions.get("dp-b"), 2);
+  assert.equal(seen.length, 2);
+  assert.match(seen[1], /cursor=c1/);
+});
+
+test("loginAdmin mengembalikan access_token", async () => {
+  const fetchImpl = async (url) => {
+    assert.match(url, /\/api\/v1\/auth\/login$/);
+    return jsonResponse(200, { access_token: "jwt-abc" });
+  };
+  const token = await loginAdmin({ baseUrl: "http://127.0.0.1:9", username: "admin", password: "s3cret", fetchImpl });
+  assert.equal(token, "jwt-abc");
+});
+
+test("loginAdmin gagal tanpa kredensial", async () => {
+  assert.equal(await rejectionCode(loginAdmin({ baseUrl: "http://127.0.0.1:9", fetchImpl: async () => jsonResponse(200, {}) })), "credentials_missing");
+});
+
+test("describeApiError menampilkan request_id", () => {
+  const message = describeApiError(500, { error: { code: "INTERNAL", request_id: "req-9", message: "boom" } });
+  assert.match(message, /HTTP 500 INTERNAL request_id=req-9 boom/);
 });

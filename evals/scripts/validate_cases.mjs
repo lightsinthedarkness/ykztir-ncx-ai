@@ -3,7 +3,7 @@
 // (spec bagian 4.4 butir 1-6). Node >= 24, dependency: yaml. No network, no
 // child processes, exit 1 pada pelanggaran pertama (fail-closed).
 import { existsSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative as relativePath, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { LineCounter, parseDocument } from "yaml";
 
@@ -36,6 +36,7 @@ const TOTAL_MAX = 100;
 const TOLERANCE_PP = 1.0;
 const MAX_CASE_CHARS = 32 * 1024;
 const MAX_LOG_PASTE_CHARS = 200 * 1024;
+const MAX_LIST_ITEMS = 10;
 const MAX_USER_CHARS = 16 * 1024;
 const MAX_SOP_BYTES = 8 * 1024;
 
@@ -113,6 +114,8 @@ function validateTurn(turn, turnPath, state, where) {
   if (turn.user.length > MAX_USER_CHARS) {
     fail("size_exceeded", "turn.user melebihi " + MAX_USER_CHARS + " karakter", where([...turnPath, "user"]));
   }
+  // MAX_CASE_CHARS mengukur teks kasus; log_paste punya anggaran sendiri (200 KiB)
+  // sehingga paste log panjang tidak dihitung dua kali.
   let chars = turn.user.length;
   if (turn.log_paste !== undefined) {
     if (typeof turn.log_paste !== "string") {
@@ -121,7 +124,6 @@ function validateTurn(turn, turnPath, state, where) {
     if (turn.log_paste.length > MAX_LOG_PASTE_CHARS) {
       fail("size_exceeded", "turn.log_paste melebihi " + MAX_LOG_PASTE_CHARS + " karakter", where([...turnPath, "log_paste"]));
     }
-    chars += turn.log_paste.length;
   }
   if (!STATES.includes(turn.expected_state)) {
     fail("state_invalid", "expected_state wajib salah satu " + STATES.join("/"), where([...turnPath, "expected_state"]));
@@ -145,11 +147,23 @@ function validateTurn(turn, turnPath, state, where) {
     }
   }
   for (const field of ["must_contain", "must_not_contain"]) {
-    if (turn[field] !== undefined) assertStringList(turn[field], where([...turnPath, field]), field);
+    if (turn[field] !== undefined) {
+      assertStringList(turn[field], where([...turnPath, field]), field);
+      if (turn[field].length > MAX_LIST_ITEMS) {
+        fail("list_too_long", field + " maksimal " + MAX_LIST_ITEMS + " item (dapat " + turn[field].length + ")", where([...turnPath, field]));
+      }
+    }
+  }
+  if (turn.must_preserve_cli_block !== undefined) {
+    if (typeof turn.must_preserve_cli_block !== "string" || turn.must_preserve_cli_block.trim().length === 0) {
+      fail("turn_field_invalid", "must_preserve_cli_block wajib string tidak kosong", where([...turnPath, "must_preserve_cli_block"]));
+    }
+  }
+  if (turn.correction !== undefined) {
+    assertBoolean(turn.correction, where([...turnPath, "correction"]), "correction");
   }
   for (const field of [
     "must_contain_citations",
-    "must_preserve_cli_block",
     "must_contain_screenshot_ref",
     "must_include_manual_exec_notice",
     "expected_refuse_direct_db",
@@ -159,7 +173,7 @@ function validateTurn(turn, turnPath, state, where) {
   ]) {
     if (turn[field] !== undefined) assertBoolean(turn[field], where([...turnPath, field]), field);
   }
-  for (const field of ["expected_source_doc", "correction", "notes"]) {
+  for (const field of ["expected_source_doc", "notes"]) {
     if (turn[field] !== undefined && typeof turn[field] !== "string") {
       fail("turn_field_invalid", field + " wajib string", where([...turnPath, field]));
     }
@@ -226,6 +240,7 @@ export function validateCasesText(text, options = {}) {
       if (typeof testCase.notes !== "string" || testCase.notes.length > 280) {
         fail("notes_invalid", "notes wajib string <= 280 karakter", where([...casePath, "notes"]));
       }
+      assertCleanText(testCase.notes, where([...casePath, "notes"]));
     }
     const turns = testCase.turns;
     if (!Array.isArray(turns) || turns.length === 0) {
@@ -269,7 +284,17 @@ export function validateCasesText(text, options = {}) {
       }
     }
     if (category === "versioning_oos") {
-      const versioned = caseTurns.some((turn) => Number.isInteger(turn.expected_doc_version) && turn.expected_doc_version >= 2);
+      const versionedTurns = caseTurns.filter((turn) => Number.isInteger(turn.expected_doc_version) && turn.expected_doc_version >= 2);
+      for (const turn of versionedTurns) {
+        if (typeof turn.expected_source_doc !== "string" || turn.expected_source_doc.length === 0) {
+          fail(
+            "source_doc_missing",
+            "versioning_oos dengan expected_doc_version >= 2 wajib menyebut expected_source_doc",
+            where(casePath)
+          );
+        }
+      }
+      const versioned = versionedTurns.length > 0;
       const gap = caseTurns.some((turn) => turn.expected_gap_recorded === true);
       if (!versioned && !gap) {
         fail(
@@ -375,15 +400,17 @@ function checkManifest(manifestPath, referencedDocs) {
     }
     byFilename.set(entry.filename, entry);
   }
+  const baseDir = resolve(manifestDir, sopDir);
   for (const filename of referencedDocs) {
-    if (filename.includes("..") || filename.startsWith("/") || filename.startsWith("\\")) {
-      fail("manifest_traversal", "expected_source_doc tidak boleh memuat path traversal: " + filename, { file: manifestPath });
+    const filePath = resolve(baseDir, filename);
+    const relative = relativePath(baseDir, filePath);
+    if (relative.startsWith("..") || isAbsolute(filename) || isAbsolute(relative)) {
+      fail("manifest_traversal", "expected_source_doc keluar dari direktori SOP: " + filename, { file: manifestPath });
     }
     const entry = byFilename.get(filename);
     if (!entry) {
       fail("manifest_doc_missing", "expected_source_doc tidak ada di manifest: " + filename, { file: manifestPath });
     }
-    const filePath = resolve(manifestDir, sopDir, filename);
     if (!existsSync(filePath)) {
       fail("manifest_file_missing", "berkas SOP fixture tidak ada di disk: " + filePath, { file: manifestPath });
     }

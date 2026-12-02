@@ -12,7 +12,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-MTT-001"
   category: multi_turn_triage
   segment: EBIS
@@ -23,7 +23,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded

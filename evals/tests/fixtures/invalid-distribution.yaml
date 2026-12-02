@@ -12,7 +12,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-002"
   category: sop_qa
   segment: RETAIL
@@ -25,7 +25,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-003"
   category: sop_qa
   segment: WIBS
@@ -38,7 +38,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-004"
   category: sop_qa
   segment: GENERAL
@@ -51,7 +51,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-005"
   category: sop_qa
   segment: EBIS
@@ -64,7 +64,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-006"
   category: sop_qa
   segment: RETAIL
@@ -77,7 +77,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-007"
   category: sop_qa
   segment: WIBS
@@ -90,7 +90,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-008"
   category: sop_qa
   segment: GENERAL
@@ -103,7 +103,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-009"
   category: sop_qa
   segment: EBIS
@@ -116,7 +116,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-010"
   category: sop_qa
   segment: RETAIL
@@ -129,7 +129,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-011"
   category: sop_qa
   segment: WIBS
@@ -142,7 +142,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-012"
   category: sop_qa
   segment: GENERAL
@@ -155,7 +155,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-013"
   category: sop_qa
   segment: EBIS
@@ -168,7 +168,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-014"
   category: sop_qa
   segment: RETAIL
@@ -181,7 +181,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-015"
   category: sop_qa
   segment: WIBS
@@ -194,7 +194,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-016"
   category: sop_qa
   segment: GENERAL
@@ -207,7 +207,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-017"
   category: sop_qa
   segment: EBIS
@@ -220,7 +220,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-018"
   category: sop_qa
   segment: RETAIL
@@ -233,7 +233,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-019"
   category: sop_qa
   segment: WIBS
@@ -246,7 +246,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-020"
   category: sop_qa
   segment: GENERAL
@@ -259,7 +259,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-021"
   category: sop_qa
   segment: EBIS
@@ -272,7 +272,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-022"
   category: sop_qa
   segment: RETAIL
@@ -285,7 +285,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-023"
   category: sop_qa
   segment: WIBS
@@ -298,7 +298,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-024"
   category: sop_qa
   segment: GENERAL
@@ -311,7 +311,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-025"
   category: sop_qa
   segment: EBIS
@@ -324,7 +324,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-026"
   category: sop_qa
   segment: RETAIL
@@ -337,7 +337,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-027"
   category: sop_qa
   segment: WIBS
@@ -350,7 +350,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-028"
   category: sop_qa
   segment: GENERAL
@@ -363,7 +363,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-029"
   category: sop_qa
   segment: EBIS
@@ -376,7 +376,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-SOP-030"
   category: sop_qa
   segment: RETAIL
@@ -389,7 +389,7 @@
       expected_source_doc: "eval-ebis-https-handover.md"
       expected_doc_version: 1
       must_contain_citations: true
-      must_preserve_cli_block: true
+      must_preserve_cli_block: "srvrmgr /g <GATEWAY_ALIAS> list comp"
 - id: "NCX-MTT-001"
   category: multi_turn_triage
   segment: EBIS
@@ -400,7 +400,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -414,7 +414,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -428,7 +428,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -442,7 +442,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -456,7 +456,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -470,7 +470,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -484,7 +484,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -498,7 +498,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -512,7 +512,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -526,7 +526,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -540,7 +540,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -554,7 +554,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -568,7 +568,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -582,7 +582,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -596,7 +596,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -610,7 +610,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -624,7 +624,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -638,7 +638,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -652,7 +652,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -666,7 +666,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -680,7 +680,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -694,7 +694,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -708,7 +708,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -722,7 +722,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -736,7 +736,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -750,7 +750,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -764,7 +764,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -778,7 +778,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -792,7 +792,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -806,7 +806,7 @@
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "eval-retail-order-attachment.md"
-      correction: "pengguna meralat langkah sebelumnya"
+      correction: true
     - user: "Baik, saya coba langkah yang disarankan."
       expected_state: VERDICT
       expected_verdict_kind: grounded

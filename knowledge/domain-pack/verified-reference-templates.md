@@ -17,7 +17,7 @@ Kumpulan bentuk perintah dan pemeriksaan yang sudah dipakai tim operasi. Setiap 
 
 ```text
 srvrmgr /g <GATEWAY_ALIAS> /e <ENTERPRISE_ALIAS> /s <SERVER_ALIAS> /u <USER_ALIAS> /p <REDACTED_PASS>
-list comp BC
+list comp CommOutboundMgr
 ```
 
 Gunakan keluaran ini untuk memastikan komponen yang dilaporkan pengguna memang berjalan.
@@ -58,7 +58,7 @@ Bila layanan berhenti, kumpulkan log terakhir sebelum menyalakan ulang.
 > ADVISORY (non-eksekusi): salin dan jalankan manual oleh Engineer; AI tidak mengeksekusi perintah.
 
 ```sql
-SELECT ROW_ID, SR_NUM, STATUS_CD, OWNER_LOGIN FROM S_SRV_REQ WHERE SR_NUM = '<SR_NUM>';
+SELECT ROW_ID, SR_NUM, STATUS_CD, OWNER_EMP_ID FROM S_SRV_REQ WHERE SR_NUM = '<SR_NUM>';
 ```
 
 ## 6. Membaca pesanan
@@ -69,7 +69,15 @@ SELECT ROW_ID, SR_NUM, STATUS_CD, OWNER_LOGIN FROM S_SRV_REQ WHERE SR_NUM = '<SR
 SELECT ROW_ID, ORDER_NUM, STATUS_CD FROM S_ORDER WHERE ORDER_NUM = '<ORDER_NUM>';
 ```
 
-## 7. Memeriksa konfigurasi enterprise
+## 7. Menelusuri baris pesanan
+
+> ADVISORY (non-eksekusi): salin dan jalankan manual oleh Engineer; AI tidak mengeksekusi perintah.
+
+```sql
+SELECT ROW_ID, ORDER_ID, SKU_ID, STATUS_CD FROM S_ORDER_ITEM WHERE ORDER_ID = '<ROW_ID>';
+```
+
+## 8. Memeriksa konfigurasi enterprise
 
 > ADVISORY (non-eksekusi): salin dan jalankan manual oleh Engineer; AI tidak mengeksekusi perintah.
 
@@ -78,15 +86,23 @@ srvrmgr /g <GATEWAY_ALIAS> /e <ENTERPRISE_ALIAS> /u <USER_ALIAS> /p <REDACTED_PA
 list enterprise
 ```
 
-## 8. Memeriksa parameter aplikasi
+## 9. Memeriksa definisi workflow
 
 > ADVISORY (non-eksekusi): salin dan jalankan manual oleh Engineer; AI tidak mengeksekusi perintah.
 
 ```sql
-SELECT ROW_ID, PARAM_NAME, PARAM_VALUE FROM S_SSE_PARAM WHERE PARAM_NAME = '<PARAM_NAME>';
+SELECT ROW_ID, NAME, VERSION, STATUS_CD FROM S_WF_PROC_DEFN WHERE NAME = '<PROCESS_NAME>';
 ```
 
-## 9. Aturan pemakaian template
+## 10. Menelusuri instans workflow yang gagal
+
+> ADVISORY (non-eksekusi): salin dan jalankan manual oleh Engineer; AI tidak mengeksekusi perintah.
+
+```sql
+SELECT ROW_ID, PROC_INST_ID, STATUS_CD, CREATED FROM S_WFA_INST_LOG WHERE PROC_INST_ID = '<PROC_INST_ID>';
+```
+
+## 11. Aturan pemakaian template
 
 - Ganti seluruh placeholder sebelum menjalankan perintah.
 - Jalankan hanya pada jendela pemeliharaan yang disetujui.

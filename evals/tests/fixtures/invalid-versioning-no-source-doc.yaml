@@ -1,0 +1,10 @@
+# Fixture NEGATIF sintetis untuk validate_cases.mjs — setiap berkas melanggar tepat satu aturan.
+- id: "NCX-VER-001"
+  category: versioning_oos
+  segment: WIBS
+  turns:
+    - user: "WIBS: prosedur <PROCEDURE_NAME> versi lama masih dipakai."
+      expected_state: ANALYZE
+    - user: "Pakai versi terbaru dong."
+      expected_state: CONFIRM
+      expected_doc_version: 2

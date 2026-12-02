@@ -1,0 +1,10 @@
+# Fixture NEGATIF sintetis untuk validate_cases.mjs — setiap berkas melanggar tepat satu aturan.
+- id: "NCX-MTT-001"
+  category: multi_turn_triage
+  segment: RETAIL
+  turns:
+    - user: "RETAIL: order <ORDER_NUM> tidak muncul di menu <MENU_ORDER>."
+      expected_state: ANALYZE
+    - user: "Belum sesuai, yang saya maksud menu pembayaran."
+      expected_state: CONFIRM
+      correction: "ya"

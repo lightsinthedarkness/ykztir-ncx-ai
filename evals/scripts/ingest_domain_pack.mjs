@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // ingest_domain_pack.mjs — jalankan CLI sop-ingestion untuk 4 dokumen domain pack,
-// verifikasi kontrak ingest_result.json, lalu daftarkan hasilnya ke API (opsional).
-// Dipakai di VM (butuh cargo + API hidup); logika murni dapat diuji tanpa spawn.
+// verifikasi kontrak ingest_result.json, lalu daftarkan hasilnya ke API secara idempoten.
+// Login admin memakai TRIAGE_EVAL_ADMIN_USERNAME/TRIAGE_EVAL_ADMIN_PASSWORD (atau
+// TRIAGE_EVAL_ADMIN_TOKEN); token tidak pernah lewat argv. Logika murni dapat diuji
+// tanpa spawn maupun jaringan.
 import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { ValidationError, fail, parseArgs, readTextFile } from "./lib/common.mjs";
 
 export const PACK_DIR = "knowledge/domain-pack";
+export const DEFAULT_TIMEOUT_MS = 30_000;
 
 /** Empat dokumen kanonik (spec bagian 3.1). */
 export const PACK_DOCS = [
@@ -105,6 +108,136 @@ function defaultReadResult(outDir) {
   return JSON.parse(readTextFile(join(outDir, "ingest_result.json")));
 }
 
+function endpoint(baseUrl, path) {
+  return String(baseUrl).replace(/\/+$/, "") + path;
+}
+
+/** Ringkasan body error agar kegagalan API bisa didiagnosis tanpa menebak. */
+export function describeApiError(status, body) {
+  const error = isObject(body) && isObject(body.error) ? body.error : {};
+  const requestId = error.request_id ?? "n/a";
+  const code = error.code ?? "unknown";
+  const message = typeof error.message === "string" ? " " + error.message : "";
+  return "HTTP " + status + " " + code + " request_id=" + requestId + message;
+}
+
+async function readJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Login admin: POST /api/v1/auth/login {username,password} -> {access_token}. */
+export async function loginAdmin({ baseUrl, username, password, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  if (!username || !password) {
+    fail("credentials_missing", "butuh TRIAGE_EVAL_ADMIN_USERNAME dan TRIAGE_EVAL_ADMIN_PASSWORD");
+  }
+  const response = await fetchImpl(endpoint(baseUrl, "/api/v1/auth/login"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username, password }),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const body = await readJson(response);
+  if (response.status !== 200) {
+    fail("api_unauthorized", "login admin gagal: " + describeApiError(response.status, body));
+  }
+  const token = isObject(body) ? body.access_token : null;
+  if (typeof token !== "string" || token.length === 0) {
+    fail("api_unauthorized", "login admin tidak mengembalikan access_token");
+  }
+  return token;
+}
+
+/** Baca seluruh halaman GET /api/v1/admin/documents?source_type=domain_pack. */
+export async function listDomainPackDocuments({ baseUrl, token, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  const versions = new Map();
+  let cursor = null;
+  for (let page = 0; page < 50; page += 1) {
+    const url = new URL(endpoint(baseUrl, "/api/v1/admin/documents"));
+    url.searchParams.set("source_type", "domain_pack");
+    url.searchParams.set("limit", "100");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const response = await fetchImpl(url.toString(), {
+      method: "GET",
+      headers: { authorization: "Bearer " + token },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const body = await readJson(response);
+    if (response.status !== 200) {
+      fail("api_failed", "daftar dokumen gagal: " + describeApiError(response.status, body));
+    }
+    const items = isObject(body) && Array.isArray(body.items) ? body.items : [];
+    for (const item of items) {
+      if (isObject(item) && typeof item.doc_id === "string") {
+        versions.set(item.doc_id, Number(item.active_version));
+      }
+    }
+    cursor = isObject(body) && typeof body.next_cursor === "string" && body.next_cursor.length > 0 ? body.next_cursor : null;
+    if (!cursor) break;
+  }
+  return versions;
+}
+
+/**
+ * Daftarkan hasil ingest; idempoten terhadap versi aktif.
+ * - 201 Created wajib; 200 tidak diterima (kontrak API).
+ * - 409 STALE_VERSION_REJECTED dengan registry_version >= incoming_version = sudah diterapkan.
+ */
+export async function registerResults({
+  baseUrl,
+  token,
+  results,
+  activeVersions = new Map(),
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS
+}) {
+  const created = [];
+  const skipped = [];
+  for (const entry of results) {
+    const incoming = Number(entry.result && entry.result.metadata ? entry.result.metadata.doc_version : VERSION);
+    const active = activeVersions.get(entry.docId);
+    if (Number.isFinite(active) && active >= incoming) {
+      skipped.push(entry.docId);
+      continue;
+    }
+    const response = await fetchImpl(endpoint(baseUrl, "/api/v1/admin/ingest-results"), {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + token },
+      body: JSON.stringify({ ingest: entry.result, allow_version_rollback: false }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (response.status === 201) {
+      created.push(entry.docId);
+      continue;
+    }
+    const body = await readJson(response);
+    if (response.status === 401 || response.status === 403) {
+      fail("api_unauthorized", "API menolak kredensial admin untuk " + entry.docId + ": " + describeApiError(response.status, body));
+    }
+    if (response.status === 409) {
+      const error = isObject(body) && isObject(body.error) ? body.error : {};
+      const details = isObject(error.details) ? error.details : {};
+      const registry = details.registry_version;
+      const incomingVersion = details.incoming_version;
+      if (
+        error.code === "STALE_VERSION_REJECTED" &&
+        typeof registry === "number" &&
+        typeof incomingVersion === "number" &&
+        registry >= incomingVersion
+      ) {
+        skipped.push(entry.docId);
+        continue;
+      }
+      fail("stale_version", "409 bukan bukti sudah diterapkan untuk " + entry.docId + ": " + describeApiError(response.status, body));
+    }
+    fail("api_failed", "registrasi " + entry.docId + " gagal: " + describeApiError(response.status, body));
+  }
+  return { created: created.length, skipped: skipped.length, entries: created.concat(skipped) };
+}
+
 /** Jalankan CLI untuk setiap dokumen lalu verifikasi hasilnya. */
 export async function ingestAll({
   docs = PACK_DOCS,
@@ -130,47 +263,6 @@ export async function ingestAll({
   return summaries;
 }
 
-/** Daftarkan hasil ingest ke API; 201 = dibuat, 409 dengan registry >= incoming = sudah diterapkan. */
-export async function registerResults({ baseUrl, token, results, fetchImpl = fetch }) {
-  const created = [];
-  const skipped = [];
-  for (const entry of results) {
-    const url = String(baseUrl).replace(/\/+$/, "") + "/api/v1/admin/ingest-results";
-    const response = await fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer " + token },
-      body: JSON.stringify({ ingest: entry.result, allow_version_rollback: false })
-    });
-    const status = response.status;
-    if (status === 201 || status === 200) {
-      created.push(entry.docId);
-      continue;
-    }
-    if (status === 401 || status === 403) {
-      fail("api_unauthorized", "API menolak kredensial admin (HTTP " + status + ") untuk " + entry.docId);
-    }
-    if (status === 409) {
-      let body = {};
-      try {
-        body = await response.json();
-      } catch {
-        body = {};
-      }
-      const error = body && body.error ? body.error : {};
-      const details = error.details || {};
-      const registry = Number(details.registry_version);
-      const incoming = Number(details.incoming_version);
-      if (error.code === "STALE_VERSION_REJECTED" && Number.isFinite(registry) && Number.isFinite(incoming) && registry >= incoming) {
-        skipped.push(entry.docId);
-        continue;
-      }
-      fail("stale_version", "409 tanpa registry >= incoming untuk " + entry.docId + ": " + JSON.stringify(error));
-    }
-    fail("api_failed", "registrasi " + entry.docId + " gagal (HTTP " + status + ")");
-  }
-  return { created: created.length, skipped: skipped.length, entries: created.concat(skipped) };
-}
-
 export async function main(argv, io = { out: console.log, err: console.error }) {
   try {
     const args = parseArgs(argv, { switches: ["skip-api"] });
@@ -188,12 +280,29 @@ export async function main(argv, io = { out: console.log, err: console.error }) 
       return 0;
     }
     const baseUrl = args["base-url"] ?? process.env.TRIAGE_EVAL_BASE_URL;
-    const token = args.token ?? process.env.TRIAGE_EVAL_ADMIN_TOKEN;
-    if (!baseUrl || !token) {
-      fail("credentials_missing", "butuh --base-url/--token atau TRIAGE_EVAL_BASE_URL/TRIAGE_EVAL_ADMIN_TOKEN");
+    if (!baseUrl) {
+      fail("credentials_missing", "butuh --base-url atau TRIAGE_EVAL_BASE_URL");
     }
-    const registered = await registerResults({ baseUrl, token, results: summaries });
+    let token = process.env.TRIAGE_EVAL_ADMIN_TOKEN;
+    if (!token) {
+      token = await loginAdmin({
+        baseUrl,
+        username: process.env.TRIAGE_EVAL_ADMIN_USERNAME,
+        password: process.env.TRIAGE_EVAL_ADMIN_PASSWORD
+      });
+    }
+    const activeVersions = await listDomainPackDocuments({ baseUrl, token });
+    const registered = await registerResults({ baseUrl, token, results: summaries, activeVersions });
     io.out("OK register created=" + registered.created + " skipped=" + registered.skipped);
+    const after = await listDomainPackDocuments({ baseUrl, token });
+    const missing = summaries.filter((summary) => {
+      const active = after.get(summary.docId);
+      return !Number.isFinite(active) || active < 1;
+    });
+    if (missing.length > 0) {
+      fail("verify_failed", "dokumen tidak muncul aktif setelah registrasi: " + missing.map((item) => item.docId).join(","));
+    }
+    io.out("OK verify documents=" + summaries.length + " active=all");
     return 0;
   } catch (error) {
     if (error instanceof ValidationError) {

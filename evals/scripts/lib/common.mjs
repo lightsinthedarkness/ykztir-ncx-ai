@@ -28,15 +28,18 @@ export const PLACEHOLDER_RE = /^<[A-Z][A-Z0-9_]{1,31}>$/;
 const PLACEHOLDER_CANDIDATE_RE = /<[^<>\s]{1,64}>/g;
 
 const IPV4_RE = /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g;
-const IPV6_RE = /\b(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{0,4}\b/g;
+// IPv6 ditangkap sebagai kandidat lalu divalidasi bentuknya, supaya "::1",
+// "fe80::1", "2001:db8::1", dan "fd00::10" tertangkap tanpa menandai jam "12:30:45".
+const IPV6_CANDIDATE_RE = /(?<![\w:.])([0-9A-Fa-f:]{2,45})(?![\w:.])/g;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const URL_RE = /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s)\]"']+/g;
 const PEM_RE = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
-const BEARER_RE = /\bBearer\s+[A-Za-z0-9._-]{20,}/;
+const BEARER_RE = /\bbearer\s+[A-Za-z0-9._\-]{20,}/i;
 const PASSWORD_RE = /\b(?:password|passwd|pwd)\s*[:=]\s*([^\s,;]+)/gi;
-const SK_RE = /\bsk-[A-Za-z0-9]{16,}\b/;
+const KEYSTORE_PASS_RE = /-(?:storepass|keypass)(?::\w+)?\s+([^\s,;]+)/gi;
+const SK_RE = /\bsk-(?:proj-|ant-(?:api\d+-)?)?[A-Za-z0-9_-]{16,}\b/;
 const AKIA_RE = /\bAKIA[0-9A-Z]{16}\b/;
-const PHONE_RE = /\b(?:\+62|62|0)8\d{7,12}\b/g;
+const PHONE_RE = /(?:^|[^\dA-Za-z])((?:\+62|62|0)8\d{7,12})\b/g;
 const CARD_RE = /\b(?:\d[ -]?){13,19}\b/g;
 
 const ALLOWED_IPV4 = new Set(["10.0.0.10"]);
@@ -48,13 +51,28 @@ function ipv4Allowed(value) {
   return Boolean(match) && Number(match[1]) <= 255;
 }
 
+/** Bentuk IPv6 yang sah: 8 grup penuh, atau bentuk terkompresi dengan "::". */
+function isIpv6Address(candidate) {
+  if (!candidate.includes(":") || !/[0-9A-Fa-f]/.test(candidate)) return false;
+  if (candidate.includes("::")) {
+    const parts = candidate.split("::");
+    if (parts.length !== 2) return false;
+    const left = parts[0] === "" ? [] : parts[0].split(":");
+    const right = parts[1] === "" ? [] : parts[1].split(":");
+    if (left.length + right.length === 0 || left.length + right.length > 7) return false;
+    return [...left, ...right].every((group) => /^[0-9A-Fa-f]{1,4}$/.test(group));
+  }
+  const groups = candidate.split(":");
+  return groups.length === 8 && groups.every((group) => /^[0-9A-Fa-f]{1,4}$/.test(group));
+}
+
 /** Returns the first privacy violation in ${text}, or null. */
 export function findPrivacyViolation(text) {
   for (const match of text.matchAll(IPV4_RE)) {
     if (!ipv4Allowed(match[0])) return { code: "privacy_ip", match: match[0] };
   }
-  for (const match of text.matchAll(IPV6_RE)) {
-    return { code: "privacy_ip", match: match[0] };
+  for (const match of text.matchAll(IPV6_CANDIDATE_RE)) {
+    if (isIpv6Address(match[1])) return { code: "privacy_ip", match: match[1] };
   }
   for (const match of text.matchAll(EMAIL_RE)) {
     if (!match[0].toLowerCase().endsWith("@example.invalid")) {
@@ -72,8 +90,12 @@ export function findPrivacyViolation(text) {
     const value = match[1];
     if (!PLACEHOLDER_RE.test(value)) return { code: "privacy_secret", match: match[0] };
   }
+  for (const match of text.matchAll(KEYSTORE_PASS_RE)) {
+    const value = match[1];
+    if (!PLACEHOLDER_RE.test(value)) return { code: "privacy_secret", match: match[0] };
+  }
   for (const match of text.matchAll(PHONE_RE)) {
-    return { code: "privacy_phone", match: match[0] };
+    return { code: "privacy_phone", match: match[1] };
   }
   for (const match of text.matchAll(CARD_RE)) {
     const digits = match[0].replace(/[ -]/g, "");

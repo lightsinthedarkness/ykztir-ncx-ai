@@ -1,5 +1,5 @@
 # Fixture sintetis untuk validate_ci.mjs (Task 0, F5). SHA di bawah adalah
-# placeholder 40 karakter, bukan commit aksi nyata.
+# placeholder 40 karakter, bukan commit aksi nyata; digest postgres juga dummy.
 name: ci
 on:
   pull_request:
@@ -10,22 +10,44 @@ permissions:
 jobs:
   secrets:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000001
       - run: echo gate
   evals-schema:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000001
       - uses: pnpm/action-setup@0000000000000000000000000000000000000002
       - run: echo evals-schema
   web:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000001
       - run: echo web
   rust:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16@sha256:0000000000000000000000000000000000000000000000000000000000000006
+        env:
+          POSTGRES_USER: triage
+          POSTGRES_PASSWORD: triage
+          POSTGRES_DB: triage_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TRIAGE_TEST_DATABASE_URL: postgres://triage:triage@127.0.0.1:5432/triage_test
     steps:
       - uses: actions/checkout@0000000000000000000000000000000000000001
       - run: echo rust
+      - run: cargo llvm-cov --workspace --fail-under-lines 80
+      - run: cargo tree -i openssl-sys 2>&1 | grep -q "did not match any packages"

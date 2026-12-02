@@ -11,7 +11,18 @@ review_status: synthetic
 
 Dokumen ini adalah konteks domain untuk asisten triage. Seluruh contoh bersifat sintetis: tidak ada nama pelanggan, kredensial, atau nilai produksi di dalamnya. Gunakan glosarium ini untuk menyeragamkan istilah sebelum menjawab pertanyaan operasi Siebel 16 dan Oracle 12c.
 
-## 1. Istilah repositori dan antarmuka
+## 1. Segmen operasi NCX
+
+| Istilah | Kepanjangan | Arti operasional |
+| --- | --- | --- |
+| EBIS | - | Segmen operasi layanan bisnis enterprise; dipakai sebagai nilai `segment` pada SOP dan label antrean tiket |
+| RETAIL | - | Segmen operasi ritel; transaksi pesanan pelanggan perorangan dan kanal toko |
+| WIBS | - | Segmen operasi wholesale dan institusi; pesanan kontrak serta akun korporat |
+| GENERAL | - | Segmen netral untuk pengetahuan lintas segmen, termasuk seluruh dokumen domain pack ini |
+| SC | Service Contract | Kontrak layanan yang menaungi aset dan tiket pelanggan pada satu periode berlaku |
+| MYIR | My Inbox Request | Nama tampilan antrean tugas masuk milik seorang pegawai; dipakai saat membahas kepemilikan tiket |
+
+## 2. Istilah repositori dan antarmuka
 
 | Istilah | Kepanjangan | Arti operasional |
 | --- | --- | --- |
@@ -32,7 +43,7 @@ Dokumen ini adalah konteks domain untuk asisten triage. Seluruh contoh bersifat 
 | Repository | - | Kumpulan definisi objek hasil kerja di Siebel Tools |
 | EBC | External Business Component | BC yang datanya berasal dari sistem luar, bukan tabel lokal |
 
-## 2. Istilah integrasi dan batch
+## 3. Istilah integrasi dan batch
 
 | Istilah | Kepanjangan | Arti operasional |
 | --- | --- | --- |
@@ -40,13 +51,13 @@ Dokumen ini adalah konteks domain untuk asisten triage. Seluruh contoh bersifat 
 | EAI | Enterprise Application Integration | Rangkaian Business Service untuk pertukaran pesan antar sistem |
 | IO | Integration Object | Pemetaan struktur pesan terhadap BC untuk integrasi |
 | SMI | Siebel Message | Amplop pesan XML yang dipakai lapisan integrasi |
-| ISS | Integrated Server Support | Lapisan adaptor untuk akses data eksternal |
+| ISS | Industry Solutions / Interactive Selling Suite | Kumpulan solusi vertikal Siebel; bukan lapisan adaptor data |
 | Workflow Process | - | Alur otomatis berisi proses, langkah, dan kondisi |
 | Task | - | Pekerjaan latar yang dijalankan komponen server |
 | Job | - | Satu eksekusi terjadwal dari proses batch atau workflow |
 | Adapter | - | Komponen penghubung ke middleware antrean pesan |
 
-## 3. Istilah data dan basis data
+## 4. Istilah data dan basis data
 
 | Istilah | Kepanjangan | Arti operasional |
 | --- | --- | --- |
@@ -59,8 +70,22 @@ Dokumen ini adalah konteks domain untuk asisten triage. Seluruh contoh bersifat 
 | TNS alias | - | Nama koneksi pada berkas konfigurasi klien Oracle |
 | Service name | - | Identitas layanan basis data yang dituju klien |
 | SADMIN | - | Akun administrasi bawaan untuk operasi batch dan dukungan |
+| CREATED | - | Kolom waktu pembuatan baris; dipakai menyaring kejadian per jendela waktu |
 
-## 4. Istilah operasi dan rilis
+## 5. Status pesanan
+
+Nilai berikut adalah kode yang lazim muncul pada kolom `STATUS_CD` tabel pesanan. Daftar otoritatif tetap LOV pada repositori, jadi sebutkan bahwa pemetaan resmi ada di sana bila pengguna menanyakan kode yang tidak tercantum.
+
+| Status | Arti operasional |
+| --- | --- |
+| Open | Pesanan dibuat dan masih dapat diubah |
+| In Progress | Pesanan sedang diproses tim pemenuhan |
+| Booked | Pesanan terkonfirmasi dan siap dipenuhi |
+| Shipped | Barang sudah dikirim dan menunggu penyelesaian |
+| Closed | Pesanan selesai dan tidak lagi diubah |
+| Cancelled | Pesanan dibatalkan sebelum dipenuhi |
+
+## 6. Istilah operasi dan rilis
 
 | Istilah | Kepanjangan | Arti operasional |
 | --- | --- | --- |
@@ -71,9 +96,9 @@ Dokumen ini adalah konteks domain untuk asisten triage. Seluruh contoh bersifat 
 | Apply | - | Proses menerapkan perubahan skema atau data ke basis data |
 | Out-of-scope | OOS | Pertanyaan yang tidak memiliki SOP internal yang cocok |
 
-## 5. Aturan pemakaian glosarium
+## 7. Aturan pemakaian glosarium
 
 - Sebut istilah persis seperti pada tabel, lalu jelaskan dalam satu kalimat.
 - Bila istilah tidak ada di glosarium, nyatakan bahwa konteks tidak ditemukan dan catat sebagai gap.
-- Jangan menebak kepanjangan akronim yang tidak tercantum di sini.
+- Jangan menebak kepanjangan akronim yang tidak tercantum di sini; tanda "-" berarti kepanjangan tidak dipublikasikan.
 - Semua nilai pada contoh ditulis sebagai placeholder, misalnya <ROW_ID> atau <SERVER_ALIAS>.

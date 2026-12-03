@@ -2264,3 +2264,73 @@ async fn api_state_agent_config_caps_the_http_loop() {
     );
     assert_eq!(model.calls(), 1, "the loop must stop after the first step");
 }
+
+/// Retriever yang merekam query_text sehingga regresi "slot Turn 1 hilang dari
+/// query retrieval ANALYZE" bisa diuji end-to-end lewat handler HTTP.
+struct RecordingRetriever {
+    queries: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl SopRetriever for RecordingRetriever {
+    async fn search(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+        self.queries.lock().expect("queries lock").push(req.query);
+        Ok(SearchResponse {
+            status: MatchStatus::NoSopMatch,
+            hits: Vec::new(),
+        })
+    }
+
+    async fn find_similar_active_documents(
+        &self,
+        _caller_role: &str,
+        _title_text: &str,
+        _segment: Option<SopSegment>,
+        _limit: usize,
+    ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+        Ok(Vec::new())
+    }
+}
+
+/// I1: retrieval ANALYZE wajib memakai slot yang sudah terkumpul (symptom/component),
+/// bukan hanya teks turn terakhir. Sebelum perbaikan, Turn 2 yang singkat membuat
+/// query kehilangan gejala Turn 1 sehingga Recall@5 jatuh.
+#[tokio::test]
+async fn analyze_retrieval_query_includes_slots_collected_in_previous_turns() {
+    let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let harness = harness_with(
+        Arc::new(RecordingRetriever {
+            queries: queries.clone(),
+        }),
+        60_000,
+        None,
+    )
+    .await;
+    let session_id = seed_analyze_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lanjutkan analisis" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+
+    let captured = queries.lock().expect("queries lock").clone();
+    assert_eq!(captured.len(), 1, "retrieval harus dipanggil tepat sekali");
+    let query = &captured[0];
+    assert!(
+        query.contains("workflow tidak bisa dibuka"),
+        "query retrieval kehilangan symptom dari turn sebelumnya: {query}"
+    );
+    assert!(
+        query.contains("workflow"),
+        "query retrieval kehilangan component dari turn sebelumnya: {query}"
+    );
+    assert!(
+        query.contains("lanjutkan analisis"),
+        "query retrieval kehilangan teks turn berjalan: {query}"
+    );
+}

@@ -231,6 +231,35 @@ fn triage_state(session: &SessionRecord) -> Result<crate::state::TriageState, Tr
     })
 }
 
+/// Query retrieval ANALYZE: slot yang terkumpul pada turn sebelumnya
+/// (`component` lalu `symptom`) digabung dengan teks turn berjalan.
+///
+/// Tanpa ini, sesi 2-turn kehilangan gejala Turn 1: Turn 2 yang singkat
+/// ("lanjutkan analisis") menjadi query tunggal sehingga retrieval tidak lagi
+/// menemukan SOP yang relevan dan Recall@5 jatuh.
+fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> String {
+    const MAX_QUERY_CHARS: usize = 4_000;
+    let content = turn_content.trim();
+    let mut parts: Vec<&str> = Vec::new();
+    for value in [slots.component.as_deref(), slots.symptom.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let value = value.trim();
+        if !value.is_empty() && !content.contains(value) && !parts.contains(&value) {
+            parts.push(value);
+        }
+    }
+    if !content.is_empty() {
+        parts.push(content);
+    }
+    let joined = parts.join("\n");
+    sop_core::scrub_secrets(&joined)
+        .chars()
+        .take(MAX_QUERY_CHARS)
+        .collect()
+}
+
 fn missing_prompt(state: &crate::state::TriageState) -> String {
     let missing = state
         .missing_slots()
@@ -661,7 +690,6 @@ async fn run_turn(
         content.push_str(paste);
         triage.slots.has_log_paste = true;
     }
-    let query_text: String = content.chars().take(4_000).collect();
     let decision = router
         .classify(&RouterRequest {
             stage: triage.stage,
@@ -698,10 +726,13 @@ async fn run_turn(
                 let mut slots = triage.slots.clone();
                 slots.apply(&decision.patch);
                 machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
+                // Slot sudah diperbarui: gabungkan symptom/component yang terkumpul
+                // dengan pesan turn ini sebelum retrieval.
+                let retrieval_query = build_retrieval_query(&triage.slots, &content);
                 let outcome = retrieval
                     .for_turn(TurnQuery {
                         principal,
-                        query: &query_text,
+                        query: &retrieval_query,
                         segment: triage.slots.segment,
                         source_type: None,
                         include_inactive: false,

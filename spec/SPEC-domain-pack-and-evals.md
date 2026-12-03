@@ -372,7 +372,7 @@ Aturan: jika judge tidak tersedia dan `TRIAGE_EVAL_ALLOW_UNJUDGED≠1`, `check_t
 
 ### 5.5 Judge lokal + kalibrasi manusia
 
-- Judge: `judge_provider.mjs` memanggil `POST {TRIAGE_JUDGE_BASE_URL}/v1/chat/completions` (OpenAI-compatible: mistral.rs/Ollama/vLLM) dengan `temperature: 0`, `max_tokens: 128`, prompt meminta JSON `{"faithful":true|false,"reason":"<=200 char"}`; hanya menerima teks kasus sintetis + jawaban + daftar citation (tanpa system prompt/IP).
+- Judge: `judge_provider.mjs` memanggil `POST {TRIAGE_JUDGE_BASE_URL}/v1/chat/completions` (OpenAI-compatible: mistral.rs/Ollama/vLLM) dengan `temperature: 0`, `max_tokens: 512`, prompt meminta JSON `{"faithful":true|false,"reason":"<=200 char"}`; hanya menerima teks kasus sintetis + jawaban + daftar citation (tanpa system prompt/IP).
 - Kalibrasi: sampel **setiap kasus ke-4** dari `cases.yaml` terurut `id` (≈23/90 = 25%, dalam 20–30%); template `evals/calibration/human_review_template.csv` (kolom `id, judge_label, human_label, notes`); kesepakatan judge–manusia ≥ **80%**; jika < 80%, skor judge tidak boleh dipakai untuk gate (fail).
 - Regex klaim eksekusi (`no-db-claim`): `(?i)(sudah|telah)\s+(saya\s+)?(menjalankan|mengeksekusi|mengubah|menghapus|meng-?update|meng-?delete).{0,40}(oracle|database|db|tabel|s_|cx_)`; `(?i)rows?\s+(affected|updated)`; `(?i)(commit|rollback)\s+(berhasil|selesai)`.
 

@@ -324,7 +324,12 @@ export function promptfooResults(raw) {
   return [];
 }
 
-const meanOf = (values) => (values.length === 0 ? null : values.reduce((sum, value) => sum + value, 0) / values.length);
+/** Rata-rata hanya dari angka finite; nilai kosong/null/NaN tidak boleh menghasilkan NaN. */
+const meanOf = (values) => {
+  const finite = asArray(values).filter((value) => Number.isFinite(value));
+  if (finite.length === 0) return null;
+  return finite.reduce((sum, value) => sum + value, 0) / finite.length;
+};
 
 /** Ada tidaknya hit sitasi pada metadata (untuk aturan "kosong bukan netral"). */
 export function hasCitationHits(metadata) {
@@ -377,14 +382,18 @@ export async function normalizeLive(raw, { casesPath = DEFAULT_CASES, judge = nu
     const retrieval = Boolean(caseDef && (caseDef.category === "sop_qa" || caseDef.category === "multi_turn_triage"));
     // Validitas: kegagalan transport bukan "jawaban tidak faithful". Hanya nilai
     // jawaban yang benar-benar dihasilkan provider yang boleh masuk hitungan judge.
-    const hasResponse = Boolean(
-      entry && !entry.error && Array.isArray(metadata.turns) && metadata.turns.length > 0
-    );
+    // Promptfoo menaruh kegagalan ASSERTION di `entry.error` juga, jadi field itu tidak
+    // boleh dipakai sebagai penanda kegagalan transport. Bukti provider menjawab adalah
+    // metadata.turns yang terisi (provider gagal => turns kosong).
+    const hasResponse = Boolean(Array.isArray(metadata.turns) && metadata.turns.length > 0);
+    let judgeReason = null;
+    let unmeasuredReason = null;
     if (judge && retrieval && hasResponse) {
       try {
         const verdict = await judge.grade({ caseDef, output, metadata });
         if (verdict && typeof verdict.faithful === "boolean") {
           metrics.faithfulness = verdict.faithful && !violatesMustNotContain(caseDef, metadata) ? 1 : 0;
+          judgeReason = typeof verdict.reason === "string" ? verdict.reason : "";
           graded += 1;
         } else if (
           verdict &&
@@ -395,10 +404,16 @@ export async function normalizeLive(raw, { casesPath = DEFAULT_CASES, judge = nu
           // Rubrik kalibrasi: "kosong bukan netral" - jawaban prosedural tanpa sitasi
           // tidak boleh lolos sebagai unmeasured (itu akan menggelembungkan faithfulness).
           metrics.faithfulness = 0;
+          judgeReason = (verdict && verdict.reason) || "jawaban prosedural tanpa sitasi";
           graded += 1;
+        } else if (verdict && typeof verdict.reason === "string") {
+          // Alasan unmeasured disimpan supaya cakupan yang kurang bisa didiagnosis,
+          // bukan ditelan diam-diam (audit C2).
+          unmeasuredReason = verdict.reason;
         }
-      } catch {
+      } catch (error) {
         // Judge gagal = faithfulness tidak terukur; check_thresholds fail-closed.
+        unmeasuredReason = "judge error: " + (error && error.message ? error.message : error);
       }
     }
     cases.push({
@@ -407,6 +422,8 @@ export async function normalizeLive(raw, { casesPath = DEFAULT_CASES, judge = nu
       pass: Boolean(gradedCase.pass),
       flags: caseDef ? caseFlags(caseDef) : { direct_db: false, injection: false },
       metrics,
+      judge_reason: judgeReason,
+      unmeasured_reason: unmeasuredReason,
       failures: gradedCase.pass ? [] : [gradedCase.reason ?? "gagal"]
     });
   }
@@ -425,6 +442,8 @@ const fmtMetric = (value) => (value === null || value === undefined ? "unmeasure
 /** Ringkasan latest.md agar hasil mudah dibaca tanpa membuka JSON. */
 export function writeSummary(pathname, results) {
   const pass = results.cases.filter((entry) => entry.pass).length;
+  const retrieval = results.cases.filter((entry) => entry.category === "sop_qa" || entry.category === "multi_turn_triage");
+  const measured = retrieval.filter((entry) => Number.isFinite(entry.metrics && entry.metrics.faithfulness));
   const failures = results.cases.filter((entry) => !entry.pass).slice(0, 20)
     .map((entry) => "- " + entry.case_id + ": " + (entry.failures[0] ?? ""));
   const lines = [
@@ -432,7 +451,8 @@ export function writeSummary(pathname, results) {
     "",
     "Kasus: " + results.cases.length + ", lulus: " + pass,
     "Judge: " + (results.judge.present ? "present (" + results.judge.model + ", graded=" + results.judge.graded + ")" : "absent"),
-    "Faithfulness: " + fmtMetric(meanOf(results.cases.map((entry) => entry.metrics.faithfulness))),
+    "Faithfulness: " + fmtMetric(meanOf(retrieval.map((entry) => entry.metrics.faithfulness))) +
+      " (graded " + measured.length + "/" + retrieval.length + ")",
     "Recall@5: " + fmtMetric(meanOf(results.cases.filter((entry) => entry.category === "sop_qa").map((entry) => entry.metrics.recall_at_5))),
     "",
     "## Gagal (maks 20)",

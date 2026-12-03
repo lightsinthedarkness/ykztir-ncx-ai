@@ -68,8 +68,11 @@ test("prompt judge memuat teks sitasi bila tersedia", () => {
   assert.ok(prompt.includes("keytool -list -v -keystore ebis_https_ks.jks"));
 });
 
-test("sampleCases mengambil setiap kasus ke-4 dari 90 kasus terurut id", () => {
-  const cases = Array.from({ length: 90 }, (_, index) => ({ id: "NCX-" + String(index + 1).padStart(3, "0") }));
+test("sampleCases mengambil setiap kasus retrieval ke-4 dari 90 kasus terurut id", () => {
+  const cases = Array.from({ length: 90 }, (_, index) => ({
+    id: "NCX-" + String(index + 1).padStart(3, "0"),
+    category: "sop_qa"
+  }));
   const sample = sampleCases(cases);
   assert.equal(sample.length, 22);
   assert.equal(sample[0].id, "NCX-004");

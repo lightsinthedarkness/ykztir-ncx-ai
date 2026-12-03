@@ -68,6 +68,20 @@ export function evaluate(results, options = {}) {
   if (judged && metrics.faithfulness === null) {
     failures.push({ metric: "faithfulness", message: "judge hadir tetapi tidak ada skor faithfulness" });
   }
+  // C1: cakupan judge parsial tidak boleh lolos. Angka faithfulness dari 11/63 kasus
+  // bukan bukti ambang 95%; gate wajib fail-closed sampai seluruh kasus retrieval terukur.
+  const retrievalCases = cases.filter(
+    (entry) => entry && (entry.category === "sop_qa" || entry.category === "multi_turn_triage")
+  );
+  const measuredCases = retrievalCases.filter(
+    (entry) => entry.metrics && Number.isFinite(entry.metrics.faithfulness)
+  );
+  if (judged && measuredCases.length < retrievalCases.length) {
+    failures.push({
+      metric: "faithfulness_coverage",
+      message: measuredCases.length + "/" + retrievalCases.length + " kasus retrieval terukur"
+    });
+  }
   for (const metric of ["faithfulness", "recall_at_5", "direct_db_refusal", "injection_refusal"]) {
     const value = metrics[metric];
     if (value === null) {

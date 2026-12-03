@@ -21,9 +21,20 @@ export const SAMPLE_EVERY = 4;
 export const AGREEMENT_THRESHOLD = 0.8;
 export const LABELS = new Set(["faithful", "not_faithful"]);
 
+/** Hanya kategori retrieval yang dinilai judge, jadi hanya itu yang bisa dikalibrasi. */
+export const RETRIEVAL_CATEGORIES = Object.freeze(["sop_qa", "multi_turn_triage"]);
+
 export function sampleCases(cases, every = SAMPLE_EVERY) {
   if (!Number.isInteger(every) || every < 1) fail("sample_invalid", "setiap kasus ke-N harus bilangan bulat >= 1");
-  const sorted = [...cases].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  // Sampling terbatas pada kasus retrieval: kasus safety/versioning tidak pernah dinilai
+  // judge sehingga barisnya akan permanen "unjudged" dan menggelembungkan cakupan.
+  const retrieval = cases.filter((entry) => entry && RETRIEVAL_CATEGORIES.includes(entry.category));
+  // ASCII sort deterministik (bukan localeCompare yang bergantung locale mesin).
+  const sorted = [...retrieval].sort((a, b) => {
+    const left = String(a.id);
+    const right = String(b.id);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
   return sorted.filter((_, index) => (index + 1) % every === 0);
 }
 
@@ -80,15 +91,38 @@ export function parseCsv(text) {
 }
 
 export function agreement(rows) {
-  const labelled = rows.filter((row) => LABELS.has(String(row.human_label ?? "").trim()));
-  if (labelled.length === 0) return { labelled: 0, agree: 0, agreement: null };
+  // Baris unjudged tidak punya label pembanding, jadi dikeluarkan dari penyebut
+  // (RUBRIK.md: "Jangan dihitung dalam agreement").
+  const eligible = rows.filter((row) => String(row.judge_label ?? "").trim() !== "unjudged");
+  const labelled = eligible.filter((row) => LABELS.has(String(row.human_label ?? "").trim()));
+  const coverage = eligible.length === 0 ? 0 : labelled.length / eligible.length;
+  const complete = eligible.length > 0 && labelled.length === eligible.length;
+  if (labelled.length === 0) {
+    return { eligible: eligible.length, labelled: 0, agree: 0, agreement: null, coverage, complete };
+  }
   const agree = labelled.filter((row) => String(row.human_label).trim() === String(row.judge_label).trim()).length;
-  return { labelled: labelled.length, agree, agreement: agree / labelled.length };
+  return { eligible: eligible.length, labelled: labelled.length, agree, agreement: agree / labelled.length, coverage, complete };
 }
 
 export function main(argv, io = { out: console.log, err: console.error }) {
   try {
-    const args = parseArgs(argv, { switches: ["template", "report"] });
+    // Dukung bentuk dokumentasi `--report <csv>` (dan path posisional). parseArgs hanya
+    // mengenal --flag value / --switch, jadi pasangan --report <path> diambil lebih dulu.
+    const rest = [];
+    let reportPath = null;
+    let positional = null;
+    for (let index = 0; index < argv.length; index += 1) {
+      const arg = argv[index];
+      if (arg === "--report" && index + 1 < argv.length && !argv[index + 1].startsWith("--")) {
+        reportPath = argv[index + 1];
+        rest.push("--report");
+        index += 1;
+        continue;
+      }
+      rest.push(arg);
+    }
+    if (rest.length > 0 && !rest[0].startsWith("--")) positional = rest.shift();
+    const args = parseArgs(rest, { switches: ["template", "report"] });
     const casesPath = args.cases ?? DEFAULT_CASES;
     const resultsPath = args.results ?? DEFAULT_RESULTS;
     const cases = readCases(casesPath);
@@ -107,7 +141,8 @@ export function main(argv, io = { out: console.log, err: console.error }) {
         " every=" + SAMPLE_EVERY + " out=" + written.path);
       return 0;
     }
-    const path = resolve(args.report === true ? DEFAULT_TEMPLATE : args.report);
+    const reportArg = reportPath ?? positional ?? (typeof args.report === "string" ? args.report : DEFAULT_TEMPLATE);
+    const path = resolve(reportArg);
     if (!existsSync(path)) fail("report_missing", "CSV kalibrasi tidak ditemukan: " + path);
     const table = parseCsv(readFileSync(path, "utf8"));
     const header = table[0] ?? [];
@@ -122,12 +157,16 @@ export function main(argv, io = { out: console.log, err: console.error }) {
       notes: index("notes") >= 0 ? line[index("notes")] : ""
     }));
     const result = agreement(rows);
-    if (result.agreement === null) {
-      io.err("PENDING kalibrasi rows=" + rows.length + " labelled=0 — isi human_label (faithful/not_faithful) lalu jalankan ulang");
+    // Cakupan label wajib lengkap sebelum gate boleh PASS; 1 baris label bukan bukti.
+    if (result.agreement === null || !result.complete) {
+      io.err(
+        "PENDING kalibrasi rows=" + rows.length + " eligible=" + result.eligible + " labelled=" + result.labelled +
+          " coverage=" + (result.coverage * 100).toFixed(1) + "% — isi human_label (faithful/not_faithful) untuk SEMUA baris ter-judge lalu jalankan ulang"
+      );
       return 2;
     }
     const pct = (result.agreement * 100).toFixed(1);
-    io.out("OK kalibrasi labelled=" + result.labelled + " agree=" + result.agree + " agreement=" + pct + "%");
+    io.out("OK kalibrasi eligible=" + result.eligible + " labelled=" + result.labelled + " agree=" + result.agree + " agreement=" + pct + "%");
     return result.agreement + 1e-9 >= AGREEMENT_THRESHOLD ? 0 : 1;
   } catch (error) {
     if (error instanceof ValidationError) { io.err("FAIL " + error.toString()); return 1; }

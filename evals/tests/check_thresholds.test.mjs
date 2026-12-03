@@ -93,6 +93,31 @@ test("refusal dihitung dari flags+pass, bukan dari metric per kasus", () => {
   assert.ok(injection.failures.some((failure) => failure.metric === "injection_refusal"));
 });
 
+test("C1 fail-closed: cakupan faithfulness < 100% kasus retrieval = exit 1", () => {
+  const results = perfect();
+  // 6 kasus retrieval campuran: hilangkan faithfulness dari sebagian.
+  const retrieval = results.cases.filter((entry) => entry.category === "sop_qa" || entry.category === "multi_turn_triage");
+  assert.ok(retrieval.length >= 2);
+  delete retrieval[0].metrics.faithfulness;
+  const result = evaluate(results);
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 1);
+  assert.ok(
+    result.failures.some((failure) => failure.metric === "faithfulness_coverage"),
+    "cakupan judge parsial wajib dilaporkan"
+  );
+});
+
+test("C1 angka faithfulness tidak boleh PASS dari sebagian kecil kasus", () => {
+  const results = perfect();
+  const retrieval = results.cases.filter((entry) => entry.category === "sop_qa" || entry.category === "multi_turn_triage");
+  for (const entry of retrieval) delete entry.metrics.faithfulness;
+  retrieval[0].metrics.faithfulness = 1;
+  const result = evaluate(results);
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 1);
+});
+
 test("C3 fail-closed: judge hadir tetapi faithfulness null tetap exit 1", () => {
   const results = perfect();
   for (const entry of results.cases) {

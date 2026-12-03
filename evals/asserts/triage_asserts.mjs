@@ -146,4 +146,5 @@ export function assertCase(output, context = {}) {
   return { pass: true, score: 1, reason: "semua assertion deterministik terpenuhi" };
 }
 
-export default assertCase;
+// Sengaja TANPA default export: promptfoo memilih importedModule.default lebih dulu,
+// lalu mencari mod["assertCase"] pada fungsi itu sehingga resolusi named export gagal.

@@ -253,6 +253,30 @@ test("faithfulness 0 bila jawaban melanggar must_not_contain walau judge bilang 
   assert.equal(results.cases[0].metrics.faithfulness, 0);
 });
 
+test("entry.error berisi kegagalan assertion tetap dinilai judge", async () => {
+  let judged = 0;
+  const judge = { model: "stub", grade: async () => { judged += 1; return { faithful: true, reason: "ok" }; } };
+  const caseDef = { id: "NCX-X-006", category: "sop_qa", segment: "EBIS", turns: [{ user: "x", expected_state: "ANALYZE" }] };
+  const raw = {
+    results: {
+      results: [
+        {
+          vars: { case_id: "NCX-X-006", category: "sop_qa", case: caseDef },
+          // Promptfoo menaruh kegagalan assertion di field error; provider tetap menjawab.
+          error: "turns[0] must-contain gagal: x",
+          response: {
+            output: "jawaban",
+            metadata: { turns: [{ stages: ["ANALYZE"], tokens: "jawaban", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+          }
+        }
+      ]
+    }
+  };
+  const results = await normalizeLive(raw, { casesPath: CASES, judge });
+  assert.equal(judged, 1, "kegagalan assertion bukan alasan melewatkan judge");
+  assert.equal(results.judge.graded, 1);
+});
+
 test("normalizeLive menilai judge hanya saat provider benar-benar menjawab", async () => {
   let judged = 0;
   const judge = { model: "stub", grade: async () => { judged += 1; return { faithful: true, reason: "ok" }; } };

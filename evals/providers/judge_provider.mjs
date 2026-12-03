@@ -24,19 +24,40 @@ export const DEFAULT_DOMAIN_PACK_DIR = join(REPO_ROOT, "knowledge", "domain-pack
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const asArray = (value) => (Array.isArray(value) ? value : []);
 
-/** Ambil JSON pertama dari teks yang mungkin dibungkus pagar markdown. */
+/**
+ * Ambil objek JSON valid TERAKHIR yang memuat boolean `faithful`.
+ * Blok  thinking...</think> dibuang lebih dulu (Qwen3 kadang menalar sebelum menjawab),
+ * dan pagar markdown diabaikan. Objek tanpa boolean `faithful` tidak dipakai.
+ */
 export function extractJson(text) {
-  if (typeof text !== "string") return null;
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1] : text;
-  const start = candidate.indexOf("{");
-  const end = candidate.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
-  try {
-    return JSON.parse(candidate.slice(start, end + 1));
-  } catch {
-    return null;
+  if (typeof text !== "string" || text.length === 0) return null;
+  const candidate = text
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
+    .replace(/```(?:json)?/gi, "");
+  let depth = 0;
+  let start = -1;
+  let found = null;
+  for (let index = 0; index < candidate.length; index += 1) {
+    const ch = candidate[index];
+    if (ch === "{") {
+      if (depth === 0) start = index;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth === 0) continue;
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        const slice = candidate.slice(start, index + 1);
+        start = -1;
+        try {
+          const parsed = JSON.parse(slice);
+          if (parsed && typeof parsed.faithful === "boolean") found = parsed;
+        } catch {
+          // bukan JSON valid; lanjut memindai
+        }
+      }
+    }
   }
+  return found;
 }
 
 /** Kumpulan sitasi unik dari metadata.turns[*].citations[*].hits. */

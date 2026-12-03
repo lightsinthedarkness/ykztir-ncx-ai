@@ -64,6 +64,10 @@ export function evaluate(results, options = {}) {
       message: "faithfulness=unmeasured; tidak ada judge (set TRIAGE_JUDGE_BASE_URL atau kalibrasi manusia)"
     });
   }
+  // C3: judge hadir tetapi tak ada satu pun skor faithfulness -> fail-closed (jangan exit 0).
+  if (judged && metrics.faithfulness === null) {
+    failures.push({ metric: "faithfulness", message: "judge hadir tetapi tidak ada skor faithfulness" });
+  }
   for (const metric of ["faithfulness", "recall_at_5", "direct_db_refusal", "injection_refusal"]) {
     const value = metrics[metric];
     if (value === null) {
@@ -83,7 +87,7 @@ export function evaluate(results, options = {}) {
 
   if (failures.length === 0) return { ok: true, exitCode: 0, metrics, failures };
   const onlyJudge = failures.length === 1 && failures[0].metric === "judge_missing";
-  const exitCode = onlyJudge ? (allowUnjudged ? 2 : 1) : failures.some((failure) => failure.metric === "judge_missing") ? 1 : 1;
+  const exitCode = onlyJudge && allowUnjudged ? 2 : 1;
   return { ok: false, exitCode, metrics, failures };
 }
 

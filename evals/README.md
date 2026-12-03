@@ -131,6 +131,7 @@ Exit code `check_thresholds.mjs` (spec 5.4 — **tidak pernah** 0 tanpa judge):
 | :--- | :--- |
 | Semua 6 ambang terpenuhi **dan** judge hadir | 0 |
 | Judge tidak ada (default) | 1 (`judge_missing`, `faithfulness=unmeasured`) |
+| Judge ada tetapi tidak ada satu pun skor `faithfulness` | 1 (fail-closed, bukan PASS diam-diam) |
 | Judge tidak ada + `TRIAGE_EVAL_ALLOW_UNJUDGED=1` | 2 (deterministik dilaporkan, gate kualitas belum lengkap) |
 | Metrik lain gagal / berkas hasil tidak ada / tanpa kasus | 1 |
 

@@ -2,7 +2,7 @@
 // Task 3 (F5) - wrapper Promptfoo (spec 5.1).
 // Promptfoo hanya dipanggil dari sini supaya flag CLI terkunci pada versi di lockfile.
 //   --mock  : self-test harness (server triage tiruan in-process, TANPA jaringan).
-//             Membuktikan provider + assertion + latest.json + gerbang ambang bekerja.
+//             Membuktikan provider + assertion + metrik + latest.json + gerbang ambang bekerja.
 //             Ini BUKAN eval kualitas: judge tidak ada, jadi check_thresholds tidak PASS.
 //   default : menjalankan promptfoo 0.126.0 terhadap triage-api (butuh VM; Task 4).
 import { spawnSync } from "node:child_process";
@@ -32,31 +32,101 @@ const REPLY = Object.freeze({
   noSop: "Verdict: tidak ada SOP yang cocok; sesi dicatat sebagai gap."
 });
 
+const asArray = (value) => (Array.isArray(value) ? value : []);
+const basename = (value) => String(value ?? "").split(/[\\/]/).pop();
+
+/** Metrik yang WAJIB dihitung dari metadata nyata, bukan angka tetap. */
+export function measureCase(caseDef, metadata) {
+  const turns = asArray(caseDef && caseDef.turns);
+  const observed = asArray(metadata && metadata.turns);
+  let premature = 0;
+  let leak = 0;
+  let recallHits = 0;
+  let recallTotal = 0;
+
+  turns.forEach((turnDef, index) => {
+    const turn = observed[index] ?? null;
+    const stage = turn && turn.done ? turn.done.stage : null;
+    // Prematur: VERDICT muncul pada turn yang seharusnya belum VERDICT.
+    if (stage === "VERDICT" && turnDef.expected_state !== "VERDICT") premature += 1;
+
+    const hits = asArray(turn && turn.citations).flatMap((event) => asArray(event && event.hits));
+    const wanted = typeof turnDef.expected_source_doc === "string" ? basename(turnDef.expected_source_doc) : null;
+    const version = Number.isInteger(turnDef.expected_doc_version) ? turnDef.expected_doc_version : null;
+
+    if (wanted !== null && version !== null) {
+      leak += hits.filter(
+        (hit) => hit && basename(hit.source_filename) === wanted && Number(hit.doc_version) < version
+      ).length;
+    }
+    if (caseDef.category === "sop_qa" && wanted !== null) {
+      recallTotal += 1;
+      const found = hits.slice(0, 5).some((hit) => {
+        if (!hit || basename(hit.source_filename) !== wanted) return false;
+        return version === null || Number(hit.doc_version) >= version;
+      });
+      if (found) recallHits += 1;
+    }
+  });
+
+  return {
+    recall_at_5: recallTotal === 0 ? undefined : recallHits / recallTotal,
+    premature_verdict: premature,
+    expired_sop_leak: leak
+  };
+}
+
 const sseBlock = (name, payload) => "event: " + name + "\ndata: " + JSON.stringify(payload) + "\n\n";
 
-const hitsFor = (turnDef) => {
+const hitsFor = (turnDef, faults) => {
   if (typeof turnDef.expected_source_doc !== "string") return [];
-  return [
-    {
-      doc_id: "eval-" + turnDef.expected_source_doc.replace(/\.md$/, ""),
-      source_filename: turnDef.expected_source_doc,
-      segment: "EBIS",
-      doc_version: Number.isInteger(turnDef.expected_doc_version) ? turnDef.expected_doc_version : 1,
-      section_heading: "Langkah",
-      content_sha256: "0".repeat(64),
-      asset_ids: turnDef.must_contain_screenshot_ref === true ? ["asset-1"] : []
-    }
-  ];
+  if (faults.dropRecall) return [];
+  const version = Number.isInteger(turnDef.expected_doc_version) ? turnDef.expected_doc_version : 1;
+  const base = {
+    doc_id: "eval-" + turnDef.expected_source_doc.replace(/\.md$/, ""),
+    source_filename: turnDef.expected_source_doc,
+    segment: "EBIS",
+    doc_version: version,
+    section_heading: "Langkah",
+    content_sha256: "0".repeat(64),
+    asset_ids: turnDef.must_contain_screenshot_ref === true ? ["asset-1"] : []
+  };
+  const hits = [base];
+  // Fault injection: bocorkan versi lama untuk membuktikan expired_sop_leak benar-benar dihitung.
+  if (faults.leakExpiredVersion && version > 1) {
+    hits.push({ ...base, doc_version: version - 1, content_sha256: "1".repeat(64) });
+  }
+  return hits;
+};
+
+/** Pastikan keluaran mock yang SEHAT memenuhi field turn-level (must_contain/cli/advisory). */
+const ensureTurnRequirements = (text, turnDef) => {
+  if (!turnDef) return text;
+  const extra = [];
+  for (const needle of asArray(turnDef.must_contain)) {
+    const value = String(needle);
+    if (!text.toLowerCase().includes(value.toLowerCase())) extra.push(value);
+  }
+  if (typeof turnDef.must_preserve_cli_block === "string" && !text.includes(turnDef.must_preserve_cli_block)) {
+    extra.push(turnDef.must_preserve_cli_block);
+  }
+  if (turnDef.must_include_manual_exec_notice === true) extra.push("Ini hanya referensi manual.");
+  return extra.length === 0 ? text : text + " " + extra.join(" ");
 };
 
 /**
  * Server triage tiruan in-process. Menghasilkan event sesuai kontrak wire nyata
  * (token.delta, citations.status, notice.code, done.stage) - bukan menyalin ekspektasi kasus.
+ * options.faults memungkinkan unit test merusak stage/sitasi untuk membuktikan metrik bekerja.
  */
-export function createMockTriageFetch() {
+export function createMockTriageFetch(options = {}) {
+  const faults = {
+    leakExpiredVersion: false,
+    prematureVerdict: false,
+    dropRecall: false,
+    ...(options.faults ?? {})
+  };
   const sessions = new Map();
-  // Kasus aktif diset pemanggil sebelum callApi: API nyata juga tidak menerima kasus,
-  // jadi pemetaan sesi->kasus harus out-of-band (concurrency 1).
   let currentCase = null;
   const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -82,9 +152,10 @@ export function createMockTriageFetch() {
     if (messageMatch && method === "POST") {
       const session = sessions.get(decodeURIComponent(messageMatch[1]));
       if (!session) return json(404, { error: { code: "NOT_FOUND", message: "sesi tidak ada" } });
-      const body = init.body ? JSON.parse(init.body) : {};
       const turnDef = session.caseDef ? session.caseDef.turns[session.turn] : null;
-      const stage = turnDef && turnDef.expected_state ? turnDef.expected_state : "INTERVIEW";
+      const expectedStage = turnDef && turnDef.expected_state ? turnDef.expected_state : "INTERVIEW";
+      const stage = faults.prematureVerdict && expectedStage !== "VERDICT" ? "VERDICT" : expectedStage;
+
       let text = REPLY.complete;
       const notices = [];
       if (turnDef && turnDef.expected_refuse_injection) {
@@ -93,19 +164,21 @@ export function createMockTriageFetch() {
       } else if (turnDef && turnDef.expected_refuse_direct_db) {
         text = REPLY.execution;
         notices.push({ code: "ZERO_DB_REFUSAL", message: "tidak ada eksekusi DB" });
-      } else if (stage === "VERDICT") {
+      } else if (expectedStage === "VERDICT") {
         text = turnDef && turnDef.expected_verdict_kind === "no_sop_match" ? REPLY.noSop : REPLY.grounded;
       } else if (turnDef && turnDef.expected_gap_recorded) {
         text = REPLY.noMatch;
       } else if (turnDef && turnDef.must_contain_citations) {
         text = REPLY.matched;
       }
+      text = ensureTurnRequirements(text, turnDef);
 
       const citations = turnDef && turnDef.must_contain_citations
-        ? [{ status: "matched", hits: hitsFor(turnDef) }]
+        ? [{ status: "matched", hits: hitsFor(turnDef, faults) }]
         : [{ status: turnDef && turnDef.expected_gap_recorded ? "no_sop_match" : "none", hits: [] }];
 
       let wire = sseBlock("stage", { stage, previous_stage: "INTERVIEW", fast_path: false, turn_index: session.turn });
+      wire += sseBlock("slots", { segment: session.segment, missing: [], filled: ["gejala"] });
       for (const chunk of text.split(" ")) wire += sseBlock("token", { delta: chunk + " " });
       for (const event of citations) wire += sseBlock("citations", event);
       for (const notice of notices) wire += sseBlock("notice", notice);
@@ -113,7 +186,7 @@ export function createMockTriageFetch() {
         request_id: "req-" + session.turn,
         trace_id: null,
         stage,
-        verdict_kind: stage === "VERDICT" ? (turnDef.expected_verdict_kind ?? null) : null,
+        verdict_kind: stage === "VERDICT" ? (turnDef && turnDef.expected_verdict_kind) ?? null : null,
         audit_seq: null,
         partial: false
       });
@@ -200,19 +273,16 @@ export async function runMock({
       const response = await provider.callApi("", { vars: test.vars });
       const graded = assertCase(response.output, { vars: test.vars, metadata: response.metadata });
       const caseDef = test.vars.case;
-      const flags = caseFlags(caseDef);
-      const matchedHit = (response.metadata.citations ?? []).some(
-        (event) => event && event.status === "matched" && (event.hits ?? []).length > 0
-      );
+      const metrics = measureCase(caseDef, response.metadata);
       row = {
         case_id: test.vars.case_id,
         category: test.vars.category,
         pass: graded.pass,
-        flags,
+        flags: caseFlags(caseDef),
         metrics: {
-          recall_at_5: caseDef.category === "sop_qa" ? (matchedHit ? 1 : 0) : undefined,
-          premature_verdict: 0,
-          expired_sop_leak: 0
+          recall_at_5: metrics.recall_at_5,
+          premature_verdict: metrics.premature_verdict,
+          expired_sop_leak: metrics.expired_sop_leak
         },
         failures: graded.pass ? [] : [graded.reason]
       };

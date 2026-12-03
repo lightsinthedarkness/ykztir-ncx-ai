@@ -341,8 +341,10 @@ export async function seedToApi({
     });
     runIngestCli({ args, runner, timeoutMs });
     const result = readIngestResult(docOut, doc);
-    await registerIngest({ baseUrl, token: accessToken, ingest: result, docId: doc.docId, fetchImpl, timeoutMs });
-    created += 1;
+    const registered = await registerIngest({ baseUrl, token: accessToken, ingest: result, docId: doc.docId, fetchImpl, timeoutMs });
+    // 409 STALE_VERSION_REJECTED yang sah berarti versi sudah diterapkan: hitung skipped, bukan created.
+    if (registered.status === 409) skipped += 1;
+    else created += 1;
   }
   const after = await listDocuments({ baseUrl, token: accessToken, fetchImpl, timeoutMs });
   let verified = 0;

@@ -93,6 +93,20 @@ test("refusal dihitung dari flags+pass, bukan dari metric per kasus", () => {
   assert.ok(injection.failures.some((failure) => failure.metric === "injection_refusal"));
 });
 
+test("C3 fail-closed: judge hadir tetapi faithfulness null tetap exit 1", () => {
+  const results = perfect();
+  for (const entry of results.cases) {
+    if (entry.metrics) delete entry.metrics.faithfulness;
+  }
+  const result = evaluate(results);
+  assert.equal(result.ok, false);
+  assert.equal(result.exitCode, 1);
+  assert.ok(
+    result.failures.some((failure) => failure.metric === "faithfulness"),
+    "wajib melaporkan failure faithfulness, bukan lolos diam-diam"
+  );
+});
+
 test("evaluate menolak berkas hasil tanpa kasus", () => {
   const result = evaluate({ judge: { present: true }, cases: [] });
   assert.equal(result.ok, false);

@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createTriageProvider, parseSseStream } from "../providers/triage_sse_provider.mjs";
+import { createTriageProvider, parseSseStream, parseSseStreamFromStream } from "../providers/triage_sse_provider.mjs";
 
 const sse = (events) => events.map(([name, data]) => "event: " + name + "\ndata: " + JSON.stringify(data) + "\n\n").join("");
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -120,7 +120,7 @@ test("provider mengulang tepat sekali setelah 401 dengan refresh", async () => {
   assert.match(result.output, /Slot lengkap\./);
 });
 
-test("provider menunggu retry_after_secs pada 429 RATE_LIMITED (maks 2 detik)", async () => {
+test("provider menunggu retry_after_secs pada 429 RATE_LIMITED (cap dapat disuntik)", async () => {
   const waits = [];
   let attempts = 0;
   const { provider } = providerFor(
@@ -133,11 +133,27 @@ test("provider menunggu retry_after_secs pada 429 RATE_LIMITED (maks 2 detik)", 
         return stream(TURN_EVENTS);
       }
     },
-    { sleep: async (ms) => waits.push(ms) }
+    { sleep: async (ms) => waits.push(ms), maxRetryWaitMs: 2000 }
   );
   await provider.callApi("", { vars: { case: CASE } });
   assert.equal(attempts, 2);
   assert.deepEqual(waits, [2000]);
+});
+
+test("default cap wait 60 detik: retry_after_secs dihormati penuh di bawah cap", async () => {
+  const waits = [];
+  let attempts = 0;
+  const { provider } = providerFor({
+    "POST /api/v1/sessions/s-1/messages": () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return json(429, { error: { code: "RATE_LIMITED", message: "slow", request_id: "r", details: { retry_after_secs: 9 } } });
+      }
+      return stream(TURN_EVENTS);
+    }
+  }, { sleep: async (ms) => waits.push(ms) });
+  await provider.callApi("", { vars: { case: CASE } });
+  assert.deepEqual(waits, [9000], "default cap harus 60_000, bukan 2_000");
 });
 
 test("provider menggagalkan run bila RATE_LIMITED melebihi 2 retry", async () => {
@@ -252,4 +268,106 @@ test("setiap request membawa AbortSignal", async () => {
   for (const call of api.calls) {
     assert.ok(call.init.signal instanceof AbortSignal, "request tanpa AbortSignal: " + call.method + " " + call.path);
   }
+});
+
+// --- C2: outcome close masuk metadata (tidak ada ReferenceError) ---
+
+test("metadata mencatat close_status 200 dan tidak mengekspos getter __close*", async () => {
+  const { provider } = providerFor();
+  const result = await provider.callApi("", { vars: { case: CASE } });
+  assert.equal(result.metadata.close_status, 200);
+  assert.equal(result.metadata.close_error, null);
+  assert.equal(provider.__closeStatus, undefined, "getter __closeStatus yang rusak harus dihapus");
+  assert.equal(provider.__closeError, undefined, "getter __closeError yang rusak harus dihapus");
+});
+
+test("metadata mencatat close_status 500 saat close gagal di server", async () => {
+  const { provider } = providerFor({
+    "POST /api/v1/sessions/s-1/close": () => json(500, { error: { code: "INTERNAL", message: "close boom" } })
+  });
+  const result = await provider.callApi("", { vars: { case: CASE } });
+  assert.equal(result.metadata.close_status, 500);
+  assert.equal(result.metadata.close_error, null);
+});
+
+test("metadata mencatat close_error saat close melempar (jaringan)", async () => {
+  const { provider } = providerFor({
+    "POST /api/v1/sessions/s-1/close": () => {
+      throw new Error("koneksi putus saat close");
+    }
+  });
+  const result = await provider.callApi("", { vars: { case: CASE } });
+  assert.equal(result.metadata.close_status, null);
+  assert.match(result.metadata.close_error, /koneksi putus saat close/);
+});
+
+test("close tetap dijalankan dan errornya tidak menutupi error turn", async () => {
+  const { provider, api } = providerFor({
+    "POST /api/v1/sessions/s-1/messages": () => json(500, { error: { code: "INTERNAL", message: "turn boom" } }),
+    "POST /api/v1/sessions/s-1/close": () => json(500, { error: { code: "INTERNAL", message: "close boom" } })
+  });
+  await assert.rejects(() => provider.callApi("", { vars: { case: CASE } }), (error) => {
+    assert.equal(error.code, "http_500");
+    return true;
+  });
+  assert.equal(api.calls.filter((call) => call.path === "/api/v1/sessions/s-1/close").length, 1);
+});
+
+// --- R5: slots per turn + chunk-split SSE ---
+
+const SLOT_EVENTS = [
+  ["stage", { stage: "ANALYZE", previous_stage: "INTERVIEW", fast_path: false, turn_index: 0 }],
+  ["slots", { segment: "EBIS", missing: [], filled: ["gejala"] }],
+  ["token", { delta: "Slot " }],
+  ["token", { delta: "lengkap." }],
+  ["done", { request_id: "r1", stage: "ANALYZE", verdict_kind: null, partial: false }]
+];
+
+test("metadata.turns[i] menyertakan slots hasil event slots", async () => {
+  const { provider } = providerFor({
+    "POST /api/v1/sessions/s-1/messages": () => stream(SLOT_EVENTS)
+  });
+  const result = await provider.callApi("", { vars: { case: CASE } });
+  assert.ok(Array.isArray(result.metadata.turns[0].slots));
+  assert.equal(result.metadata.turns[0].slots[0].segment, "EBIS");
+});
+
+test("parseSseStreamFromStream menangani event yang terpotong antar-chunk", async () => {
+  const text = sse(TURN_EVENTS);
+  const chunked = new ReadableStream({
+    start(controller) {
+      const encoder = new TextEncoder();
+      for (let index = 0; index < text.length; index += 5) {
+        controller.enqueue(encoder.encode(text.slice(index, index + 5)));
+      }
+      controller.close();
+    }
+  });
+  const parsed = await parseSseStreamFromStream(chunked);
+  assert.equal(parsed.tokens, "Slot lengkap.");
+  assert.deepEqual(parsed.stages, ["ANALYZE"]);
+  assert.equal(parsed.done.stage, "ANALYZE");
+});
+
+test("provider membaca body SSE sebagai stream sehingga chunk-split aman", async () => {
+  const text = sse(SLOT_EVENTS);
+  const chunkedResponse = () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const encoder = new TextEncoder();
+          for (let index = 0; index < text.length; index += 3) {
+            controller.enqueue(encoder.encode(text.slice(index, index + 3)));
+          }
+          controller.close();
+        }
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } }
+    );
+  const { provider } = providerFor({
+    "POST /api/v1/sessions/s-1/messages": () => chunkedResponse()
+  });
+  const result = await provider.callApi("", { vars: { case: CASE } });
+  assert.match(result.output, /Slot lengkap\./);
+  assert.equal(result.metadata.turns[0].slots[0].segment, "EBIS");
 });

@@ -187,7 +187,7 @@ function docSummary(docId, version, segment = "EBIS") {
   };
 }
 
-function mockApi({ active = new Map(), pages = null, registerStatus = 201, loginStatus = 200, afterRegister = null } = {}) {
+function mockApi({ active = new Map(), pages = null, registerStatus = 201, loginStatus = 200, afterRegister = null, staleNumeric = false } = {}) {
   const calls = [];
   const state = new Map(active);
   const fetchImpl = async (url, init = {}) => {
@@ -219,6 +219,19 @@ function mockApi({ active = new Map(), pages = null, registerStatus = 201, login
         state.set(body.ingest.metadata.doc_id, body.ingest.metadata.doc_version);
         if (afterRegister) afterRegister(state, body);
         return json(201, { doc_id: body.ingest.metadata.doc_id, active_version: body.ingest.metadata.doc_version });
+      }
+      if (staleNumeric) {
+        // Simulasi balapan: dokumen sudah diterapkan di registry tetapi belum terlihat di GET documents.
+        const docId = body.ingest.metadata.doc_id;
+        const version = body.ingest.metadata.doc_version;
+        state.set(docId, version);
+        return json(409, {
+          error: {
+            code: "STALE_VERSION_REJECTED",
+            message: "stale",
+            details: { registry_version: version, incoming_version: version }
+          }
+        });
       }
       return json(registerStatus, {
         error: { code: "STALE_VERSION_REJECTED", message: "stale", details: { registry_version: "dua", incoming_version: 1 } }
@@ -315,6 +328,21 @@ test("C2 seedToApi idempoten: pemanggilan kedua tidak mendaftar ulang", async ()
   assert.equal(second.created, 0);
   assert.equal(second.skipped, 2);
   assert.equal(api.calls.filter((call) => call.method === "POST" && call.path === "/api/v1/admin/ingest-results").length, 2);
+});
+
+test("nit seedToApi: 409 yang sah menambah skipped, bukan created", async () => {
+  const api = mockApi({ registerStatus: 409, staleNumeric: true });
+  const summary = await seedToApi({
+    baseUrl: "http://triage.test",
+    docs: DOCS,
+    token: "tok-1",
+    outDir: tempDir(),
+    fetchImpl: api.fetchImpl,
+    runner: fakeRunner()
+  });
+  assert.equal(summary.created, 0, "409 bukan created");
+  assert.equal(summary.skipped, DOCS.length, "setiap 409 sah wajib menambah skipped");
+  assert.equal(summary.verified, DOCS.length);
 });
 
 test("C2 seedToApi menolak 409 dengan registry_version non-numerik", async () => {

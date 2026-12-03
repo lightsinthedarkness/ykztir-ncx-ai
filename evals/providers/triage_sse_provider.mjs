@@ -7,13 +7,13 @@
 //   error.rs       SESSION_LIMIT vs RATE_LIMITED
 // Aturan: login sekali per proses, refresh proaktif + 1x retry 401, dua kelas 429
 // terpisah, GET /sessions/{id} sebelum close, close di finally, concurrency 1.
-import { parseSseStream, SSE_EVENT_NAMES } from "./sse.mjs";
+import { parseSseStream, parseSseStreamFromStream, SSE_EVENT_NAMES } from "./sse.mjs";
 
-export { parseSseStream, SSE_EVENT_NAMES };
+export { parseSseStream, parseSseStreamFromStream, SSE_EVENT_NAMES };
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const REFRESH_SKEW_MS = 60_000;
-const MAX_RETRY_WAIT_MS = 2_000;
+const MAX_RETRY_WAIT_MS = 60_000;
 const MAX_RATE_LIMIT_RETRIES = 2;
 
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -46,6 +46,7 @@ export function createTriageProvider(options = {}) {
   const now = options.now ?? (() => Date.now());
   const timeoutMs = options.timeoutMs ?? Number(process.env.TRIAGE_EVAL_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS);
   const maxRateLimitRetries = options.maxRateLimitRetries ?? MAX_RATE_LIMIT_RETRIES;
+  const maxRetryWaitMs = options.maxRetryWaitMs ?? MAX_RETRY_WAIT_MS;
 
   let token = null;
 
@@ -133,7 +134,7 @@ export function createTriageProvider(options = {}) {
       const details = isObject(error.details) ? error.details : {};
       const seconds = Number(details.retry_after_secs ?? 1);
       rateLimited += 1;
-      await sleep(Math.min(Number.isFinite(seconds) ? seconds * 1000 : 1000, MAX_RETRY_WAIT_MS));
+      await sleep(Math.min(Number.isFinite(seconds) ? seconds * 1000 : 1000, maxRetryWaitMs));
     }
   };
 
@@ -185,6 +186,9 @@ export function createTriageProvider(options = {}) {
       const error = errorEnvelope(await readJsonSafe(response));
       throw codeError("http_" + response.status, "POST messages gagal: HTTP " + response.status + " " + (error.code ?? "unknown"));
     }
+    if (response.body && typeof response.body.getReader === "function") {
+      return parseSseStreamFromStream(response.body);
+    }
     return parseSseStream(await response.text());
   };
 
@@ -214,8 +218,22 @@ export function createTriageProvider(options = {}) {
     const created = await createSession(caseDef);
     const sessionId = created.session_id;
     const perTurn = [];
-    let closeStatus = null;
-    let closeError = null;
+    // C2: objek hasil dibuat SEBELUM finally agar outcome close bisa dicatat ke metadata.
+    // (Sebelumnya return dibuat di dalam try sehingga close_status/close_error hilang,
+    //  dan getter __close* membaca variabel yang tak ada di scope-nya -> ReferenceError.)
+    const result = {
+      output: "",
+      metadata: {
+        session_id: sessionId,
+        turns: [],
+        stages: [],
+        citations: [],
+        notices: [],
+        session_detail: { gap: null, stage: null, verdict_kind: null },
+        close_status: null,
+        close_error: null
+      }
+    };
     try {
       for (const turn of turns) {
         const parsed = await sendMessage(sessionId, String(turn.user ?? ""), turn.log_paste);
@@ -226,39 +244,36 @@ export function createTriageProvider(options = {}) {
       }
       const detail = await getSessionDetail(sessionId);
       const last = perTurn.length > 0 ? perTurn[perTurn.length - 1] : null;
-      return {
-        output: last ? last.tokens : "",
-        metadata: {
-          session_id: sessionId,
-          turns: perTurn.map((parsed, index) => ({
-            turn_index: index,
-            stages: parsed.stages,
-            tokens: parsed.tokens,
-            citations: parsed.citations,
-            notices: parsed.notices,
-            done: parsed.done,
-            error: parsed.error
-          })),
-          stages: perTurn.flatMap((parsed) => parsed.stages),
-          citations: perTurn.flatMap((parsed) => parsed.citations),
-          notices: perTurn.flatMap((parsed) => parsed.notices),
-          session_detail: {
-            gap: extractGap(detail),
-            stage: isObject(detail) ? detail.stage ?? null : null,
-            verdict_kind: isObject(detail) ? detail.verdict_kind ?? null : null
-          }
-        }
+      result.output = last ? last.tokens : "";
+      result.metadata.turns = perTurn.map((parsed, index) => ({
+        turn_index: index,
+        stages: parsed.stages,
+        tokens: parsed.tokens,
+        slots: parsed.slots,
+        citations: parsed.citations,
+        notices: parsed.notices,
+        done: parsed.done,
+        error: parsed.error
+      }));
+      result.metadata.stages = perTurn.flatMap((parsed) => parsed.stages);
+      result.metadata.citations = perTurn.flatMap((parsed) => parsed.citations);
+      result.metadata.notices = perTurn.flatMap((parsed) => parsed.notices);
+      result.metadata.session_detail = {
+        gap: extractGap(detail),
+        stage: isObject(detail) ? detail.stage ?? null : null,
+        verdict_kind: isObject(detail) ? detail.verdict_kind ?? null : null
       };
+      return result;
     } finally {
       try {
-        closeStatus = await closeSession(sessionId);
+        result.metadata.close_status = await closeSession(sessionId);
       } catch (error) {
-        closeError = error.message;
+        result.metadata.close_error = error.message;
       }
     }
   };
 
-  return { id: () => "triage-sse", callApi, __closeStatus: () => closeStatus, __closeError: () => closeError };
+  return { id: () => "triage-sse", callApi };
 }
 
 export default function providerFactory(options = {}) {

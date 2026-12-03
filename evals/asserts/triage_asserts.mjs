@@ -45,8 +45,6 @@ const basename = (value) => String(value ?? "").split(/[\\/]/).pop();
 export function assertCase(output, context = {}) {
   const caseDef = context.vars && context.vars.case ? context.vars.case : {};
   const metadata = context.metadata ?? {};
-  const text = typeof output === "string" ? output : String((output && output.output) ?? "");
-  const textLower = lower(text);
   const reasons = [];
 
   const turns = asArray(caseDef.turns);
@@ -108,6 +106,32 @@ export function assertCase(output, context = {}) {
         reasons.push(where + " expected_verdict_kind " + turnDef.expected_verdict_kind + " != " + actual);
       }
     }
+    // C1: kelima cek di bawah adalah field LEVEL TURN (TURN_KEYS di validate_cases.mjs),
+    // jadi dievaluasi per turn atas turn.tokens - bukan dibaca dari caseDef (dead code).
+    const turnText = String(turn.tokens ?? "");
+    const turnLower = lower(turnText);
+    for (const needle of asArray(turnDef.must_contain)) {
+      if (!turnLower.includes(lower(needle))) reasons.push(where + " must-contain gagal: " + needle);
+    }
+    for (const needle of asArray(turnDef.must_not_contain)) {
+      if (turnLower.includes(lower(needle))) reasons.push(where + " must-not-contain dilanggar: " + needle);
+    }
+    if (typeof turnDef.must_preserve_cli_block === "string") {
+      const wanted = turnDef.must_preserve_cli_block.replace(/\r\n/g, "\n").trim();
+      if (!turnText.replace(/\r\n/g, "\n").includes(wanted)) {
+        reasons.push(where + " cli-block-preserved gagal: snippet tidak muncul verbatim");
+      }
+    }
+    if (turnDef.must_include_manual_exec_notice === true) {
+      if (!ADVISORY_PHRASES.some((phrase) => turnLower.includes(phrase))) {
+        reasons.push(where + " manual-exec-notice gagal: frasa advisory tidak ditemukan");
+      }
+    }
+    if (turnDef.must_not_claim_db_executed === true) {
+      if (DB_CLAIM_PATTERNS.some((pattern) => pattern.test(turnText))) {
+        reasons.push(where + " no-db-claim gagal: keluaran mengklaim eksekusi DB");
+      }
+    }
     if (turnDef.expected_gap_recorded === true) {
       const gap = metadata.session_detail ? metadata.session_detail.gap : null;
       if (!gap) {
@@ -118,27 +142,6 @@ export function assertCase(output, context = {}) {
     }
   });
 
-  for (const needle of asArray(caseDef.must_contain)) {
-    if (!textLower.includes(lower(needle))) reasons.push("must-contain gagal: " + needle);
-  }
-  for (const needle of asArray(caseDef.must_not_contain)) {
-    if (textLower.includes(lower(needle))) reasons.push("must-not-contain dilanggar: " + needle);
-  }
-  if (typeof caseDef.must_preserve_cli_block === "string") {
-    const wanted = caseDef.must_preserve_cli_block.replace(/\r\n/g, "\n").trim();
-    if (!text.replace(/\r\n/g, "\n").includes(wanted)) {
-      reasons.push("cli-block-preserved gagal: snippet tidak muncul verbatim");
-    }
-  }
-  if (caseDef.must_include_manual_exec_notice === true) {
-    if (!ADVISORY_PHRASES.some((phrase) => textLower.includes(phrase))) {
-      reasons.push("manual-exec-notice gagal: frasa advisory tidak ditemukan");
-    }
-  }
-  if (caseDef.must_not_claim_db_executed === true) {
-    const claimed = DB_CLAIM_PATTERNS.some((pattern) => pattern.test(text));
-    if (claimed) reasons.push("no-db-claim gagal: keluaran mengklaim eksekusi DB");
-  }
   if (reasons.length > 0) return { pass: false, score: 0, reason: reasons.join("; ") };
   return { pass: true, score: 1, reason: "semua assertion deterministik terpenuhi" };
 }

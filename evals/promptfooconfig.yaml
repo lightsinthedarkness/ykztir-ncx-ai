@@ -1,0 +1,13 @@
+# Task 3 (F5) - konfigurasi Promptfoo (spec 5.1).
+# Prompt tidak dipakai model: provider memakai vars.case, jadi prompts hanya placeholder.
+description: MO NCX SOP Triage - golden benchmark (F5)
+prompts:
+  - "{{case_id}}"
+providers:
+  - id: file://./providers/triage_sse_provider.mjs
+    label: triage-sse
+tests: file://./scripts/load_tests.mjs
+evaluateOptions:
+  maxConcurrency: 1
+  # Eval ini berjalan serial: satu sesi per kasus, rate limit 30/menit per user.
+sharing: false

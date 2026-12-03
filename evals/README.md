@@ -96,6 +96,46 @@ Alur per dokumen manifest: baca `GET /api/v1/admin/documents?source_type=sop` (s
 * **Optional Calibrated Judge:** **Jev (`TypeSafe AI` `Score` primitive — Exception `E1`)** hanya pada kasus sintetis/ter-anonymize di `evals/` bila koneksi eksternal tersedia.
 * **Regression Gate:** Setiap perubahan model lokal (`Qwen3-14B` ↔ `Qwen3-32B`), prompt sistem, atau PR `skills/*.md` (Fase 2) wajib melampaui seluruh ambang keras di atas sebelum di-deploy ke server kantor.
 
+### 3.1 Harness Promptfoo (Task 3)
+
+Berkas harness (semua Node ESM, 0 Python):
+
+| Berkas | Peran |
+| :--- | :--- |
+| `evals/providers/triage_sse_provider.mjs` | Provider Promptfoo: `login` sekali, `refresh` proaktif + 1× retry `401`, bedakan `429 RATE_LIMITED` (tunggu `retry_after_secs`, maks 2) vs `429 SESSION_LIMIT` (tutup sesi, retry 1×), `POST /messages?stream=true`, `GET /sessions/{id}` untuk gap, `close` di `finally` |
+| `evals/providers/sse.mjs` | `parseSseStream` + `SSE_EVENT_NAMES` (`stage`/`slots`/`token`/`citations`/`notice`/`error`/`done`); akumulasi `token` memakai field `delta` |
+| `evals/asserts/triage_asserts.mjs` | Assertion deterministik `assertCase(output, context)` atas `metadata` provider |
+| `evals/scripts/load_tests.mjs` | Memetakan `cases.yaml` → `{description, vars, assert}`; dipakai Promptfoo lewat `tests: file://./scripts/load_tests.mjs` |
+| `evals/scripts/run_eval.mjs` | Wrapper Promptfoo; `--mock` = self-test in-process tanpa jaringan |
+| `evals/scripts/check_thresholds.mjs` | Gerbang 6 metrik keras (spec 5.4) |
+| `evals/promptfooconfig.yaml` | `prompts`, `providers`, `tests`, `evaluateOptions.maxConcurrency: 1`, `sharing: false` |
+
+Perintah:
+
+```bash
+# Self-test harness (tanpa jaringan, TIDAK mengukur kualitas)
+node evals/scripts/run_eval.mjs --mock
+# -> OK mock cases=90 failed=0 maxInFlight=1 out=evals/results/latest.json
+
+# Gerbang ambang atas hasil (bentuk posisi maupun --file diterima)
+node evals/scripts/check_thresholds.mjs evals/results/latest.json
+node evals/scripts/check_thresholds.mjs --file evals/results/latest.json
+
+# Eval live terhadap triage-api (butuh VM + judge; Task 4)
+node evals/scripts/run_eval.mjs
+```
+
+Exit code `check_thresholds.mjs` (spec 5.4 — **tidak pernah** 0 tanpa judge):
+
+| Kondisi | Exit |
+| :--- | :--- |
+| Semua 6 ambang terpenuhi **dan** judge hadir | 0 |
+| Judge tidak ada (default) | 1 (`judge_missing`, `faithfulness=unmeasured`) |
+| Judge tidak ada + `TRIAGE_EVAL_ALLOW_UNJUDGED=1` | 2 (deterministik dilaporkan, gate kualitas belum lengkap) |
+| Metrik lain gagal / berkas hasil tidak ada / tanpa kasus | 1 |
+
+`--mock` sengaja **tidak** pernah lolos gerbang ambang: hasil mock berisi `judge.present=false`. Ini self-test harness, bukan eval kualitas.
+
 ---
 
 ## 4. Kalibrasi Judge & Pelabelan Retrieval

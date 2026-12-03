@@ -63,6 +63,7 @@ Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES); Task 0 sel
   - Verify: `node evals/scripts/seed_fixtures.mjs && node evals/scripts/run_eval.mjs && node evals/scripts/check_thresholds.mjs evals/results/latest.json` (VM).
   - Dependencies: Task 1, Task 2, Task 3.
   - Bukti: _(belum dijalankan)_
+  - **Temuan prasyarat (2026-12-04, teramati di VM):** SSH `lightvela-vm` kini lolos (`BatchMode=yes` exit 0, `Authentication checked with Tailscale SSH`). Repo VM ada di `~/ykztir-ncx-ai` (**bukan** `~/LLM`), `cargo` tersedia di `~/.cargo/bin`, dan `target/debug/triage-api` sudah ter-build. `triage-api` **dapat dihidupkan**: `TRIAGE_BIND_ADDR=127.0.0.1:18080`, health `HTTP=200`, migrasi `_sqlx_migrations` jalan, 10 tabel terbentuk. Namun eval live **belum bisa** dijalankan karena tiga prasyarat belum ada: (1) **Qdrant mati** (`http://127.0.0.1:6333` → `HTTP=000`), sehingga retrieval/citations mustahil dan metrik Recall@5 tidak terukur; (2) **0 akun `admin_sop`** — isi `users` hanya 6 akun `user_kantor` sisa uji live, dan API **tidak** punya endpoint registrasi (user dibuat oleh harness test Rust), jadi kredensial provider eval belum ada; (3) env `~/.triage_test_env` hanya memuat `TRIAGE_TEST_DATABASE_URL`, sedangkan server menuntut `TRIAGE_JWT_SECRET`, `TRIAGE_ASSETS_ROOT`, dan set env lain (`CONFIG_INVALID` berurutan sampai semua diisi). LLM lokal **jalan** di `100.76.73.71:8000`. Proses uji sudah dihentikan (`PORT_FREE`), tidak ada yang dibiarkan menggantung di VM.
 
 ### Task 5: GitHub Actions CI (4 Job) + Validator Workflow
 

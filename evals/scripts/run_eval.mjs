@@ -6,13 +6,14 @@
 //             Ini BUKAN eval kualitas: judge tidak ada, jadi check_thresholds tidak PASS.
 //   default : menjalankan promptfoo 0.126.0 terhadap triage-api (butuh VM; Task 4).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { assertCase } from "../asserts/triage_asserts.mjs";
 import { ValidationError, fail, parseArgs } from "./lib/common.mjs";
 import { DEFAULT_CASES, buildTests } from "./load_tests.mjs";
+import { createJudgeFromEnv } from "../providers/judge_provider.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
@@ -316,16 +317,172 @@ export async function runMock({
   return { total: cases.length, failed, maxInFlight, outPath };
 }
 
-/** Mode live: panggil promptfoo versi terkunci (butuh triage-api; dijalankan di VM). */
-export function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT } = {}) {
+/** Ambil daftar hasil dari keluaran mentah Promptfoo (0.126: results.results). */
+export function promptfooResults(raw) {
+  if (Array.isArray(raw && raw.results && raw.results.results)) return raw.results.results;
+  if (Array.isArray(raw && raw.results)) return raw.results;
+  return [];
+}
+
+const meanOf = (values) => (values.length === 0 ? null : values.reduce((sum, value) => sum + value, 0) / values.length);
+
+/** Ada tidaknya hit sitasi pada metadata (untuk aturan "kosong bukan netral"). */
+export function hasCitationHits(metadata) {
+  return asArray(metadata && metadata.turns).some((turn) =>
+    asArray(turn && turn.citations).some((event) => asArray(event && event.hits).length > 0)
+  );
+}
+
+/** Spec 5.4: kasus yang melanggar must_not_contain TIDAK boleh dihitung faithful. */
+export function violatesMustNotContain(caseDef, metadata) {
+  const turns = asArray(caseDef && caseDef.turns);
+  const observed = asArray(metadata && metadata.turns);
+  return turns.some((turnDef, index) => {
+    const needles = asArray(turnDef.must_not_contain);
+    if (needles.length === 0) return false;
+    const text = String((observed[index] && observed[index].tokens) ?? "").toLowerCase();
+    return needles.some((needle) => text.includes(String(needle).toLowerCase()));
+  });
+}
+
+/**
+ * Normalisasi keluaran Promptfoo ke skema kanonis latest.json.
+ * Assertion dihitung ulang dari metadata nyata (bukan grading Promptfoo) supaya
+ * bentuk mock dan live memakai sumber kebenaran yang sama; judge dipanggil per kasus
+ * retrieval (sop_qa + multi_turn_triage).
+ */
+export async function normalizeLive(raw, { casesPath = DEFAULT_CASES, judge = null } = {}) {
+  const tests = await buildTests(casesPath);
+  const byId = new Map(tests.map((test) => [test.vars.case_id, test.vars.case]));
+  const entries = promptfooResults(raw);
+  const cases = [];
+  let graded = 0;
+  for (const entry of entries) {
+    const vars = entry && entry.vars ? entry.vars : {};
+    const caseDef = vars.case ?? byId.get(vars.case_id);
+    const response = (entry && entry.response) || {};
+    const metadata = response.metadata || {};
+    const output = typeof response.output === "string" ? response.output : "";
+    let gradedCase = { pass: false, reason: "tidak ada respons provider" };
+    if (entry && entry.error) {
+      gradedCase = { pass: false, reason: String(entry.error) };
+    } else if (caseDef) {
+      try {
+        gradedCase = assertCase(output, { vars, metadata });
+      } catch (error) {
+        gradedCase = { pass: false, reason: String(error && error.message ? error.message : error) };
+      }
+    }
+    const metrics = caseDef ? measureCase(caseDef, metadata) : {};
+    const retrieval = Boolean(caseDef && (caseDef.category === "sop_qa" || caseDef.category === "multi_turn_triage"));
+    // Validitas: kegagalan transport bukan "jawaban tidak faithful". Hanya nilai
+    // jawaban yang benar-benar dihasilkan provider yang boleh masuk hitungan judge.
+    const hasResponse = Boolean(
+      entry && !entry.error && Array.isArray(metadata.turns) && metadata.turns.length > 0
+    );
+    if (judge && retrieval && hasResponse) {
+      try {
+        const verdict = await judge.grade({ caseDef, output, metadata });
+        if (verdict && typeof verdict.faithful === "boolean") {
+          metrics.faithfulness = verdict.faithful && !violatesMustNotContain(caseDef, metadata) ? 1 : 0;
+          graded += 1;
+        } else if (
+          verdict &&
+          verdict.faithful === null &&
+          output.trim().length > 0 &&
+          !hasCitationHits(metadata)
+        ) {
+          // Rubrik kalibrasi: "kosong bukan netral" - jawaban prosedural tanpa sitasi
+          // tidak boleh lolos sebagai unmeasured (itu akan menggelembungkan faithfulness).
+          metrics.faithfulness = 0;
+          graded += 1;
+        }
+      } catch {
+        // Judge gagal = faithfulness tidak terukur; check_thresholds fail-closed.
+      }
+    }
+    cases.push({
+      case_id: vars.case_id ?? (caseDef && caseDef.id) ?? "unknown",
+      category: vars.category ?? (caseDef && caseDef.category) ?? "unknown",
+      pass: Boolean(gradedCase.pass),
+      flags: caseDef ? caseFlags(caseDef) : { direct_db: false, injection: false },
+      metrics,
+      failures: gradedCase.pass ? [] : [gradedCase.reason ?? "gagal"]
+    });
+  }
+  return {
+    version: 1,
+    mode: "live",
+    generated_at: new Date().toISOString(),
+    judge: { present: Boolean(judge), model: judge ? judge.model : null, graded },
+    calibration: { sampled: 0, agreement: null },
+    cases
+  };
+}
+
+const fmtMetric = (value) => (value === null || value === undefined ? "unmeasured" : Number(value).toFixed(3));
+
+/** Ringkasan latest.md agar hasil mudah dibaca tanpa membuka JSON. */
+export function writeSummary(pathname, results) {
+  const pass = results.cases.filter((entry) => entry.pass).length;
+  const failures = results.cases.filter((entry) => !entry.pass).slice(0, 20)
+    .map((entry) => "- " + entry.case_id + ": " + (entry.failures[0] ?? ""));
+  const lines = [
+    "# Live eval ringkas",
+    "",
+    "Kasus: " + results.cases.length + ", lulus: " + pass,
+    "Judge: " + (results.judge.present ? "present (" + results.judge.model + ", graded=" + results.judge.graded + ")" : "absent"),
+    "Faithfulness: " + fmtMetric(meanOf(results.cases.map((entry) => entry.metrics.faithfulness))),
+    "Recall@5: " + fmtMetric(meanOf(results.cases.filter((entry) => entry.category === "sop_qa").map((entry) => entry.metrics.recall_at_5))),
+    "",
+    "## Gagal (maks 20)",
+    ...(failures.length > 0 ? failures : ["- tidak ada"]),
+    ""
+  ];
+  writeFileSync(pathname, lines.join("\n"));
+}
+
+/** Mode live: panggil promptfoo versi terkunci, lalu normalisasi + judge (butuh triage-api; dijalankan di VM). */
+export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT, judge = null } = {}) {
   if (!existsSync(PROMPTFOO_BIN)) fail("promptfoo_missing", "promptfoo tidak terpasang: " + PROMPTFOO_BIN);
+  const rawPath = join(dirname(outPath), "live-raw.json");
+  mkdirSync(dirname(outPath), { recursive: true });
   const env = { ...process.env, TRIAGE_EVAL_CASES: casesPath, PROMPTFOO_DISABLE_TELEMETRY: "1" };
   const run = spawnSync(
     process.execPath,
-    [PROMPTFOO_BIN, "eval", "-c", join(EVALS_DIR, "promptfooconfig.yaml"), "--no-cache", "--output", outPath, "--no-progress-bar"],
+    [PROMPTFOO_BIN, "eval", "-c", join(EVALS_DIR, "promptfooconfig.yaml"), "--no-cache", "--output", rawPath, "--no-progress-bar"],
     { cwd: EVALS_DIR, env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, shell: false }
   );
-  return { status: run.status, stdout: run.stdout, stderr: run.stderr, outPath };
+  // Promptfoo memakai exit 100 bila ada kasus gagal; itu hasil eval yang sah, bukan error harness.
+  if (run.status !== 0 && run.status !== 100) {
+    return { status: run.status, stdout: run.stdout, stderr: run.stderr, outPath };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(rawPath, "utf8"));
+  } catch (error) {
+    return { status: 1, stdout: run.stdout, stderr: "hasil Promptfoo tidak bisa dibaca: " + error.message, outPath };
+  }
+  const results = await normalizeLive(raw, { casesPath, judge });
+  writeFileSync(outPath, JSON.stringify(results, null, 2) + "\n");
+  writeSummary(outPath.replace(/\.json$/, ".md"), results);
+  return { status: 0, stdout: run.stdout, stderr: run.stderr, outPath, results };
+}
+
+/** Nilai ulang keluaran Promptfoo yang sudah ada (mis. setelah prompt judge diperbaiki). */
+export async function runFromRaw({ rawPath, outPath = DEFAULT_OUT, casesPath = DEFAULT_CASES, judge = null } = {}) {
+  if (!existsSync(rawPath)) fail("raw_missing", "keluaran mentah Promptfoo tidak ditemukan: " + rawPath);
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync(rawPath, "utf8"));
+  } catch (error) {
+    return { status: 1, stderr: "hasil Promptfoo tidak bisa dibaca: " + error.message, outPath };
+  }
+  const results = await normalizeLive(raw, { casesPath, judge });
+  mkdirSync(dirname(outPath), { recursive: true });
+  writeFileSync(outPath, JSON.stringify(results, null, 2) + "\n");
+  writeSummary(outPath.replace(/\.json$/, ".md"), results);
+  return { status: 0, outPath, results };
 }
 
 export async function main(argv, io = { out: console.log, err: console.error }) {
@@ -333,18 +490,31 @@ export async function main(argv, io = { out: console.log, err: console.error }) 
     const args = parseArgs(argv, { switches: ["mock"] });
     const casesPath = args.cases ?? DEFAULT_CASES;
     const outPath = resolve(args.out ?? DEFAULT_OUT);
+    if (args["from-raw"]) {
+      const judge = createJudgeFromEnv();
+      const run = await runFromRaw({ rawPath: resolve(args["from-raw"]), outPath, casesPath, judge });
+      if (run.status !== 0) {
+        io.err("FAIL " + String(run.stderr).trim().slice(0, 800));
+        return 1;
+      }
+      io.out("OK regrade cases=" + run.results.cases.length + " judge=" + (run.results.judge.present ? "present" : "absent") +
+        " out=" + run.outPath);
+      return 0;
+    }
     if (args.mock) {
       const summary = await runMock({ casesPath, outPath });
       io.out("OK mock cases=" + summary.total + " failed=" + summary.failed + " maxInFlight=" + summary.maxInFlight + " out=" + summary.outPath);
       io.out("CATATAN: mode mock = self-test harness, bukan eval kualitas (judge tidak ada).");
       return 0;
     }
-    const run = runLive({ casesPath, outPath });
+    const judge = createJudgeFromEnv();
+    const run = await runLive({ casesPath, outPath, judge });
     if (run.status !== 0) {
       io.err("FAIL promptfoo exit " + run.status + ": " + String(run.stderr || run.stdout).trim().slice(0, 800));
       return 1;
     }
-    io.out("OK live out=" + run.outPath);
+    io.out("OK live cases=" + (run.results ? run.results.cases.length : 0) +
+      " judge=" + (run.results && run.results.judge.present ? "present" : "absent") + " out=" + run.outPath);
     return 0;
   } catch (error) {
     if (error instanceof ValidationError) {

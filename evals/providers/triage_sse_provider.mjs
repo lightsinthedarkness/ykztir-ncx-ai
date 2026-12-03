@@ -39,8 +39,11 @@ const errorEnvelope = (payload) => (isObject(payload) && isObject(payload.error)
 /** Provider triage: satu instance dipakai ulang Promptfoo untuk seluruh kasus. */
 export function createTriageProvider(options = {}) {
   const baseUrl = String(options.baseUrl ?? process.env.TRIAGE_EVAL_BASE_URL ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
-  const username = options.username ?? process.env.TRIAGE_EVAL_USERNAME ?? "";
-  const password = options.password ?? process.env.TRIAGE_EVAL_PASSWORD ?? "";
+  // Nama kanonis (spec 5.2) + alias yang dipakai sebagian deployment VM.
+  const username =
+    options.username ?? process.env.TRIAGE_EVAL_USERNAME ?? process.env.TRIAGE_EVAL_USER_USERNAME ?? "";
+  const password =
+    options.password ?? process.env.TRIAGE_EVAL_PASSWORD ?? process.env.TRIAGE_EVAL_USER_PASSWORD ?? "";
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? defaultSleep;
   const now = options.now ?? (() => Date.now());

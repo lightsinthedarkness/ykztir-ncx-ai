@@ -85,6 +85,39 @@ test("parseSseStream mengabaikan keepalive dan menangkap event error", () => {
   assert.equal(parsed.tokens, "");
 });
 
+test("provider menerima alias env TRIAGE_EVAL_USER_USERNAME/PASSWORD", async () => {
+  const prevUser = process.env.TRIAGE_EVAL_USERNAME;
+  const prevPass = process.env.TRIAGE_EVAL_PASSWORD;
+  const prevAliasUser = process.env.TRIAGE_EVAL_USER_USERNAME;
+  const prevAliasPass = process.env.TRIAGE_EVAL_USER_PASSWORD;
+  delete process.env.TRIAGE_EVAL_USERNAME;
+  delete process.env.TRIAGE_EVAL_PASSWORD;
+  process.env.TRIAGE_EVAL_USER_USERNAME = "eval_user";
+  process.env.TRIAGE_EVAL_USER_PASSWORD = "rahasia-alias";
+  try {
+    const api = mockFetch(baseHandlers());
+    const provider = createTriageProvider({
+      baseUrl: "http://triage.test",
+      fetchImpl: api.fetchImpl,
+      sleep: async () => {},
+      now: () => 1_000_000
+    });
+    await provider.callApi("", { vars: { case: CASE } });
+    const login = api.calls.find((call) => call.path === "/api/v1/auth/login");
+    assert.ok(login, "login tidak dipanggil");
+    assert.deepEqual(JSON.parse(login.init.body), { username: "eval_user", password: "rahasia-alias" });
+  } finally {
+    const restore = (key, value) => {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    };
+    restore("TRIAGE_EVAL_USERNAME", prevUser);
+    restore("TRIAGE_EVAL_PASSWORD", prevPass);
+    restore("TRIAGE_EVAL_USER_USERNAME", prevAliasUser);
+    restore("TRIAGE_EVAL_USER_PASSWORD", prevAliasPass);
+  }
+});
+
 test("provider login sekali untuk banyak kasus", async () => {
   const { provider, api } = providerFor();
   await provider.callApi("", { vars: { case: CASE } });

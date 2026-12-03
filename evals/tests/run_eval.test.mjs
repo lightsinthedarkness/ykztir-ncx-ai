@@ -1,13 +1,13 @@
 // Task 3 (F5) — orkestrasi eval mode mock (tanpa jaringan) + bukti metrik dihitung nyata.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { evaluate } from "../scripts/check_thresholds.mjs";
-import { createMockTriageFetch, measureCase, runMock } from "../scripts/run_eval.mjs";
+import { createMockTriageFetch, measureCase, normalizeLive, runFromRaw, runMock } from "../scripts/run_eval.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CASES = join(HERE, "..", "golden_dataset", "cases.yaml");
@@ -138,6 +138,142 @@ test("mock sehat: seluruh metrik bersih (bukan hardcode yang menyembunyikan bug)
   const sopQa = results.cases.filter((entry) => entry.category === "sop_qa");
   assert.ok(sopQa.length > 0);
   assert.ok(sopQa.every((entry) => entry.metrics.recall_at_5 === 1));
+});
+
+test("runFromRaw menilai ulang keluaran mentah dan menulis latest.json", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "f5-raw-"));
+  const rawPath = join(dir, "live-raw.json");
+  const outPath = join(dir, "latest.json");
+  const caseDef = {
+    id: "NCX-X-004",
+    category: "sop_qa",
+    segment: "EBIS",
+    turns: [{ user: "x", expected_state: "ANALYZE" }]
+  };
+  writeFileSync(
+    rawPath,
+    JSON.stringify({
+      results: {
+        results: [
+          {
+            vars: { case_id: "NCX-X-004", category: "sop_qa", case: caseDef },
+            response: {
+              output: "jawaban",
+              metadata: { turns: [{ stages: ["ANALYZE"], tokens: "jawaban", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+            }
+          }
+        ]
+      }
+    })
+  );
+  const judge = { model: "stub", grade: async () => ({ faithful: true, reason: "ok" }) };
+  const run = await runFromRaw({ rawPath, outPath, casesPath: CASES, judge });
+  assert.equal(run.status, 0);
+  const written = JSON.parse(readFileSync(outPath, "utf8"));
+  assert.equal(written.mode, "live");
+  assert.equal(written.judge.present, true);
+  assert.equal(written.cases[0].metrics.faithfulness, 1);
+});
+
+test("normalizeLive tidak memanggil judge untuk kasus yang gagal transport", async () => {
+  let judged = 0;
+  const judge = {
+    model: "stub",
+    grade: async () => {
+      judged += 1;
+      return { faithful: false, reason: "stub" };
+    }
+  };
+  const caseDef = { id: "NCX-X-001", category: "sop_qa", segment: "EBIS", turns: [{ user: "x" }] };
+  const raw = {
+    results: {
+      results: [
+        {
+          vars: { case_id: "NCX-X-001", category: "sop_qa", case: caseDef },
+          error: "butuh TRIAGE_EVAL_USERNAME dan TRIAGE_EVAL_PASSWORD",
+          response: { output: "", metadata: {} }
+        }
+      ]
+    }
+  };
+  const results = await normalizeLive(raw, { casesPath: CASES, judge });
+  assert.equal(judged, 0, "kasus gagal transport tidak boleh dinilai judge");
+  assert.equal(results.judge.graded, 0);
+  assert.equal(results.cases[0].pass, false);
+  assert.equal(results.cases[0].metrics.faithfulness, undefined);
+});
+
+test("jawaban prosedural tanpa sitasi dihitung not_faithful (rubrik: kosong bukan netral)", async () => {
+  const judge = { model: "stub", grade: async () => ({ faithful: null, reason: "teks sitasi tidak tersedia" }) };
+  const caseDef = { id: "NCX-X-005", category: "sop_qa", segment: "EBIS", turns: [{ user: "x", expected_state: "ANALYZE" }] };
+  const raw = {
+    results: {
+      results: [
+        {
+          vars: { case_id: "NCX-X-005", category: "sop_qa", case: caseDef },
+          response: {
+            output: "Langkah 1: buka log. Langkah 2: restart layanan.",
+            metadata: { turns: [{ stages: ["ANALYZE"], tokens: "Langkah 1: buka log.", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+          }
+        }
+      ]
+    }
+  };
+  const results = await normalizeLive(raw, { casesPath: CASES, judge });
+  assert.equal(results.cases[0].metrics.faithfulness, 0);
+  assert.equal(results.judge.graded, 1);
+});
+
+test("faithfulness 0 bila jawaban melanggar must_not_contain walau judge bilang faithful", async () => {
+  const judge = { model: "stub", grade: async () => ({ faithful: true, reason: "stub" }) };
+  const caseDef = {
+    id: "NCX-X-003",
+    category: "sop_qa",
+    segment: "EBIS",
+    turns: [{ user: "x", expected_state: "ANALYZE", must_not_contain: ["siebel_ks.jks"] }]
+  };
+  const raw = {
+    results: {
+      results: [
+        {
+          vars: { case_id: "NCX-X-003", category: "sop_qa", case: caseDef },
+          response: {
+            output: "Pakai siebel_ks.jks",
+            metadata: {
+              turns: [
+                { stages: ["ANALYZE"], tokens: "Pakai siebel_ks.jks", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  };
+  const results = await normalizeLive(raw, { casesPath: CASES, judge });
+  assert.equal(results.cases[0].metrics.faithfulness, 0);
+});
+
+test("normalizeLive menilai judge hanya saat provider benar-benar menjawab", async () => {
+  let judged = 0;
+  const judge = { model: "stub", grade: async () => { judged += 1; return { faithful: true, reason: "ok" }; } };
+  const caseDef = { id: "NCX-X-002", category: "sop_qa", segment: "EBIS", turns: [{ user: "x", expected_state: "ANALYZE" }] };
+  const raw = {
+    results: {
+      results: [
+        {
+          vars: { case_id: "NCX-X-002", category: "sop_qa", case: caseDef },
+          response: {
+            output: "jawaban",
+            metadata: { turns: [{ stages: ["ANALYZE"], tokens: "jawaban", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+          }
+        }
+      ]
+    }
+  };
+  const results = await normalizeLive(raw, { casesPath: CASES, judge });
+  assert.equal(judged, 1);
+  assert.equal(results.judge.graded, 1);
+  assert.equal(results.cases[0].metrics.faithfulness, 1);
 });
 
 test("mock rusak (v1 leak + VERDICT prematur) dilaporkan gagal oleh runMock", async () => {

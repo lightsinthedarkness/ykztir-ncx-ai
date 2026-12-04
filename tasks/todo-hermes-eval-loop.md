@@ -31,7 +31,7 @@
 - [x] **Task 3** — Dual-Mode `TraceEvaluator` (`LocalJudgeEvaluator` + `JevClient::score` Exception E1 di `crates/triage-engine/src/jev/score.rs`).
   - Acceptance: E1 `Score` 100% di dalam `crates/triage-engine/src/jev/**` (0 diff `CONSTRAINTS.md`), test redaksi di `tests/jev_redaction_test.rs`; `LocalJudgeEvaluator` pakai `build_pinned_local_client` + cap 256 KiB + `<think>` stripping + fail-closed `None`; wajib fallback offline (`judge_fallback = true`).
   - Verify: `cargo test -p triage-engine jev_redaction` + `cargo test -p hermes-eval evaluator`.
-- [ ] **Task 4** — `SkillProposalEngine` + IP/Advisory Guard + Isolated Worktree `LocalBranchPrSink` & `HttpGitPrSink`.
+- [x] **Task 4** — `SkillProposalEngine` + IP/Advisory Guard + Isolated Worktree `LocalBranchPrSink` & `HttpGitPrSink`.
   - Acceptance: exact ASCII allowlist + reject `soul.md`/`SOUL.MD`/`CONSTRAINTS.md`/`\`/`..`/ADS (`PROPOSAL_TARGET_FORBIDDEN`); detektor IPv4/IPv6 + advisory disclaimer eksplisit; real temp `git` repo test (`git worktree add -b` di `TempDir`, `-c core.hooksPath=/dev/null`, `GIT_TERMINAL_PROMPT=0`, RAII `worktree remove --force`, `main` 0 perubahan); `HttpGitPrSink` HTTPS-only non-loopback + cap 256 KiB + 0 auto-merge.
   - Verify: `cargo test -p hermes-eval proposal`.
 - [ ] **Task 5** — Admin REST API di `triage-engine` (`GET /eval-runs`, `GET /skill-proposals`, `POST /skill-proposals/{id}/benchmark`, `POST /skill-proposals/{id}/review`).

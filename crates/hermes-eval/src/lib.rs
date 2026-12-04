@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod evaluator;
+pub mod proposal;
 pub mod sampler;
 pub mod source;
 
@@ -14,6 +15,11 @@ pub use config::{
 pub use evaluator::{
     parse_judge_json, strip_think_blocks, EvalVerdict, JevScoreEvaluator, LocalJudgeConfig,
     LocalJudgeEvaluator, TraceEvaluator, MAX_JUDGE_RESPONSE_BYTES,
+};
+pub use proposal::{
+    contains_forbidden_ip, validate_branch_name, validate_proposed_skill_content, GitPrSink,
+    HttpGitPrConfig, HttpGitPrSink, LocalBranchPrSink, PrSubmission, ProposalCluster,
+    ProposedSkillChange, SkillProposalEngine, MAX_GIT_PR_RESPONSE_BYTES,
 };
 pub use sampler::{SampledTrace, TraceCandidate, TraceSampler};
 pub use source::{

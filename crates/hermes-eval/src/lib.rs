@@ -2,6 +2,7 @@
 //! (`F6-hermes-eval-loop`, 100% Pure Rust, Zero Direct DB / Zero Auto-Merge).
 
 pub mod config;
+pub mod evaluator;
 pub mod sampler;
 pub mod source;
 
@@ -9,6 +10,10 @@ pub use config::{
     HermesConfig, DEFAULT_BATCH_LIMIT, DEFAULT_EVALUATOR_VERSION, DEFAULT_MIN_CLUSTER_SIZE,
     DEFAULT_PASS_SAMPLE_RATE_BPS, MAX_PASS_SAMPLE_RATE_BPS, MIN_INTERVAL_SECS,
     MIN_PASS_SAMPLE_RATE_BPS,
+};
+pub use evaluator::{
+    parse_judge_json, strip_think_blocks, EvalVerdict, JevScoreEvaluator, LocalJudgeConfig,
+    LocalJudgeEvaluator, TraceEvaluator, MAX_JUDGE_RESPONSE_BYTES,
 };
 pub use sampler::{SampledTrace, TraceCandidate, TraceSampler};
 pub use source::{

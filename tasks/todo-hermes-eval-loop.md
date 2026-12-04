@@ -28,7 +28,7 @@
 - [x] **Task 2** — Scaffold `crates/hermes-eval` + `build_pinned_local_client` + `HermesConfig` + `TraceSampler` + `PostgresTraceSource` & `LangfuseTraceSource`.
   - Acceptance: 100% fail + 10–20% pass deterministik (`1000..=2000` bps); dedup; derivasi sinyal Postgres terdokumentasi & teruji; `build_pinned_local_client` (loopback/RFC1918/ULA only, blokir publik/IMDS/link-local) + cap 2 MiB; `zero_db_policy` mencakup `crates/hermes-eval` & `0 openssl-sys`.
   - Verify: `cargo test -p hermes-eval` + `cargo test zero_db_policy`.
-- [ ] **Task 3** — Dual-Mode `TraceEvaluator` (`LocalJudgeEvaluator` + `JevClient::score` Exception E1 di `crates/triage-engine/src/jev/score.rs`).
+- [x] **Task 3** — Dual-Mode `TraceEvaluator` (`LocalJudgeEvaluator` + `JevClient::score` Exception E1 di `crates/triage-engine/src/jev/score.rs`).
   - Acceptance: E1 `Score` 100% di dalam `crates/triage-engine/src/jev/**` (0 diff `CONSTRAINTS.md`), test redaksi di `tests/jev_redaction_test.rs`; `LocalJudgeEvaluator` pakai `build_pinned_local_client` + cap 256 KiB + `<think>` stripping + fail-closed `None`; wajib fallback offline (`judge_fallback = true`).
   - Verify: `cargo test -p triage-engine jev_redaction` + `cargo test -p hermes-eval evaluator`.
 - [ ] **Task 4** — `SkillProposalEngine` + IP/Advisory Guard + Isolated Worktree `LocalBranchPrSink` & `HttpGitPrSink`.

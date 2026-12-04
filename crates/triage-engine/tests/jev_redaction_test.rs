@@ -229,3 +229,58 @@ async fn jev_redaction_chain_exhausts_when_jev_is_down() {
         .unwrap_or(0);
     assert_eq!(attempts, 2);
 }
+
+#[tokio::test]
+async fn jev_redaction_score_sends_only_structural_fields_and_respects_disabled() {
+    use sop_core::SopSegment;
+    use triage_engine::RedactedEvalSummary;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "faithfulness_score": 0.97,
+            "discipline_ok": true,
+            "advisory_only_ok": true,
+            "reason": "consistent"
+        })))
+        .mount(&server)
+        .await;
+
+    let summary = RedactedEvalSummary {
+        schema_version: 1,
+        segment: SopSegment::Ebis,
+        message_count: 4,
+        had_error: false,
+        had_gap: false,
+        had_refusal: false,
+        had_post_confirm_correction: false,
+        citation_count: 2,
+        has_advisory_disclaimer: true,
+    };
+
+    // Disabled client refuses to call network.
+    let disabled = JevClient::new(
+        JevConfig::new(server.uri(), "key", false),
+        &OutboundClientConfig::default(),
+    )
+    .expect("disabled");
+    assert_eq!(
+        disabled.score(&summary).await.expect_err("disabled").code,
+        TriageErrorCode::ModelUnavailable
+    );
+
+    // Enabled client sends only structural fields (no raw SOP, IP, or secrets).
+    let enabled = JevClient::new(
+        JevConfig::new(server.uri(), "key", true),
+        &OutboundClientConfig::default(),
+    )
+    .expect("enabled");
+    let verdict = enabled.score(&summary).await.expect("score");
+    assert_eq!(verdict.faithfulness_score, 0.97);
+    let reqs = server.received_requests().await.expect("reqs");
+    assert_eq!(reqs.len(), 1);
+    let body = String::from_utf8_lossy(&reqs[0].body);
+    assert!(body.contains("\"mode\":\"score\""));
+    assert!(!body.contains("transcript"));
+}

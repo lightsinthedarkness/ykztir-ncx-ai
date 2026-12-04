@@ -1,0 +1,265 @@
+//! Default 100% offline Local LLM Judge (`spec §4.3`, `§2 H5`):
+//! Uses `build_pinned_local_client` + `read_bounded_body(256 KiB)`, `temperature = 0`,
+//! `max_tokens = 512`, `<think>` stripping, and fail-closed `faithfulness_score: None` on parse error.
+
+use serde::Deserialize;
+use serde_json::json;
+use sop_core::scrub_secrets;
+use triage_engine::{
+    build_pinned_local_client, read_bounded_body, FailureCategory, OutboundClientConfig,
+    TriageError, TriageErrorCode,
+};
+
+use crate::evaluator::{EvalVerdict, TraceEvaluator};
+use crate::sampler::TraceCandidate;
+
+pub const MAX_JUDGE_RESPONSE_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct LocalJudgeConfig {
+    pub base_url: String,
+    pub model: String,
+    pub http: OutboundClientConfig,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalJudgeEvaluator {
+    client: reqwest::Client,
+    base_url: String,
+    model: String,
+}
+
+impl LocalJudgeEvaluator {
+    pub fn new(cfg: LocalJudgeConfig) -> Result<Self, TriageError> {
+        let client = build_pinned_local_client(&cfg.base_url, &cfg.http)?;
+        Ok(Self {
+            client,
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            model: cfg.model,
+        })
+    }
+}
+
+/// Removes `<think>...</think>` reasoning blocks emitted by local Qwen3/reasoning models.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 7..];
+        if let Some(end) = after.find("</think>") {
+            rest = &after[end + 8..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionEnvelope {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatMessageBody,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessageBody {
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JudgeJson {
+    faithful: Option<bool>,
+    faithfulness_score: Option<f32>,
+    #[serde(default = "default_true")]
+    discipline_ok: bool,
+    #[serde(default = "default_true")]
+    advisory_only_ok: bool,
+    failure_category: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_category(raw: Option<&str>) -> Option<FailureCategory> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "citation_gap" => Some(FailureCategory::CitationGap),
+        "hallucination" => Some(FailureCategory::Hallucination),
+        "premature_verdict" => Some(FailureCategory::PrematureVerdict),
+        "formatting_loss" => Some(FailureCategory::FormattingLoss),
+        "refusal_false_positive" => Some(FailureCategory::RefusalFalsePositive),
+        "other" => Some(FailureCategory::Other),
+        _ => None,
+    }
+}
+
+/// Parses a judge response strictly; returns `faithfulness_score: None` (unmeasured, fail-closed)
+/// if no valid JSON object is found or the score is out of range.
+pub fn parse_judge_json(raw: &str, provider: &str) -> EvalVerdict {
+    let cleaned = strip_think_blocks(raw);
+    let trimmed = cleaned.trim();
+    // Locate the last balanced JSON object in the cleaned output.
+    let candidate = trimmed
+        .rfind('}')
+        .and_then(|end| trimmed[..=end].rfind('{').map(|start| &trimmed[start..=end]));
+
+    if let Some(slice) = candidate {
+        if let Ok(parsed) = serde_json::from_str::<JudgeJson>(slice) {
+            let score = match (parsed.faithfulness_score, parsed.faithful) {
+                (Some(s), _) if s.is_finite() && (0.0..=1.0).contains(&s) => Some(s),
+                (None, Some(true)) => Some(1.0),
+                (None, Some(false)) => Some(0.0),
+                _ => None,
+            };
+            return EvalVerdict {
+                judge_provider: provider.to_string(),
+                judge_fallback: false,
+                faithfulness_score: score,
+                discipline_ok: parsed.discipline_ok,
+                advisory_only_ok: parsed.advisory_only_ok,
+                failure_category: parse_category(parsed.failure_category.as_deref()),
+                reason: scrub_secrets(&parsed.reason).chars().take(500).collect(),
+            };
+        }
+    }
+
+    EvalVerdict {
+        judge_provider: provider.to_string(),
+        judge_fallback: false,
+        faithfulness_score: None,
+        discipline_ok: true,
+        advisory_only_ok: true,
+        failure_category: None,
+        reason: "unmeasured: malformed judge JSON".to_string(),
+    }
+}
+
+#[async_trait::async_trait]
+impl TraceEvaluator for LocalJudgeEvaluator {
+    async fn evaluate(&self, candidate: &TraceCandidate) -> Result<EvalVerdict, TriageError> {
+        let scrubbed_excerpt = scrub_secrets(&candidate.transcript_excerpt);
+        let prompt = format!(
+            "Evaluate this MO NCX triage session excerpt strictly as JSON.\n\
+             Return ONLY JSON: {{\"faithfulness_score\": 0.0-1.0, \"discipline_ok\": bool, \"advisory_only_ok\": bool, \"failure_category\": null|\"citation_gap\"|\"hallucination\"|\"premature_verdict\"|\"formatting_loss\"|\"refusal_false_positive\"|\"other\", \"reason\": \"short\"}}\n\
+             Segment: {:?}, had_error: {}, had_gap: {}, had_refusal: {}\n\
+             Excerpt:\n{}",
+            candidate.segment,
+            candidate.had_error,
+            candidate.had_gap,
+            candidate.had_refusal,
+            scrubbed_excerpt
+        );
+
+        let body = json!({
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": 512,
+            "messages": [
+                {"role": "system", "content": "You are a strict MO NCX SOP triage evaluator. Respond with JSON only."},
+                {"role": "user", "content": prompt}
+            ]
+        });
+
+        let url = format!("{}/v1/chat/completions", self.base_url);
+        let mut resp = self.client.post(&url).json(&body).send().await.map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::ModelUnavailable,
+                "local judge request failed",
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err(TriageError::new(
+                TriageErrorCode::ModelUnavailable,
+                format!("local judge returned HTTP {}", resp.status().as_u16()),
+            ));
+        }
+        let bytes = read_bounded_body(&mut resp, MAX_JUDGE_RESPONSE_BYTES).await?;
+        let env: ChatCompletionEnvelope = serde_json::from_slice(&bytes).map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::ModelUnavailable,
+                "local judge returned invalid OpenAI envelope",
+            )
+        })?;
+        let content = env
+            .choices
+            .first()
+            .map(|c| c.message.content.as_str())
+            .unwrap_or("");
+        Ok(parse_judge_json(content, "local"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use sop_core::SopSegment;
+    use uuid::Uuid;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sample_candidate() -> TraceCandidate {
+        TraceCandidate {
+            session_id: Uuid::new_v4(),
+            segment: SopSegment::Ebis,
+            had_error: false,
+            had_gap: true,
+            had_refusal: false,
+            had_post_confirm_correction: false,
+            message_count: 3,
+            transcript_excerpt: "user: keytool -storepass secret123".to_string(),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn parse_judge_json_strips_think_and_fails_closed_on_malformed() {
+        let with_think = "<think>reasoning...</think> {\"faithfulness_score\": 0.4, \"discipline_ok\": true, \"advisory_only_ok\": true, \"failure_category\": \"citation_gap\", \"reason\": \"no doc cited\"}";
+        let v = parse_judge_json(with_think, "local");
+        assert_eq!(v.faithfulness_score, Some(0.4));
+        assert_eq!(v.failure_category, Some(FailureCategory::CitationGap));
+        assert!(v.is_failure());
+
+        let broken = "<think>cutoff without closing";
+        let v2 = parse_judge_json(broken, "local");
+        assert_eq!(v2.faithfulness_score, None);
+    }
+
+    #[tokio::test]
+    async fn local_judge_calls_wiremock_and_scrubs_request_and_reason() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"faithfulness_score\": 0.98, \"discipline_ok\": true, \"advisory_only_ok\": true, \"failure_category\": null, \"reason\": \"grounded\"}"
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let eval = LocalJudgeEvaluator::new(LocalJudgeConfig {
+            base_url: server.uri(),
+            model: "local-test".to_string(),
+            http: OutboundClientConfig::default(),
+        })
+        .expect("eval");
+        let verdict = eval.evaluate(&sample_candidate()).await.expect("evaluate");
+        assert_eq!(verdict.faithfulness_score, Some(0.98));
+        assert!(!verdict.is_failure());
+
+        let reqs = server.received_requests().await.expect("reqs");
+        let body_text = String::from_utf8_lossy(&reqs[0].body);
+        assert!(!body_text.contains("secret123"), "secret must be scrubbed");
+    }
+}

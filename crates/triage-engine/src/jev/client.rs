@@ -115,6 +115,7 @@ pub struct JevAnswer {
     pub request_id: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct JevClient {
     http: reqwest::Client,
     config: JevConfig,
@@ -153,6 +154,10 @@ impl JevClient {
 
     pub fn config(&self) -> &JevConfig {
         &self.config
+    }
+
+    pub(super) fn http_client(&self) -> &reqwest::Client {
+        &self.http
     }
 
     /// Sends one redacted payload. Any transport/protocol problem becomes

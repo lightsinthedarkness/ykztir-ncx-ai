@@ -3,8 +3,10 @@
 //! Offline-first PostgreSQL canonical store with append-only provenance (`TemporalMemoryRepository`
 //! intentionally exposes no delete method) plus optional pinned Graphiti HTTP sidecar sync.
 
+pub mod graphiti_http;
 pub mod repo_memory;
 pub mod repo_postgres;
+pub mod service;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -350,8 +352,17 @@ pub trait TemporalMemoryRepository: Send + Sync {
     async fn health_counts(&self) -> Result<MemoryHealthCounts, TriageError>;
 }
 
+pub use graphiti_http::{
+    GraphitiSidecarClient, GraphitiSidecarConfig, DEFAULT_GRAPHITI_GROUP_ID,
+    DEFAULT_GRAPHITI_TIMEOUT_MS, MAX_GRAPHITI_RESPONSE_BYTES, MAX_GRAPHITI_TIMEOUT_MS,
+    MIN_GRAPHITI_TIMEOUT_MS,
+};
 pub use repo_memory::InMemoryTemporalMemoryRepository;
 pub use repo_postgres::SqlxTemporalMemoryRepository;
+pub use service::{
+    extract_ncx_error_tokens, EvalProposalProvenance, EvalProvenanceSyncInput, MemoryHealthReport,
+    ProvenanceQueryInput, SopArchiveSyncInput, SopRevisionSyncInput, TemporalMemoryService,
+};
 
 #[cfg(test)]
 mod tests {

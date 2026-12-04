@@ -196,6 +196,71 @@ impl LockoutConfig {
     }
 }
 
+/// Optional Graphiti bi-temporal sidecar configuration (spec F7 §4).
+///
+/// Unset `base_url` selects pure PostgreSQL bi-temporal mode (100% offline default).
+#[derive(Clone, PartialEq, Eq)]
+pub struct GraphitiConfig {
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub timeout_ms: u64,
+    pub group_id: String,
+}
+
+impl Default for GraphitiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            api_key: None,
+            timeout_ms: crate::memory::DEFAULT_GRAPHITI_TIMEOUT_MS,
+            group_id: crate::memory::DEFAULT_GRAPHITI_GROUP_ID.to_string(),
+        }
+    }
+}
+
+impl fmt::Debug for GraphitiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphitiConfig")
+            .field("base_url", &self.base_url.as_ref().map(|_| "<REDACTED>"))
+            .field("api_key", &self.api_key.as_ref().map(|_| "<REDACTED>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .field("group_id", &self.group_id)
+            .finish()
+    }
+}
+
+impl GraphitiConfig {
+    pub fn validate(&self) -> Result<(), TriageError> {
+        if let Some(ref url) = self.base_url {
+            validate_url("TRIAGE_GRAPHITI_BASE_URL", url, &["http://", "https://"])?;
+        }
+        if !(crate::memory::MIN_GRAPHITI_TIMEOUT_MS..=crate::memory::MAX_GRAPHITI_TIMEOUT_MS)
+            .contains(&self.timeout_ms)
+        {
+            return Err(invalid_config(
+                "TRIAGE_GRAPHITI_TIMEOUT_MS must be within 1000..=30000",
+            ));
+        }
+        if !crate::memory::graphiti_http::is_valid_group_id(&self.group_id) {
+            return Err(invalid_config(
+                "TRIAGE_GRAPHITI_GROUP_ID must be 1..=64 ASCII alphanumeric, '-' or '_' characters",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_sidecar_config(&self) -> Option<crate::memory::GraphitiSidecarConfig> {
+        self.base_url
+            .as_ref()
+            .map(|base_url| crate::memory::GraphitiSidecarConfig {
+                base_url: base_url.clone(),
+                api_key: self.api_key.clone(),
+                timeout_ms: self.timeout_ms,
+                group_id: self.group_id.clone(),
+            })
+    }
+}
+
 /// Validated runtime configuration.
 pub struct TriageConfig {
     pub bind_addr: SocketAddr,
@@ -219,6 +284,7 @@ pub struct TriageConfig {
     pub rate_limit: RateLimitConfig,
     pub lockout: LockoutConfig,
     pub http: OutboundClientConfig,
+    pub graphiti: GraphitiConfig,
 }
 
 impl fmt::Debug for TriageConfig {
@@ -251,6 +317,7 @@ impl fmt::Debug for TriageConfig {
             .field("rate_limit", &self.rate_limit)
             .field("lockout", &self.lockout)
             .field("http", &self.http)
+            .field("graphiti", &self.graphiti)
             .finish()
     }
 }
@@ -483,6 +550,17 @@ impl TriageConfig {
             rate_limit,
             lockout,
             http,
+            graphiti: GraphitiConfig {
+                base_url: raw_value(lk, "TRIAGE_GRAPHITI_BASE_URL"),
+                api_key: raw_value(lk, "TRIAGE_GRAPHITI_API_KEY"),
+                timeout_ms: u64_value(
+                    lk,
+                    "TRIAGE_GRAPHITI_TIMEOUT_MS",
+                    crate::memory::DEFAULT_GRAPHITI_TIMEOUT_MS,
+                )?,
+                group_id: raw_value(lk, "TRIAGE_GRAPHITI_GROUP_ID")
+                    .unwrap_or_else(|| crate::memory::DEFAULT_GRAPHITI_GROUP_ID.to_string()),
+            },
         };
         config.validate()?;
         Ok(config)
@@ -575,6 +653,7 @@ impl TriageConfig {
         self.rate_limit.validate()?;
         self.lockout.validate()?;
         self.http.validate()?;
+        self.graphiti.validate()?;
         Ok(())
     }
 }

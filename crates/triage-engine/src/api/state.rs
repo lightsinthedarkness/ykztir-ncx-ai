@@ -20,6 +20,7 @@ use crate::db::pool::Database;
 use crate::db::repositories::assets::AssetRepository;
 use crate::db::repositories::documents::DocumentRepository;
 use crate::db::repositories::gaps::GapRepository;
+use crate::db::repositories::hermes::HermesRepository;
 use crate::db::repositories::sessions::SessionRepository;
 use crate::db::UserRepository;
 use crate::error::{TriageError, TriageErrorCode};
@@ -36,6 +37,7 @@ pub struct ApiState {
     pub documents: Arc<dyn DocumentRepository>,
     pub assets: Arc<dyn AssetRepository>,
     pub gaps: Arc<dyn GapRepository>,
+    pub hermes: Arc<dyn HermesRepository>,
     pub sessions: Arc<dyn SessionRepository>,
     pub retriever: Arc<dyn SopRetriever>,
     pub vector_store: Arc<dyn SopVectorStore>,
@@ -67,6 +69,7 @@ impl ApiState {
             ),
             assets: Arc::new(crate::db::repositories::assets::InMemoryAssetRepository::new()),
             gaps: Arc::new(crate::db::repositories::gaps::InMemoryGapRepository::new()),
+            hermes: Arc::new(crate::db::repositories::hermes::InMemoryHermesRepository::new()),
             sessions: Arc::new(crate::db::repositories::sessions::InMemorySessionRepository::new()),
             retriever: Arc::new(crate::retrieval::StaticRetriever::default()),
             vector_store: Arc::new(crate::api::state::NoopVectorStore),
@@ -92,6 +95,11 @@ impl ApiState {
         self.documents = documents;
         self.assets = assets;
         self.gaps = gaps;
+        self
+    }
+
+    pub fn with_hermes(mut self, hermes: Arc<dyn HermesRepository>) -> Self {
+        self.hermes = hermes;
         self
     }
 

@@ -8,7 +8,7 @@ use axum::routing::{get, patch, post};
 use axum::Router;
 use uuid::Uuid;
 
-use crate::api::handlers::{admin, assets, audit, auth, gaps, health, sessions};
+use crate::api::handlers::{admin, assets, audit, auth, gaps, health, hermes, sessions};
 use crate::api::state::ApiState;
 use crate::api::static_portal;
 
@@ -70,7 +70,20 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/admin/gaps", get(gaps::list_gaps))
         .route("/api/v1/admin/gaps/{gap_id}", patch(gaps::update_gap))
         .route("/api/v1/admin/audit", get(audit::list_audit))
-        .route("/api/v1/admin/audit/verify", get(audit::verify_audit));
+        .route("/api/v1/admin/audit/verify", get(audit::verify_audit))
+        .route("/api/v1/admin/eval-runs", get(hermes::list_eval_runs))
+        .route(
+            "/api/v1/admin/skill-proposals",
+            get(hermes::list_skill_proposals),
+        )
+        .route(
+            "/api/v1/admin/skill-proposals/{proposal_id}/benchmark",
+            post(hermes::record_proposal_benchmark),
+        )
+        .route(
+            "/api/v1/admin/skill-proposals/{proposal_id}/review",
+            post(hermes::review_skill_proposal),
+        );
     // Module #4 portal: mounted only when the operator points `TRIAGE_PORTAL_STATIC_DIR`
     // at an absolute `web/dist` (spec S1–S5). API routes above are untouched.
     if state.portal_static_dir.is_some() {

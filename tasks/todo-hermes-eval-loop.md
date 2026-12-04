@@ -34,7 +34,7 @@
 - [x] **Task 4** — `SkillProposalEngine` + IP/Advisory Guard + Isolated Worktree `LocalBranchPrSink` & `HttpGitPrSink`.
   - Acceptance: exact ASCII allowlist + reject `soul.md`/`SOUL.MD`/`CONSTRAINTS.md`/`\`/`..`/ADS (`PROPOSAL_TARGET_FORBIDDEN`); detektor IPv4/IPv6 + advisory disclaimer eksplisit; real temp `git` repo test (`git worktree add -b` di `TempDir`, `-c core.hooksPath=/dev/null`, `GIT_TERMINAL_PROMPT=0`, RAII `worktree remove --force`, `main` 0 perubahan); `HttpGitPrSink` HTTPS-only non-loopback + cap 256 KiB + 0 auto-merge.
   - Verify: `cargo test -p hermes-eval proposal`.
-- [ ] **Task 5** — Admin REST API di `triage-engine` (`GET /eval-runs`, `GET /skill-proposals`, `POST /skill-proposals/{id}/benchmark`, `POST /skill-proposals/{id}/review`).
+- [x] **Task 5** — Admin REST API di `triage-engine` (`GET /eval-runs`, `GET /skill-proposals`, `POST /skill-proposals/{id}/benchmark`, `POST /skill-proposals/{id}/review`).
   - Acceptance: `RequireAdmin` (`403 FORBIDDEN` + `AUTHZ_DENIED` audit untuk `user_kantor`); `PageCursor` keyset; `SELECT ... FOR UPDATE` anti-TOCTOU; `409 PROPOSAL_BENCHMARK_REQUIRED`; `409 PROPOSAL_REVIEW_CONFLICT`; `404 PROPOSAL_NOT_FOUND`; `rejected` sah dari `pending_benchmark`; `note_present: bool` & `audit_log` hash-chain verify PASS.
   - Verify: `cargo test -p triage-engine hermes_api`.
 - [ ] **Task 6** — `hermes-eval-daemon` CLI (`--once` exit 0/1, `--interval-secs >= 60`) + E2E Integration Test + State Docs & Full Gate.

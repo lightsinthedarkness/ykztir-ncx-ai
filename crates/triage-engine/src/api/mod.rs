@@ -31,6 +31,7 @@ use crate::db::pool::{Database, DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTI
 use crate::db::repositories::assets::SqlxAssetRepository;
 use crate::db::repositories::documents::SqlxDocumentRepository;
 use crate::db::repositories::gaps::SqlxGapRepository;
+use crate::db::repositories::hermes::SqlxHermesRepository;
 use crate::db::repositories::refresh_tokens::SqlxRefreshTokenRepository;
 use crate::db::repositories::sessions::SqlxSessionRepository;
 use crate::db::repositories::users::SqlxUserRepository;
@@ -78,6 +79,7 @@ pub async fn run_api() -> Result<(), TriageError> {
     let documents = Arc::new(SqlxDocumentRepository::new(pool.clone()));
     let assets = Arc::new(SqlxAssetRepository::new(pool.clone()));
     let gaps = Arc::new(SqlxGapRepository::new(pool.clone()));
+    let hermes = Arc::new(SqlxHermesRepository::new(pool.clone()));
     let audit_store = Arc::new(PostgresAuditStore::new(pool));
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(audit_store.clone()));
     let audit_reader: Arc<dyn AuditStore> = audit_store;
@@ -95,6 +97,7 @@ pub async fn run_api() -> Result<(), TriageError> {
     let (retriever, vector_store) = build_retrieval_stack()?;
     let mut state = ApiState::new(app_state, config.assets_root.clone())
         .with_dependencies(documents, assets, gaps)
+        .with_hermes(hermes)
         .with_sessions(sessions)
         .with_retrieval(retriever, vector_store)
         .with_auth_service(auth_service)

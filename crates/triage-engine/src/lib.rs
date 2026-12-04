@@ -23,14 +23,18 @@ pub mod state;
 pub mod telemetry;
 
 pub use agent::{
-    estimate_tokens, frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, ChatMessage, ChatRole,
+    estimate_tokens, format_system_prompt_prefix, frame_sop_chunk, frame_untrusted_log_paste,
+    is_valid_sha256_hex, parse_skill_frontmatter, skill_filename_for_segment,
+    skill_target_path_for_segment, validate_skill_target_path, AgentLoop, ChatMessage, ChatRole,
     CompactionInput, CompactionOutcome, CompletionRequest, CompletionResponse, CompletionStream,
-    ContextCompactor, ConversationTurn, LocalModelClient, LoopClock, LoopOutcome, LoopToolExecutor,
-    LoopToolResult, MonotonicClock, OpenAiCompatConfig, ParseOutcome, ParsedToolCall, PromptChunk,
-    ProviderChain, ProviderFallback, ReceiptChain, SecretStreamScrubber, SessionDigest, TokenSink,
-    ToolCall, ToolCallParser, ToolObservation, ToolParseError, ToolReceipt, ToolSpec,
-    TriageModelClient, TurnInput, TurnRole, MAX_ARGUMENTS_BYTES, MAX_DIGEST_BULLETS,
-    MAX_JSON_DEPTH, MAX_JSON_KEYS, MAX_PENDING_CHARS, STREAM_CHANNEL_CAPACITY,
+    ContextCompactor, ConversationTurn, LoadedPromptContext, LocalModelClient, LoopClock,
+    LoopOutcome, LoopToolExecutor, LoopToolResult, MonotonicClock, OpenAiCompatConfig,
+    ParseOutcome, ParsedToolCall, PromptChunk, ProviderChain, ProviderFallback, ReceiptChain,
+    SecretStreamScrubber, SessionDigest, SkillFrontmatter, SkillLoader, TokenSink, ToolCall,
+    ToolCallParser, ToolObservation, ToolParseError, ToolReceipt, ToolSpec, TriageModelClient,
+    TurnInput, TurnRole, ALLOWED_SKILL_TARGETS, MAX_ARGUMENTS_BYTES, MAX_DIGEST_BULLETS,
+    MAX_JSON_DEPTH, MAX_JSON_KEYS, MAX_PENDING_CHARS, MAX_SKILL_BYTES, MAX_SOUL_BYTES,
+    STREAM_CHANNEL_CAPACITY,
 };
 pub use api::{run_api, ApiState};
 pub use assets::{

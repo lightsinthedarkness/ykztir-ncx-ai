@@ -48,12 +48,17 @@ pub enum TriageErrorCode {
     ToolNotAllowed,
     ToolValidationFailed,
     ConfigInvalid,
+    SoulIntegrityMismatch,
+    ProposalNotFound,
+    ProposalReviewConflict,
+    ProposalBenchmarkRequired,
+    ProposalTargetForbidden,
     Internal,
 }
 
 impl TriageErrorCode {
     /// Every code, in declaration order, for exhaustive mapping tests.
-    pub const ALL: [TriageErrorCode; 33] = [
+    pub const ALL: [TriageErrorCode; 38] = [
         TriageErrorCode::InvalidArgument,
         TriageErrorCode::InvalidCredentials,
         TriageErrorCode::Unauthorized,
@@ -86,6 +91,11 @@ impl TriageErrorCode {
         TriageErrorCode::ToolNotAllowed,
         TriageErrorCode::ToolValidationFailed,
         TriageErrorCode::ConfigInvalid,
+        TriageErrorCode::SoulIntegrityMismatch,
+        TriageErrorCode::ProposalNotFound,
+        TriageErrorCode::ProposalReviewConflict,
+        TriageErrorCode::ProposalBenchmarkRequired,
+        TriageErrorCode::ProposalTargetForbidden,
         TriageErrorCode::Internal,
     ];
 
@@ -123,6 +133,11 @@ impl TriageErrorCode {
             TriageErrorCode::ToolNotAllowed => "TOOL_NOT_ALLOWED",
             TriageErrorCode::ToolValidationFailed => "TOOL_VALIDATION_FAILED",
             TriageErrorCode::ConfigInvalid => "CONFIG_INVALID",
+            TriageErrorCode::SoulIntegrityMismatch => "SOUL_INTEGRITY_MISMATCH",
+            TriageErrorCode::ProposalNotFound => "PROPOSAL_NOT_FOUND",
+            TriageErrorCode::ProposalReviewConflict => "PROPOSAL_REVIEW_CONFLICT",
+            TriageErrorCode::ProposalBenchmarkRequired => "PROPOSAL_BENCHMARK_REQUIRED",
+            TriageErrorCode::ProposalTargetForbidden => "PROPOSAL_TARGET_FORBIDDEN",
             TriageErrorCode::Internal => "INTERNAL",
         }
     }
@@ -130,7 +145,9 @@ impl TriageErrorCode {
     /// HTTP status per spec §11 (single source of truth).
     pub fn http_status(self) -> StatusCode {
         match self {
-            TriageErrorCode::InvalidArgument => StatusCode::BAD_REQUEST,
+            TriageErrorCode::InvalidArgument | TriageErrorCode::ProposalTargetForbidden => {
+                StatusCode::BAD_REQUEST
+            }
             TriageErrorCode::InvalidCredentials
             | TriageErrorCode::Unauthorized
             | TriageErrorCode::InvalidRefreshToken
@@ -140,11 +157,14 @@ impl TriageErrorCode {
             | TriageErrorCode::DocumentNotFound
             | TriageErrorCode::AssetNotFound
             | TriageErrorCode::GapNotFound
+            | TriageErrorCode::ProposalNotFound
             | TriageErrorCode::AssetStorageUnsupported => StatusCode::NOT_FOUND,
             TriageErrorCode::StageConflict
             | TriageErrorCode::StaleVersionRejected
             | TriageErrorCode::SchemaMismatch
-            | TriageErrorCode::ReviewConflict => StatusCode::CONFLICT,
+            | TriageErrorCode::ReviewConflict
+            | TriageErrorCode::ProposalReviewConflict
+            | TriageErrorCode::ProposalBenchmarkRequired => StatusCode::CONFLICT,
             TriageErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             TriageErrorCode::SlotIncomplete
             | TriageErrorCode::StageStalled
@@ -164,6 +184,7 @@ impl TriageErrorCode {
             TriageErrorCode::TurnTimeout => StatusCode::GATEWAY_TIMEOUT,
             TriageErrorCode::AuditChainBroken
             | TriageErrorCode::ConfigInvalid
+            | TriageErrorCode::SoulIntegrityMismatch
             | TriageErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

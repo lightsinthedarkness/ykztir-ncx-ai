@@ -207,6 +207,9 @@ pub struct TriageConfig {
     pub refresh_token_ttl_secs: u64,
     pub assets_root: PathBuf,
     pub portal_static_dir: Option<PathBuf>,
+    pub soul_path: Option<PathBuf>,
+    pub skills_dir: Option<PathBuf>,
+    pub soul_sha256: Option<String>,
     pub sample_ratio: f32,
     pub otlp_endpoint: Option<String>,
     pub langfuse_host: Option<String>,
@@ -230,6 +233,9 @@ impl fmt::Debug for TriageConfig {
             .field("refresh_token_ttl_secs", &self.refresh_token_ttl_secs)
             .field("assets_root", &self.assets_root)
             .field("portal_static_dir", &self.portal_static_dir)
+            .field("soul_path", &self.soul_path)
+            .field("skills_dir", &self.skills_dir)
+            .field("soul_sha256", &self.soul_sha256)
             .field("sample_ratio", &self.sample_ratio)
             .field(
                 "otlp_endpoint",
@@ -465,6 +471,9 @@ impl TriageConfig {
             )?,
             assets_root: PathBuf::from(required(lk, "TRIAGE_ASSETS_ROOT")?),
             portal_static_dir: raw_value(lk, "TRIAGE_PORTAL_STATIC_DIR").map(PathBuf::from),
+            soul_path: raw_value(lk, "TRIAGE_SOUL_PATH").map(PathBuf::from),
+            skills_dir: raw_value(lk, "TRIAGE_SKILLS_DIR").map(PathBuf::from),
+            soul_sha256: raw_value(lk, "TRIAGE_SOUL_SHA256"),
             sample_ratio: f32_value(lk, "TRIAGE_SAMPLE_RATIO", DEFAULT_SAMPLE_RATIO)?,
             otlp_endpoint: raw_value(lk, "TRIAGE_OTLP_ENDPOINT"),
             langfuse_host: raw_value(lk, "TRIAGE_LANGFUSE_HOST"),
@@ -527,6 +536,26 @@ impl TriageConfig {
         if let Some(portal) = &self.portal_static_dir {
             if !portal.is_absolute() {
                 return Err(invalid_config("portal_static_dir must be an absolute path"));
+            }
+        }
+        if let Some(soul) = &self.soul_path {
+            if !soul.is_absolute() {
+                return Err(invalid_config("soul_path must be an absolute path"));
+            }
+            if self.soul_sha256.is_none() {
+                tracing::warn!("TRIAGE_SOUL_PATH set without TRIAGE_SOUL_SHA256 checksum lock");
+            }
+        }
+        if let Some(skills) = &self.skills_dir {
+            if !skills.is_absolute() {
+                return Err(invalid_config("skills_dir must be an absolute path"));
+            }
+        }
+        if let Some(hash) = &self.soul_sha256 {
+            if !crate::agent::is_valid_sha256_hex(hash) {
+                return Err(invalid_config(
+                    "TRIAGE_SOUL_SHA256 must be 64 lowercase hex characters",
+                ));
             }
         }
         if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {

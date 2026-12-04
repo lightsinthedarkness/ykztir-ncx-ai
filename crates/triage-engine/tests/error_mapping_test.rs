@@ -9,8 +9,9 @@ use triage_engine::{
 
 const DSN: &str = "postgres://triage:sup3rsecret@10.0.0.5:5432/triage";
 
-const EXPECTED_STATUS: [(TriageErrorCode, u16); 33] = [
+const EXPECTED_STATUS: [(TriageErrorCode, u16); 38] = [
     (TriageErrorCode::InvalidArgument, 400),
+    (TriageErrorCode::ProposalTargetForbidden, 400),
     (TriageErrorCode::InvalidCredentials, 401),
     (TriageErrorCode::Unauthorized, 401),
     (TriageErrorCode::InvalidRefreshToken, 401),
@@ -20,11 +21,14 @@ const EXPECTED_STATUS: [(TriageErrorCode, u16); 33] = [
     (TriageErrorCode::DocumentNotFound, 404),
     (TriageErrorCode::AssetNotFound, 404),
     (TriageErrorCode::GapNotFound, 404),
+    (TriageErrorCode::ProposalNotFound, 404),
     (TriageErrorCode::AssetStorageUnsupported, 404),
     (TriageErrorCode::StageConflict, 409),
     (TriageErrorCode::StaleVersionRejected, 409),
     (TriageErrorCode::SchemaMismatch, 409),
     (TriageErrorCode::ReviewConflict, 409),
+    (TriageErrorCode::ProposalReviewConflict, 409),
+    (TriageErrorCode::ProposalBenchmarkRequired, 409),
     (TriageErrorCode::PayloadTooLarge, 413),
     (TriageErrorCode::SlotIncomplete, 422),
     (TriageErrorCode::StageStalled, 422),
@@ -37,6 +41,7 @@ const EXPECTED_STATUS: [(TriageErrorCode, u16); 33] = [
     (TriageErrorCode::Internal, 500),
     (TriageErrorCode::AuditChainBroken, 500),
     (TriageErrorCode::ConfigInvalid, 500),
+    (TriageErrorCode::SoulIntegrityMismatch, 500),
     (TriageErrorCode::ToolNotAllowed, 502),
     (TriageErrorCode::ToolValidationFailed, 502),
     (TriageErrorCode::DependencyUnavailable, 503),
@@ -167,7 +172,11 @@ async fn body_string(response: axum::response::Response) -> String {
 
 #[tokio::test]
 async fn wire_envelope_sanitizes_internal_and_config_errors() {
-    for code in [TriageErrorCode::Internal, TriageErrorCode::ConfigInvalid] {
+    for code in [
+        TriageErrorCode::Internal,
+        TriageErrorCode::ConfigInvalid,
+        TriageErrorCode::SoulIntegrityMismatch,
+    ] {
         let err = TriageError::new(code, format!("connect failed for {DSN}"))
             .with_details(serde_json::json!({ "dsn": DSN, "hint": "check pg_hba" }))
             .with_request_id("req-500");

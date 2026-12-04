@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod parser;
 pub mod provider;
 pub mod receipts;
+pub mod skills;
 pub mod stream_scrubber;
 
 use schemars::JsonSchema;
@@ -39,6 +40,12 @@ pub use provider::{
     PROVIDER_LOCAL_OPENAI, PROVIDER_LOCAL_RIG, STREAM_CHANNEL_CAPACITY,
 };
 pub use receipts::{ReceiptChain, ToolReceipt};
+pub use skills::{
+    format_system_prompt_prefix, is_valid_sha256_hex, parse_skill_frontmatter,
+    skill_filename_for_segment, skill_target_path_for_segment, validate_skill_target_path,
+    LoadedPromptContext, SkillFrontmatter, SkillLoader, ALLOWED_SKILL_TARGETS, MAX_SKILL_BYTES,
+    MAX_SOUL_BYTES,
+};
 pub use stream_scrubber::{SecretStreamScrubber, FLUSH_TAIL_GUARD_CHARS, MAX_PENDING_CHARS};
 
 /// A tool observation is always short, scrubbed and actionable (spec §6.4).

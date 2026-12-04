@@ -46,7 +46,9 @@ impl From<&TriageError> for ErrorEnvelope {
         // Keep them in the struct for server-side logging, but never serialize them.
         let expose_verbatim = !matches!(
             err.code,
-            TriageErrorCode::Internal | TriageErrorCode::ConfigInvalid
+            TriageErrorCode::Internal
+                | TriageErrorCode::ConfigInvalid
+                | TriageErrorCode::SoulIntegrityMismatch
         );
         Self {
             error: ErrorBody {

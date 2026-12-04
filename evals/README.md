@@ -68,7 +68,7 @@ Perintah verifikasi offline (tanpa jaringan, tanpa basis data):
 ```bash
 node evals/scripts/validate_cases.mjs
 node evals/scripts/seed_fixtures.mjs --check
-node --test --test-isolation=none evals/tests/*.test.mjs
+node --test evals/tests/*.test.mjs
 ```
 
 `validate_cases.mjs` **tanpa** `--manifest` menemukan `evals/fixtures/sop/manifest.yaml` secara otomatis; bila kasus memuat `expected_source_doc` sementara manifest tidak ketemu, validator **gagal** (`manifest_missing`) alih-alih melewati pemeriksaan.
@@ -134,7 +134,7 @@ node evals/scripts/run_eval.mjs --from-raw evals/results/live-raw.json
 
 **Judge lokal (spec 5.5).** `providers/judge_provider.mjs` memanggil `POST {TRIAGE_JUDGE_BASE_URL}/v1/chat/completions` (`temperature: 0`, `max_tokens: 512`). Karena `CitationHit` hanya membawa metadata + sha256, judge memuat **teks SOP** dari `evals/fixtures/sop/` atau `knowledge/domain-pack/` (`loadCitationText`, dipotong 1.500 char per sitasi). Tanpa teks itu hasilnya `faithful=null` (unmeasured) — bukan `false` — supaya kegagalan instrumen tidak menyamar sebagai jawaban tidak faithful. Prompt berbentuk checklist karena model 1.7B gagal pada instruksi konseptual.
 
-**Kalibrasi manusia (spec 5.5).** `node evals/scripts/calibration.mjs --template` menulis `evals/calibration/human_review_template.csv` (setiap kasus ke-4 = 22/90 = 24,4%); isi `human_label`, lalu `node evals/scripts/calibration.mjs --report` (exit 0 = agreement ≥ 80%, 1 = < 80%, 2 = belum ada label). Rubrik: [calibration/RUBRIK.md](calibration/RUBRIK.md).
+**Kalibrasi manusia (spec 5.5).** `node evals/scripts/calibration.mjs --template` menulis `evals/calibration/human_review_template.csv` (sampling deterministik khusus kasus retrieval: 15/63 = 23,8%); isi `human_label`, lalu `node evals/scripts/calibration.mjs --report evals/calibration/human_review_template.csv` (exit 0 = agreement ≥ 80% dan cakupan lengkap, 1 = < 80%, 2 = label belum lengkap). Rubrik: [calibration/RUBRIK.md](calibration/RUBRIK.md).
 
 Exit code `check_thresholds.mjs` (spec 5.4 — **tidak pernah** 0 tanpa judge):
 

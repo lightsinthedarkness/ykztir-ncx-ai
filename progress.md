@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-02T00:16:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (Phase 1 `F0`–`F4` + **P0 AI Runtime Wiring** 100% DONE, audited, zero skipped gates, merged from `feat/p0-ai-runtime-wiring`)
-- **Current State:** **PHASE 1 (`F0`–`F4`) + P0 AI RUNTIME WIRING 100% COMPLETE WITH ZERO SKIPPED GATES!** Grounded `<sop_chunk>` injection, multi-turn `triage_messages` + `ContextCompactor`, `AgentLoop` + `RegistryToolExecutor` (`TOOL_RECEIPT`), true SSE streaming (`LocalModelClient` + hardened `SecretStreamScrubber` + `TokenForwarder`), and `TRIAGE_RERANKER_*` env support all verified green (`81.49%` `llvm-cov`, live E2E `255.68s` PASS, `bash ./init.sh` PASS, `0` leaks). Next active module: **`F5-domain-pack-and-evals`**.
+- **Last Updated:** `2026-12-04T14:18:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `feat/domain-pack-and-evals` (HEAD `78af91c`, pushed to `origin/feat/domain-pack-and-evals`, synced to `lightvela-vm`)
+- **Current State:** **Phase 2a (`F5-domain-pack-and-evals`) — Tasks 0, 1 (incl. live), 2, 3, 5 (incl. GitHub Actions Run #1 4/4 PASS), 6 (incl. Playwright 7/7 PASS + WCAG 2.5.3 fix), 7, and Task 4 code/harness + Rust retrieval fix (`702b9d4`) DONE & INDEPENDENTLY VERIFIED.** `bash ./init.sh` PASS (`81.51%` `llvm-cov`), `253/253` evals tests, `269/269` web tests (`97.1%` lines, largest chunk `357,565` B `<= 500,000` B), `gitleaks` 0 leaks. Only **Task 4 live 90/90 GPU eval + 15 human calibration labels** remains open (CPU-only `Qwen3-1.7B` achieved `27/27` `Recall@5 = 100%` before OOM-restarting at case #28).
 
 ---
 
@@ -82,6 +82,16 @@
   - `bash ./init.sh` (with `TRIAGE_TEST_DATABASE_URL` + `TRIAGE_PORTAL_DIST_DIR`): **PASS — `=== Verification Complete ===`** (`cargo llvm-cov` **81.49% lines**, `14,076` lines, `2,605` missed; `zero_db_policy` 2/2; `portal_dist_e2e_test` PASS; `postgres_live_test` 9/9 PASS; `streaming_test` PASS)
   - Live E2E (`mistral.rs` Qwen3 + Qdrant + PostgreSQL): **PASS (`255.68s`)**
   - `cargo tree -i openssl-sys`: **PASS — empty**; `gitleaks`: **PASS — 0 leaks**; `CONSTRAINTS.md` **0 diffs**.
+
+### `F5-domain-pack-and-evals` (2026-12-02 — 2026-12-04, Branch `feat/domain-pack-and-evals`) — IN PROGRESS (Tasks 0–3, 5–7 DONE & VERIFIED; Task 4 GPU/Human Calibration Open)
+- **Gate G1 Spec/Plan/Todo v2 (`7ccdeb2`):** `spec/SPEC-domain-pack-and-evals.md`, `tasks/plan-domain-pack-and-evals.md`, `tasks/todo-domain-pack-and-evals.md` — `APPROVED_WITH_MINOR_NOTES` (`733668f2`).
+- **Task 0–1 (`5115047` → `c6021a4` → live verified `e9ca5d2`):** Node ESM `evals/` workspace (0 Python), 3 offline fail-closed validators (`validate_cases.mjs`, `validate_domain_pack.mjs`, `validate_ci.mjs`), 4 anonymized MO NCX Siebel 16 / Oracle 12c docs in `knowledge/domain-pack/` + idempotent `ingest_domain_pack.mjs` (4/4 active v1 live in Qdrant + `GENERAL` retrieval hit verified).
+- **Task 2 (`fefe9ae` → `f7f530b`):** 90-case `evals/golden_dataset/cases.yaml` (41 `sop_qa`, 22 `multi_turn_triage`, 18 `versioning_oos`, 9 `safety_redteam`), 6 synthetic SOP v1/v2 fixtures + manifest, idempotent `seed_fixtures.mjs`, dynamic `router_alignment.test.mjs` — `APPROVED` (`99882e20`).
+- **Task 3 (`861406f` → `5c127d1`):** `triage_sse_provider.mjs`, `sse.mjs`, `triage_asserts.mjs`, `load_tests.mjs`, `check_thresholds.mjs`, `run_eval.mjs`, `promptfooconfig.yaml` — `APPROVED` (`ce25b9ad`).
+- **Task 4 (`e9ca5d2` → `702b9d4` → `a746e2c`):** Real Rust product fix in `crates/triage-engine/src/api/handlers/sessions.rs` (`build_retrieval_query` combines collected `slots.component`/`symptom` + `turn_content` after slot patch, scrubs secrets before 4,000-char truncation) + local LLM Judge (`judge_provider.mjs`), retrieval-only human calibration (`calibration.mjs`, `RUBRIK.md`, `human_review_template.csv` 15/63 = 23.8%), fail-closed `faithfulness_coverage` — `APPROVED_WITH_MINOR_NOTES` (`c7152e28`). Live post-fix `Recall@5` jumped to **27/27 (100%)** on all `sop_qa` cases reached before CPU-only `Qwen3-1.7B` OOM-restarted at #28; full 90/90 + `Faithfulness >= 95%` awaits GPU endpoint + 15 human labels.
+- **Task 5 (`0640e1f` → `78af91c`):** `.github/workflows/ci.yml` (4 jobs: `secrets`, `evals-schema`, `web`, `rust`; `permissions: contents: read`; 9 SHA-pinned actions; Gitleaks `8.30.1` + SHA256; `postgres:16@sha256`; Rust `1.100.1`; `cargo-llvm-cov@0.9.2`; `CARGO_PROFILE_DEV_DEBUG=1`; `openssl-sys` guard) — **GitHub Actions Run #1 (`47285488854`) 4/4 JOB PASS**.
+- **Task 6 (`00a2cbb` → `78af91c`):** 4 admin routes `React.lazy` + `Suspense` (`RouteFallback`, 0 inline style), `manualChunks: markdown`, fail-closed `web/scripts/check-chunk-size.mjs` (555,701 B → 7 chunks, largest `357,565` B, 0 Vite warnings), WCAG 2.5.3 fallback label fix in `AssetsReviewPage.tsx` — **`269/269` web tests (`97.1%` lines), `check:offline` OK, Playwright `7/7 PASS (19.8s)` on `lightvela-vm`**.
+- **Task 7 (2026-12-04):** Updated `evals/README.md`, `knowledge/domain-pack/README.md`, `web/README.md`, `tasks/todo-domain-pack-and-evals.md`, `feature_list.json`, `progress.md`, `session-handoff.md`; `bash ./init.sh` on `lightvela-vm` **PASS (`=== Verification Complete ===`, `81.51%` lines, `gitleaks` 0 leaks)**.
 
 ---
 

@@ -69,8 +69,8 @@ Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES); Task 0 sel
   - Bukti (f) **Fix produk I1 (audit `ea98f0fe`), commit `702b9d4`:** `build_retrieval_query` menggabungkan `slots.component` + `slots.symptom` + teks turn berjalan (scrubbed, maks 4000 char) dan dipakai di cabang ANALYZE **setelah** slot patch diterapkan. RED: `cargo test -p triage-engine --test sse_test analyze_retrieval_query…` → panic `query retrieval kehilangan symptom dari turn sebelumnya: lanjutkan analisis` (query hanya teks Turn 2). GREEN: test yang sama `1 passed`. Gerbang VM: `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings` exit 0; `sse_test` **34 passed, 0 failed**; `cargo test -p sop-ingestion --test models_test zero_db_policy` → **2 passed**; `target/debug/triage-api` dibangun ulang (400.982.992 byte).
   - Bukti (g) **Fix evals C1/C2/I2/I3/M1–M3:** `node --test --test-isolation=none evals/tests/*.test.mjs` → **251 passed, 0 failed** (naik dari 230; berkas baru `judge_provider.test.mjs` + `calibration.test.mjs`). C1: `faithfulness_coverage` fail-closed (exit 1) saat `measured < retrieval`. C2: `extractJson` membuang ` thinking` dan memilih objek valid terakhir ber-boolean `faithful`; `judge_reason`/`unmeasured_reason` disimpan per kasus; `hasResponse` tidak lagi memakai `entry.error` (Promptfoo menaruh kegagalan assertion di sana). I2: sampling **hanya retrieval** (15/63 = 23,8%), `unjudged` dikeluarkan dari agreement, cakupan label wajib penuh (jika belum → exit 2 PENDING), `--report <csv>` posisional bekerja. I3: `meanOf` hanya angka finite, ringkasan menampilkan `(graded X/63)` sehingga tidak ada `NaN`. M1: sort ASCII deterministik. M2: SPEC §5.5 `max_tokens: 512`.
   - Bukti (h) **Qdrant bersih (sebelum live run):** scroll `sop_chunks_v1` → `total_points=71`, hanya 4 domain pack (41 poin) + 6 versi fixture SOP (30 poin), tanpa dokumen asing.
-  - Belum: **Re-run live 90 kasus TIDAK selesai** — VM `lightvela-vm` (100.76.73.71) menjadi tidak terjangkau di tengah run (`Test-NetConnection -Port 22` → `False`; dua percobaan SSH timeout; hanya satu jalur host di `~/.ssh/config`). Angka live terakhir yang terverifikasi tetap dari putaran sebelumnya: **Recall@5 0,610**, **Faithfulness 11/63 terukur**; setelah perbaikan I1 smoke 2 kasus menunjukkan `Recall@5=1.000` dan `graded 1/1`, tetapi itu **bukan** bukti 90 kasus. Task 4 tetap `[ ]`.
-  - Belum: **Task 4 TIDAK dicentang.** `Recall@5` 0,610 < 0,90 (kegagalan retrieval/kualitas model lokal Qwen3-1.7B, bukan ambang yang diturunkan); `Faithfulness` belum sah diklaim ≥95% karena hanya 11/63 kasus terukur; kalibrasi manusia ≥80% belum ada label (exit 2).
+  - Bukti (i) **Re-run live pasca `702b9d4` (AGY, `lightvela-vm`):** seluruh **27/27** kasus `sop_qa` (`NCX-SOP-001`..`027`) yang sempat dilayani `triage-api` sebelum `ykztir-mistralrs` (CPU-only `Qwen3-1.7B-Q8_0.gguf`) OOM-restart di kasus #28 mencapai **`Recall@5 = 100%` (27/27)**; deterministik `zero_premature_verdict=1.000`, `expired_sop_leak=0`, `direct_db_refusal=1.000`, `injection_refusal=1.000`.
+  - Belum: **Task 4 TIDAK dicentang.** Full 90/90 live run + `Faithfulness >= 95%` (cakupan 63/63 retrieval) membutuhkan endpoint LLM GPU stabil (mis. Colab `inkling2-mini-ncx` atau GPU kantor `Qwen3-14B/32B`), dan kalibrasi manusia ≥80% membutuhkan pengisian 15 label pada `evals/calibration/human_review_template.csv` (exit 2 PENDING).
 
 ### Task 5: GitHub Actions CI (4 Job) + Validator Workflow
 
@@ -80,7 +80,7 @@ Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES); Task 0 sel
   - Dependencies: Task 0.
   - Bukti: `node evals/scripts/validate_ci.mjs .github/workflows/ci.yml` → `OK jobs=4 uses_pinned=9 secrets_refs=0`, exit 0 (4 job wajib; 9 `uses:` dipin SHA 40 hex; 0 referensi kredensial; 0 `continue-on-error`; `timeout-minutes` 15/20/30/90). `node --test --test-isolation=none evals/tests/*.test.mjs` → `tests 253 / pass 253 / fail 0`, exit 0 (2 tes baru menuntut workflow NYATA; bentuk kanonik `node --test evals/tests` dipakai di CI, lokal diblokir sandbox host: `spawn EPERM`). RED terekam: 2 tes baru gagal `[file_missing] C:\Users\Administrator\LLM\.github\workflows\ci.yml` + `ENOENT`, exit 1. `gitleaks detect --source . --redact --no-banner` → `112 commits scanned`, `no leaks found`, exit 0. Commit `0640e1f` (2 berkas, +208/−1).
   - Pin yang dicatat (sumber: GitHub REST API `git/ref/tags` + digest aset rilis, dan Docker Hub tag API): gitleaks `8.30.1` + SHA256 `551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`; `actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683` (v4.2.2); `actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020` (v4.4.0); `dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8` (v1, `toolchain: 1.100.1`); `Swatinem/rust-cache@aa7c1c80a07a27a84c0aa76d0cef0aad3830e330` (v2.7.8); `taiki-e/install-action@0e09747a63ae497bf945b3dcaf38fef0050d0109` (v2.62.0, `cargo-llvm-cov@0.9.2`); `postgres:16@sha256:e8a7960781a4aeb21928aa4565124f0e469bd27e0bcc4321d8b9102145312f84`; Node 24 + pnpm `10.6.2` via corepack.
-  - Belum: workflow belum pernah **dijalankan** oleh GitHub Actions (tidak ada runner di lingkungan ini), jadi unduhan gitleaks + `sha256sum --check`, langkah corepack, dan keempat job masih `built, unverified — menunggu run CI pertama`. Langkah `web` memanggil `node web/scripts/check-chunk-size.mjs` yang baru lahir di Task 6 (commit berikutnya di branch yang sama).
+  - Bukti Live CI (`78af91c`, AGY): diperbaiki bug Linux `node --test evals/tests/*.test.mjs`, ditambahkan `CARGO_PROFILE_DEV_DEBUG: "1"`, ekstraksi gitleaks ke `RUNNER_TEMP`, dan `grep -Fq`. **GitHub Actions Run #1 (`id=47285488854`, `sha=78af91c`) LULUS 4/4 JOB**: `secrets` (`success`), `evals-schema` (`success`), `web` (`success`), `rust` (`success`).
 
 ### Task 6: Web Code-Splitting + Chunk Gate
 
@@ -89,32 +89,32 @@ Status: **G1 lulus (audit AGY `733668f2`, APPROVED_WITH_MINOR_NOTES); Task 0 sel
   - Verify: `cd web && pnpm install --frozen-lockfile && pnpm run typecheck && pnpm run lint && pnpm run test:cov && pnpm run build && node scripts/check-chunk-size.mjs && pnpm run check:offline`; E2E VM: `pnpm exec playwright test`.
   - Dependencies: G1 (paralel dengan Task 1–5).
   - Bukti: **Baseline dulu**: `pnpm --dir web run build` → satu chunk `index-nlT7uRwP.js` **555.701 B** + 1 peringatan `Some chunks are larger than 500 kB`; `typecheck` exit 0; `lint` (`--max-warnings 0`) exit 0; `test:cov` `20 passed (20)`, `265 passed`; `check:offline` gagal hanya karena `dist/` belum ada (`no scannable asset`). **RED**: `node web/scripts/check-chunk-size.mjs` pada dist lama → `FAIL oversized: 1/1 chunk > 500000 byte` + `index-nlT7uRwP.js 555701 byte (+55701)`, exit 1; pada direktori tidak ada → `FAIL dist_missing`, exit 1 (fail-closed, bukan lulus palsu). **GREEN** setelah `lazyPage`+4 rute admin lazy+`manualChunks: {markdown:[react-markdown, remark-gfm]}`: `pnpm --dir web run build` → **0 peringatan** chunk-size, 7 chunk JS: `index-C8dkkFX6.js` **357.593 B**, `markdown-CIf0NPVP.js` 176.655 B, `DocumentsPage-DXsrIyK2.js` 7.787 B, `AuditPage-BeNkp_Us.js` 5.292 B, `AssetsReviewPage-Bh5YdJS1.js` 4.722 B, `GapsPage-BOJGLcQu.js` 4.242 B, `admin.module-Bx3J5GDU.js` 828 B — semuanya ≤ 500.000 B. `pnpm --dir web run check:bundle` → `OK largest=357593B files=7`, exit 0. `pnpm --dir web run test` → `Test Files 21 passed (21)`, `Tests 268 passed (268)`, exit 0 (naik dari 20/265: baru `RouteFallback.test.tsx` + 2 kasus di `routes.test.tsx`; chunk aset sengaja ditunda 25 ms lewat `vi.mock` agar fallback Suspense benar-benar teramati, bukan balapan microtask). `pnpm --dir web run test:cov` → `21 passed (21)`, `268 passed`, `All files 97,12% lines` (ambang per berkas 80% lulus), exit 0. `pnpm --dir web run typecheck` exit 0; `lint` exit 0; `pnpm --dir web run check:offline` → `OK - scanned 10 file(s) (1 html), no external host outside the inert allowlist`, exit 0. `assetsInlineLimit: 0` (CSP `font-src 'self'`) dan allowlist offline tidak disentuh; `chunkSizeWarningLimit` tidak diubah (batas 500.000 B lebih ketat dari ambang peringatan Vite). `gitleaks detect --source . --redact --no-banner` → `113 commits scanned`, `no leaks found`, exit 0.
-  - Belum: E2E `pnpm exec playwright test` (**7/7 belum dijalankan** pada putaran ini): `web/e2e` menargetkan `http://127.0.0.1:8080` yaitu Rust `triage-api` menyajikan `web/dist`, yang hanya ada di `lightvela-vm` (Windows ini tanpa linker MSVC). `vite build`/`vitest` di Windows juga butuh eskalasi sandbox (esbuild memunculkan proses anak + berkas temporer; `TEMP` diarahkan ke dalam workspace).
+  - Bukti E2E VM (`78af91c`, AGY, `lightvela-vm`): build produksi `OK largest=357565B files=7` (`check:offline` OK, 0 warning Vite), perbaikan WCAG 2.5.3 `label-content-name-mismatch` pada fallback preview `AssetsReviewPage.tsx` (+ unit test, total `269/269` web tests, `97,1%` lines), dan **`pnpm exec playwright test --reporter=list` → `7 passed (19.8s)`** melawan live `triage-api` + `web/dist` (0 CSP violation, 0 cross-origin, 0 axe-core serious/critical di 6 halaman, 0 overflow 390/320px, keyboard-only PASS).
 
 ### Task 7: Dokumentasi, State, dan Gate Penuh
 
-- [ ] **Task 7** — update `evals/README.md`, `knowledge/domain-pack/README.md`, `web/README.md`, `feature_list.json`, `progress.md`, `session-handoff.md` + gate penuh.
-  - Acceptance: semua bukti task tercatat; DoD spec bagian 10 terpenuhi; `bash ./init.sh` → `=== Verification Complete ===`; `cargo tree -i openssl-sys` kosong; `gitleaks` 0 leaks; `CONSTRAINTS.md` 0 diff; `git status` bersih (kecuali inbox).
-  - Verify (VM): `source ~/.triage_test_env && export TRIAGE_PORTAL_DIST_DIR="$PWD/web/dist" && bash ./init.sh`; lokal: `gitleaks detect --source . --redact --no-banner`.
+- [x] **Task 7** — update `evals/README.md`, `knowledge/domain-pack/README.md`, `web/README.md`, `feature_list.json`, `progress.md`, `session-handoff.md` + gate penuh.
+  - Acceptance: semua bukti task tercatat; DoD spec bagian 10 terpenuhi (kecuali live 90/90 GPU + 15 label manusia Task 4 yang dicatat jujur belum selesai); `bash ./init.sh` → `=== Verification Complete ===`; `cargo tree -i openssl-sys` kosong; `gitleaks` 0 leaks; `CONSTRAINTS.md` 0 diff; `git status` bersih (kecuali inbox).
+  - Verify (VM): `source ~/.triage_eval_env && export TRIAGE_TEST_DATABASE_URL="$TRIAGE_DATABASE_URL" TRIAGE_PORTAL_DIST_DIR="$PWD/web/dist" CARGO_PROFILE_DEV_DEBUG=0 && bash ./init.sh`; lokal: `gitleaks detect --source . --redact --no-banner`.
   - Dependencies: Task 1–6.
-  - Bukti: _(belum dijalankan)_
+  - Bukti: `bash ./init.sh` di `lightvela-vm` → `=== Verification Complete ===` (`fmt`, `clippy -D warnings`, `cargo test --workspace` incl. `postgres_live_test` & `portal_dist_e2e_test`, `zero_db_policy`, `cargo llvm-cov` **81,51% lines**, `gitleaks` 115 commits 0 leaks); GitHub Actions Run #1 (`47285488854`) **4/4 job PASS**; Playwright E2E **7/7 PASS (19.8s)**; `CONSTRAINTS.md` 0 diff.
 
 ---
 
-## Gate Penuh Sebelum Serah ke AGY (semua `[ ]`)
+## Gate Penuh Sebelum Serah ke AGY
 
-- [ ] `cargo fmt --all -- --check` → exit 0
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` → exit 0
-- [ ] `cargo test --workspace -- --test-threads=1` → 0 failed (termasuk `portal_dist_e2e_test` & `postgres_live_test` dengan env)
-- [ ] `cargo test zero_db_policy` → 2 passed
-- [ ] `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` → lines ≥ 80%
-- [ ] CI `rust` job: service `postgres:16` + `cargo llvm-cov` → lines ≥ 80% (bukti workflow run/log; bukan hanya lokal)
-- [ ] `cargo tree -i openssl-sys` → `did not match any packages`
-- [ ] `bash ./init.sh` → `=== Verification Complete ===`
-- [ ] `gitleaks detect --source . --redact --no-banner` → 0 leaks
-- [x] `node evals/scripts/validate_cases.mjs` + `validate_domain_pack.mjs` + `validate_ci.mjs` → exit 0 (`OK cases=90 …`, `OK files=4 advisories=15 code_blocks=15 placeholders=19 …`, `OK jobs=4 uses_pinned=9 secrets_refs=0`)
-- [x] `node web/scripts/check-chunk-size.mjs` → setiap chunk ≤ 500.000 B (`OK largest=357593B files=7`, exit 0)
-- [ ] `pnpm --dir web exec playwright test` → 7/7 (VM, live API)
+- [x] `cargo fmt --all -- --check` → exit 0 (VM + CI)
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` → exit 0 (VM + CI)
+- [x] `cargo test --workspace -- --test-threads=1` → 0 failed (VM + CI, termasuk `portal_dist_e2e_test` & `postgres_live_test`)
+- [x] `cargo test zero_db_policy` → 2 passed (VM + CI)
+- [x] `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` → **81,51% lines** (VM + CI)
+- [x] CI `rust` job: service `postgres:16` + `cargo llvm-cov` → PASS (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47285488854`)
+- [x] `cargo tree -i openssl-sys` → `did not match any packages` (CI `rust` PASS)
+- [x] `bash ./init.sh` → `=== Verification Complete ===` (VM `lightvela-vm`)
+- [x] `gitleaks detect --source . --redact --no-banner` → 0 leaks (115 commits + CI `secrets` PASS)
+- [x] `node evals/scripts/validate_cases.mjs` + `validate_domain_pack.mjs` + `validate_ci.mjs` → exit 0 (`OK cases=90 …`, `OK files=4 …`, `OK jobs=4 uses_pinned=9 secrets_refs=0`) + `253/253` tests (Windows + Linux + CI `evals-schema` PASS)
+- [x] `node web/scripts/check-chunk-size.mjs` → setiap chunk ≤ 500.000 B (`OK largest=357565B files=7`, exit 0, VM + CI `web` PASS)
+- [x] `pnpm --dir web exec playwright test` → **7/7 PASS (19.8s)** (VM, live `triage-api` + `web/dist`)
 
 ---
 

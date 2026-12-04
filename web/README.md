@@ -6,10 +6,13 @@ tokens. See [spec/SPEC-opendesign-web-portal.md](../spec/SPEC-opendesign-web-por
 
 ## Status
 
-Features complete through Task 7 (login, triage workspace, SOP citations and screenshots,
-handover, admin documents/assets/gaps/audit). Task 8 is the final integration gate: the real
-`web/dist` bundle is served by the hardened `/app` handler and exercised end-to-end by
-`crates/triage-engine/tests/portal_dist_e2e_test.rs`.
+Complete & verified (Tasks 0–8 + F5 Task 6 code-splitting & WCAG 2.5.3 preview fallback fix).
+All 4 admin routes (`/admin/documents`, `/admin/assets`, `/admin/gaps`, `/admin/audit`) are
+`React.lazy()` + `Suspense` behind `RouteFallback` (`role="status"`, zero inline style), and
+`vite.config.ts` splits `react-markdown` + `remark-gfm` into a dedicated `markdown` chunk so
+every `dist/assets/*.js` chunk stays `<= 500,000` bytes with 0 Vite chunk-size warnings.
+End-to-end verified via `portal_dist_e2e_test` and Playwright (`7/7` pass, 0 CSP violations,
+0 cross-origin requests, 0 serious/critical axe-core violations across 6 pages).
 
 ## Commands
 
@@ -20,7 +23,8 @@ handover, admin documents/assets/gaps/audit). Task 8 is the final integration ga
 | `pnpm run lint` | `eslint . --max-warnings 0` |
 | `pnpm run test` | `vitest run` (fast; no coverage thresholds) |
 | `pnpm run test:cov` | coverage gate (>= 80% per file for `src/lib`, `src/components`, `src/features`) |
-| `pnpm run build` | `vite build` into `web/dist` |
+| `pnpm run build` | `vite build` into `web/dist` (`assetsInlineLimit: 0`, `manualChunks: markdown`, 0 chunk warnings) |
+| `pnpm run check:bundle` | fail-closed gate: every `dist/assets/*.js` must be `<= 500,000` bytes (`scripts/check-chunk-size.mjs`) |
 | `pnpm run check:offline` | static scan for third-party URLs in `dist` |
 
 ## Security model (spec D1)

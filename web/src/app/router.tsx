@@ -1,14 +1,41 @@
+import { Suspense, lazy } from "react";
 import { createBrowserRouter, Link, Navigate } from "react-router-dom";
+import type { ComponentType } from "react";
 import type { RouteObject } from "react-router-dom";
 import { AdminRoute } from "../components/AdminRoute";
 import { AppShell } from "../components/AppShell";
 import { ProtectedRoute } from "../components/ProtectedRoute";
+import { RouteFallback } from "../components/RouteFallback";
 import { LoginPage } from "../features/auth/LoginPage";
-import { AssetsReviewPage } from "../features/admin/AssetsReviewPage";
-import { DocumentsPage } from "../features/admin/DocumentsPage";
-import { GapsPage } from "../features/admin/GapsPage";
-import { AuditPage } from "../features/admin/AuditPage";
 import { TriageWorkspacePage } from "../features/triage/TriageWorkspacePage";
+
+/**
+ * Admin routes are code-split (spec 7.2): the four admin page modules leave the landing
+ * chunk so every built chunk stays <= 500,000 bytes. Login and Triage stay eager on
+ * purpose - both are landing routes, so lazy there would only add a waterfall without
+ * cutting a large chunk. The boundary renders RouteFallback (role="status").
+ */
+function lazyPage(loader: () => Promise<{ default: ComponentType }>) {
+  const Lazy = lazy(loader);
+  return (
+    <Suspense fallback={<RouteFallback />}>
+      <Lazy />
+    </Suspense>
+  );
+}
+
+const DocumentsPage = lazyPage(async () => ({
+  default: (await import("../features/admin/DocumentsPage")).DocumentsPage,
+}));
+const AssetsReviewPage = lazyPage(async () => ({
+  default: (await import("../features/admin/AssetsReviewPage")).AssetsReviewPage,
+}));
+const GapsPage = lazyPage(async () => ({
+  default: (await import("../features/admin/GapsPage")).GapsPage,
+}));
+const AuditPage = lazyPage(async () => ({
+  default: (await import("../features/admin/AuditPage")).AuditPage,
+}));
 
 /** The single route table; tests build a memory router from it. */
 export const routes: RouteObject[] = [
@@ -28,10 +55,10 @@ export const routes: RouteObject[] = [
             element: <AdminRoute />,
             children: [
               { index: true, element: <Navigate to="/admin/documents" replace /> },
-              { path: "documents", element: <DocumentsPage /> },
-              { path: "assets", element: <AssetsReviewPage /> },
-              { path: "gaps", element: <GapsPage /> },
-              { path: "audit", element: <AuditPage /> },
+              { path: "documents", element: DocumentsPage },
+              { path: "assets", element: AssetsReviewPage },
+              { path: "gaps", element: GapsPage },
+              { path: "audit", element: AuditPage },
             ],
           },
         ],

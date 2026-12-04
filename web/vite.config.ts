@@ -24,6 +24,15 @@ export default defineConfig({
     sourcemap: false,
     // Strict CSP `font-src 'self'` forbids `data:` font URIs; never inline assets into CSS/JS.
     assetsInlineLimit: 0,
+    rollupOptions: {
+      output: {
+        // TriageWorkspacePage stays eager and pulls react-markdown + remark-gfm, so those
+        // two go to their own chunk to keep the landing chunk <= 500,000 bytes (spec 7.2).
+        manualChunks: {
+          markdown: ["react-markdown", "remark-gfm"],
+        },
+      },
+    },
   },
   test: {
     environment: "jsdom",

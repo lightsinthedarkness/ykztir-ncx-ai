@@ -10,6 +10,7 @@
     "test": "vitest run",
     "test:cov": "vitest run --coverage",
     "build": "vite build",
+    "check:bundle": "node scripts/check-chunk-size.mjs",
     "preview": "vite preview",
     "check:offline": "node scripts/check-offline-bundle.mjs",
     "e2e": "playwright test"

@@ -6,6 +6,17 @@ import { api } from "../lib/api/client";
 import { clearSession, getAccessToken, getSession, revokeSession, setSession } from "../lib/auth/store";
 import type { TokenResponse } from "../lib/api/types";
 
+// The assets chunk is deliberately delayed in this file so the Suspense fallback is
+// observable: without the delay the already-cached chunk settles in the same microtask
+// flush `render()` performs and the fallback would never be committed.
+vi.mock("../features/admin/AssetsReviewPage", async () => {
+  const actual = await vi.importActual<typeof import("../features/admin/AssetsReviewPage")>(
+    "../features/admin/AssetsReviewPage",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  return actual;
+});
+
 const engineer: TokenResponse = {
   access_token: "access-1",
   refresh_token: "refresh-1",
@@ -47,6 +58,40 @@ describe("routes", () => {
       await router.navigate("/admin/audit");
     });
     expect(await screen.findByRole("heading", { name: "Audit Log" })).toBeTruthy();
+  });
+
+  it("shows the status fallback first, then the lazy /admin/assets page", async () => {
+    setSession(admin, 0);
+    renderAt("/admin/assets");
+
+    // The fallback is committed before the delayed chunk resolves.
+    const fallback = await screen.findByRole("status");
+    expect(fallback.textContent).toMatch(/Memuat halaman/);
+    expect(fallback.getAttribute("aria-live")).toBe("polite");
+    expect(screen.queryByRole("heading", { name: "Review Aset" })).toBeNull();
+
+    // Once the chunk arrives the real page replaces the fallback.
+    expect(await screen.findByRole("heading", { name: "Review Aset" })).toBeTruthy();
+    expect(screen.queryByText(/Memuat halaman/)).toBeNull();
+  });
+
+  it("loads all four admin pages across the lazy boundary", async () => {
+    setSession(admin, 0);
+    const router = renderAt("/admin/documents");
+    expect(await screen.findByRole("heading", { name: "Dokumen SOP" })).toBeTruthy();
+
+    const pages = [
+      ["/admin/assets", "Review Aset"],
+      ["/admin/gaps", "Gap SOP"],
+      ["/admin/audit", "Audit Log"],
+    ] as const;
+
+    for (const [path, heading] of pages) {
+      await act(async () => {
+        await router.navigate(path);
+      });
+      expect(await screen.findByRole("heading", { name: heading })).toBeTruthy();
+    }
   });
 
   afterEach(() => {

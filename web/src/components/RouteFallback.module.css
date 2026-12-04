@@ -1,0 +1,7 @@
+.fallback {
+  min-height: 240px;
+  margin: 0;
+  padding: var(--space-5) 0;
+  color: var(--text-muted);
+  font-size: var(--text-base);
+}

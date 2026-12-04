@@ -23,9 +23,11 @@ use crate::db::repositories::sessions::SessionRepository;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::mcp::tools::{
     asset_metadata, document_list, handover_note_generate, sop_gap_record, sop_search,
-    AssetMetadataArgs, DocumentListArgs, HandoverArgs, SopGapArgs, SopSearchArgs,
+    temporal_provenance_query, AssetMetadataArgs, DocumentListArgs, HandoverArgs, SopGapArgs,
+    SopSearchArgs, TemporalProvenanceArgs,
 };
 use crate::mcp::McpPrincipal;
+use crate::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
 use crate::retrieval::RetrievalService;
 
 pub const TOOL_SOP_SEARCH: &str = "sop_search";
@@ -33,14 +35,16 @@ pub const TOOL_SOP_GAP_RECORD: &str = "sop_gap_record";
 pub const TOOL_HANDOVER_NOTE_GENERATE: &str = "handover_note_generate";
 pub const TOOL_DOCUMENT_LIST: &str = "document_list";
 pub const TOOL_ASSET_METADATA: &str = "asset_metadata";
+pub const TOOL_TEMPORAL_PROVENANCE: &str = "temporal_provenance_query";
 
-/// Exactly five non-DB tools; there is no shell, Oracle or SSH tool (ADR-002).
-pub const TOOL_WHITELIST: [&str; 5] = [
+/// Exactly six non-DB tools; there is no shell, Oracle or SSH tool (ADR-002).
+pub const TOOL_WHITELIST: [&str; 6] = [
     TOOL_SOP_SEARCH,
     TOOL_SOP_GAP_RECORD,
     TOOL_HANDOVER_NOTE_GENERATE,
     TOOL_DOCUMENT_LIST,
     TOOL_ASSET_METADATA,
+    TOOL_TEMPORAL_PROVENANCE,
 ];
 
 pub const MIN_RESULT_BYTES: usize = 1_024;
@@ -58,6 +62,7 @@ pub struct ToolContext<'a> {
     pub sessions: &'a Arc<dyn SessionRepository>,
     pub documents: &'a Arc<dyn DocumentRepository>,
     pub assets: &'a Arc<dyn AssetRepository>,
+    pub temporal_memory: &'a Arc<TemporalMemoryService>,
     pub now: DateTime<Utc>,
 }
 
@@ -75,6 +80,7 @@ pub struct ToolRegistry {
     sessions: Arc<dyn SessionRepository>,
     documents: Arc<dyn DocumentRepository>,
     assets: Arc<dyn AssetRepository>,
+    temporal_memory: Arc<TemporalMemoryService>,
     receipts: Mutex<ReceiptChain>,
     max_result_bytes: usize,
 }
@@ -95,15 +101,26 @@ impl ToolRegistry {
                 "max_tool_result_bytes is outside the supported range",
             ));
         }
+        let temporal_memory = Arc::new(TemporalMemoryService::new(
+            Arc::new(InMemoryTemporalMemoryRepository::new()),
+            audit.clone(),
+            None,
+        ));
         Ok(Self {
             retrieval,
             gaps,
             sessions,
             documents,
             assets,
+            temporal_memory,
             receipts: Mutex::new(ReceiptChain::new(audit)),
             max_result_bytes,
         })
+    }
+
+    pub fn with_temporal_memory(mut self, temporal_memory: Arc<TemporalMemoryService>) -> Self {
+        self.temporal_memory = temporal_memory;
+        self
     }
 
     pub fn max_result_bytes(&self) -> usize {
@@ -137,6 +154,11 @@ impl ToolRegistry {
                 TOOL_ASSET_METADATA,
                 "Return caption, review status and content hash for one asset (never bytes or a storage URI).",
                 schema_object(serde_json::to_value(schemars::schema_for!(AssetMetadataArgs)).unwrap_or(Value::Null)),
+            ),
+            tool_definition(
+                TOOL_TEMPORAL_PROVENANCE,
+                "Query bi-temporal SOP version history and provenance facts (RBAC-filtered, read-only, non-DB).",
+                schema_object(serde_json::to_value(schemars::schema_for!(TemporalProvenanceArgs)).unwrap_or(Value::Null)),
             ),
         ]
     }
@@ -312,6 +334,7 @@ impl ToolRegistry {
             sessions: &self.sessions,
             documents: &self.documents,
             assets: &self.assets,
+            temporal_memory: &self.temporal_memory,
             now,
         };
         match name {
@@ -322,6 +345,9 @@ impl ToolRegistry {
             }
             TOOL_DOCUMENT_LIST => document_list(&context, parse_arguments(arguments)?).await,
             TOOL_ASSET_METADATA => asset_metadata(&context, parse_arguments(arguments)?).await,
+            TOOL_TEMPORAL_PROVENANCE => {
+                temporal_provenance_query(&context, parse_arguments(arguments)?).await
+            }
             _ => Err(TriageError::new(
                 TriageErrorCode::ToolNotAllowed,
                 format!("tool {name} is not in the allow-list"),

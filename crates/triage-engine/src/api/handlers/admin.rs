@@ -200,6 +200,30 @@ pub async fn register_ingest(
         )
         .await?;
 
+    // Post-commit bi-temporal memory sync (non-fatal: TX B already committed).
+    let chunk_texts: Vec<String> = ingest.chunks.iter().map(|c| c.content.clone()).collect();
+    if let Err(err) = state
+        .temporal_memory
+        .record_sop_revision(crate::memory::SopRevisionSyncInput {
+            doc_id: metadata.doc_id.clone(),
+            doc_version: version,
+            source_filename: metadata.source_filename.clone(),
+            segment: metadata.segment,
+            valid_from: metadata.valid_from,
+            allow_rollback: request.allow_version_rollback,
+            chunk_texts,
+            actor_user_id: Some(principal.user_id),
+            request_id: Some(request_id_from(&headers)),
+        })
+        .await
+    {
+        tracing::warn!(
+            doc_id = %metadata.doc_id,
+            code = ?err.code,
+            "post-commit temporal memory revision sync failed"
+        );
+    }
+
     Ok((
         StatusCode::CREATED,
         Json(RegisterIngestResponse {
@@ -319,6 +343,7 @@ pub async fn archive_document(
                 "the vector index is unavailable",
             )
         })?;
+    let prior_doc = state.documents.get(&doc_id).await.ok().flatten();
     let archived = state.documents.archive(&doc_id, now).await?;
     if !archived {
         return Err(TriageError::new(
@@ -338,6 +363,27 @@ pub async fn archive_document(
             .with_request_id(request_id_from(&headers)),
         )
         .await?;
+    if let Err(err) = state
+        .temporal_memory
+        .record_sop_archive(crate::memory::SopArchiveSyncInput {
+            doc_id: doc_id.clone(),
+            doc_version: prior_doc.as_ref().map(|d| d.active_version),
+            segment: prior_doc
+                .as_ref()
+                .map(|d| d.segment)
+                .unwrap_or(sop_core::SopSegment::General),
+            archived_at: now,
+            actor_user_id: Some(principal.user_id),
+            request_id: Some(request_id_from(&headers)),
+        })
+        .await
+    {
+        tracing::warn!(
+            doc_id = %doc_id,
+            code = ?err.code,
+            "post-commit temporal memory archive sync failed"
+        );
+    }
     Ok(Json(ArchiveDocumentResponse {
         doc_id,
         archived,

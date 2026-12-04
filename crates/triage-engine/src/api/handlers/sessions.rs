@@ -510,15 +510,18 @@ async fn run_agent_turn(
         TriageError::new(TriageErrorCode::Internal, "the turn has no model to call")
     })?;
     let config = agent_loop_config(state);
-    let registry = Arc::new(ToolRegistry::new(
-        state.retrieval_service(),
-        state.gaps.clone(),
-        state.sessions.clone(),
-        state.documents.clone(),
-        state.assets.clone(),
-        state.auth.audit.clone(),
-        config.max_tool_result_bytes,
-    )?);
+    let registry = Arc::new(
+        ToolRegistry::new(
+            state.retrieval_service(),
+            state.gaps.clone(),
+            state.sessions.clone(),
+            state.documents.clone(),
+            state.assets.clone(),
+            state.auth.audit.clone(),
+            config.max_tool_result_bytes,
+        )?
+        .with_temporal_memory(state.temporal_memory.clone()),
+    );
     let executor = Arc::new(RegistryToolExecutor::new(
         registry.clone(),
         McpPrincipal::new(
@@ -857,12 +860,28 @@ async fn run_turn(
     // the provider, which would otherwise overwrite it with model text.
     let mut tokens_streamed = false;
     if decision.refusal.is_none() && state.model().is_some() {
+        let temporal_provenance =
+            if matches!(previous_stage, TriageStage::Analyze | TriageStage::Verdict)
+                || triage.stage == TriageStage::Verdict
+            {
+                let seg = triage
+                    .slots
+                    .segment
+                    .unwrap_or(sop_core::SopSegment::General);
+                state
+                    .temporal_memory
+                    .prompt_provenance_lines(seg, triage.slots.component.as_deref(), now)
+                    .await
+            } else {
+                Vec::new()
+            };
         let input = TurnInput {
             // The paste is framed separately by the loop; repeating it inside the free-text
             // message would send the same untrusted data twice.
             user_message: scrubbed_request.clone(),
             log_paste: log_paste.map(|paste| paste.to_string()),
             chunks: prompt_chunks,
+            temporal_provenance,
             slots: triage.slots.clone(),
             stage: triage.stage,
             citations: citations.clone(),

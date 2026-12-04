@@ -25,6 +25,7 @@ use crate::db::repositories::hermes::HermesRepository;
 use crate::db::repositories::sessions::SessionRepository;
 use crate::db::UserRepository;
 use crate::error::{TriageError, TriageErrorCode};
+use crate::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
 use crate::retrieval::RetrievalService;
 
 /// Default per-turn wall clock; the agent loop has the same budget.
@@ -39,6 +40,7 @@ pub struct ApiState {
     pub assets: Arc<dyn AssetRepository>,
     pub gaps: Arc<dyn GapRepository>,
     pub hermes: Arc<dyn HermesRepository>,
+    pub temporal_memory: Arc<TemporalMemoryService>,
     pub sessions: Arc<dyn SessionRepository>,
     pub retriever: Arc<dyn SopRetriever>,
     pub vector_store: Arc<dyn SopVectorStore>,
@@ -64,6 +66,11 @@ pub struct ApiState {
 
 impl ApiState {
     pub fn new(auth: AppState, assets_root: PathBuf) -> Self {
+        let temporal_memory = Arc::new(TemporalMemoryService::new(
+            Arc::new(InMemoryTemporalMemoryRepository::new()),
+            auth.audit.clone(),
+            None,
+        ));
         // Placeholder repositories/retriever are injected by `with_dependencies`.
         Self {
             auth,
@@ -73,6 +80,7 @@ impl ApiState {
             assets: Arc::new(crate::db::repositories::assets::InMemoryAssetRepository::new()),
             gaps: Arc::new(crate::db::repositories::gaps::InMemoryGapRepository::new()),
             hermes: Arc::new(crate::db::repositories::hermes::InMemoryHermesRepository::new()),
+            temporal_memory,
             sessions: Arc::new(crate::db::repositories::sessions::InMemorySessionRepository::new()),
             retriever: Arc::new(crate::retrieval::StaticRetriever::default()),
             vector_store: Arc::new(crate::api::state::NoopVectorStore),
@@ -104,6 +112,11 @@ impl ApiState {
 
     pub fn with_hermes(mut self, hermes: Arc<dyn HermesRepository>) -> Self {
         self.hermes = hermes;
+        self
+    }
+
+    pub fn with_temporal_memory(mut self, temporal_memory: Arc<TemporalMemoryService>) -> Self {
+        self.temporal_memory = temporal_memory;
         self
     }
 

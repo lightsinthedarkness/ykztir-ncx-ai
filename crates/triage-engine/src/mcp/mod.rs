@@ -37,7 +37,8 @@ use crate::retrieval::RetrievalService;
 pub use loop_executor::{tool_specs, RegistryToolExecutor};
 pub use registry::{
     ToolCallResult, ToolContext, ToolRegistry, TOOL_ASSET_METADATA, TOOL_DOCUMENT_LIST,
-    TOOL_HANDOVER_NOTE_GENERATE, TOOL_SOP_GAP_RECORD, TOOL_SOP_SEARCH, TOOL_WHITELIST,
+    TOOL_HANDOVER_NOTE_GENERATE, TOOL_SOP_GAP_RECORD, TOOL_SOP_SEARCH, TOOL_TEMPORAL_PROVENANCE,
+    TOOL_WHITELIST,
 };
 
 pub const MCP_ROLE_ENV: &str = "TRIAGE_MCP_PRINCIPAL_ROLE";
@@ -212,8 +213,18 @@ pub async fn run_mcp() -> Result<(), TriageError> {
     let assets = Arc::new(SqlxAssetRepository::new(pool.clone()));
     let gaps = Arc::new(SqlxGapRepository::new(pool.clone()));
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(Arc::new(
-        PostgresAuditStore::new(pool),
+        PostgresAuditStore::new(pool.clone()),
     )));
+    let temporal_repo = Arc::new(crate::memory::SqlxTemporalMemoryRepository::new(pool));
+    let sidecar = match config.graphiti.to_sidecar_config() {
+        Some(sc) => Some(Arc::new(crate::memory::GraphitiSidecarClient::new(sc)?)),
+        None => None,
+    };
+    let temporal_memory = Arc::new(crate::memory::TemporalMemoryService::new(
+        temporal_repo,
+        audit.clone(),
+        sidecar,
+    ));
     // Same Qdrant/BGE stack as the HTTP API; absent env keeps the offline static retriever,
     // a partial trio fails closed inside build_retrieval_stack().
     let (retriever, _vector_store) = crate::api::build_retrieval_stack()?;
@@ -226,7 +237,8 @@ pub async fn run_mcp() -> Result<(), TriageError> {
         assets,
         audit,
         config.agent.max_tool_result_bytes,
-    )?;
+    )?
+    .with_temporal_memory(temporal_memory);
     let server = TriageMcpServer::new(Arc::new(registry), principal);
     let running = server.serve(rmcp::transport::stdio()).await.map_err(|_| {
         TriageError::new(

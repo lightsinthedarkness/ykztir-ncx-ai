@@ -14,7 +14,8 @@ use triage_engine::db::repositories::sessions::{NewSession, StageAdvance};
 use triage_engine::db::InMemoryUserRepository;
 use triage_engine::mcp::{
     McpPrincipal, ToolRegistry, TOOL_ASSET_METADATA, TOOL_DOCUMENT_LIST,
-    TOOL_HANDOVER_NOTE_GENERATE, TOOL_SOP_GAP_RECORD, TOOL_SOP_SEARCH, TOOL_WHITELIST,
+    TOOL_HANDOVER_NOTE_GENERATE, TOOL_SOP_GAP_RECORD, TOOL_SOP_SEARCH, TOOL_TEMPORAL_PROVENANCE,
+    TOOL_WHITELIST,
 };
 use triage_engine::{
     AuditEventKind, DocumentRepository, InMemoryAssetRepository, InMemoryAuditSink,
@@ -781,7 +782,8 @@ async fn mcp_tool_definitions_match_the_whitelist() {
             TOOL_SOP_GAP_RECORD,
             TOOL_HANDOVER_NOTE_GENERATE,
             TOOL_DOCUMENT_LIST,
-            TOOL_ASSET_METADATA
+            TOOL_ASSET_METADATA,
+            TOOL_TEMPORAL_PROVENANCE
         ]
     );
     for banned in ["shell", "sqlplus", "ssh", "oracle", "siebel"] {
@@ -798,4 +800,111 @@ async fn mcp_tool_definitions_match_the_whitelist() {
     for definition in &definitions {
         assert!(!definition.input_schema.is_empty());
     }
+}
+
+#[tokio::test]
+async fn temporal_provenance_tool_enforces_rbac_and_validates_args() {
+    use triage_engine::memory::{
+        EvalProposalProvenance, EvalProvenanceSyncInput, InMemoryTemporalMemoryRepository,
+        SopRevisionSyncInput, TemporalMemoryService,
+    };
+
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let mem_repo = Arc::new(InMemoryTemporalMemoryRepository::new());
+    let mem_svc = Arc::new(TemporalMemoryService::new(mem_repo, audit.clone(), None));
+    mem_svc
+        .record_sop_revision(SopRevisionSyncInput {
+            doc_id: "sop-mcp-1".to_string(),
+            doc_version: 1,
+            source_filename: "SOP-EBIS.docx".to_string(),
+            segment: SopSegment::Ebis,
+            valid_from: Utc::now() - chrono::Duration::minutes(5),
+            allow_rollback: false,
+            chunk_texts: vec!["Fix SBL-EXL-00151 on S_ORDER".to_string()],
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("seed sop");
+    mem_svc
+        .record_eval_provenance(EvalProvenanceSyncInput {
+            run_id: Uuid::new_v4(),
+            evaluator_version: "f6-v1".to_string(),
+            segments: vec![SopSegment::Ebis],
+            evaluated_count: 2,
+            unmeasured_count: 0,
+            proposals: vec![EvalProposalProvenance {
+                proposal_id: Uuid::new_v4(),
+                segment: SopSegment::Ebis,
+                target_path: "skills/ebis.md".to_string(),
+                branch_name: "hermes/secret-branch".to_string(),
+                finding_count: 2,
+            }],
+            valid_at: Utc::now() - chrono::Duration::minutes(2),
+        })
+        .await
+        .expect("seed eval");
+
+    let gaps = Arc::new(InMemoryGapRepository::new());
+    let sessions = Arc::new(InMemorySessionRepository::new());
+    let documents = Arc::new(InMemoryDocumentRepository::new());
+    let assets = Arc::new(InMemoryAssetRepository::new());
+    let retrieval = RetrievalService::new(
+        Arc::new(StaticRetriever::default()),
+        assets.clone(),
+        gaps.clone(),
+    );
+    let registry = ToolRegistry::new(
+        retrieval,
+        gaps,
+        sessions,
+        documents,
+        assets,
+        audit.clone(),
+        8_192,
+    )
+    .expect("registry")
+    .with_temporal_memory(mem_svc);
+
+    let engineer = McpPrincipal::new(Uuid::new_v4(), "eng", Role::UserKantor);
+    let admin = McpPrincipal::new(Uuid::new_v4(), "adm", Role::AdminSop);
+
+    // Engineer cannot read admin_only eval provenance.
+    let eng_eval = registry
+        .call_now(
+            TOOL_TEMPORAL_PROVENANCE,
+            &json!({ "q": "hermes/secret-branch", "limit": 5 }),
+            &engineer,
+        )
+        .await;
+    assert!(!eng_eval.observation.is_error());
+    assert!(eng_eval.text.contains("\"items\":[]"));
+
+    // Admin can read admin_only eval provenance.
+    let adm_eval = registry
+        .call_now(
+            TOOL_TEMPORAL_PROVENANCE,
+            &json!({ "q": "hermes/secret-branch", "limit": 5 }),
+            &admin,
+        )
+        .await;
+    assert!(!adm_eval.observation.is_error());
+    assert!(adm_eval.text.contains("hermes/secret-branch"));
+
+    // Engineer can read office SOP provenance.
+    let eng_sop = registry
+        .call_now(
+            TOOL_TEMPORAL_PROVENANCE,
+            &json!({ "q": "SBL-EXL-00151", "segment": "EBIS", "limit": 5 }),
+            &engineer,
+        )
+        .await;
+    assert!(!eng_sop.observation.is_error());
+    assert!(eng_sop.text.contains("SBL-EXL-00151"));
+
+    // Invalid limit (> 20) fails closed as observation error.
+    let bad = registry
+        .call_now(TOOL_TEMPORAL_PROVENANCE, &json!({ "limit": 99 }), &engineer)
+        .await;
+    assert!(bad.observation.is_error());
 }

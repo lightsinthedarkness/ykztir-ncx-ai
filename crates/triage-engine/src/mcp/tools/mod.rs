@@ -5,12 +5,14 @@ pub mod assets;
 pub mod documents;
 pub mod gap;
 pub mod handover;
+pub mod provenance;
 pub mod search;
 
 pub use assets::{asset_metadata, AssetMetadataArgs};
 pub use documents::{document_list, DocumentListArgs};
 pub use gap::{sop_gap_record, SopGapArgs};
 pub use handover::{handover_note_generate, HandoverArgs};
+pub use provenance::{temporal_provenance_query, TemporalProvenanceArgs};
 pub use search::{sop_search, SopSearchArgs};
 
 use crate::db::repositories::sessions::SessionRecord;

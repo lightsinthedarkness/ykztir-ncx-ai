@@ -81,8 +81,20 @@ pub async fn run_api() -> Result<(), TriageError> {
     let assets = Arc::new(SqlxAssetRepository::new(pool.clone()));
     let gaps = Arc::new(SqlxGapRepository::new(pool.clone()));
     let hermes = Arc::new(SqlxHermesRepository::new(pool.clone()));
+    let temporal_repo = Arc::new(crate::memory::SqlxTemporalMemoryRepository::new(
+        pool.clone(),
+    ));
     let audit_store = Arc::new(PostgresAuditStore::new(pool));
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(audit_store.clone()));
+    let sidecar = match config.graphiti.to_sidecar_config() {
+        Some(sc) => Some(Arc::new(crate::memory::GraphitiSidecarClient::new(sc)?)),
+        None => None,
+    };
+    let temporal_memory = Arc::new(crate::memory::TemporalMemoryService::new(
+        temporal_repo,
+        audit.clone(),
+        sidecar,
+    ));
     let audit_reader: Arc<dyn AuditStore> = audit_store;
     let jwt = Arc::new(JwtSigner::new(JwtConfig::from_triage_config(&config))?);
     let limiter = Arc::new(RateLimiter::new());
@@ -99,6 +111,7 @@ pub async fn run_api() -> Result<(), TriageError> {
     let mut state = ApiState::new(app_state, config.assets_root.clone())
         .with_dependencies(documents, assets, gaps)
         .with_hermes(hermes)
+        .with_temporal_memory(temporal_memory)
         .with_sessions(sessions)
         .with_retrieval(retriever, vector_store)
         .with_auth_service(auth_service)

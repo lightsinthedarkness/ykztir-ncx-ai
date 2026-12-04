@@ -289,7 +289,7 @@ describe("api client hardening", () => {
     await api.reviewSkillProposal("p/1", "approved", " verified ");
     await api.reviewSkillProposal("p-2", "rejected");
     expect(revPropCalls[0]?.url).toBe("/api/v1/admin/skill-proposals/p%2F1/review");
-    expect(bodyOf(revPropCalls[0]!)).toEqual({ decision: "approved", review_note: "verified" });
+    expect(bodyOf(revPropCalls[0]!)).toEqual({ decision: "approved", note: "verified" });
     expect(bodyOf(revPropCalls[1]!)).toEqual({ decision: "rejected" });
 
     const memCalls = stubFetch(

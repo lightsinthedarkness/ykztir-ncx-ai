@@ -149,7 +149,12 @@ export function AutomationPage() {
       );
       setNotice("Usulan skill " + updated.target_path + " berstatus " + updated.status + ".");
     } catch (error) {
-      setFailure(toFailure(error));
+      if (error instanceof ApiError && error.code === "PROPOSAL_REVIEW_CONFLICT") {
+        await loadAll();
+        setFailure(toFailure(error));
+      } else {
+        setFailure(toFailure(error));
+      }
     } finally {
       setReviewingId(null);
     }

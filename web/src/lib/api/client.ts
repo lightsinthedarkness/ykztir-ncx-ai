@@ -362,9 +362,7 @@ export const api = {
   ): Promise<SkillProposalDto> {
     const trimmed = reviewNote?.trim();
     const payload =
-      trimmed !== undefined && trimmed.length > 0
-        ? { decision, review_note: trimmed }
-        : { decision };
+      trimmed !== undefined && trimmed.length > 0 ? { decision, note: trimmed } : { decision };
     return requestJson<SkillProposalDto>(
       "/api/v1/admin/skill-proposals/" + encodeURIComponent(proposalId) + "/review",
       jsonInit("POST", payload),

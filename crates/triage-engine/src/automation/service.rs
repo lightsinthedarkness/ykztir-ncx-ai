@@ -108,6 +108,9 @@ impl AutomationService {
             let remaining = MAX_AUTOMATION_SCAN_ITEMS.saturating_sub(all.len());
             let page_limit = i64::try_from(remaining.min(100)).unwrap_or(100);
             let page = self.documents.list(&filter, page_limit, cursor).await?;
+            if page.items.is_empty() {
+                break;
+            }
             all.extend(page.items);
             match page.next_cursor {
                 Some(raw) => cursor = Some(PageCursor::decode(&raw)?),
@@ -214,7 +217,13 @@ impl AutomationService {
         if let Some(req_id) = input.request_id {
             event = event.with_request_id(req_id);
         }
-        let _ = self.audit.append(event).await;
+        if let Err(err) = self.audit.append(event).await {
+            tracing::warn!(
+                run_id = %run.run_id,
+                code = ?err.code,
+                "failed to append AutomationRunTriggered audit event"
+            );
+        }
 
         Ok(TriggerWorkflowOutcome { run, approval })
     }
@@ -447,7 +456,7 @@ impl AutomationService {
                         format!("review_note must be at most {MAX_REVIEW_NOTE_CHARS} characters"),
                     ));
                 } else {
-                    Some(scrub_secrets(trimmed))
+                    Some(scrub_and_truncate(trimmed, MAX_REVIEW_NOTE_CHARS))
                 }
             }
             None => None,

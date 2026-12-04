@@ -11,6 +11,7 @@ use crate::error::{TriageError, TriageErrorCode};
 pub mod assets;
 pub mod documents;
 pub mod gaps;
+pub mod hermes;
 pub mod refresh_tokens;
 pub mod sessions;
 pub mod users;

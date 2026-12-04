@@ -663,3 +663,159 @@ fn token_digest(run: &Uuid, salt: u8) -> [u8; 32] {
     digest[..16].copy_from_slice(run.as_bytes());
     digest
 }
+
+#[tokio::test]
+async fn hermes_repository_enforces_db_constraints_and_review_locks() {
+    use triage_engine::{
+        EvalFindingRecord, EvalRunRecord, EvalRunStatus, FailureCategory, HermesRepository,
+        ProposalDecision, ProposalFilter, SampleBucket, SkillProposalRecord, SkillProposalStatus,
+        SqlxHermesRepository, TriageErrorCode,
+    };
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let admin_id = seeded_user(&database).await;
+    let repo = SqlxHermesRepository::new(database.pool().clone());
+    let run_id = Uuid::new_v4();
+    let now = Utc::now();
+
+    repo.create_run(EvalRunRecord {
+        run_id,
+        evaluator_version: "f6-live-v1".to_string(),
+        source_kind: "postgres".to_string(),
+        sampled_fail_count: 1,
+        sampled_pass_count: 0,
+        evaluated_count: 0,
+        unmeasured_count: 0,
+        proposals_created: 0,
+        status: EvalRunStatus::Running,
+        started_at: now,
+        finished_at: None,
+    })
+    .await
+    .expect("create eval run");
+
+    let session_id = Uuid::new_v4();
+    let finding = EvalFindingRecord {
+        finding_id: Uuid::new_v4(),
+        run_id,
+        session_id,
+        evaluator_version: "f6-live-v1".to_string(),
+        segment: SopSegment::Ebis,
+        sample_bucket: SampleBucket::Fail,
+        judge_provider: "local".to_string(),
+        judge_fallback: false,
+        faithfulness_score: Some(0.6),
+        discipline_ok: true,
+        advisory_only_ok: true,
+        failure_category: Some(FailureCategory::CitationGap),
+        reason: "missing verbatim command".to_string(),
+        created_at: now,
+    };
+    assert!(repo.insert_finding(finding.clone()).await.expect("insert"));
+    assert!(!repo.insert_finding(finding).await.expect("dedup"));
+    assert!(repo
+        .has_finding(session_id, "f6-live-v1")
+        .await
+        .expect("has_finding"));
+
+    // Raw SQL attempt to violate DB CHECK constraint for soul.md must fail.
+    let raw_soul = sqlx::query(
+        "INSERT INTO skill_proposals (
+            proposal_id, run_id, segment, target_path, branch_name, diff_summary,
+            proposed_content_sha256, status
+        ) VALUES ($1,$2,'EBIS','soul.md',$3,'bad',$4,'pending_benchmark')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(run_id)
+    .bind(format!("hermes/bad-{}", Uuid::new_v4().simple()))
+    .bind("a".repeat(64))
+    .execute(database.pool())
+    .await;
+    assert!(raw_soul.is_err(), "DB CHECK must reject soul.md target_path");
+
+    // Valid proposal -> benchmark required before approval -> benchmark -> approve -> conflict
+    let proposal_id = Uuid::new_v4();
+    repo.create_proposal(SkillProposalRecord {
+        proposal_id,
+        run_id,
+        segment: SopSegment::Ebis,
+        target_path: "skills/ebis.md".to_string(),
+        branch_name: format!("hermes/skill-ebis-20261204-{}", &proposal_id.simple().to_string()[..8]),
+        pr_url: None,
+        diff_summary: "tighten EBIS checklist".to_string(),
+        proposed_content_sha256: "c".repeat(64),
+        benchmark_passed: false,
+        benchmark_report_sha256: None,
+        status: SkillProposalStatus::PendingBenchmark,
+        reviewed_by: None,
+        review_note: None,
+        reviewed_at: None,
+        created_at: now,
+    })
+    .await
+    .expect("create proposal");
+
+    let err = repo
+        .review_proposal(proposal_id, ProposalDecision::Approved, admin_id, None, now)
+        .await
+        .expect_err("must require benchmark");
+    assert_eq!(err.code, TriageErrorCode::ProposalBenchmarkRequired);
+
+    let after_bm = repo
+        .record_benchmark(proposal_id, true, &"d".repeat(64))
+        .await
+        .expect("record benchmark");
+    assert_eq!(after_bm.status, SkillProposalStatus::PendingApproval);
+
+    let approved = repo
+        .review_proposal(
+            proposal_id,
+            ProposalDecision::Approved,
+            admin_id,
+            Some("approved in live test".to_string()),
+            Utc::now(),
+        )
+        .await
+        .expect("approve");
+    assert_eq!(approved.status, SkillProposalStatus::Approved);
+
+    let conflict = repo
+        .review_proposal(proposal_id, ProposalDecision::Rejected, admin_id, None, Utc::now())
+        .await
+        .expect_err("double review conflict");
+    assert_eq!(conflict.code, TriageErrorCode::ProposalReviewConflict);
+
+    let listed = repo
+        .list_proposals(
+            &ProposalFilter {
+                status: Some(SkillProposalStatus::Approved),
+                segment: Some(SopSegment::Ebis),
+            },
+            10,
+            None,
+        )
+        .await
+        .expect("list proposals");
+    assert!(listed.items.iter().any(|p| p.proposal_id == proposal_id));
+
+    repo.finish_run(EvalRunRecord {
+        run_id,
+        evaluator_version: "f6-live-v1".to_string(),
+        source_kind: "postgres".to_string(),
+        sampled_fail_count: 1,
+        sampled_pass_count: 0,
+        evaluated_count: 1,
+        unmeasured_count: 0,
+        proposals_created: 1,
+        status: EvalRunStatus::Completed,
+        started_at: now,
+        finished_at: Some(Utc::now()),
+    })
+    .await
+    .expect("finish run");
+    let runs = repo.list_runs(10, None).await.expect("list runs");
+    assert!(runs.items.iter().any(|r| r.run_id == run_id));
+}

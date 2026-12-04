@@ -22,7 +22,7 @@
 - [x] **Task 0** — `soul.md` (immutable) + `skills/{ebis,retail,wibs,general}.md` + `SkillLoader` di `crates/triage-engine`.
   - Acceptance: minimal 3-key frontmatter parser (0 crate YAML); open-once anti-symlink/TOCTOU + exact-bytes SHA-256 (`SOUL_INTEGRITY_MISMATCH`); absolute path + 64-hex validation + `tracing::warn!` tanpa hash; `<immutable_soul>` precedence framing; `scrub_secrets`; backward-compatible saat env kosong.
   - Verify: `cargo test -p triage-engine skills` + `gitleaks`.
-- [ ] **Task 1** — Migration `0007_hermes_eval.sql` + `HermesRepository` (`InMemory` + `Sqlx` w/ `SELECT ... FOR UPDATE`) + 5 `TriageErrorCode` (+ `error_mapping_test.rs`) + `AuditEventKind::{SkillProposalBenchmarked, SkillProposalReviewed}`.
+- [x] **Task 1** — Migration `0007_hermes_eval.sql` + `HermesRepository` (`InMemory` + `Sqlx` w/ `SELECT ... FOR UPDATE`) + 5 `TriageErrorCode` (+ `error_mapping_test.rs`) + `AuditEventKind::{SkillProposalBenchmarked, SkillProposalReviewed}`.
   - Acceptance: `eval_findings.evaluator_version` hadir + `UNIQUE (session_id, evaluator_version)`; DB CHECK menolak `soul.md` & menolak `pending_approval`/`approved` tanpa `benchmark_passed = TRUE`; composite cursor indexes; `postgres_live_test` PASS.
   - Verify: `cargo test -p triage-engine` (incl. `TRIAGE_TEST_DATABASE_URL`).
 - [ ] **Task 2** — Scaffold `crates/hermes-eval` + `build_pinned_local_client` + `HermesConfig` + `TraceSampler` + `PostgresTraceSource` & `LangfuseTraceSource`.

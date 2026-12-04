@@ -43,6 +43,8 @@ pub enum AuditEventKind {
     VerdictIssued,
     InputScrubbed,
     GapStatusUpdated,
+    SkillProposalBenchmarked,
+    SkillProposalReviewed,
 }
 
 impl AuditEventKind {
@@ -71,6 +73,8 @@ impl AuditEventKind {
             AuditEventKind::VerdictIssued => "VERDICT_ISSUED",
             AuditEventKind::InputScrubbed => "INPUT_SCRUBBED",
             AuditEventKind::GapStatusUpdated => "GAP_STATUS_UPDATED",
+            AuditEventKind::SkillProposalBenchmarked => "SKILL_PROPOSAL_BENCHMARKED",
+            AuditEventKind::SkillProposalReviewed => "SKILL_PROPOSAL_REVIEWED",
         }
     }
 }

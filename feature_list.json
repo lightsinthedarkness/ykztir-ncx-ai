@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Phase 2c (F7-graphiti-temporal-memory) — DONE & VERIFIED on feat/graphiti-temporal-memory (awaiting Owner review/merge to main); Phase 2a F5 Task 4 GPU 90/90 eval + 15 human calibration labels still open; Next: Phase 3 (F8-self-hosted-automation)",
+  "active_phase": "Phase 3 (F8-self-hosted-automation) — DONE & VERIFIED on feat/self-hosted-automation (Backend + OpenDesign Admin Dashboard /admin/automation; awaiting Owner review/merge to main); only Phase 2a F5 Task 4 GPU 90/90 eval + 15 human calibration labels remains open across the entire F0-F8 roadmap",
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -77,12 +77,12 @@
     },
     {
       "id": "F8-self-hosted-automation",
-      "name": "Phase 3 — Self-Hosted Non-DB Knowledge Automation & Approvals Queue",
-      "description": "100% self-hosted on-prem scheduled SOP freshness audit, knowledge sync, and report drafting workflows with human Approvals Queue (strictly Zero Direct DB / Zero Prod Execution per ADR-002).",
+      "name": "Phase 3 — Self-Hosted Non-DB Knowledge Automation, Approvals Queue & OpenDesign Admin Dashboard",
+      "description": "100% self-hosted on-prem Pure Rust scheduled non-DB knowledge automation (sop_freshness_audit, knowledge_consistency_sync, periodic_triage_report_draft), PostgreSQL Human Approvals Queue (0009_self_hosted_automation.sql w/ SELECT FOR UPDATE), triage-automation CLI daemon, Admin REST APIs, and standalone OpenDesign Web Portal Admin Dashboard (/admin/automation unifying F8 Automation/Approvals, F6 Skill Proposals, and F7 Bi-Temporal Memory Health/Episodes) strictly preserving Zero Direct DB / Zero Prod Execution (ADR-002).",
       "module": "self-hosted-automation",
-      "status": "pending",
+      "status": "done",
       "dependencies": ["F7-graphiti-temporal-memory"],
-      "verification": ""
+      "verification": "100% DoD verified on branch feat/self-hosted-automation (efeac00) with 0 skipped gates: Gate G1 APPROVED_WITH_MINOR_NOTES (a682352a); Tasks 0-2 delivered (0009_self_hosted_automation.sql, TriageErrorCode::ApprovalNotFound, AuditEventKind::{AutomationRunTriggered, AutomationApprovalReviewed}, AutomationRepository InMemory+Sqlx w/ SELECT FOR UPDATE, AutomationService w/ 3 non-DB workflows & 2-page cursor pagination & scrub-then-truncate before SHA-256, Admin REST /api/v1/admin/automation/*, triage-automation CLI daemon, OpenDesign Dashboard web/src/features/admin/AutomationPage.tsx at /admin/automation unifying F8+F6+F7, wire.ts 39 codes, client.ts + client.test.ts); Whole-Branch Adversarial Review (27b0b21a -> fix efeac00 -> re-audit bdbdf51d APPROVED); web/ 6/6 gates PASS (typecheck 0 err, lint 0 warn, 22/22 suites 274/274 tests 97.16% lines >=80% per-file, build 2.17s, check:bundle OK largest=359518B files=8, check:offline OK); lightvela-vm bash ./init.sh PASS (=== Verification Complete ===, fmt, clippy -D warnings, all workspace tests incl. live postgres_live_test 12/12 & portal_dist_e2e_test & automation_api_test, zero_db_policy 3/3, cargo llvm-cov 81.11% lines / 20,167 total, gitleaks 0 leaks / 139 commits, 0 openssl-sys); GitHub Actions CI Run 47366404015 4/4 PASS (secrets 11s, evals-schema 24s, web 29s, rust 7m49s); CONSTRAINTS.md 0 diff vs main."
     }
   ]
 }

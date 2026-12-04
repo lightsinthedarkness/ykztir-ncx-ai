@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-04T21:58:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `feat/graphiti-temporal-memory` (HEAD `05daab5`, branched off `main` @ `e05fb2f`, pushed to `origin/feat/graphiti-temporal-memory`, synced to `lightvela-vm`)
-- **Current State:** **Phase 2c (`F7-graphiti-temporal-memory`) — 100% DONE & INDEPENDENTLY VERIFIED (Tasks 0–4, Whole-Branch Re-Audit `ac166590` `APPROVED`, `lightvela-vm` `bash ./init.sh` PASS `81.38%` `llvm-cov`, GitHub Actions CI Run `47358399828` 4/4 PASS, `0 openssl-sys`, `0 leaks`, `CONSTRAINTS.md` 0 diff).** Ready for Owner review before merge to `main` (and proceeding to Phase 3 `F8-self-hosted-automation`). `F6` merged to `main` (`e05fb2f`); `F5` remains honestly `in_progress` solely for Task 4 live GPU 90/90 eval + 15 human calibration labels.
+- **Last Updated:** `2026-12-04T22:43:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `feat/self-hosted-automation` (HEAD `efeac00`, branched off `main` @ `a51aa31`, pushed to `origin/feat/self-hosted-automation`, synced to `lightvela-vm`)
+- **Current State:** **Phase 3 (`F8-self-hosted-automation`) — 100% DONE & INDEPENDENTLY VERIFIED (Rust Backend + OpenDesign Admin Dashboard `/admin/automation`, Whole-Branch Re-Audit `bdbdf51d` `APPROVED`, `web/` 6/6 gates `274/274` tests `97.16%` lines, `lightvela-vm` `bash ./init.sh` PASS `81.11%` `llvm-cov`, GitHub Actions CI Run `47366404015` 4/4 PASS, `0 openssl-sys`, `0 leaks`, `CONSTRAINTS.md` 0 diff).** Ready for Owner review before merge to `main`. Entire `F0`–`F8` roadmap complete except `F5` Task 4 live GPU 90/90 eval + 15 human calibration labels.
 
 ---
 
@@ -120,6 +120,19 @@
   - `lightvela-vm` `bash ./init.sh` (`rustc 1.100.1`, PG 18.6, `CARGO_PROFILE_DEV_DEBUG=0`): **PASS — `=== Verification Complete ===`** (`fmt`, `clippy -D warnings` 0 warnings, all workspace tests incl. live `postgres_live_test` 11/11 w/ `SXORDERX` ILIKE decoy, `zero_db_policy` PASS, `cargo llvm-cov` **81.38% lines** [`19,115` total / `3,560` missed], `gitleaks` 0 leaks / 133 commits).
   - `cargo tree -i openssl-sys`: **PASS — absent** (`did not match any packages`).
   - **GitHub Actions CI Run `47358399828`** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47358399828`): **4/4 PASS** (`secrets` 13s, `evals-schema` 19s, `web` 31s, `rust` 6m27s).
+  - `git diff main -- CONSTRAINTS.md`: **0 diff**. Merged to `main` (`a51aa31`).
+
+### `F8-self-hosted-automation` (2026-12-04, Branch `feat/self-hosted-automation`) — DONE & VERIFIED (Awaiting Owner Review/Merge)
+- **Gate G1 (`9a4ce0a`):** `spec/SPEC-self-hosted-automation.md`, `tasks/plan-self-hosted-automation.md`, `tasks/todo-self-hosted-automation.md` — **`APPROVED_WITH_MINOR_NOTES`** (`a682352a`).
+- **Task 0 (`207180b`):** Migration `0009_self_hosted_automation.sql` (`automation_runs`, `automation_approvals` w/ strict DB `CHECK`s), `TriageErrorCode::ApprovalNotFound` (`404`), `AuditEventKind::{AutomationRunTriggered, AutomationApprovalReviewed}`, `AutomationRepository` (`InMemory` + `Sqlx` w/ `SELECT ... FOR UPDATE`), live `postgres_live_test` 12/12 PASS.
+- **Task 1 (`b32e1d3`):** `AutomationService` (3 non-DB workflows: `sop_freshness_audit`, `knowledge_consistency_sync`, `periodic_triage_report_draft` w/ 2-page cursor pagination up to 200 active docs, scrub-then-truncate before SHA-256, zero auto-archive/auto-approve), Admin REST API (`/api/v1/admin/automation/{runs,approvals,approvals/{id}/review}`), `triage-automation` CLI daemon (`clap`), `automation_api_test.rs`, `zero_db_policy` 3/3 PASS.
+- **Task 2 (`9a26673`):** Standalone OpenDesign Admin Dashboard (`web/src/features/admin/AutomationPage.{tsx,module.css,test.tsx}`) mounted lazy at `/admin/automation` (`AppShell.tsx` `"Otomasi & Approval"`), unifying `F8` Automation + Approvals Queue (`SafeMarkdown` draft preview), `F6` Skill Proposals (benchmark gating), and `F7` Bi-Temporal Memory Health & Episodes, plus `wire.ts` (39 backend codes), `types.ts`, `client.ts` & `client.test.ts`.
+- **Whole-Branch Adversarial Review & Fix (`27b0b21a` → `efeac00` → re-audit `bdbdf51d` `APPROVED`):** Closed both Required (R1 `reviewSkillProposal` wire key `review_note` → `note` matching `#[serde(deny_unknown_fields)]`; R2 `scrub_and_truncate` on `review_note` preventing Postgres `CHECK` overflow) + 3 Minor (`page.items.is_empty()` guard, `PROPOSAL_REVIEW_CONFLICT` reload + alert persistence, `tracing::warn!` on audit append failure).
+- **Observed Verification Evidence (`efeac00`):**
+  - `web/`: `typecheck` PASS, `lint` 0 warnings, `test:cov` **22/22 suites / 274/274 tests / 97.16% lines** (`>= 80%` per-file), `build` 2.17s (`AutomationPage-*.js` 9.24 kB), `check:bundle` `OK largest=359518B files=8`, `check:offline` OK.
+  - `lightvela-vm` `bash ./init.sh` (`rustc 1.100.1`, PG 18.6, `CARGO_PROFILE_DEV_DEBUG=0`, `web/dist` rebuilt): **PASS — `=== Verification Complete ===`** (`fmt`, `clippy -D warnings` 0 warnings, all workspace tests incl. live `postgres_live_test` 12/12 & `portal_dist_e2e_test` & `automation_api_test`, `zero_db_policy` 3/3, `cargo llvm-cov` **81.11% lines** [`20,167` total / `3,810` missed], `gitleaks` 0 leaks / 139 commits).
+  - `cargo tree -i openssl-sys`: **PASS — absent** (`did not match any packages`).
+  - **GitHub Actions CI Run `47366404015`** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47366404015`): **4/4 PASS** (`secrets` 11s, `evals-schema` 24s, `web` 29s, `rust` 7m49s).
   - `git diff main -- CONSTRAINTS.md`: **0 diff**.
 
 ---

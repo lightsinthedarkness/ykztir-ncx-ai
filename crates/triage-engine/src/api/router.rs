@@ -8,7 +8,7 @@ use axum::routing::{get, patch, post};
 use axum::Router;
 use uuid::Uuid;
 
-use crate::api::handlers::{admin, assets, audit, auth, gaps, health, hermes, sessions};
+use crate::api::handlers::{admin, assets, audit, auth, gaps, health, hermes, memory, sessions};
 use crate::api::state::ApiState;
 use crate::api::static_portal;
 
@@ -83,7 +83,11 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/skill-proposals/{proposal_id}/review",
             post(hermes::review_skill_proposal),
-        );
+        )
+        // Phase 2c (F7) bi-temporal memory & provenance surface.
+        .route("/api/v1/memory/provenance", get(memory::query_provenance))
+        .route("/api/v1/admin/memory/episodes", get(memory::list_episodes))
+        .route("/api/v1/admin/memory/health", get(memory::memory_health));
     // Module #4 portal: mounted only when the operator points `TRIAGE_PORTAL_STATIC_DIR`
     // at an absolute `web/dist` (spec S1–S5). API routes above are untouched.
     if state.portal_static_dir.is_some() {

@@ -7,6 +7,7 @@ pub mod auth;
 pub mod gaps;
 pub mod health;
 pub mod hermes;
+pub mod memory;
 pub mod sessions;
 
 use axum::http::HeaderMap;

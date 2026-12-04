@@ -86,7 +86,18 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         cfg.repo_root.clone(),
         cfg.base_ref.clone(),
     )?);
-    let repo = Arc::new(SqlxHermesRepository::new(pool));
+    let repo = Arc::new(SqlxHermesRepository::new(pool.clone()));
+    let audit_store = Arc::new(triage_engine::PostgresAuditStore::new(pool.clone()));
+    let audit: Arc<dyn triage_engine::AuditSink> =
+        Arc::new(triage_engine::ChainedAuditSink::new(audit_store));
+    let temporal_repo = Arc::new(triage_engine::memory::SqlxTemporalMemoryRepository::new(
+        pool,
+    ));
+    let temporal_memory = Some(Arc::new(triage_engine::memory::TemporalMemoryService::new(
+        temporal_repo,
+        audit,
+        None,
+    )));
 
     let pipeline = HermesPipeline {
         source,
@@ -95,6 +106,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         proposal_engine,
         pr_sink,
         repo,
+        temporal_memory,
         repo_root: cfg.repo_root,
         evaluator_version: cfg.evaluator_version,
         batch_limit: cfg.batch_limit,

@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use triage_engine::memory::{
+    EvalProposalProvenance, EvalProvenanceSyncInput, TemporalMemoryService,
+};
 use triage_engine::{
     skill_target_path_for_segment, EvalFindingRecord, EvalRunRecord, EvalRunStatus,
     HermesRepository, SampleBucket, SkillProposalRecord, SkillProposalStatus, TriageError,
@@ -23,6 +26,7 @@ pub struct HermesPipeline {
     pub proposal_engine: SkillProposalEngine,
     pub pr_sink: Arc<dyn GitPrSink>,
     pub repo: Arc<dyn HermesRepository>,
+    pub temporal_memory: Option<Arc<TemporalMemoryService>>,
     pub repo_root: PathBuf,
     pub evaluator_version: String,
     pub batch_limit: usize,
@@ -113,6 +117,7 @@ impl HermesPipeline {
             }
         }
 
+        let mut recorded_proposals: Vec<EvalProposalProvenance> = Vec::new();
         let clusters = self.proposal_engine.cluster_failures(&findings);
         for cluster in clusters {
             let target_rel = skill_target_path_for_segment(cluster.segment);
@@ -152,12 +157,14 @@ impl HermesPipeline {
                 .await
             {
                 Ok(sub) => {
+                    let proposal_id = Uuid::new_v4();
+                    let finding_count = cluster.count;
                     let proposal = SkillProposalRecord {
-                        proposal_id: Uuid::new_v4(),
+                        proposal_id,
                         run_id,
                         segment: change.segment,
-                        target_path: change.target_path,
-                        branch_name: sub.branch_name,
+                        target_path: change.target_path.clone(),
+                        branch_name: sub.branch_name.clone(),
                         pr_url: sub.pr_url,
                         diff_summary: change.diff_summary,
                         proposed_content_sha256: change.proposed_content_sha256,
@@ -170,6 +177,13 @@ impl HermesPipeline {
                         created_at: Utc::now(),
                     };
                     self.repo.create_proposal(proposal).await?;
+                    recorded_proposals.push(EvalProposalProvenance {
+                        proposal_id,
+                        segment: change.segment,
+                        target_path: change.target_path,
+                        branch_name: sub.branch_name,
+                        finding_count,
+                    });
                     run.proposals_created += 1;
                 }
                 Err(err) => {
@@ -185,6 +199,28 @@ impl HermesPipeline {
         run.status = EvalRunStatus::Completed;
         run.finished_at = Some(Utc::now());
         self.repo.finish_run(run.clone()).await?;
+
+        if let Some(ref memory) = self.temporal_memory {
+            let segments: Vec<_> = findings.iter().map(|f| f.segment).collect();
+            if let Err(err) = memory
+                .record_eval_provenance(EvalProvenanceSyncInput {
+                    run_id,
+                    evaluator_version: self.evaluator_version.clone(),
+                    segments,
+                    evaluated_count: usize::try_from(run.evaluated_count.max(0)).unwrap_or(0),
+                    unmeasured_count: usize::try_from(run.unmeasured_count.max(0)).unwrap_or(0),
+                    proposals: recorded_proposals,
+                    valid_at: run.finished_at.unwrap_or_else(Utc::now),
+                })
+                .await
+            {
+                tracing::warn!(
+                    run_id = %run_id,
+                    code = ?err.code,
+                    "post-run temporal memory eval provenance sync failed"
+                );
+            }
+        }
         Ok(run)
     }
 }

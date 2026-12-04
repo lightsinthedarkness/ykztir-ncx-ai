@@ -343,7 +343,6 @@ pub async fn archive_document(
                 "the vector index is unavailable",
             )
         })?;
-    let prior_doc = state.documents.get(&doc_id).await.ok().flatten();
     let archived = state.documents.archive(&doc_id, now).await?;
     if !archived {
         return Err(TriageError::new(
@@ -367,11 +366,8 @@ pub async fn archive_document(
         .temporal_memory
         .record_sop_archive(crate::memory::SopArchiveSyncInput {
             doc_id: doc_id.clone(),
-            doc_version: prior_doc.as_ref().map(|d| d.active_version),
-            segment: prior_doc
-                .as_ref()
-                .map(|d| d.segment)
-                .unwrap_or(sop_core::SopSegment::General),
+            doc_version: Some(document.active_version),
+            segment: document.segment,
             archived_at: now,
             actor_user_id: Some(principal.user_id),
             request_id: Some(request_id_from(&headers)),

@@ -1,0 +1,41 @@
+# Optional Isolated Self-Hosted Graphiti Bi-Temporal Sidecar (Phase 2c / CONSTRAINTS.md:16,62)
+#
+# NOT required for Rust workspace dev/CI/production — PostgreSQL (`0008_temporal_memory.sql`)
+# is the canonical 100% offline bi-temporal store. Enable this sidecar only if you want an
+# additional Graphiti knowledge graph mirror on the office intranet.
+#
+# Hardening rules:
+# - All ports bound strictly to 127.0.0.1 (never exposed to public interfaces).
+# - Explicit pinned image tags (never `:latest`).
+# - All credentials/endpoints provided via environment variables (zero hardcoded secrets).
+# - Strictly advisory / non-DB per ADR-002 (no Oracle 12c or Siebel 16 connections).
+
+services:
+  falkordb:
+    image: falkordb/falkordb:v4.4.1
+    container_name: ykztir-falkordb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - falkordb_data:/data
+    command: ["redis-server", "--save", "60", "1", "--appendonly", "yes"]
+
+  graphiti-sidecar:
+    image: zepai/graphiti:0.11.0
+    container_name: ykztir-graphiti
+    restart: unless-stopped
+    depends_on:
+      - falkordb
+    ports:
+      - "127.0.0.1:8085:8000"
+    environment:
+      FALKORDB_HOST: falkordb
+      FALKORDB_PORT: "6379"
+      LLM_BASE_URL: "${TRIAGE_MODEL_BASE_URL:?set local mistral.rs or vLLM URL}"
+      LLM_API_KEY: "${TRIAGE_MODEL_API_KEY:-local-onprem-placeholder}"
+      GRAPHITI_GROUP_ID: "${TRIAGE_GRAPHITI_GROUP_ID:-ykztir-ncx-ai}"
+      GRAPHITI_API_KEY: "${TRIAGE_GRAPHITI_API_KEY:?set internal bearer key}"
+
+volumes:
+  falkordb_data:

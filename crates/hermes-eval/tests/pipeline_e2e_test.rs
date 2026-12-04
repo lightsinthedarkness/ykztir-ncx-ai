@@ -85,6 +85,13 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
         .collect();
 
     let repo = Arc::new(InMemoryHermesRepository::new());
+    let mem_repo = Arc::new(triage_engine::memory::InMemoryTemporalMemoryRepository::new());
+    let mem_audit = Arc::new(triage_engine::InMemoryAuditSink::new());
+    let temporal_memory = Arc::new(triage_engine::memory::TemporalMemoryService::new(
+        mem_repo,
+        mem_audit.clone(),
+        None,
+    ));
     let pipeline = HermesPipeline {
         source: Arc::new(StaticTraceSource { candidates }),
         sampler: TraceSampler::new("hermes-e2e-v1", "salt", 1500).expect("sampler"),
@@ -99,6 +106,7 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
         proposal_engine: SkillProposalEngine::new(3).expect("engine"),
         pr_sink: Arc::new(LocalBranchPrSink::new(repo_dir.clone(), "main").expect("sink")),
         repo: repo.clone(),
+        temporal_memory: Some(temporal_memory.clone()),
         repo_root: repo_dir.clone(),
         evaluator_version: "hermes-e2e-v1".to_string(),
         batch_limit: 50,
@@ -112,6 +120,46 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
     assert_eq!(run.sampled_fail_count, 3);
     assert_eq!(run.evaluated_count, 3);
     assert_eq!(run.proposals_created, 1);
+
+    // Loop 2 recorded admin_only eval_provenance into bi-temporal memory (F7).
+    let office_prov = temporal_memory
+        .query_provenance(
+            triage_engine::Role::UserKantor,
+            triage_engine::memory::ProvenanceQueryInput {
+                q: Some("skills/ebis.md".to_string()),
+                segment: None,
+                doc_id: None,
+                as_of: Utc::now(),
+                include_invalid: true,
+                limit: 10,
+                cursor: None,
+            },
+        )
+        .await
+        .expect("office prov");
+    assert!(office_prov.items.is_empty());
+
+    let admin_prov = temporal_memory
+        .query_provenance(
+            triage_engine::Role::AdminSop,
+            triage_engine::memory::ProvenanceQueryInput {
+                q: Some("skills/ebis.md".to_string()),
+                segment: None,
+                doc_id: None,
+                as_of: Utc::now(),
+                include_invalid: true,
+                limit: 10,
+                cursor: None,
+            },
+        )
+        .await
+        .expect("admin prov");
+    assert_eq!(admin_prov.items.len(), 1);
+    assert!(
+        mem_audit
+            .contains_kind(triage_engine::AuditEventKind::TemporalEpisodeRecorded)
+            .await
+    );
 
     // main HEAD is untouched!
     assert_eq!(git(&repo_dir, &["rev-parse", "main"]), main_before);

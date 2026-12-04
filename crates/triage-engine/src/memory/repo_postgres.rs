@@ -33,7 +33,7 @@ impl SqlxTemporalMemoryRepository {
             "INSERT INTO temporal_entities (entity_id, entity_kind, canonical_key, display_name, segment)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (entity_kind, canonical_key)
-             DO UPDATE SET display_name = EXCLUDED.display_name
+             DO UPDATE SET display_name = temporal_entities.display_name
              RETURNING entity_id",
         )
         .bind(candidate_id)

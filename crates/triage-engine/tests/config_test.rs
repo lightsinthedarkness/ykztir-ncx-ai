@@ -330,3 +330,31 @@ fn bare_scheme_and_whitespace_urls_are_rejected() {
         );
     }
 }
+
+#[test]
+fn graphiti_config_validates_parses_and_redacts_debug() {
+    let cfg = build_with(&[
+        ("TRIAGE_GRAPHITI_BASE_URL", "http://127.0.0.1:8085"),
+        ("TRIAGE_GRAPHITI_API_KEY", "secret-graphiti-bearer-42"),
+        ("TRIAGE_GRAPHITI_TIMEOUT_MS", "4500"),
+        ("TRIAGE_GRAPHITI_GROUP_ID", "ncx_team-1"),
+    ])
+    .expect("valid graphiti config");
+    assert_eq!(cfg.graphiti.timeout_ms, 4_500);
+    assert_eq!(cfg.graphiti.group_id, "ncx_team-1");
+    assert!(cfg.graphiti.to_sidecar_config().is_some());
+
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("secret-graphiti-bearer-42"));
+    assert!(!dbg.contains("127.0.0.1:8085"));
+
+    for (key, value) in [
+        ("TRIAGE_GRAPHITI_BASE_URL", "ftp://127.0.0.1:8085"),
+        ("TRIAGE_GRAPHITI_TIMEOUT_MS", "500"),
+        ("TRIAGE_GRAPHITI_TIMEOUT_MS", "99999"),
+        ("TRIAGE_GRAPHITI_GROUP_ID", "bad group!"),
+    ] {
+        let err = build_with(&[(key, value)]).expect_err("invalid graphiti setting");
+        assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
+    }
+}

@@ -206,8 +206,9 @@ impl TemporalMemoryService {
         let tokens = extract_ncx_error_tokens(&input.chunk_texts);
         let prev_active = self.repo.active_doc_version(&doc_id).await?;
 
-        // Gate G1 v2 minor #1: disambiguate source_ref for identical-bytes rollback while
-        // preserving idempotent replay when the currently active version matches.
+        // Always include `valid_from` in `content_sha256` so identical replays of the same
+        // revision remain idempotent no-ops, while rollbacks (v1->v2->v1), re-promotions
+        // (v1->v2->v1->v2), and re-ingests after archive with a newer `valid_from` execute.
         let source_ref = match prev_active {
             Some(prev) if input.allow_rollback && prev != input.doc_version => truncate_chars(
                 &format!("doc:{doc_id}:v{}:rollback_from_v{prev}", input.doc_version),
@@ -234,9 +235,10 @@ impl TemporalMemoryService {
         };
         let summary = truncate_chars(&scrub_secrets(&summary_raw), MAX_SUMMARY_CHARS);
         let hash_input = format!(
-            "{doc_id}|{}|{seg_str}|{safe_filename}|{}",
+            "{doc_id}|{}|{seg_str}|{safe_filename}|{}|{}",
             input.doc_version,
-            tokens.join(",")
+            tokens.join(","),
+            input.valid_from.timestamp_micros()
         );
         let content_sha256 = sha256_hex(hash_input.as_bytes());
 
@@ -687,16 +689,21 @@ impl TemporalMemoryService {
     ) -> Vec<String> {
         // Always force UserKantor (`all_office`) for prompt context so admin_only eval metadata
         // never leaks into triage chat completions.
-        let page = match self
+        let hint = query_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, MAX_QUERY_CHARS));
+        let limit = i64::try_from(MAX_PROMPT_PROVENANCE_ITEMS).unwrap_or(5);
+        let mut page = match self
             .query_provenance(
                 Role::UserKantor,
                 ProvenanceQueryInput {
-                    q: query_hint.map(|s| truncate_chars(s, MAX_QUERY_CHARS)),
+                    q: hint.clone(),
                     segment: Some(segment),
                     doc_id: None,
                     as_of,
                     include_invalid: false,
-                    limit: i64::try_from(MAX_PROMPT_PROVENANCE_ITEMS).unwrap_or(5),
+                    limit,
                     cursor: None,
                 },
             )
@@ -705,6 +712,27 @@ impl TemporalMemoryService {
             Ok(p) => p,
             Err(_) => return Vec::new(),
         };
+        // Whole-branch M4: if free-text component hint yields no literal hit, fall back to
+        // active segment-level provenance.
+        if page.items.is_empty() && hint.is_some() {
+            if let Ok(fallback) = self
+                .query_provenance(
+                    Role::UserKantor,
+                    ProvenanceQueryInput {
+                        q: None,
+                        segment: Some(segment),
+                        doc_id: None,
+                        as_of,
+                        include_invalid: false,
+                        limit,
+                        cursor: None,
+                    },
+                )
+                .await
+            {
+                page = fallback;
+            }
+        }
 
         let mut out = Vec::new();
         let mut total_chars = 0usize;
@@ -930,5 +958,91 @@ mod tests {
         assert!(health.sidecar_configured);
         assert!(!health.sidecar_reachable);
         assert!(health.total_episodes >= 5);
+    }
+
+    #[tokio::test]
+    async fn service_covers_32_token_cap_sidecar_200_empty_eval_and_prompt_fallback() {
+        let many_tokens: Vec<String> = (1000..1050).map(|n| format!("ORA-0{n}")).collect();
+        let extracted = extract_ncx_error_tokens(&[many_tokens.join(" ")]);
+        assert_eq!(extracted.len(), MAX_ERROR_TOKENS_PER_REVISION);
+
+        let ok_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/episodes"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+            .mount(&ok_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/healthcheck"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&ok_server)
+            .await;
+
+        let repo = Arc::new(InMemoryTemporalMemoryRepository::new());
+        let audit = Arc::new(InMemoryAuditSink::default());
+        let sidecar = Arc::new(
+            GraphitiSidecarClient::new(GraphitiSidecarConfig {
+                base_url: ok_server.uri(),
+                api_key: None,
+                timeout_ms: 2_000,
+                group_id: "ykztir-ncx-ai".to_string(),
+            })
+            .expect("sidecar"),
+        );
+        let svc = TemporalMemoryService::new(repo.clone(), audit, Some(sidecar));
+
+        let now = Utc::now();
+        let rev = svc
+            .record_sop_revision(SopRevisionSyncInput {
+                doc_id: "sop-ok-1".to_string(),
+                doc_version: 1,
+                source_filename: "SOP-WIBS.docx".to_string(),
+                segment: SopSegment::Wibs,
+                valid_from: now - Duration::minutes(5),
+                allow_rollback: false,
+                chunk_texts: vec!["Check SBL-EXL-00999".to_string()],
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("rev");
+        assert!(rev.inserted);
+
+        // 0-finding eval run maps episode segment to GENERAL and marks sidecar_synced = true.
+        svc.record_eval_provenance(EvalProvenanceSyncInput {
+            run_id: Uuid::new_v4(),
+            evaluator_version: "f6-v1".to_string(),
+            segments: Vec::new(),
+            evaluated_count: 0,
+            unmeasured_count: 0,
+            proposals: Vec::new(),
+            valid_at: now,
+        })
+        .await
+        .expect("empty eval");
+        let eps = svc
+            .list_episodes(EpisodeListFilter {
+                episode_kind: Some(EpisodeKind::EvalProvenance),
+                segment: Some(SopSegment::General),
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("eps");
+        assert_eq!(eps.items.len(), 1);
+        assert!(eps.items[0].sidecar_synced);
+
+        let health = svc.health().await.expect("health");
+        assert!(health.sidecar_reachable);
+
+        // prompt_provenance_lines hits directly and falls back to segment provenance when hint misses.
+        let direct = svc
+            .prompt_provenance_lines(SopSegment::Wibs, Some("SBL-EXL-00999"), now)
+            .await;
+        assert!(!direct.is_empty());
+        let fallback = svc
+            .prompt_provenance_lines(SopSegment::Wibs, Some("unmatched free text"), now)
+            .await;
+        assert!(!fallback.is_empty());
     }
 }

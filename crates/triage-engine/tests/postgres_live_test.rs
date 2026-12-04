@@ -1001,8 +1001,44 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
     assert_eq!(at_t1.items.len(), 1);
     assert_eq!(at_t1.items[0].doc_version, Some(1));
 
-    // ILIKE underscore escaping: `S_ORDER_` must not match `SXORDERX`.
-    let literal_miss = repo
+    // Gate R1: ILIKE underscore & percent escaping — insert decoy `SXORDERX{tag}` and prove
+    // `S_ORDER_{tag}` does NOT match `SXORDERX{tag}` and literal `%` is NOT a wildcard.
+    repo.record_episode(RecordEpisodeInput {
+        episode_id: Uuid::new_v4(),
+        episode_kind: EpisodeKind::IncidentSummary,
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AllOffice,
+        source_ref: format!("decoy:{tag}"),
+        summary: format!("decoy {tag}"),
+        valid_at: t3,
+        content_sha256: format!("{:0<64}", format!("d{tag}")),
+        invalidate_active_doc_id: None,
+        edges: vec![NewTemporalEdge {
+            source: NewTemporalEntity {
+                entity_kind: EntityKind::Component,
+                canonical_key: format!("comp:SXORDERX{tag}"),
+                display_name: format!("SXORDERX{tag}"),
+                segment: SopSegment::Ebis,
+            },
+            target: NewTemporalEntity {
+                entity_kind: EntityKind::Segment,
+                canonical_key: "seg:EBIS".to_string(),
+                display_name: "EBIS".to_string(),
+                segment: SopSegment::Ebis,
+            },
+            relation: TemporalRelation::TargetsComponent,
+            fact: format!("decoy SXORDERX{tag} row"),
+            doc_id: Some(doc_id.clone()),
+            doc_version: Some(1),
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            valid_at: t3,
+        }],
+    })
+    .await
+    .expect("decoy");
+
+    let literal_hit = repo
         .query_provenance(ProvenanceFilter {
             q: Some(format!("S_ORDER_{tag}")),
             segment: Some(SopSegment::Ebis),
@@ -1015,7 +1051,60 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
         })
         .await
         .expect("literal hit");
-    assert_eq!(literal_miss.items.len(), 1);
+    assert_eq!(literal_hit.items.len(), 1);
+    assert!(literal_hit.items[0]
+        .fact
+        .contains(&format!("S_ORDER_{tag}")));
+
+    let percent_miss = repo
+        .query_provenance(ProvenanceFilter {
+            q: Some(format!("S%ORDER%{tag}")),
+            segment: Some(SopSegment::Ebis),
+            doc_id: Some(doc_id.clone()),
+            as_of: Utc::now(),
+            include_invalid: true,
+            allow_admin_only: false,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("percent miss");
+    assert!(percent_miss.items.is_empty());
+
+    // Live Postgres 2-tuple PageCursor pagination across doc_id edges.
+    let page1 = repo
+        .query_provenance(ProvenanceFilter {
+            q: None,
+            segment: Some(SopSegment::Ebis),
+            doc_id: Some(doc_id.clone()),
+            as_of: Utc::now(),
+            include_invalid: true,
+            allow_admin_only: false,
+            limit: 2,
+            cursor: None,
+        })
+        .await
+        .expect("page1");
+    assert_eq!(page1.items.len(), 2);
+    let next = page1.next_cursor.expect("next cursor");
+    let page2 = repo
+        .query_provenance(ProvenanceFilter {
+            q: None,
+            segment: Some(SopSegment::Ebis),
+            doc_id: Some(doc_id.clone()),
+            as_of: Utc::now(),
+            include_invalid: true,
+            allow_admin_only: false,
+            limit: 2,
+            cursor: Some(triage_engine::PageCursor::decode(&next).expect("decode")),
+        })
+        .await
+        .expect("page2");
+    assert!(!page2.items.is_empty());
+    assert_ne!(page1.items[0].edge_id, page2.items[0].edge_id);
+
+    let counts = repo.health_counts().await.expect("health counts");
+    assert!(counts.total_episodes >= 4);
 
     // Admin-only episode is hidden from office queries.
     let eval_ep = Uuid::new_v4();

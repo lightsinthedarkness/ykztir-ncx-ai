@@ -902,9 +902,25 @@ async fn temporal_provenance_tool_enforces_rbac_and_validates_args() {
     assert!(!eng_sop.observation.is_error());
     assert!(eng_sop.text.contains("SBL-EXL-00151"));
 
-    // Invalid limit (> 20) fails closed as observation error.
-    let bad = registry
-        .call_now(TOOL_TEMPORAL_PROVENANCE, &json!({ "limit": 99 }), &engineer)
+    // Invalid limit (> 20 or 0) and invalid as_of fail closed as observation errors.
+    for bad_args in [
+        json!({ "limit": 99 }),
+        json!({ "limit": 0 }),
+        json!({ "as_of": "not-a-timestamp" }),
+    ] {
+        let bad = registry
+            .call_now(TOOL_TEMPORAL_PROVENANCE, &bad_args, &engineer)
+            .await;
+        assert!(bad.observation.is_error(), "args={bad_args}");
+    }
+
+    // Valid RFC 3339 as_of succeeds.
+    let valid_as_of = registry
+        .call_now(
+            TOOL_TEMPORAL_PROVENANCE,
+            &json!({ "as_of": Utc::now().to_rfc3339(), "segment": "EBIS", "limit": 5 }),
+            &engineer,
+        )
         .await;
-    assert!(bad.observation.is_error());
+    assert!(!valid_as_of.observation.is_error());
 }

@@ -46,6 +46,8 @@ pub enum AuditEventKind {
     SkillProposalBenchmarked,
     SkillProposalReviewed,
     TemporalEpisodeRecorded,
+    AutomationRunTriggered,
+    AutomationApprovalReviewed,
 }
 
 impl AuditEventKind {
@@ -77,6 +79,8 @@ impl AuditEventKind {
             AuditEventKind::SkillProposalBenchmarked => "SKILL_PROPOSAL_BENCHMARKED",
             AuditEventKind::SkillProposalReviewed => "SKILL_PROPOSAL_REVIEWED",
             AuditEventKind::TemporalEpisodeRecorded => "TEMPORAL_EPISODE_RECORDED",
+            AuditEventKind::AutomationRunTriggered => "AUTOMATION_RUN_TRIGGERED",
+            AuditEventKind::AutomationApprovalReviewed => "AUTOMATION_APPROVAL_REVIEWED",
         }
     }
 }

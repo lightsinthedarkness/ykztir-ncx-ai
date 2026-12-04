@@ -1199,3 +1199,138 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
         .expect("list eps");
     assert!(eps.items.iter().any(|e| e.episode_id == eval_ep));
 }
+
+#[tokio::test]
+async fn automation_repository_enforces_db_checks_and_review_locks() {
+    use triage_engine::automation::{
+        ApprovalDecision, ApprovalStatus, AutomationApprovalFilter, AutomationApprovalRecord,
+        AutomationRepository, AutomationRunFilter, AutomationRunRecord, AutomationRunStatus,
+        AutomationWorkflowKind, SqlxAutomationRepository, TriggerSource,
+    };
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let admin_id = Uuid::new_v4();
+    let tag = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO users (user_id, username, password_hash, role) VALUES ($1, $2, 'hash', 'admin_sop')",
+    )
+    .bind(admin_id)
+    .bind(format!("auto-admin-{tag}"))
+    .execute(database.pool())
+    .await
+    .expect("insert admin");
+
+    let repo = SqlxAutomationRepository::new(database.pool().clone());
+    let started = Utc::now();
+    let run_id = Uuid::new_v4();
+    repo.create_run(AutomationRunRecord {
+        run_id,
+        workflow_kind: AutomationWorkflowKind::SopFreshnessAudit,
+        trigger_source: TriggerSource::ManualAdmin,
+        triggered_by: Some(admin_id),
+        status: AutomationRunStatus::Running,
+        items_scanned: 0,
+        findings_count: 0,
+        summary: format!("run {tag}"),
+        started_at: started,
+        finished_at: None,
+    })
+    .await
+    .expect("create run");
+
+    repo.finish_run(AutomationRunRecord {
+        run_id,
+        workflow_kind: AutomationWorkflowKind::SopFreshnessAudit,
+        trigger_source: TriggerSource::ManualAdmin,
+        triggered_by: Some(admin_id),
+        status: AutomationRunStatus::Completed,
+        items_scanned: 5,
+        findings_count: 2,
+        summary: format!("completed {tag}"),
+        started_at: started,
+        finished_at: Some(Utc::now()),
+    })
+    .await
+    .expect("finish run");
+
+    let approval_id = Uuid::new_v4();
+    repo.create_approval(AutomationApprovalRecord {
+        approval_id,
+        run_id,
+        workflow_kind: AutomationWorkflowKind::SopFreshnessAudit,
+        title: format!("Freshness Audit {tag}"),
+        draft_markdown: format!("# Draft {tag}"),
+        draft_sha256: format!("{:0<64}", format!("f{tag}")),
+        status: ApprovalStatus::Pending,
+        reviewed_by: None,
+        review_note: None,
+        reviewed_at: None,
+        created_at: Utc::now(),
+    })
+    .await
+    .expect("create approval");
+
+    // DB CHECK rejects approved without reviewer/reviewed_at.
+    let bad = sqlx::query(
+        "INSERT INTO automation_approvals (
+             approval_id, run_id, workflow_kind, title, draft_markdown, draft_sha256, status
+         ) VALUES ($1, $2, 'sop_freshness_audit', 'bad', '# bad', $3, 'approved')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(run_id)
+    .bind("a".repeat(64))
+    .execute(database.pool())
+    .await;
+    assert!(
+        bad.is_err(),
+        "DB CHECK must reject approved without reviewer"
+    );
+
+    let decided = repo
+        .decide_approval(
+            approval_id,
+            ApprovalDecision::Approved,
+            admin_id,
+            Some("verified".to_string()),
+            Utc::now(),
+        )
+        .await
+        .expect("approve");
+    assert_eq!(decided.status, ApprovalStatus::Approved);
+
+    let conflict = repo
+        .decide_approval(
+            approval_id,
+            ApprovalDecision::Rejected,
+            admin_id,
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect_err("double review conflict");
+    assert_eq!(conflict.code, TriageErrorCode::ReviewConflict);
+
+    assert!(repo.get_approval(approval_id).await.expect("get").is_some());
+    let runs = repo
+        .list_runs(AutomationRunFilter {
+            workflow_kind: Some(AutomationWorkflowKind::SopFreshnessAudit),
+            limit: 50,
+            cursor: None,
+        })
+        .await
+        .expect("list runs");
+    assert!(runs.items.iter().any(|r| r.run_id == run_id));
+    let apps = repo
+        .list_approvals(AutomationApprovalFilter {
+            status: Some(ApprovalStatus::Approved),
+            workflow_kind: Some(AutomationWorkflowKind::SopFreshnessAudit),
+            limit: 50,
+            cursor: None,
+        })
+        .await
+        .expect("list apps");
+    assert!(apps.items.iter().any(|a| a.approval_id == approval_id));
+}

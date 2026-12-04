@@ -11,14 +11,12 @@ chrono.workspace = true
 clap.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sop-core = { path = "../sop-core" }
 sqlx.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 triage-engine = { path = "../triage-engine" }

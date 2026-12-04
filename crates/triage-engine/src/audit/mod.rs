@@ -45,6 +45,7 @@ pub enum AuditEventKind {
     GapStatusUpdated,
     SkillProposalBenchmarked,
     SkillProposalReviewed,
+    TemporalEpisodeRecorded,
 }
 
 impl AuditEventKind {
@@ -75,6 +76,7 @@ impl AuditEventKind {
             AuditEventKind::GapStatusUpdated => "GAP_STATUS_UPDATED",
             AuditEventKind::SkillProposalBenchmarked => "SKILL_PROPOSAL_BENCHMARKED",
             AuditEventKind::SkillProposalReviewed => "SKILL_PROPOSAL_REVIEWED",
+            AuditEventKind::TemporalEpisodeRecorded => "TEMPORAL_EPISODE_RECORDED",
         }
     }
 }

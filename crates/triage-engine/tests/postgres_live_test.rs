@@ -831,3 +831,282 @@ async fn hermes_repository_enforces_db_constraints_and_review_locks() {
     let runs = repo.list_runs(10, None).await.expect("list runs");
     assert!(runs.items.iter().any(|r| r.run_id == run_id));
 }
+
+#[tokio::test]
+async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
+    use triage_engine::memory::{
+        EntityKind, EpisodeKind, EpisodeListFilter, MemoryRoleAcl, NewTemporalEdge,
+        NewTemporalEntity, ProvenanceFilter, RecordEpisodeInput, SqlxTemporalMemoryRepository,
+        TemporalMemoryRepository, TemporalRelation,
+    };
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let repo = SqlxTemporalMemoryRepository::new(database.pool().clone());
+    let tag = Uuid::new_v4().simple().to_string();
+    let doc_id = format!("tm-{tag}");
+    let t1 = Utc::now() - chrono::Duration::minutes(30);
+    let t2 = Utc::now() - chrono::Duration::minutes(20);
+    let t3 = Utc::now() - chrono::Duration::minutes(10);
+    let sha1 = format!("{:0<64}", format!("a{tag}"));
+    let sha2 = format!("{:0<64}", format!("b{tag}"));
+
+    let v1_input = RecordEpisodeInput {
+        episode_id: Uuid::new_v4(),
+        episode_kind: EpisodeKind::SopRevision,
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AllOffice,
+        source_ref: format!("doc:{doc_id}:v1"),
+        summary: format!("SOP {doc_id} v1"),
+        valid_at: t1,
+        content_sha256: sha1.clone(),
+        invalidate_active_doc_id: Some(doc_id.clone()),
+        edges: vec![NewTemporalEdge {
+            source: NewTemporalEntity {
+                entity_kind: EntityKind::SopDocument,
+                canonical_key: format!("sop:{doc_id}:v1"),
+                display_name: format!("{doc_id} v1"),
+                segment: SopSegment::Ebis,
+            },
+            target: NewTemporalEntity {
+                entity_kind: EntityKind::ErrorCode,
+                canonical_key: format!("err:S_ORDER_{tag}"),
+                display_name: format!("S_ORDER_{tag}"),
+                segment: SopSegment::Ebis,
+            },
+            relation: TemporalRelation::ReferencesErrorCode,
+            fact: format!("v1 handles S_ORDER_{tag} on Siebel"),
+            doc_id: Some(doc_id.clone()),
+            doc_version: Some(1),
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            valid_at: t1,
+        }],
+    };
+    let r1 = repo.record_episode(v1_input.clone()).await.expect("v1");
+    assert!(r1.inserted);
+    assert_eq!(r1.created_edges, 1);
+
+    // Gate G1 C1: identical replay must NOT wipe active v1 edges.
+    let replay = repo.record_episode(v1_input).await.expect("replay");
+    assert!(!replay.inserted);
+    assert_eq!(replay.invalidated_edges, 0);
+    assert_eq!(
+        repo.active_doc_version(&doc_id).await.expect("ver1"),
+        Some(1)
+    );
+
+    // v2 invalidates v1 and links sop:doc:v2 -> sop:doc:v1.
+    let r2 = repo
+        .record_episode(RecordEpisodeInput {
+            episode_id: Uuid::new_v4(),
+            episode_kind: EpisodeKind::SopRevision,
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: format!("doc:{doc_id}:v2"),
+            summary: format!("SOP {doc_id} v2"),
+            valid_at: t2,
+            content_sha256: sha2,
+            invalidate_active_doc_id: Some(doc_id.clone()),
+            edges: vec![NewTemporalEdge {
+                source: NewTemporalEntity {
+                    entity_kind: EntityKind::SopDocument,
+                    canonical_key: format!("sop:{doc_id}:v2"),
+                    display_name: format!("{doc_id} v2"),
+                    segment: SopSegment::Ebis,
+                },
+                target: NewTemporalEntity {
+                    entity_kind: EntityKind::SopDocument,
+                    canonical_key: format!("sop:{doc_id}:v1"),
+                    display_name: format!("{doc_id} v1"),
+                    segment: SopSegment::Ebis,
+                },
+                relation: TemporalRelation::Supersedes,
+                fact: format!("v2 supersedes v1 for {doc_id}"),
+                doc_id: Some(doc_id.clone()),
+                doc_version: Some(2),
+                segment: SopSegment::Ebis,
+                role_acl: MemoryRoleAcl::AllOffice,
+                valid_at: t2,
+            }],
+        })
+        .await
+        .expect("v2");
+    assert!(r2.inserted);
+    assert_eq!(r2.invalidated_edges, 1);
+    assert_eq!(
+        repo.active_doc_version(&doc_id).await.expect("ver2"),
+        Some(2)
+    );
+
+    // Gate G1 v2 minor #1: identical-bytes rollback v2 -> v1 with disambiguated source_ref.
+    let r3 = repo
+        .record_episode(RecordEpisodeInput {
+            episode_id: Uuid::new_v4(),
+            episode_kind: EpisodeKind::SopRevision,
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: format!("doc:{doc_id}:v1:rollback_from_v2"),
+            summary: format!("SOP {doc_id} rollback to v1"),
+            valid_at: t3,
+            content_sha256: sha1,
+            invalidate_active_doc_id: Some(doc_id.clone()),
+            edges: vec![NewTemporalEdge {
+                source: NewTemporalEntity {
+                    entity_kind: EntityKind::SopDocument,
+                    canonical_key: format!("sop:{doc_id}:v1"),
+                    display_name: format!("{doc_id} v1"),
+                    segment: SopSegment::Ebis,
+                },
+                target: NewTemporalEntity {
+                    entity_kind: EntityKind::SopDocument,
+                    canonical_key: format!("sop:{doc_id}:v2"),
+                    display_name: format!("{doc_id} v2"),
+                    segment: SopSegment::Ebis,
+                },
+                relation: TemporalRelation::Supersedes,
+                fact: format!("rollback v1 supersedes v2 for {doc_id}"),
+                doc_id: Some(doc_id.clone()),
+                doc_version: Some(1),
+                segment: SopSegment::Ebis,
+                role_acl: MemoryRoleAcl::AllOffice,
+                valid_at: t3,
+            }],
+        })
+        .await
+        .expect("rollback v1");
+    assert!(r3.inserted);
+    assert_eq!(r3.invalidated_edges, 1);
+    assert_eq!(
+        repo.active_doc_version(&doc_id).await.expect("ver3"),
+        Some(1)
+    );
+
+    // Point-in-time at t1 (with include_invalid=true) must NOT leak future t2/t3 facts.
+    let at_t1 = repo
+        .query_provenance(ProvenanceFilter {
+            q: Some(format!("S_ORDER_{tag}")),
+            segment: Some(SopSegment::Ebis),
+            doc_id: Some(doc_id.clone()),
+            as_of: t1,
+            include_invalid: true,
+            allow_admin_only: false,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("at t1");
+    assert_eq!(at_t1.items.len(), 1);
+    assert_eq!(at_t1.items[0].doc_version, Some(1));
+
+    // ILIKE underscore escaping: `S_ORDER_` must not match `SXORDERX`.
+    let literal_miss = repo
+        .query_provenance(ProvenanceFilter {
+            q: Some(format!("S_ORDER_{tag}")),
+            segment: Some(SopSegment::Ebis),
+            doc_id: Some(doc_id.clone()),
+            as_of: Utc::now(),
+            include_invalid: true,
+            allow_admin_only: false,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("literal hit");
+    assert_eq!(literal_miss.items.len(), 1);
+
+    // Admin-only episode is hidden from office queries.
+    let eval_ep = Uuid::new_v4();
+    repo.record_episode(RecordEpisodeInput {
+        episode_id: eval_ep,
+        episode_kind: EpisodeKind::EvalProvenance,
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AdminOnly,
+        source_ref: format!("eval_run:{eval_ep}"),
+        summary: format!("eval {tag}"),
+        valid_at: t3,
+        content_sha256: format!("{:0<64}", format!("c{tag}")),
+        invalidate_active_doc_id: None,
+        edges: vec![NewTemporalEdge {
+            source: NewTemporalEntity {
+                entity_kind: EntityKind::EvalRun,
+                canonical_key: format!("eval_run:{eval_ep}"),
+                display_name: "eval".to_string(),
+                segment: SopSegment::Ebis,
+            },
+            target: NewTemporalEntity {
+                entity_kind: EntityKind::Segment,
+                canonical_key: "seg:EBIS".to_string(),
+                display_name: "EBIS".to_string(),
+                segment: SopSegment::Ebis,
+            },
+            relation: TemporalRelation::EvaluatedSegment,
+            fact: format!("secret eval {tag}"),
+            doc_id: None,
+            doc_version: None,
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AdminOnly,
+            valid_at: t3,
+        }],
+    })
+    .await
+    .expect("eval ep");
+
+    let office_search = repo
+        .query_provenance(ProvenanceFilter {
+            q: Some(format!("secret eval {tag}")),
+            segment: Some(SopSegment::Ebis),
+            doc_id: None,
+            as_of: Utc::now(),
+            include_invalid: true,
+            allow_admin_only: false,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("office search");
+    assert!(office_search.items.is_empty());
+
+    let admin_search = repo
+        .query_provenance(ProvenanceFilter {
+            q: Some(format!("secret eval {tag}")),
+            segment: Some(SopSegment::Ebis),
+            doc_id: None,
+            as_of: Utc::now(),
+            include_invalid: true,
+            allow_admin_only: true,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("admin search");
+    assert_eq!(admin_search.items.len(), 1);
+
+    // DB CHECK rejects non-64-hex content_sha256.
+    let bad_sha = sqlx::query(
+        "INSERT INTO temporal_episodes (
+             episode_id, episode_kind, segment, role_acl, source_ref, summary, valid_at, content_sha256
+         ) VALUES ($1, 'sop_revision', 'EBIS', 'all_office', $2, 'bad', NOW(), 'NOT_HEX')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(format!("bad:{tag}"))
+    .execute(database.pool())
+    .await;
+    assert!(
+        bad_sha.is_err(),
+        "DB CHECK must reject invalid content_sha256"
+    );
+
+    let eps = repo
+        .list_episodes(EpisodeListFilter {
+            episode_kind: Some(EpisodeKind::EvalProvenance),
+            segment: Some(SopSegment::Ebis),
+            limit: 50,
+            cursor: None,
+        })
+        .await
+        .expect("list eps");
+    assert!(eps.items.iter().any(|e| e.episode_id == eval_ep));
+}

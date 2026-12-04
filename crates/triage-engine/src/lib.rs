@@ -17,6 +17,7 @@ pub mod error;
 pub mod http_client;
 pub mod jev;
 pub mod mcp;
+pub mod memory;
 pub mod models;
 pub mod retrieval;
 pub mod state;

@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Phase 2a (F5-domain-pack-and-evals) — Tasks 0-3 & 5-7 DONE & VERIFIED (CI 4/4, Playwright 7/7, Rust 81.51%); Task 4 live 90/90 GPU eval + 15 human calibration labels pending GPU/human input",
+  "active_phase": "Phase 2b (F6-hermes-eval-loop) — DONE & VERIFIED on feat/hermes-eval-loop (awaiting Owner review/merge to main); Phase 2a F5 Task 4 GPU 90/90 eval + 15 human calibration labels still open; Next: Phase 2c (F7-graphiti-temporal-memory)",
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -60,11 +60,11 @@
     {
       "id": "F6-hermes-eval-loop",
       "name": "Phase 2b — Loop 2 Continuous Auto-Evaluation & Skill Evolution (Hermes Pattern)",
-      "description": "Self-hosted Rust Evaluator Daemon sampling Langfuse traces (100% fail + 10-20% pass), running automated Local LLM Judge + optional synthetic Jev Score (E1), and opening Session-Branch Git PRs proposing skills/*.md improvements gated by Golden Benchmark + Admin Approval.",
+      "description": "Self-hosted Rust Evaluator Daemon sampling Langfuse/PostgreSQL traces (100% fail + 10-20% pass), running automated Local LLM Judge + optional synthetic Jev Score (E1), and opening Session-Branch Git PRs proposing skills/*.md improvements gated by Golden Benchmark + Admin Approval.",
       "module": "hermes-eval-loop",
-      "status": "pending",
+      "status": "done",
       "dependencies": ["F5-domain-pack-and-evals"],
-      "verification": ""
+      "verification": "100% DoD verified on branch feat/hermes-eval-loop (9012646) with 0 skipped gates: Gate G1 v2 re-audit APPROVED_WITH_MINOR_NOTES (13bdb9a9, 11/11 closed); Tasks 0-6 delivered (soul.md + skills/{ebis,retail,wibs,general}.md + SkillLoader wired into AgentLoop/ApiState/sessions.rs, migration 0007_hermes_eval.sql + HermesRepository w/ SELECT FOR UPDATE, crates/hermes-eval w/ pinned HTTP clients, Postgres/Langfuse sources, deterministic sampler, LocalJudge + Jev E1 score, isolated worktree LocalBranchPrSink & HttpGitPrSink, Admin REST APIs + audit hash-chain, hermes-eval-daemon CLI + full Loop 2 E2E); Whole-Branch Adversarial Review (ec133ca8 -> fcfc16c -> re-audit 5f997c56 APPROVED); live SQL NULL bug caught & fixed (9012646); lightvela-vm bash ./init.sh PASS (=== Verification Complete ===, cargo fmt/clippy -D warnings/test workspace incl. live PG postgres_trace_source_filters_active_sessions_and_detects_refusals & postgres_live_test & portal_dist_e2e_test, zero_db_policy PASS, cargo llvm-cov 80.42% lines / 17,182 total, gitleaks 0 leaks / 127 commits, 0 openssl-sys); GitHub Actions CI Run 47340701419 4/4 PASS (secrets 11s, evals-schema 17s, web 33s, rust 7m59s); CONSTRAINTS.md 0 diff vs main."
     },
     {
       "id": "F7-graphiti-temporal-memory",

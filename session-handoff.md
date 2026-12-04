@@ -1,23 +1,24 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-04T14:18:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **Phase 2a (`F5-domain-pack-and-evals`) — Tasks 0–3, 5–7 DONE & VERIFIED; awaiting decision on Task 4 live GPU 90/90 eval + 15 human calibration labels vs merging `feat/domain-pack-and-evals` → `main` and starting `F6-hermes-eval-loop`.**
-- **Active Branch:** `feat/domain-pack-and-evals` (pushed to `origin/feat/domain-pack-and-evals`, synced to `lightvela-vm`)
-- **Verified Gates (`78af91c`):**
-  - **GitHub Actions CI Run #1** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47285488854`): **4/4 PASS** (`secrets`, `evals-schema`, `web`, `rust`).
-  - **`lightvela-vm` `bash ./init.sh`** (`CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR`): **PASS** (`=== Verification Complete ===`, `cargo llvm-cov` **81.51% lines**, `zero_db_policy` 2/2, `gitleaks` 0 leaks, disk 79% / 11G free).
-  - **Playwright E2E (`lightvela-vm`, live `triage-api` + lazy `web/dist`):** **7/7 PASS (19.8s)** — 0 CSP, 0 cross-origin, 0 axe-core serious/critical across 6 pages (incl. WCAG 2.5.3 preview fallback fix), 0 overflow 390/320px, keyboard-only PASS.
-  - **Web (`269/269` tests, `97.1%` lines, `OK largest=357565B files=7`, `check:offline` OK)** & **Evals (`253/253` tests Windows + Linux, 3 validators PASS)**.
-- **Blockers (Task 4 only):**
-  1. CPU-only `ykztir-mistralrs` (`Qwen3-1.7B`) on `lightvela-vm` OOM-restarts around case #28 (though all 27/27 `sop_qa` cases reached after Rust fix `702b9d4` scored **`Recall@5 = 100%`**). Full 90/90 live run + `Faithfulness >= 95%` requires a stable GPU endpoint (`Qwen3-14B/32B`).
-  2. Human calibration (`evals/calibration/human_review_template.csv`, 15 retrieval rows) requires human labels (`agreement >= 80%`).
-- **Key Files:**
-  - `.github/workflows/ci.yml`, `web/vite.config.ts`, `web/scripts/check-chunk-size.mjs`, `web/src/app/router.tsx`, `web/src/features/admin/AssetsReviewPage.tsx`
-  - `crates/triage-engine/src/api/handlers/sessions.rs` (`build_retrieval_query`)
-  - `knowledge/domain-pack/*`, `evals/golden_dataset/cases.yaml`, `evals/providers/*`, `evals/scripts/*`, `tasks/todo-domain-pack-and-evals.md`
+- **Last Updated:** `2026-12-04T20:16:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **Phase 2b (`F6-hermes-eval-loop`) — 100% DONE & INDEPENDENTLY VERIFIED on `feat/hermes-eval-loop` (`9012646`); awaiting Owner review before merging to `main` and starting Phase 2c (`F7-graphiti-temporal-memory`).**
+- **Active Branch:** `feat/hermes-eval-loop` (branched off `main` @ `696f3ee`, pushed to `origin/feat/hermes-eval-loop`, synced to `lightvela-vm`)
+- **Verified Gates (`9012646`):**
+  - **GitHub Actions CI Run `47340701419`** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47340701419`): **4/4 PASS** (`secrets` 11s, `evals-schema` 17s, `web` 33s, `rust` 7m59s).
+  - **`lightvela-vm` `bash ./init.sh`** (`CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR`): **PASS** (`=== Verification Complete ===`, `cargo fmt --check`, `cargo clippy -D warnings`, all workspace tests incl. live PG `postgres_trace_source_filters_active_sessions_and_detects_refusals`, `postgres_live_test`, `portal_dist_e2e_test`, `zero_db_policy` covering `crates/hermes-eval`, `cargo llvm-cov` **80.42% lines**, `gitleaks` 0 leaks / 127 commits, disk 73% / 13G free).
+  - **`cargo tree -i openssl-sys`:** absent (`did not match any packages`).
+  - **`CONSTRAINTS.md`:** 0 diff vs `main`.
+  - **Adversarial Reviews:** Gate G1 v2 (`13bdb9a9` `APPROVED_WITH_MINOR_NOTES`), Whole-Branch Review (`ec133ca8` → `fcfc16c` → re-audit `5f997c56` **`APPROVED`**).
+- **Open Non-F6 Items:**
+  - `F5-domain-pack-and-evals` remains honestly `in_progress` solely for Task 4 live 90/90 GPU eval (`Qwen3-14B/32B`) + 15 human calibration labels (`evals/calibration/human_review_template.csv`).
+- **Key Files (`F6-hermes-eval-loop`):**
+  - `soul.md`, `skills/{ebis,retail,wibs,general}.md`
+  - `crates/triage-engine/src/agent/skills.rs`, `crates/triage-engine/migrations/0007_hermes_eval.sql`, `crates/triage-engine/src/db/repositories/hermes.rs`, `crates/triage-engine/src/api/handlers/hermes.rs`, `crates/triage-engine/src/http_client.rs`, `crates/triage-engine/src/jev/score.rs`
+  - `crates/hermes-eval/**` (`config.rs`, `sampler.rs`, `source/{postgres,langfuse}.rs`, `evaluator/{local_judge,jev_score}.rs`, `proposal/{engine,git_local,git_http}.rs`, `pipeline.rs`, `bin/hermes-eval-daemon.rs`, `tests/pipeline_e2e_test.rs`)
+  - `spec/SPEC-hermes-eval-loop.md`, `tasks/plan-hermes-eval-loop.md`, `tasks/todo-hermes-eval-loop.md`
 
 ---
 
 ## Recommended Next Step
-1. **Option A (Complete Task 4 first):** Point `TRIAGE_MODEL_BASE_URL` & `TRIAGE_JUDGE_BASE_URL` at a GPU endpoint, run `node evals/scripts/run_eval.mjs` (90/90) + label 15 rows in `evals/calibration/human_review_template.csv` → mark `F5` `done` → merge `feat/domain-pack-and-evals` → `main` → start `F6-hermes-eval-loop`.
-2. **Option B (Merge verified code/CI/web/evals now):** Fast-forward merge `feat/domain-pack-and-evals` → `main` (keeping `F5` honestly `in_progress` until GPU/human calibration runs), then start `F6-hermes-eval-loop` spec/plan on `feat/hermes-eval-loop`.
+1. Owner reviews `feat/hermes-eval-loop` (`696f3ee..HEAD`).
+2. Upon Owner approval, fast-forward merge `feat/hermes-eval-loop` → `main`, push `origin/main`, sync `lightvela-vm`, and begin **Phase 2c (`F7-graphiti-temporal-memory`)** via Gate G1 (`spec/` → `plan` → `todo` → adversarial audit).

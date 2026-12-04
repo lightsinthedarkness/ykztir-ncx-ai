@@ -37,19 +37,19 @@
 - [x] **Task 5** — Admin REST API di `triage-engine` (`GET /eval-runs`, `GET /skill-proposals`, `POST /skill-proposals/{id}/benchmark`, `POST /skill-proposals/{id}/review`).
   - Acceptance: `RequireAdmin` (`403 FORBIDDEN` + `AUTHZ_DENIED` audit untuk `user_kantor`); `PageCursor` keyset; `SELECT ... FOR UPDATE` anti-TOCTOU; `409 PROPOSAL_BENCHMARK_REQUIRED`; `409 PROPOSAL_REVIEW_CONFLICT`; `404 PROPOSAL_NOT_FOUND`; `rejected` sah dari `pending_benchmark`; `note_present: bool` & `audit_log` hash-chain verify PASS.
   - Verify: `cargo test -p triage-engine hermes_api`.
-- [ ] **Task 6** — `hermes-eval-daemon` CLI (`--once` exit 0/1, `--interval-secs >= 60`) + E2E Integration Test + State Docs & Full Gate.
-  - Acceptance: full pipeline E2E PASS; `bash ./init.sh` (`=== Verification Complete ===`, `llvm-cov >= 80%`); `0 openssl-sys`; `gitleaks` 0 leaks; GitHub Actions CI 4/4 PASS; Whole-Branch Adversarial Review `APPROVED`.
+- [x] **Task 6** — `hermes-eval-daemon` CLI (`--once` exit 0/1, `--interval-secs >= 60`, `SIGTERM`/`SIGINT` graceful shutdown) + E2E Integration Test + Whole-Branch Adversarial Review & Fix (`ec133ca8` → `fcfc16c` → re-audit `5f997c56` `APPROVED`) + Coverage & SQL NULL Fix (`6ab1dfd`, `9012646`) + State Docs & Full Gate.
+  - Acceptance: full pipeline E2E PASS (`12/12` unit + `3/3` integration incl. live Postgres `postgres_trace_source_filters_active_sessions_and_detects_refusals`); `bash ./init.sh` (`=== Verification Complete ===`, `llvm-cov` **80.42%** lines); `0 openssl-sys`; `gitleaks` 0 leaks; GitHub Actions CI Run `47340701419` **4/4 PASS**; Whole-Branch Adversarial Review `5f997c56` **`APPROVED`**.
 
 ---
 
 ## Gate Penuh Sebelum Merge ke `main`
 
-- [ ] `cargo fmt --all -- --check` → exit 0
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` → exit 0
-- [ ] `cargo test --workspace -- --test-threads=1` → 0 failed (incl. `postgres_live_test` & `portal_dist_e2e_test`)
-- [ ] `cargo test zero_db_policy` → PASS (mencakup `crates/hermes-eval`)
-- [ ] `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` → lines ≥ 80%
-- [ ] `cargo tree -i openssl-sys` → `did not match any packages`
-- [ ] `gitleaks detect --source . --redact --no-banner` → 0 leaks
-- [ ] GitHub Actions CI → 4/4 job PASS
-- [ ] `CONSTRAINTS.md` → 0 diff
+- [x] `cargo fmt --all -- --check` → exit 0 (`9012646`)
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` → exit 0 (`0 warnings`, `9012646`)
+- [x] `cargo test --workspace -- --test-threads=1` → 0 failed (incl. `postgres_live_test`, `portal_dist_e2e_test`, & live `postgres_trace_source_filters_active_sessions_and_detects_refusals`)
+- [x] `cargo test zero_db_policy` → PASS (mencakup `crates/hermes-eval`)
+- [x] `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` → **80.42% lines** (`17,182` lines, `3,364` missed) ≥ 80%
+- [x] `cargo tree -i openssl-sys` → `error: package ID specification openssl-sys did not match any packages`
+- [x] `gitleaks detect --source . --redact --no-banner` → 0 leaks (127 commits scanned)
+- [x] GitHub Actions CI → **4/4 job PASS** (Run `47340701419`: `secrets` 11s, `evals-schema` 17s, `web` 33s, `rust` 7m59s)
+- [x] `CONSTRAINTS.md` → 0 diff vs `main`

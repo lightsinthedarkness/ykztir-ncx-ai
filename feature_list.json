@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Phase 2b (F6-hermes-eval-loop) — DONE & VERIFIED on feat/hermes-eval-loop (awaiting Owner review/merge to main); Phase 2a F5 Task 4 GPU 90/90 eval + 15 human calibration labels still open; Next: Phase 2c (F7-graphiti-temporal-memory)",
+  "active_phase": "Phase 2c (F7-graphiti-temporal-memory) — DONE & VERIFIED on feat/graphiti-temporal-memory (awaiting Owner review/merge to main); Phase 2a F5 Task 4 GPU 90/90 eval + 15 human calibration labels still open; Next: Phase 3 (F8-self-hosted-automation)",
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -69,11 +69,11 @@
     {
       "id": "F7-graphiti-temporal-memory",
       "name": "Phase 2c — Bi-Temporal Knowledge Graph (Graphiti) & Provenance Integration",
-      "description": "Self-hosted Graphiti sidecar for bi-temporal SOP & incident provenance tracking, integrated with Triage Engine and Loop 2 Evaluator while preserving Zero Direct DB / Zero Prod Execution (ADR-002).",
+      "description": "Offline-first PostgreSQL bi-temporal knowledge graph & provenance store (0008_temporal_memory.sql) + optional isolated Graphiti HTTP sidecar (pinned local client w/ graceful Postgres fallback), wired into SOP ingest/archive, Triage Engine prompt framing, MCP Tool #6 (temporal_provenance_query), REST APIs, and Loop 2 Hermes eval provenance while preserving Zero Direct DB / Zero Prod Execution (ADR-002).",
       "module": "graphiti-temporal-memory",
-      "status": "pending",
+      "status": "done",
       "dependencies": ["F6-hermes-eval-loop"],
-      "verification": ""
+      "verification": "100% DoD verified on branch feat/graphiti-temporal-memory (05daab5) with 0 skipped gates: Gate G1 v2 re-audit APPROVED_WITH_MINOR_NOTES (5ec9ee2f, 11/11 closed); Tasks 0-3 delivered (0008_temporal_memory.sql, TemporalMemoryRepository InMemory+Sqlx w/ episode-first idempotency gate, full active-edge invalidation for v1->v2 & rollback, ESCAPE '\\' ILIKE, 2-tuple PageCursor, GraphitiSidecarClient w/ pinned local HTTP + 2 MiB cap + redacted Debug + Postgres fallback, TemporalMemoryService w/ centralized RBAC, SOP ingest/archive sync, <temporal_provenance> TurnInput framing + escape_for_frame, MCP tool #6 temporal_provenance_query, REST /api/v1/memory/provenance & /api/v1/admin/memory/{episodes,health}, Loop 2 hermes-eval eval_provenance sync, infra/docker-compose.graphiti.yml); Whole-Branch Adversarial Review (a85817c7 -> 05daab5 -> re-audit ac166590 APPROVED); lightvela-vm bash ./init.sh PASS (=== Verification Complete ===, fmt, clippy -D warnings, all workspace tests incl. live postgres_live_test 11/11 w/ SXORDERX ILIKE escape decoy, zero_db_policy PASS, cargo llvm-cov 81.38% lines / 19,115 total, gitleaks 0 leaks / 133 commits, 0 openssl-sys); GitHub Actions CI Run 47358399828 4/4 PASS (secrets 13s, evals-schema 19s, web 31s, rust 6m27s); CONSTRAINTS.md 0 diff vs main."
     },
     {
       "id": "F8-self-hosted-automation",

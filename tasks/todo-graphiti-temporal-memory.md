@@ -21,18 +21,18 @@
 - [x] **Task 1** — `GraphitiSidecarClient` (pinned local HTTP + 2 MiB cap + scrubber + redacted `Debug` for URL & API key + Postgres fallback) + `TemporalMemoryService` (centralized RBAC) + `GraphitiConfig` (`1_000..=30_000 ms`, syntactic validate) di `TriageConfig`.
 - [x] **Task 2** — Wiring ke SOP Ingest/Archive (`admin.rs`, non-fatal post-commit), Triage Prompt `<temporal_provenance>` (`TurnInput` + `escape_for_frame` + `SYSTEM_FRAME_RULE` + `previous_stage` timing di `agent_loop.rs`/`sessions.rs`), & MCP Tool #6 `temporal_provenance_query` (`registry.rs`, `run_mcp()`, `mcp_tools_test.rs`).
 - [x] **Task 3** — REST API (`GET /api/v1/memory/provenance`, `GET /api/v1/admin/memory/episodes`, `GET /api/v1/admin/memory/health` w/ `Option<String>` JSON `400 INVALID_ARGUMENT`) + `memory_api_test.rs` + Loop 2 `hermes-eval` `eval_provenance` & `ChainedAuditSink` wiring + `infra/docker-compose.graphiti.yml` (pinned tags, localhost-only, env-only).
-- [ ] **Task 4** — Whole-Branch Adversarial Review (`APPROVED`) + Full Gates (`lightvela-vm` `bash ./init.sh`, `llvm-cov >= 80%`, `0 openssl-sys`, `gitleaks` 0 leaks, GitHub Actions CI 4/4 PASS, `CONSTRAINTS.md` 0 diff) + State Docs & Handoff.
+- [x] **Task 4** — Whole-Branch Adversarial Review (`a85817c7` → fix `05daab5` → re-audit `ac166590` **`APPROVED`**) + Full Gates (`lightvela-vm` `bash ./init.sh` PASS `81.38%` `llvm-cov`, `0 openssl-sys`, `gitleaks` 0 leaks / 133 commits, GitHub Actions CI Run `47358399828` **4/4 PASS**, `CONSTRAINTS.md` 0 diff) + State Docs & Handoff.
 
 ---
 
 ## Gate Penuh Sebelum Merge ke `main`
 
-- [ ] `cargo fmt --all -- --check` → exit 0
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` → exit 0
-- [ ] `cargo test --workspace -- --test-threads=1` → 0 failed (incl. live `postgres_live_test` & `portal_dist_e2e_test`)
-- [ ] `cargo test zero_db_policy` → PASS
-- [ ] `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` → lines ≥ 80%
-- [ ] `cargo tree -i openssl-sys` → `did not match any packages`
-- [ ] `gitleaks detect --source . --redact --no-banner` → 0 leaks
-- [ ] GitHub Actions CI → 4/4 job PASS
-- [ ] `CONSTRAINTS.md` → 0 diff
+- [x] `cargo fmt --all -- --check` → exit 0 (`05daab5`)
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` → exit 0 (`0 warnings`, `05daab5`)
+- [x] `cargo test --workspace -- --test-threads=1` → 0 failed (incl. live `postgres_live_test` 11/11, `portal_dist_e2e_test`, `memory_api_test`, `mcp_tools_test` 13/13, `agent_loop_test` 10/10, `config_test` 16/16, `hermes-eval` 12+3)
+- [x] `cargo test zero_db_policy` → PASS
+- [x] `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` → **81.38% lines** (`19,115` total, `3,560` missed) ≥ 80%
+- [x] `cargo tree -i openssl-sys` → `error: package ID specification openssl-sys did not match any packages`
+- [x] `gitleaks detect --source . --redact --no-banner` → 0 leaks (133 commits scanned)
+- [x] GitHub Actions CI → **4/4 job PASS** (Run `47358399828`: `secrets` 13s, `evals-schema` 19s, `web` 31s, `rust` 6m27s)
+- [x] `CONSTRAINTS.md` → 0 diff vs `main`

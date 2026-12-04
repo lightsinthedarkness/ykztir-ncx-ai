@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-04T20:16:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `feat/hermes-eval-loop` (HEAD `9012646`, branched off `main` @ `696f3ee`, pushed to `origin/feat/hermes-eval-loop`, synced to `lightvela-vm`)
-- **Current State:** **Phase 2b (`F6-hermes-eval-loop`) — 100% DONE & INDEPENDENTLY VERIFIED (Tasks 0–6, Whole-Branch Re-Audit `5f997c56` `APPROVED`, `lightvela-vm` `bash ./init.sh` PASS `80.42%` `llvm-cov`, GitHub Actions CI Run `47340701419` 4/4 PASS, `0 openssl-sys`, `0 leaks`, `CONSTRAINTS.md` 0 diff).** Ready for Owner review before merge to `main` (and proceeding to `F7-graphiti-temporal-memory`). `F5` remains honestly `in_progress` solely for Task 4 live GPU 90/90 eval + 15 human calibration labels.
+- **Last Updated:** `2026-12-04T21:58:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `feat/graphiti-temporal-memory` (HEAD `05daab5`, branched off `main` @ `e05fb2f`, pushed to `origin/feat/graphiti-temporal-memory`, synced to `lightvela-vm`)
+- **Current State:** **Phase 2c (`F7-graphiti-temporal-memory`) — 100% DONE & INDEPENDENTLY VERIFIED (Tasks 0–4, Whole-Branch Re-Audit `ac166590` `APPROVED`, `lightvela-vm` `bash ./init.sh` PASS `81.38%` `llvm-cov`, GitHub Actions CI Run `47358399828` 4/4 PASS, `0 openssl-sys`, `0 leaks`, `CONSTRAINTS.md` 0 diff).** Ready for Owner review before merge to `main` (and proceeding to Phase 3 `F8-self-hosted-automation`). `F6` merged to `main` (`e05fb2f`); `F5` remains honestly `in_progress` solely for Task 4 live GPU 90/90 eval + 15 human calibration labels.
 
 ---
 
@@ -108,6 +108,18 @@
   - `lightvela-vm` `bash ./init.sh` (`rustc 1.100.1`, PG 18.6, `CARGO_PROFILE_DEV_DEBUG=0`): **PASS — `=== Verification Complete ===`** (`fmt`, `clippy -D warnings` 0 warnings, all workspace tests incl. live PG `postgres_trace_source_filters_active_sessions_and_detects_refusals` & `postgres_live_test` & `portal_dist_e2e_test`, `zero_db_policy` PASS, `cargo llvm-cov` **80.42% lines** [`17,182` total / `3,364` missed], `gitleaks` 0 leaks / 127 commits).
   - `cargo tree -i openssl-sys`: **PASS — absent** (`did not match any packages`).
   - **GitHub Actions CI Run `47340701419`** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47340701419`): **4/4 PASS** (`secrets` 11s, `evals-schema` 17s, `web` 33s, `rust` 7m59s).
+  - `git diff main -- CONSTRAINTS.md`: **0 diff**. Merged to `main` (`e05fb2f`).
+
+### `F7-graphiti-temporal-memory` (2026-12-04, Branch `feat/graphiti-temporal-memory`) — DONE & VERIFIED (Awaiting Owner Review/Merge)
+- **Gate G1 (`6fd24df`):** `spec/SPEC-graphiti-temporal-memory.md` (v2), `tasks/plan-graphiti-temporal-memory.md` (v2), `tasks/todo-graphiti-temporal-memory.md` (v2) — 11/11 findings from `aa75a224` closed & re-audited **`APPROVED_WITH_MINOR_NOTES`** (`5ec9ee2f`).
+- **Task 0 (`aece7a0`):** Migration `0008_temporal_memory.sql` (`temporal_episodes`, `temporal_entities`, `temporal_edges` w/ bi-temporal & `char_length` CHECKs + 2-tuple `PageCursor` index), `TemporalMemoryRepository` (`InMemory` + `Sqlx` w/ episode-first idempotency gate, full active-edge invalidation for `v1->v2` & rollback, `ESCAPE '\'` ILIKE), `AuditEventKind::TemporalEpisodeRecorded`, live `postgres_live_test` PASS.
+- **Task 1 (`a2fdb6f`):** `GraphitiSidecarClient` (`build_pinned_local_client` SSRF pinning, 2 MiB cap, `scrub_secrets`, redacted `Debug` for URL & API key, mandatory Postgres fallback), `TemporalMemoryService` (centralized RBAC, deterministic NCX token extractor capped at 32), `GraphitiConfig` (`1_000..=30_000 ms`, syntactic validate) in `TriageConfig`.
+- **Task 2 (`b472f82`):** Non-fatal post-commit SOP ingest & archive sync in `admin.rs`, `<temporal_provenance>` framing in `TurnInput` (`agent_loop.rs` `escape_for_frame` + `SYSTEM_FRAME_RULE` + `sessions.rs` `previous_stage` timing), MCP Tool #6 `temporal_provenance_query` wired across `registry.rs`, `run_mcp()`, `run_api()`, and `mcp_tools_test.rs` (13/13 PASS).
+- **Task 3 + Whole-Branch Review Fixes (`05daab5` → re-audit `ac166590` `APPROVED`):** REST API (`GET /api/v1/memory/provenance`, `GET /api/v1/admin/memory/episodes`, `GET /api/v1/admin/memory/health` w/ `Option<String>` JSON `400 INVALID_ARGUMENT`), `memory_api_test.rs`, Loop 2 `hermes-eval` `eval_provenance` (`admin_only`) + `ChainedAuditSink` wiring, `infra/docker-compose.graphiti.yml` (localhost-only, pinned tags, env-only), and all R1–R2 + M1–M4 fixes closed & re-audited **`APPROVED`** (`ac166590`).
+- **Observed Verification Evidence (`05daab5`):**
+  - `lightvela-vm` `bash ./init.sh` (`rustc 1.100.1`, PG 18.6, `CARGO_PROFILE_DEV_DEBUG=0`): **PASS — `=== Verification Complete ===`** (`fmt`, `clippy -D warnings` 0 warnings, all workspace tests incl. live `postgres_live_test` 11/11 w/ `SXORDERX` ILIKE decoy, `zero_db_policy` PASS, `cargo llvm-cov` **81.38% lines** [`19,115` total / `3,560` missed], `gitleaks` 0 leaks / 133 commits).
+  - `cargo tree -i openssl-sys`: **PASS — absent** (`did not match any packages`).
+  - **GitHub Actions CI Run `47358399828`** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47358399828`): **4/4 PASS** (`secrets` 13s, `evals-schema` 19s, `web` 31s, `rust` 6m27s).
   - `git diff main -- CONSTRAINTS.md`: **0 diff**.
 
 ---

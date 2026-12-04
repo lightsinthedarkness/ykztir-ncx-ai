@@ -12,9 +12,21 @@ export const CITATION_STATUSES = ["matched", "no_sop_match", "none"] as const;
 export const GAP_STATUSES = ["open", "triaged", "resolved", "dismissed"] as const;
 export const ASSET_REVIEW_DECISIONS = ["approved", "rejected"] as const;
 export const ASSET_REVIEW_STATUSES = ["pending_review", "approved", "rejected"] as const;
+export const AUTOMATION_WORKFLOWS = [
+  "sop_freshness_audit",
+  "knowledge_consistency_sync",
+  "periodic_triage_report_draft",
+] as const;
+export const APPROVAL_STATUSES = ["pending", "approved", "rejected"] as const;
+export const SKILL_PROPOSAL_STATUSES = [
+  "pending_benchmark",
+  "pending_approval",
+  "approved",
+  "rejected",
+] as const;
 export const ROLES = ["user_kantor", "admin_sop"] as const;
 
-/** All 33 error codes from the backend taxonomy (error.rs). */
+/** All 39 error codes from the backend taxonomy (error.rs). */
 export const ERROR_CODES = [
   "INVALID_ARGUMENT",
   "INVALID_CREDENTIALS",
@@ -48,6 +60,12 @@ export const ERROR_CODES = [
   "TOOL_NOT_ALLOWED",
   "TOOL_VALIDATION_FAILED",
   "CONFIG_INVALID",
+  "SOUL_INTEGRITY_MISMATCH",
+  "PROPOSAL_NOT_FOUND",
+  "PROPOSAL_REVIEW_CONFLICT",
+  "PROPOSAL_BENCHMARK_REQUIRED",
+  "PROPOSAL_TARGET_FORBIDDEN",
+  "APPROVAL_NOT_FOUND",
   "INTERNAL",
 ] as const;
 
@@ -59,6 +77,9 @@ export type CitationStatus = (typeof CITATION_STATUSES)[number];
 export type GapStatus = (typeof GAP_STATUSES)[number];
 export type AssetReviewDecision = (typeof ASSET_REVIEW_DECISIONS)[number];
 export type AssetReviewStatus = (typeof ASSET_REVIEW_STATUSES)[number];
+export type AutomationWorkflowKind = (typeof AUTOMATION_WORKFLOWS)[number];
+export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
+export type SkillProposalStatus = (typeof SKILL_PROPOSAL_STATUSES)[number];
 export type Role = (typeof ROLES)[number];
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

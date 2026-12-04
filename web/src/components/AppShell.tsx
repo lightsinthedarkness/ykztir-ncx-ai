@@ -17,6 +17,7 @@ const ADMIN_LINKS = [
   { to: "/admin/assets", label: "Review Aset" },
   { to: "/admin/gaps", label: "SOP-Gap" },
   { to: "/admin/audit", label: "Audit Log" },
+  { to: "/admin/automation", label: "Otomasi & Approval" },
 ] as const;
 
 function cssClass(name: string): string {

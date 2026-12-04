@@ -1,10 +1,16 @@
 import { authFetch, parseErrorEnvelope } from "./auth-fetch";
 import type {
+  ApprovalStatus,
   ArchiveDocumentResponse,
   AssetListResponse,
+  AssetReviewDecision,
   AssetReviewStatus,
   AuditListResponse,
   AuditVerifyResponse,
+  AutomationApprovalDto,
+  AutomationApprovalListResponse,
+  AutomationRunListResponse,
+  AutomationWorkflowKind,
   CloseSessionResponse,
   ConsistencyResponse,
   DocumentListResponse,
@@ -13,15 +19,21 @@ import type {
   GapStatus,
   HandoverResponse,
   MeResponse,
+  MemoryHealthReportDto,
   ReviewAssetDecisionInput,
   ReviewAssetResponse,
   SessionCreatedResponse,
   SessionDetailResponse,
   SessionListResponse,
   SimilarDocumentResponse,
+  SkillProposalDto,
+  SkillProposalListResponse,
+  SkillProposalStatus,
   SopSegment,
   SourceType,
+  TemporalEpisodeListResponse,
   TokenResponse,
+  TriggerAutomationRunResponse,
 } from "./types";
 
 type QueryValue = string | number | boolean | undefined;
@@ -257,6 +269,126 @@ export const api = {
       withQuery("/api/v1/admin/audit/verify", {
         from_seq: params.fromSeq,
         to_seq: params.toSeq,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  triggerAutomationRun(
+    workflowKind: AutomationWorkflowKind,
+    staleDays?: number,
+  ): Promise<TriggerAutomationRunResponse> {
+    const payload: { workflow_kind: AutomationWorkflowKind; stale_days?: number } = {
+      workflow_kind: workflowKind,
+    };
+    if (staleDays !== undefined) {
+      payload.stale_days = staleDays;
+    }
+    return requestJson<TriggerAutomationRunResponse>(
+      "/api/v1/admin/automation/runs",
+      jsonInit("POST", payload),
+    );
+  },
+
+  listAutomationRuns(params: {
+    workflowKind?: AutomationWorkflowKind;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<AutomationRunListResponse> {
+    return requestJson<AutomationRunListResponse>(
+      withQuery("/api/v1/admin/automation/runs", {
+        workflow_kind: params.workflowKind,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  listAutomationApprovals(params: {
+    status?: ApprovalStatus;
+    workflowKind?: AutomationWorkflowKind;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<AutomationApprovalListResponse> {
+    return requestJson<AutomationApprovalListResponse>(
+      withQuery("/api/v1/admin/automation/approvals", {
+        status: params.status,
+        workflow_kind: params.workflowKind,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  reviewAutomationApproval(
+    approvalId: string,
+    decision: AssetReviewDecision,
+    reviewNote?: string,
+  ): Promise<AutomationApprovalDto> {
+    const trimmed = reviewNote?.trim();
+    const payload =
+      trimmed !== undefined && trimmed.length > 0
+        ? { decision, review_note: trimmed }
+        : { decision };
+    return requestJson<AutomationApprovalDto>(
+      "/api/v1/admin/automation/approvals/" + encodeURIComponent(approvalId) + "/review",
+      jsonInit("POST", payload),
+    );
+  },
+
+  listSkillProposals(params: {
+    status?: SkillProposalStatus;
+    segment?: SopSegment;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<SkillProposalListResponse> {
+    return requestJson<SkillProposalListResponse>(
+      withQuery("/api/v1/admin/skill-proposals", {
+        status: params.status,
+        segment: params.segment,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  reviewSkillProposal(
+    proposalId: string,
+    decision: AssetReviewDecision,
+    reviewNote?: string,
+  ): Promise<SkillProposalDto> {
+    const trimmed = reviewNote?.trim();
+    const payload =
+      trimmed !== undefined && trimmed.length > 0
+        ? { decision, review_note: trimmed }
+        : { decision };
+    return requestJson<SkillProposalDto>(
+      "/api/v1/admin/skill-proposals/" + encodeURIComponent(proposalId) + "/review",
+      jsonInit("POST", payload),
+    );
+  },
+
+  getMemoryHealth(): Promise<MemoryHealthReportDto> {
+    return requestJson<MemoryHealthReportDto>("/api/v1/admin/memory/health", {
+      headers: { Accept: "application/json" },
+    });
+  },
+
+  listMemoryEpisodes(params: {
+    episodeKind?: string;
+    segment?: SopSegment;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<TemporalEpisodeListResponse> {
+    return requestJson<TemporalEpisodeListResponse>(
+      withQuery("/api/v1/admin/memory/episodes", {
+        episode_kind: params.episodeKind,
+        segment: params.segment,
+        limit: params.limit,
+        cursor: params.cursor,
       }),
       { headers: { Accept: "application/json" } },
     );

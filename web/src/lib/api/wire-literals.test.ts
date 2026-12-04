@@ -42,8 +42,8 @@ describe("wire literals", () => {
     expect([...ROLES]).toEqual(["user_kantor", "admin_sop"]);
   });
 
-  it("carries exactly the 33 backend error codes in SCREAMING_SNAKE_CASE", () => {
-    expect(ERROR_CODES).toHaveLength(33);
+  it("carries exactly the 39 backend error codes in SCREAMING_SNAKE_CASE", () => {
+    expect(ERROR_CODES).toHaveLength(39);
     for (const code of ERROR_CODES) {
       expect(code).toMatch(/^[A-Z][A-Z0-9_]*$/);
     }

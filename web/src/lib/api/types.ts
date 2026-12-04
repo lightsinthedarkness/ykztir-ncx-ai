@@ -1,10 +1,13 @@
 import type {
+  ApprovalStatus,
   AssetReviewDecision,
   AssetReviewStatus,
+  AutomationWorkflowKind,
   CitationStatus,
   ErrorCode,
   GapStatus,
   Role,
+  SkillProposalStatus,
   SopSegment,
   SourceType,
   TriageStage,
@@ -12,12 +15,15 @@ import type {
 } from "./wire";
 
 export type {
+  ApprovalStatus,
   AssetReviewDecision,
   AssetReviewStatus,
+  AutomationWorkflowKind,
   CitationStatus,
   ErrorCode,
   GapStatus,
   Role,
+  SkillProposalStatus,
   SopSegment,
   SourceType,
   TriageStage,
@@ -354,4 +360,96 @@ export interface ErrorBody {
 
 export interface ErrorEnvelope {
   error: ErrorBody;
+}
+
+export interface AutomationRunDto {
+  run_id: string;
+  workflow_kind: AutomationWorkflowKind;
+  trigger_source: "manual_admin" | "scheduled_daemon";
+  triggered_by: string | null;
+  status: "running" | "completed" | "failed";
+  items_scanned: number;
+  findings_count: number;
+  summary: string;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface AutomationApprovalDto {
+  approval_id: string;
+  run_id: string;
+  workflow_kind: AutomationWorkflowKind;
+  title: string;
+  draft_markdown: string;
+  draft_sha256: string;
+  status: ApprovalStatus;
+  reviewed_by: string | null;
+  review_note: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+}
+
+export interface TriggerAutomationRunResponse {
+  run: AutomationRunDto;
+  approval: AutomationApprovalDto | null;
+}
+
+export interface AutomationRunListResponse {
+  items: AutomationRunDto[];
+  next_cursor: string | null;
+}
+
+export interface AutomationApprovalListResponse {
+  items: AutomationApprovalDto[];
+  next_cursor: string | null;
+}
+
+export interface SkillProposalDto {
+  proposal_id: string;
+  run_id: string;
+  segment: SopSegment;
+  target_path: string;
+  branch_name: string;
+  pr_url: string | null;
+  diff_summary: string;
+  proposed_content_sha256: string;
+  benchmark_passed: boolean;
+  benchmark_report_sha256: string | null;
+  status: SkillProposalStatus;
+  reviewed_by: string | null;
+  review_note: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+}
+
+export interface SkillProposalListResponse {
+  items: SkillProposalDto[];
+  next_cursor: string | null;
+}
+
+export interface MemoryHealthReportDto {
+  backend: string;
+  sidecar_configured: boolean;
+  sidecar_reachable: boolean;
+  active_edges: number;
+  invalidated_edges: number;
+  total_episodes: number;
+}
+
+export interface TemporalEpisodeDto {
+  episode_id: string;
+  episode_kind: string;
+  segment: SopSegment;
+  role_acl: "all_office" | "admin_only";
+  source_ref: string;
+  summary: string;
+  valid_at: string;
+  created_at: string;
+  sidecar_synced: boolean;
+  content_sha256: string;
+}
+
+export interface TemporalEpisodeListResponse {
+  items: TemporalEpisodeDto[];
+  next_cursor: string | null;
 }

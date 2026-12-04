@@ -247,5 +247,69 @@ describe("api client hardening", () => {
       details: { first_broken_seq: 7, checked: 9 },
     });
   });
+
+  it("calls Phase 2b/2c/3 automation, skill proposal, and temporal memory endpoints", async () => {
+    setSession(tokens);
+    const runCalls = stubFetch(jsonOk({ run: { run_id: "r-1" }, approval: null }, 201));
+    await api.triggerAutomationRun("sop_freshness_audit", 90);
+    await api.triggerAutomationRun("periodic_triage_report_draft");
+    expect(runCalls[0]?.url).toBe("/api/v1/admin/automation/runs");
+    expect(bodyOf(runCalls[0]!)).toEqual({
+      workflow_kind: "sop_freshness_audit",
+      stale_days: 90,
+    });
+    expect(bodyOf(runCalls[1]!)).toEqual({ workflow_kind: "periodic_triage_report_draft" });
+
+    const listRunCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listAutomationRuns({ workflowKind: "sop_freshness_audit", limit: 10 });
+    expect(listRunCalls[0]?.url).toBe(
+      "/api/v1/admin/automation/runs?workflow_kind=sop_freshness_audit&limit=10",
+    );
+
+    const listAppCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listAutomationApprovals({ status: "pending", limit: 15 });
+    expect(listAppCalls[0]?.url).toBe(
+      "/api/v1/admin/automation/approvals?status=pending&limit=15",
+    );
+
+    const revAppCalls = stubFetch(jsonOk({ approval_id: "a-1", status: "approved" }));
+    await api.reviewAutomationApproval("a/1", "approved", "  ok  ");
+    await api.reviewAutomationApproval("a-2", "rejected", "   ");
+    expect(revAppCalls[0]?.url).toBe("/api/v1/admin/automation/approvals/a%2F1/review");
+    expect(bodyOf(revAppCalls[0]!)).toEqual({ decision: "approved", review_note: "ok" });
+    expect(bodyOf(revAppCalls[1]!)).toEqual({ decision: "rejected" });
+
+    const propCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listSkillProposals({ status: "pending_approval", segment: "EBIS", limit: 10 });
+    expect(propCalls[0]?.url).toBe(
+      "/api/v1/admin/skill-proposals?status=pending_approval&segment=EBIS&limit=10",
+    );
+
+    const revPropCalls = stubFetch(jsonOk({ proposal_id: "p-1", status: "approved" }));
+    await api.reviewSkillProposal("p/1", "approved", " verified ");
+    await api.reviewSkillProposal("p-2", "rejected");
+    expect(revPropCalls[0]?.url).toBe("/api/v1/admin/skill-proposals/p%2F1/review");
+    expect(bodyOf(revPropCalls[0]!)).toEqual({ decision: "approved", review_note: "verified" });
+    expect(bodyOf(revPropCalls[1]!)).toEqual({ decision: "rejected" });
+
+    const memCalls = stubFetch(
+      jsonOk({
+        backend: "postgres",
+        sidecar_configured: false,
+        sidecar_reachable: false,
+        active_edges: 3,
+        invalidated_edges: 1,
+        total_episodes: 2,
+      }),
+    );
+    await api.getMemoryHealth();
+    expect(memCalls[0]?.url).toBe("/api/v1/admin/memory/health");
+
+    const epCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listMemoryEpisodes({ episodeKind: "sop_revision", segment: "EBIS", limit: 10 });
+    expect(epCalls[0]?.url).toBe(
+      "/api/v1/admin/memory/episodes?episode_kind=sop_revision&segment=EBIS&limit=10",
+    );
+  });
 });
 

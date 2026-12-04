@@ -70,7 +70,7 @@ impl TraceSource for PostgresTraceSource {
                     ) AS had_error,
                     (
                         EXISTS (SELECT 1 FROM sop_gaps g WHERE g.session_id = s.session_id)
-                        OR s.verdict_kind = 'no_sop_match'
+                        OR COALESCE(s.verdict_kind = 'no_sop_match', FALSE)
                     ) AS had_gap,
                     EXISTS (
                         SELECT 1 FROM audit_log a
@@ -81,7 +81,7 @@ impl TraceSource for PostgresTraceSource {
                               OR a.payload::text ILIKE '%injection_refused%'
                           )
                     ) AS had_refusal,
-                    (s.ambiguous_confirmations > 0) AS had_post_confirm_correction,
+                    (COALESCE(s.ambiguous_confirmations, 0) > 0) AS had_post_confirm_correction,
                     (SELECT COUNT(*)::BIGINT FROM triage_messages m WHERE m.session_id = s.session_id) AS message_count,
                     COALESCE((
                         SELECT string_agg(m.role || ': ' || left(m.content, 300), E'\\n' ORDER BY m.created_at ASC)

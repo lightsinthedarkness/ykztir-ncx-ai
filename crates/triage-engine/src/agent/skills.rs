@@ -661,4 +661,40 @@ mod tests {
         .expect_err("bad hex");
         assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
     }
+
+    #[test]
+    fn loader_works_without_skills_dir_and_handles_missing_segment_file() {
+        let tmp = TempDir::new().expect("tmp");
+        let soul_path = tmp.path().join("soul.md");
+        fs::write(&soul_path, "# Soul Only\n").expect("write soul");
+
+        let loader_no_dir = SkillLoader::new(soul_path.clone(), None, None).expect("loader");
+        let ctx = loader_no_dir
+            .load_for_segment(SopSegment::Wibs)
+            .expect("load without skills_dir");
+        assert!(ctx.skill.is_none());
+        let prefix = format_system_prompt_prefix(&ctx);
+        assert!(prefix.contains("<immutable_soul>"));
+        assert!(!prefix.contains("</segment_skill>"));
+
+        let empty_skills = tmp.path().join("empty-skills");
+        fs::create_dir_all(&empty_skills).expect("mkdir");
+        let loader_empty = SkillLoader::new(soul_path, Some(empty_skills), None).expect("loader");
+        let ctx2 = loader_empty
+            .load_for_segment(SopSegment::Retail)
+            .expect("missing segment skill");
+        assert!(ctx2.skill.is_none());
+        assert_eq!(
+            skill_target_path_for_segment(SopSegment::Retail),
+            "skills/retail.md"
+        );
+        assert_eq!(
+            skill_target_path_for_segment(SopSegment::Wibs),
+            "skills/wibs.md"
+        );
+        assert_eq!(
+            skill_target_path_for_segment(SopSegment::General),
+            "skills/general.md"
+        );
+    }
 }

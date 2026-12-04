@@ -1202,10 +1202,75 @@ mod tests {
         let prop2 = sample_proposal(run_id, "skills/ebis.md");
         let pid2 = prop2.proposal_id;
         repo.create_proposal(prop2).await.expect("create prop2");
+        let failed_bm = repo
+            .record_benchmark(pid2, false, &"c".repeat(64))
+            .await
+            .expect("failed benchmark");
+        assert_eq!(failed_bm.status, SkillProposalStatus::PendingBenchmark);
+        assert!(!failed_bm.benchmark_passed);
+
         let rejected = repo
             .review_proposal(pid2, ProposalDecision::Rejected, admin_id, None, Utc::now())
             .await
             .expect("reject from pending_benchmark");
         assert_eq!(rejected.status, SkillProposalStatus::Rejected);
+        assert!(repo.get_proposal(pid2).await.expect("get").is_some());
+
+        // Pagination over runs and proposals
+        let mut run2 = run.clone();
+        run2.run_id = Uuid::new_v4();
+        run2.started_at = run.started_at + chrono::Duration::seconds(5);
+        repo.create_run(run2.clone()).await.expect("run2");
+        run2.status = EvalRunStatus::Failed;
+        repo.finish_run(run2).await.expect("finish run2");
+
+        let p1 = repo.list_runs(1, None).await.expect("runs p1");
+        assert_eq!(p1.items.len(), 1);
+        let cur = PageCursor::decode(p1.next_cursor.as_deref().expect("cursor")).expect("decode");
+        let p2 = repo.list_runs(1, Some(cur)).await.expect("runs p2");
+        assert_eq!(p2.items.len(), 1);
+
+        let pp1 = repo
+            .list_proposals(&ProposalFilter::default(), 1, None)
+            .await
+            .expect("props p1");
+        assert_eq!(pp1.items.len(), 1);
+        let pcur =
+            PageCursor::decode(pp1.next_cursor.as_deref().expect("pcursor")).expect("pdecode");
+        let pp2 = repo
+            .list_proposals(&ProposalFilter::default(), 1, Some(pcur))
+            .await
+            .expect("props p2");
+        assert_eq!(pp2.items.len(), 1);
+
+        // Enum parse helpers round-trip
+        for s in [
+            EvalRunStatus::Running,
+            EvalRunStatus::Completed,
+            EvalRunStatus::Failed,
+        ] {
+            assert_eq!(EvalRunStatus::parse(s.as_str()).expect("run status"), s);
+        }
+        assert!(EvalRunStatus::parse("bad").is_err());
+        assert_eq!(
+            SampleBucket::parse("fail").expect("fail"),
+            SampleBucket::Fail
+        );
+        assert_eq!(
+            SampleBucket::parse("pass").expect("pass"),
+            SampleBucket::Pass
+        );
+        assert!(SampleBucket::parse("bad").is_err());
+        for c in [
+            FailureCategory::CitationGap,
+            FailureCategory::Hallucination,
+            FailureCategory::PrematureVerdict,
+            FailureCategory::FormattingLoss,
+            FailureCategory::RefusalFalsePositive,
+            FailureCategory::Other,
+        ] {
+            assert_eq!(FailureCategory::parse(c.as_str()).expect("cat"), c);
+        }
+        assert!(FailureCategory::parse("bad").is_err());
     }
 }

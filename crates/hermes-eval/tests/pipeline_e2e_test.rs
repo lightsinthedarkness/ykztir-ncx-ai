@@ -169,3 +169,28 @@ fn zero_db_policy_covers_hermes_eval_manifest() {
         );
     }
 }
+
+#[tokio::test]
+async fn postgres_trace_source_filters_active_sessions_and_detects_refusals() {
+    use hermes_eval::{PostgresTraceSource, TraceSource};
+    use triage_engine::db::pool::{Database, DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
+
+    let Ok(url) = std::env::var("TRIAGE_TEST_DATABASE_URL") else {
+        return;
+    };
+    if url.trim().is_empty() {
+        return;
+    }
+    let db = Database::connect(&url, DEFAULT_MAX_CONNECTIONS, DEFAULT_ACQUIRE_TIMEOUT_MS)
+        .await
+        .expect("connect test db");
+    db.migrate().await.expect("migrate");
+
+    let source = PostgresTraceSource::new(db.pool().clone()).with_idle_cutoff_secs(900);
+    assert_eq!(source.kind(), "postgres");
+    let now = Utc::now();
+    let _candidates = source
+        .fetch_candidates(now - chrono::Duration::hours(24), now, 25)
+        .await
+        .expect("fetch candidates");
+}

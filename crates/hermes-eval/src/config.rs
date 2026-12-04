@@ -177,3 +177,75 @@ impl HermesConfig {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    fn base_env(root: &str) -> HashMap<&'static str, String> {
+        HashMap::from([
+            ("HERMES_JUDGE_BASE_URL", "http://127.0.0.1:8000".to_string()),
+            ("HERMES_JUDGE_MODEL", "local-judge".to_string()),
+            ("HERMES_REPO_ROOT", root.to_string()),
+            ("HERMES_PASS_SAMPLE_RATE_BPS", "1500".to_string()),
+            ("HERMES_MIN_CLUSTER_SIZE", "2".to_string()),
+            ("HERMES_BATCH_LIMIT", "50".to_string()),
+            (
+                "HERMES_LANGFUSE_BASE_URL",
+                "http://127.0.0.1:3000".to_string(),
+            ),
+            ("HERMES_LANGFUSE_PUBLIC_KEY", "pk-secret".to_string()),
+            ("HERMES_LANGFUSE_SECRET_KEY", "sk-super-secret".to_string()),
+            ("HERMES_E1_ENABLED", "false".to_string()),
+        ])
+    }
+
+    #[test]
+    fn config_from_env_parses_valid_and_redacts_debug() {
+        let tmp = TempDir::new().expect("tmp");
+        let env = base_env(&tmp.path().to_string_lossy());
+        let cfg = HermesConfig::from_env(|k| env.get(k).cloned()).expect("valid cfg");
+        assert_eq!(cfg.pass_sample_rate_bps, 1500);
+        assert_eq!(cfg.min_cluster_size, 2);
+        assert_eq!(cfg.batch_limit, 50);
+        assert!(!cfg.e1_enabled);
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-super-secret"));
+        assert!(!dbg.contains("pk-secret"));
+    }
+
+    #[test]
+    fn config_rejects_out_of_range_values_and_relative_repo_root() {
+        let tmp = TempDir::new().expect("tmp");
+        let root = tmp.path().to_string_lossy().to_string();
+
+        for (k, v) in [
+            ("HERMES_PASS_SAMPLE_RATE_BPS", "500"),
+            ("HERMES_PASS_SAMPLE_RATE_BPS", "2500"),
+            ("HERMES_PASS_SAMPLE_RATE_BPS", "not-a-num"),
+            ("HERMES_MIN_CLUSTER_SIZE", "0"),
+            ("HERMES_MIN_CLUSTER_SIZE", "abc"),
+            ("HERMES_BATCH_LIMIT", "0"),
+            ("HERMES_BATCH_LIMIT", "5000"),
+            ("HERMES_BATCH_LIMIT", "xyz"),
+            ("HERMES_REPO_ROOT", "relative/path"),
+        ] {
+            let mut env = base_env(&root);
+            env.insert(k, v.to_string());
+            assert!(
+                HermesConfig::from_env(|key| env.get(key).cloned()).is_err(),
+                "must reject {k}={v}"
+            );
+        }
+
+        let mut missing_judge = base_env(&root);
+        missing_judge.remove("HERMES_JUDGE_BASE_URL");
+        assert!(HermesConfig::from_env(|k| missing_judge.get(k).cloned()).is_err());
+
+        let mut missing_root = base_env(&root);
+        missing_root.remove("HERMES_REPO_ROOT");
+        assert!(HermesConfig::from_env(|k| missing_root.get(k).cloned()).is_err());
+    }
+}

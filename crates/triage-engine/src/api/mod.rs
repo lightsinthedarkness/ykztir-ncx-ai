@@ -81,6 +81,9 @@ pub async fn run_api() -> Result<(), TriageError> {
     let assets = Arc::new(SqlxAssetRepository::new(pool.clone()));
     let gaps = Arc::new(SqlxGapRepository::new(pool.clone()));
     let hermes = Arc::new(SqlxHermesRepository::new(pool.clone()));
+    let automation = Arc::new(crate::automation::SqlxAutomationRepository::new(
+        pool.clone(),
+    ));
     let temporal_repo = Arc::new(crate::memory::SqlxTemporalMemoryRepository::new(
         pool.clone(),
     ));
@@ -111,6 +114,7 @@ pub async fn run_api() -> Result<(), TriageError> {
     let mut state = ApiState::new(app_state, config.assets_root.clone())
         .with_dependencies(documents, assets, gaps)
         .with_hermes(hermes)
+        .with_automation(automation)
         .with_temporal_memory(temporal_memory)
         .with_sessions(sessions)
         .with_retrieval(retriever, vector_store)

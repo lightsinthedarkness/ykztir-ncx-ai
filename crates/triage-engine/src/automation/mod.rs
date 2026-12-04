@@ -3,6 +3,7 @@
 
 pub mod repo_memory;
 pub mod repo_postgres;
+pub mod service;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -253,6 +254,10 @@ pub trait AutomationRepository: Send + Sync {
 
 pub use repo_memory::InMemoryAutomationRepository;
 pub use repo_postgres::SqlxAutomationRepository;
+pub use service::{
+    AutomationService, TriggerWorkflowInput, TriggerWorkflowOutcome, DEFAULT_STALE_DAYS,
+    MAX_AUTOMATION_SCAN_ITEMS, MAX_STALE_DAYS, MIN_STALE_DAYS,
+};
 
 #[cfg(test)]
 mod tests {

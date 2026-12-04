@@ -4,6 +4,7 @@ pub mod admin;
 pub mod assets;
 pub mod audit;
 pub mod auth;
+pub mod automation;
 pub mod gaps;
 pub mod health;
 pub mod hermes;

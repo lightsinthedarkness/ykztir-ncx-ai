@@ -16,6 +16,7 @@ use crate::auth::jwt::JwtSigner;
 use crate::auth::middleware::{AppState, AuthContext};
 use crate::auth::ratelimit::RateLimiter;
 use crate::auth::AuthService;
+use crate::automation::{AutomationRepository, AutomationService, InMemoryAutomationRepository};
 use crate::config::{AgentLoopConfig, RateLimitConfig};
 use crate::db::pool::Database;
 use crate::db::repositories::assets::AssetRepository;
@@ -40,6 +41,7 @@ pub struct ApiState {
     pub assets: Arc<dyn AssetRepository>,
     pub gaps: Arc<dyn GapRepository>,
     pub hermes: Arc<dyn HermesRepository>,
+    pub automation: Arc<dyn AutomationRepository>,
     pub temporal_memory: Arc<TemporalMemoryService>,
     pub sessions: Arc<dyn SessionRepository>,
     pub retriever: Arc<dyn SopRetriever>,
@@ -80,6 +82,7 @@ impl ApiState {
             assets: Arc::new(crate::db::repositories::assets::InMemoryAssetRepository::new()),
             gaps: Arc::new(crate::db::repositories::gaps::InMemoryGapRepository::new()),
             hermes: Arc::new(crate::db::repositories::hermes::InMemoryHermesRepository::new()),
+            automation: Arc::new(InMemoryAutomationRepository::new()),
             temporal_memory,
             sessions: Arc::new(crate::db::repositories::sessions::InMemorySessionRepository::new()),
             retriever: Arc::new(crate::retrieval::StaticRetriever::default()),
@@ -113,6 +116,23 @@ impl ApiState {
     pub fn with_hermes(mut self, hermes: Arc<dyn HermesRepository>) -> Self {
         self.hermes = hermes;
         self
+    }
+
+    pub fn with_automation(mut self, automation: Arc<dyn AutomationRepository>) -> Self {
+        self.automation = automation;
+        self
+    }
+
+    pub fn automation_service(&self) -> AutomationService {
+        AutomationService::new(
+            self.automation.clone(),
+            self.documents.clone(),
+            self.gaps.clone(),
+            self.hermes.clone(),
+            self.vector_store.clone(),
+            self.temporal_memory.clone(),
+            self.auth.audit.clone(),
+        )
     }
 
     pub fn with_temporal_memory(mut self, temporal_memory: Arc<TemporalMemoryService>) -> Self {

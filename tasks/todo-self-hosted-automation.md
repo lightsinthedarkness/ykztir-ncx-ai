@@ -15,7 +15,7 @@
 ## Daftar Task Berurutan
 
 - [x] **Task 0** — Migration `0009_self_hosted_automation.sql` + `TriageErrorCode::ApprovalNotFound` + `AuditEventKind::{AutomationRunTriggered, AutomationApprovalReviewed}` + `AutomationRepository` (`InMemory` + `Sqlx` w/ `SELECT ... FOR UPDATE`) + live `postgres_live_test`.
-- [ ] **Task 1** — `AutomationService` (3 workflow non-DB: `sop_freshness_audit`, `knowledge_consistency_sync`, `periodic_triage_report_draft`) + Admin REST API (`/api/v1/admin/automation/*`) + `triage-automation` CLI + `automation_api_test.rs`.
+- [x] **Task 1** — `AutomationService` (3 workflow non-DB: `sop_freshness_audit`, `knowledge_consistency_sync`, `periodic_triage_report_draft`) + Admin REST API (`/api/v1/admin/automation/*`) + `triage-automation` CLI + `automation_api_test.rs`.
 - [ ] **Task 2** — OpenDesign Admin Dashboard (`web/src/features/admin/AutomationPage.tsx`, `router.tsx`, `AppShell.tsx`, `wire.ts`, `client.ts`, `client.test.ts`, `AutomationPage.test.tsx`) menyatukan `F8` Automation + Approvals Queue, `F6` Skill Proposals, & `F7` Bi-Temporal Memory Health/Episodes (`typecheck`, `lint`, `test:cov >= 80%` per file, `build`, `check:bundle <= 500kB`, `check:offline`).
 - [ ] **Task 3** — Whole-Branch Adversarial Review (`APPROVED`) + Full Gates (`lightvela-vm` `bash ./init.sh`, `llvm-cov >= 80%`, `0 openssl-sys`, `gitleaks` 0 leaks, GitHub Actions CI 4/4 PASS, `CONSTRAINTS.md` 0 diff) + State Docs & Handoff.
 

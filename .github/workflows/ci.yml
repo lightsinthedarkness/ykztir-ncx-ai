@@ -1,0 +1,177 @@
+# CI (Task 5, F5-domain-pack-and-evals) — kontrak spec bagian 6.
+#
+# Aturan supply chain yang mengikat:
+#   - seluruh `uses:` dipin ke commit SHA 40 karakter (bukan tag bergerak) + komentar versi;
+#   - 0 referensi konteks kredensial GitHub (job/step tidak membaca rahasia apa pun);
+#   - 0 `continue-on-error`: setiap gate gagal-tertutup, tidak ada yang boleh dilewati;
+#   - `timeout-minutes` eksplisit di tiap job; `permissions: contents: read` hanya di level workflow.
+# Nilai SHA/digest diambil dari GitHub REST API (refs tag + release asset digest) dan Docker Hub
+# tag API, dan seluruh berkas ini divalidasi offline oleh:
+#   node evals/scripts/validate_ci.mjs .github/workflows/ci.yml
+
+name: ci
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    name: secrets (gitleaks 8.30.1 + SHA256)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout fetch-depth 0 (gitleaks memindai seluruh riwayat)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Unduh binary gitleaks 8.30.1 dan verifikasi SHA256 resmi
+        run: |
+          set -euo pipefail
+          version=8.30.1
+          archive="gitleaks_${version}_linux_x64.tar.gz"
+          sha256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${archive}"
+          echo "${sha256}  ${archive}" | sha256sum --check --strict
+          tar --extract --gzip --file "${archive}" gitleaks
+          ./gitleaks version
+      - name: Scan rahasia (detect, redact)
+        run: ./gitleaks detect --source . --redact --no-banner
+
+  evals-schema:
+    name: evals-schema (validator + unit test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
+      - name: Setup Node 24 (sesuai engines evals/package.json)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4.4.0
+        with:
+          node-version: "24"
+      - name: Pin pnpm 10.6.2 via corepack
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare pnpm@10.6.2 --activate
+          pnpm --version
+      - name: Install dependency evals (frozen lockfile, tanpa lifecycle script)
+        run: pnpm --dir evals install --frozen-lockfile --ignore-scripts
+      - name: Validator dataset golden (90 kasus)
+        run: node evals/scripts/validate_cases.mjs
+      - name: Validator domain pack (4 dokumen)
+        run: node evals/scripts/validate_domain_pack.mjs
+      - name: Fixture SOP sinkron (--check)
+        run: node evals/scripts/seed_fixtures.mjs --check
+      - name: Validator workflow CI (fail-closed)
+        run: node evals/scripts/validate_ci.mjs .github/workflows/ci.yml
+      - name: Unit test tooling evals
+        run: node --test evals/tests
+
+  web:
+    name: web (typecheck, lint, coverage, build, chunk <= 500000 B)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
+      - name: Setup Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4.4.0
+        with:
+          node-version: "24"
+      - name: Pin pnpm 10.6.2 via corepack
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare pnpm@10.6.2 --activate
+          pnpm --version
+      - name: Install dependency web (frozen lockfile)
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm --dir web run typecheck
+      - name: Lint (0 warning)
+        run: pnpm --dir web run lint
+      - name: Unit test + coverage (>= 80% per berkas)
+        run: pnpm --dir web run test:cov
+      - name: Build produksi
+        run: pnpm --dir web run build
+      - name: Gate ukuran chunk (semua dist/assets/*.js <= 500000 byte)
+        run: node web/scripts/check-chunk-size.mjs
+      - name: Gate offline (0 host eksternal di bundle)
+        run: pnpm --dir web run check:offline
+
+  rust:
+    name: rust (fmt, clippy, test, zero-db, coverage >= 80%)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        # Digest image dipin (Docker Hub tag API); tag 16 tetap ditulis agar terbaca manusia.
+        image: postgres:16@sha256:e8a7960781a4aeb21928aa4565124f0e469bd27e0bcc4321d8b9102145312f84
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: triage_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d triage_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Membuat postgres_live_test ikut berjalan (spec 6.2, I6). triage_live_test dan
+      # portal_dist_e2e_test tetap early-return karena env Qdrant/model/dist tidak diset.
+      TRIAGE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/triage_test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
+      - name: Toolchain Rust 1.100.1 (fmt, clippy, llvm-tools-preview)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # dtolnay/rust-toolchain v1
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy, llvm-tools-preview
+      - name: Cache artefak cargo
+        uses: Swatinem/rust-cache@aa7c1c80a07a27a84c0aa76d0cef0aad3830e330 # Swatinem/rust-cache v2.7.8
+      - name: Pin cargo-llvm-cov 0.9.2
+        uses: taiki-e/install-action@0e09747a63ae497bf945b3dcaf38fef0050d0109 # taiki-e/install-action v2.62.0
+        with:
+          tool: cargo-llvm-cov@0.9.2
+      - name: Versi toolchain dan instrumen (bukti pin)
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo llvm-cov --version
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy (0 warning)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: "Test workspace (satu thread, hindari OOM linker)"
+        run: cargo test --workspace -- --test-threads=1
+      - name: Gate Zero DB / Zero Prod Execution
+        run: cargo test --workspace zero_db_policy -- --test-threads=1
+      - name: Coverage lines >= 80% (gate CONSTRAINTS.md:28)
+        run: cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1
+      - name: Guard openssl-sys absen (K6)
+        run: |
+          set -euo pipefail
+          out=$(cargo tree -i openssl-sys 2>&1 || true)
+          echo "${out}"
+          if echo "${out}" | grep -q "did not match any packages"; then
+            echo "OK openssl-sys tidak ikut workspace"
+          else
+            echo "FAIL openssl-sys hadir di workspace"
+            exit 1
+          fi

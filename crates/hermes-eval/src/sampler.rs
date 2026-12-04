@@ -139,12 +139,21 @@ mod tests {
             candidates.push(mk(Uuid::new_v4(), false));
         }
 
-        let first = sampler.select(candidates.clone(), &repo).await.expect("select 1");
+        let first = sampler
+            .select(candidates.clone(), &repo)
+            .await
+            .expect("select 1");
         let second = sampler.select(candidates, &repo).await.expect("select 2");
         assert_eq!(first, second, "sampling must be 100% deterministic");
 
-        let fails = first.iter().filter(|s| s.bucket == SampleBucket::Fail).count();
-        let passes = first.iter().filter(|s| s.bucket == SampleBucket::Pass).count();
+        let fails = first
+            .iter()
+            .filter(|s| s.bucket == SampleBucket::Fail)
+            .count();
+        let passes = first
+            .iter()
+            .filter(|s| s.bucket == SampleBucket::Pass)
+            .count();
         assert_eq!(fails, 20);
         assert!(
             (35..=90).contains(&passes),

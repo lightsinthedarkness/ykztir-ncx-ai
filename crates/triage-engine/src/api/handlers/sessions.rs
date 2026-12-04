@@ -537,6 +537,14 @@ async fn run_agent_turn(
         Arc::new(crate::agent::MonotonicClock::new()),
     )?
     .with_actor(principal.user_id);
+    if let Some(loader) = &state.skill_loader {
+        let seg = triage
+            .slots
+            .segment
+            .unwrap_or(sop_core::SopSegment::General);
+        let ctx = loader.load_for_segment(seg)?;
+        agent = agent.with_system_prefix(crate::agent::format_system_prompt_prefix(&ctx));
+    }
     agent.seed_history(conversation_history(state, session.session_id, triage.stage).await?);
 
     let mut streamed = false;

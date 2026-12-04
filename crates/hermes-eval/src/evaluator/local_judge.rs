@@ -107,9 +107,11 @@ pub fn parse_judge_json(raw: &str, provider: &str) -> EvalVerdict {
     let cleaned = strip_think_blocks(raw);
     let trimmed = cleaned.trim();
     // Locate the last balanced JSON object in the cleaned output.
-    let candidate = trimmed
-        .rfind('}')
-        .and_then(|end| trimmed[..=end].rfind('{').map(|start| &trimmed[start..=end]));
+    let candidate = trimmed.rfind('}').and_then(|end| {
+        trimmed[..=end]
+            .rfind('{')
+            .map(|start| &trimmed[start..=end])
+    });
 
     if let Some(slice) = candidate {
         if let Ok(parsed) = serde_json::from_str::<JudgeJson>(slice) {
@@ -169,12 +171,18 @@ impl TraceEvaluator for LocalJudgeEvaluator {
         });
 
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut resp = self.client.post(&url).json(&body).send().await.map_err(|_| {
-            TriageError::new(
-                TriageErrorCode::ModelUnavailable,
-                "local judge request failed",
-            )
-        })?;
+        let mut resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| {
+                TriageError::new(
+                    TriageErrorCode::ModelUnavailable,
+                    "local judge request failed",
+                )
+            })?;
         if !resp.status().is_success() {
             return Err(TriageError::new(
                 TriageErrorCode::ModelUnavailable,

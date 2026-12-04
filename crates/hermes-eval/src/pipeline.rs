@@ -53,7 +53,11 @@ impl HermesPipeline {
         };
         self.repo.create_run(run.clone()).await?;
 
-        let candidates = match self.source.fetch_candidates(since, until, self.batch_limit).await {
+        let candidates = match self
+            .source
+            .fetch_candidates(since, until, self.batch_limit)
+            .await
+        {
             Ok(items) => items,
             Err(err) => {
                 run.status = EvalRunStatus::Failed;
@@ -124,10 +128,11 @@ impl HermesPipeline {
                     continue;
                 }
             };
-            let change = match self
-                .proposal_engine
-                .build_proposal(&cluster, &existing_md, Utc::now())
-            {
+            let change = match self.proposal_engine.build_proposal(
+                &cluster,
+                &existing_md,
+                Utc::now(),
+            ) {
                 Ok(c) => c,
                 Err(err) => {
                     tracing::warn!(target = target_rel, error = %err, "proposal rejected by guard");

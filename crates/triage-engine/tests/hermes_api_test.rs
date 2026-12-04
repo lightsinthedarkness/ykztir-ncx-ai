@@ -105,7 +105,9 @@ async fn send_json(
     };
     let resp = app.clone().oneshot(req).await.expect("response");
     let status = resp.status();
-    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.expect("bytes");
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
     let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
     (status, parsed)
 }
@@ -155,12 +157,26 @@ async fn hermes_api_enforces_rbac_benchmark_gate_review_conflicts_and_audit_chai
         .expect("proposal");
 
     // 1. user_kantor receives 403 FORBIDDEN
-    let (status, body) = send_json(&h.app, Method::GET, "/api/v1/admin/eval-runs", &h.user_token, None).await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/admin/eval-runs",
+        &h.user_token,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], "FORBIDDEN");
 
     // 2. Admin lists runs & proposals
-    let (status, body) = send_json(&h.app, Method::GET, "/api/v1/admin/eval-runs", &h.admin_token, None).await;
+    let (status, body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/v1/admin/eval-runs",
+        &h.admin_token,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["items"].as_array().expect("items").len(), 1);
 
@@ -224,7 +240,10 @@ async fn hermes_api_enforces_rbac_benchmark_gate_review_conflicts_and_audit_chai
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "approved");
-    assert!(!body["review_note"].as_str().unwrap_or("").contains("topsecret99"));
+    assert!(!body["review_note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("topsecret99"));
 
     // 7. Double review -> 409 PROPOSAL_REVIEW_CONFLICT
     let (status, body) = send_json(

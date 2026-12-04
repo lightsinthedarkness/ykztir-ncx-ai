@@ -18,6 +18,7 @@ use sop_memory_rag::{
 use tokio::net::TcpListener;
 
 use crate::agent::provider::{LocalModelClient, OpenAiCompatConfig, TriageModelClient};
+use crate::agent::skills::SkillLoader;
 use crate::audit::chain::AuditStore;
 use crate::audit::events::ChainedAuditSink;
 use crate::audit::store_postgres::PostgresAuditStore;
@@ -109,6 +110,16 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_turn_timeout(std::time::Duration::from_millis(config.agent.wall_clock_ms));
     if let Some(model) = build_model(&config)? {
         state = state.with_model(model);
+    }
+    if let Some(soul_path) = config.soul_path.clone() {
+        let loader = Arc::new(SkillLoader::new(
+            soul_path,
+            config.skills_dir.clone(),
+            config.soul_sha256.clone(),
+        )?);
+        // Eagerly verify soul.md SHA-256 lock on startup (fail-closed per spec §3.2).
+        let _ = loader.load_for_segment(sop_core::SopSegment::General)?;
+        state = state.with_skill_loader(loader);
     }
 
     let app = router(state);

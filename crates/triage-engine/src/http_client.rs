@@ -134,9 +134,7 @@ fn is_imds_or_link_local_or_unspecified(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_imds_or_link_local_or_unspecified(IpAddr::V4(mapped));
             }
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+            v6.is_unspecified() || v6.is_multicast() || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
 }
@@ -164,11 +162,18 @@ pub fn is_allowed_private_ip(ip: IpAddr) -> bool {
 }
 
 fn resolve_url_addrs(url: &Url) -> Result<(String, Vec<SocketAddr>), TriageError> {
-    let host = url.host_str().ok_or_else(|| {
+    let raw_host = url.host_str().ok_or_else(|| {
         TriageError::new(TriageErrorCode::ConfigInvalid, "URL must include a host")
     })?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host);
     let port = url.port_or_known_default().ok_or_else(|| {
-        TriageError::new(TriageErrorCode::ConfigInvalid, "URL must include a known port")
+        TriageError::new(
+            TriageErrorCode::ConfigInvalid,
+            "URL must include a known port",
+        )
     })?;
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
@@ -212,7 +217,10 @@ pub fn build_pinned_local_client(
         if !is_allowed_private_ip(addr.ip()) {
             return Err(TriageError::new(
                 TriageErrorCode::ConfigInvalid,
-                format!("refusing non-private or IMDS address {} for {host}", addr.ip()),
+                format!(
+                    "refusing non-private or IMDS address {} for {host}",
+                    addr.ip()
+                ),
             ));
         }
     }
@@ -295,13 +303,23 @@ mod pinned_tests {
     #[test]
     fn allowed_private_ip_blocks_public_imds_and_unspecified() {
         assert!(is_allowed_private_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
-        assert!(is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(100, 76, 73, 71))));
-        assert!(is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(
+            10, 0, 0, 5
+        ))));
+        assert!(is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 76, 73, 71
+        ))));
+        assert!(is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 10
+        ))));
         assert!(is_allowed_private_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
 
-        assert!(!is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-        assert!(!is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(!is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(
+            8, 8, 8, 8
+        ))));
+        assert!(!is_allowed_private_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
         assert!(!is_allowed_private_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
         assert!(!is_allowed_private_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
         assert!(!is_allowed_private_ip(IpAddr::V6(

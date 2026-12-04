@@ -71,7 +71,9 @@ impl SampleBucket {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureCategory {
     CitationGap,
@@ -362,10 +364,9 @@ impl HermesRepository for InMemoryHermesRepository {
     async fn insert_finding(&self, mut finding: EvalFindingRecord) -> Result<bool, TriageError> {
         finding.reason = scrub_secrets(&finding.reason);
         let mut findings = self.findings.lock().await;
-        if findings
-            .iter()
-            .any(|f| f.session_id == finding.session_id && f.evaluator_version == finding.evaluator_version)
-        {
+        if findings.iter().any(|f| {
+            f.session_id == finding.session_id && f.evaluator_version == finding.evaluator_version
+        }) {
             return Ok(false);
         }
         findings.push(finding);
@@ -376,7 +377,10 @@ impl HermesRepository for InMemoryHermesRepository {
         validate_proposal_record(&proposal)?;
         proposal.diff_summary = scrub_secrets(&proposal.diff_summary);
         let mut proposals = self.proposals.lock().await;
-        if proposals.iter().any(|p| p.branch_name == proposal.branch_name) {
+        if proposals
+            .iter()
+            .any(|p| p.branch_name == proposal.branch_name)
+        {
             return Err(TriageError::new(
                 TriageErrorCode::ProposalReviewConflict,
                 "proposal branch_name already exists",
@@ -460,7 +464,10 @@ impl HermesRepository for InMemoryHermesRepository {
             .iter_mut()
             .find(|p| p.proposal_id == proposal_id)
             .ok_or_else(|| {
-                TriageError::new(TriageErrorCode::ProposalNotFound, "skill proposal not found")
+                TriageError::new(
+                    TriageErrorCode::ProposalNotFound,
+                    "skill proposal not found",
+                )
             })?;
         if proposal.status != SkillProposalStatus::PendingBenchmark {
             return Err(TriageError::new(
@@ -489,7 +496,10 @@ impl HermesRepository for InMemoryHermesRepository {
             .iter_mut()
             .find(|p| p.proposal_id == proposal_id)
             .ok_or_else(|| {
-                TriageError::new(TriageErrorCode::ProposalNotFound, "skill proposal not found")
+                TriageError::new(
+                    TriageErrorCode::ProposalNotFound,
+                    "skill proposal not found",
+                )
             })?;
         if matches!(
             proposal.status,
@@ -501,7 +511,8 @@ impl HermesRepository for InMemoryHermesRepository {
             ));
         }
         if decision == ProposalDecision::Approved
-            && (proposal.status != SkillProposalStatus::PendingApproval || !proposal.benchmark_passed)
+            && (proposal.status != SkillProposalStatus::PendingApproval
+                || !proposal.benchmark_passed)
         {
             return Err(TriageError::new(
                 TriageErrorCode::ProposalBenchmarkRequired,
@@ -814,7 +825,16 @@ impl HermesRepository for SqlxHermesRepository {
         .bind(proposal.created_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| map_db_error("create skill_proposal", e))?;
+        .map_err(|e| {
+            if crate::db::is_unique_violation(&e, "skill_proposals_branch_name_key") {
+                TriageError::new(
+                    TriageErrorCode::ProposalReviewConflict,
+                    "proposal branch_name already exists",
+                )
+            } else {
+                map_db_error("create skill_proposal", e)
+            }
+        })?;
         Ok(())
     }
 
@@ -929,13 +949,12 @@ impl HermesRepository for SqlxHermesRepository {
             .begin()
             .await
             .map_err(|e| map_db_error("begin record_benchmark tx", e))?;
-        let row = sqlx::query(
-            "SELECT status FROM skill_proposals WHERE proposal_id = $1 FOR UPDATE",
-        )
-        .bind(proposal_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_db_error("lock proposal for benchmark", e))?;
+        let row =
+            sqlx::query("SELECT status FROM skill_proposals WHERE proposal_id = $1 FOR UPDATE")
+                .bind(proposal_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_error("lock proposal for benchmark", e))?;
         let Some(row) = row else {
             return Err(TriageError::new(
                 TriageErrorCode::ProposalNotFound,
@@ -1072,7 +1091,10 @@ mod tests {
             run_id,
             segment: SopSegment::Ebis,
             target_path: target_path.to_string(),
-            branch_name: format!("hermes/skill-ebis-20261204-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            branch_name: format!(
+                "hermes/skill-ebis-20261204-{}",
+                &Uuid::new_v4().simple().to_string()[..8]
+            ),
             pr_url: None,
             diff_summary: "add verbatim keytool check".to_string(),
             proposed_content_sha256: "a".repeat(64),
@@ -1123,7 +1145,10 @@ mod tests {
             reason: "missing citation".to_string(),
             created_at: Utc::now(),
         };
-        assert!(repo.insert_finding(finding.clone()).await.expect("first insert"));
+        assert!(repo
+            .insert_finding(finding.clone())
+            .await
+            .expect("first insert"));
         assert!(!repo.insert_finding(finding).await.expect("dedup insert"));
         assert!(repo.has_finding(session_id, "v1").await.expect("has"));
 
@@ -1160,7 +1185,11 @@ mod tests {
             .await
             .expect("approve");
         assert_eq!(approved.status, SkillProposalStatus::Approved);
-        assert!(!approved.review_note.as_deref().unwrap_or("").contains("leak123"));
+        assert!(!approved
+            .review_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("leak123"));
 
         // Second review conflicts
         let err = repo

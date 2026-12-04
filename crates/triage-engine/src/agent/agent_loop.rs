@@ -379,6 +379,8 @@ pub struct AgentLoop {
     session_tokens: u32,
     /// Authenticated caller attributed to every TOOL_RECEIPT written by this loop.
     actor: Option<Uuid>,
+    /// Optional `<immutable_soul>` + `<segment_skill>` prefix prepended before `SYSTEM_FRAME_RULE`.
+    system_prefix: Option<String>,
 }
 
 impl AgentLoop {
@@ -404,12 +406,22 @@ impl AgentLoop {
             next_turn_index: 0,
             session_tokens: 0,
             actor: None,
+            system_prefix: None,
         })
     }
 
     /// Attributes every TOOL_RECEIPT written by this loop to the authenticated caller.
     pub fn with_actor(mut self, actor_user_id: Uuid) -> Self {
         self.actor = Some(actor_user_id);
+        self
+    }
+
+    /// Prepends an immutable soul / segment skill prefix before the default system prompt.
+    pub fn with_system_prefix(mut self, prefix: impl Into<String>) -> Self {
+        let p = prefix.into();
+        if !p.trim().is_empty() {
+            self.system_prefix = Some(p);
+        }
         self
     }
 
@@ -449,7 +461,10 @@ impl AgentLoop {
     }
 
     fn system_prompt(&self) -> String {
-        let mut prompt = SYSTEM_FRAME_RULE.to_string();
+        let mut prompt = match &self.system_prefix {
+            Some(prefix) => format!("{prefix}\n\n{SYSTEM_FRAME_RULE}"),
+            None => SYSTEM_FRAME_RULE.to_string(),
+        };
         if let Some(digest) = &self.digest {
             prompt.push_str("\n\n<session_digest>\n");
             for bullet in &digest.bullets {

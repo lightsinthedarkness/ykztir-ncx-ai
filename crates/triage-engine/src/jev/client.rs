@@ -148,6 +148,27 @@ impl JevClient {
         Ok(Self { http, config })
     }
 
+    /// Builds an optional Exception E1 client from process environment when `e1_enabled` is true.
+    /// Encapsulates `TYPESAFE_API_*` env names strictly inside `crates/triage-engine/src/jev/`.
+    pub fn from_env_if_enabled<F>(
+        e1_enabled: bool,
+        outbound: &OutboundClientConfig,
+        lookup: F,
+    ) -> Result<Option<Self>, TriageError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if !e1_enabled {
+            return Ok(None);
+        }
+        let base = lookup("TYPESAFE_API_BASE_URL").filter(|v| !v.trim().is_empty());
+        let key = lookup("TYPESAFE_API_KEY").filter(|v| !v.trim().is_empty());
+        match (base, key) {
+            (Some(b), Some(k)) => Ok(Some(Self::new(JevConfig::new(b, k, true), outbound)?)),
+            _ => Ok(None),
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         self.config.enabled
     }

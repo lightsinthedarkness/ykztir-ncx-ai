@@ -13,7 +13,7 @@ use hermes_eval::{
     SkillProposalEngine, TraceSampler, TraceSource, MIN_INTERVAL_SECS,
 };
 use triage_engine::db::pool::{Database, DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
-use triage_engine::{JevClient, JevConfig, SqlxHermesRepository, TriageError, TriageErrorCode};
+use triage_engine::{JevClient, SqlxHermesRepository, TriageError, TriageErrorCode};
 
 #[derive(Debug, Parser)]
 #[command(name = "hermes-eval-daemon", version)]
@@ -47,8 +47,8 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                 "TRIAGE_DATABASE_URL or DATABASE_URL is required",
             )
         })?;
-    let database = Database::connect(&db_url, DEFAULT_MAX_CONNECTIONS, DEFAULT_ACQUIRE_TIMEOUT_MS)
-        .await?;
+    let database =
+        Database::connect(&db_url, DEFAULT_MAX_CONNECTIONS, DEFAULT_ACQUIRE_TIMEOUT_MS).await?;
     database.migrate().await?;
     let pool = database.pool().clone();
 
@@ -57,14 +57,14 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         &cfg.langfuse_public_key,
         &cfg.langfuse_secret_key,
     ) {
-        (Some(base), Some(pk), Some(sk)) => Arc::new(LangfuseTraceSource::new(
-            LangfuseSourceConfig {
+        (Some(base), Some(pk), Some(sk)) => {
+            Arc::new(LangfuseTraceSource::new(LangfuseSourceConfig {
                 base_url: base.clone(),
                 public_key: pk.clone(),
                 secret_key: sk.clone(),
                 http: cfg.http.clone(),
-            },
-        )?),
+            })?)
+        }
         _ => Arc::new(PostgresTraceSource::new(pool.clone())),
     };
 
@@ -73,16 +73,8 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         model: cfg.judge_model.clone(),
         http: cfg.http.clone(),
     })?;
-    let jev_client = if cfg.e1_enabled {
-        let base = std::env::var("TYPESAFE_API_BASE_URL").ok();
-        let key = std::env::var("TYPESAFE_API_KEY").ok();
-        match (base, key) {
-            (Some(b), Some(k)) => Some(JevClient::new(JevConfig::new(b, k, true), &cfg.http)?),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let jev_client =
+        JevClient::from_env_if_enabled(cfg.e1_enabled, &cfg.http, |k| std::env::var(k).ok())?;
     let evaluator = Arc::new(JevScoreEvaluator::new(jev_client, local_judge));
     let sampler = TraceSampler::new(
         cfg.evaluator_version.clone(),
@@ -125,11 +117,33 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(cli.interval_secs)) => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = daemon_shutdown_signal() => {
                 tracing::info!("received shutdown signal, exiting hermes-eval-daemon");
                 return Ok(());
             }
         }
+    }
+}
+
+async fn daemon_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

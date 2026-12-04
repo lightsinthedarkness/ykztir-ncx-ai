@@ -272,7 +272,10 @@ fn is_valid_iso_date(value: &str) -> bool {
 
 /// Reads a regular, non-symlink file once with a hard byte cap and computes its SHA-256
 /// over the exact bytes read.
-fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<(String, String), TriageError> {
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(String, String), TriageError> {
     let sym_meta = fs::symlink_metadata(path).map_err(|err| {
         TriageError::new(
             TriageErrorCode::ConfigInvalid,
@@ -315,7 +318,10 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<(String, S
     if buf.len() > max_bytes {
         return Err(TriageError::new(
             TriageErrorCode::PayloadTooLarge,
-            format!("file {} exceeds maximum size of {max_bytes} bytes", path.display()),
+            format!(
+                "file {} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
         ));
     }
 
@@ -380,7 +386,10 @@ impl SkillLoader {
 
     /// Loads `soul.md` (verifying its SHA-256 lock if configured) and optionally loads
     /// `skills/<segment>.md` if `skills_dir` is set and the file exists.
-    pub fn load_for_segment(&self, segment: SopSegment) -> Result<LoadedPromptContext, TriageError> {
+    pub fn load_for_segment(
+        &self,
+        segment: SopSegment,
+    ) -> Result<LoadedPromptContext, TriageError> {
         let (raw_soul, soul_sha256) = read_regular_file_bounded(&self.soul_path, MAX_SOUL_BYTES)?;
         if let Some(expected) = &self.expected_soul_sha256 {
             if &soul_sha256 != expected {
@@ -401,7 +410,10 @@ impl SkillLoader {
                 let canon_dir = fs::canonicalize(dir).map_err(|err| {
                     TriageError::new(
                         TriageErrorCode::ConfigInvalid,
-                        format!("skills_dir {} cannot be canonicalized: {err}", dir.display()),
+                        format!(
+                            "skills_dir {} cannot be canonicalized: {err}",
+                            dir.display()
+                        ),
                     )
                 })?;
                 let candidate = canon_dir.join(skill_filename_for_segment(segment));
@@ -423,7 +435,10 @@ impl SkillLoader {
                     let canon_file = fs::canonicalize(&candidate).map_err(|err| {
                         TriageError::new(
                             TriageErrorCode::ConfigInvalid,
-                            format!("failed to canonicalize skill {}: {err}", candidate.display()),
+                            format!(
+                                "failed to canonicalize skill {}: {err}",
+                                candidate.display()
+                            ),
                         )
                     })?;
                     if !canon_file.starts_with(&canon_dir) {
@@ -484,9 +499,8 @@ mod tests {
     use tempfile::TempDir;
 
     fn write_valid_skill(dir: &Path, filename: &str, segment: &str, body: &str) {
-        let content = format!(
-            "---\nsegment: {segment}\nversion: 1\nupdated_at: 2026-12-04\n---\n\n{body}\n"
-        );
+        let content =
+            format!("---\nsegment: {segment}\nversion: 1\nupdated_at: 2026-12-04\n---\n\n{body}\n");
         fs::write(dir.join(filename), content).expect("write skill");
     }
 
@@ -576,8 +590,16 @@ mod tests {
         .expect("loader");
         let loaded = loader.load_for_segment(SopSegment::Ebis).expect("load");
         assert_eq!(loaded.soul_sha256, expected_hash);
-        assert!(loaded.skill.as_deref().unwrap_or("").contains("Panduan EBIS"));
-        assert!(!loaded.skill.as_deref().unwrap_or("").contains("supersecret123"));
+        assert!(loaded
+            .skill
+            .as_deref()
+            .unwrap_or("")
+            .contains("Panduan EBIS"));
+        assert!(!loaded
+            .skill
+            .as_deref()
+            .unwrap_or("")
+            .contains("supersecret123"));
 
         let prefix = format_system_prompt_prefix(&loaded);
         let soul_pos = prefix.find("<immutable_soul>").expect("soul tag");
@@ -586,12 +608,8 @@ mod tests {
         assert!(prefix.contains("PRECEDENCE RULE"));
 
         // Mismatch triggers SOUL_INTEGRITY_MISMATCH
-        let bad_loader = SkillLoader::new(
-            soul_path,
-            Some(skills_dir),
-            Some("a".repeat(64)),
-        )
-        .expect("bad loader");
+        let bad_loader = SkillLoader::new(soul_path, Some(skills_dir), Some("a".repeat(64)))
+            .expect("bad loader");
         let err = bad_loader
             .load_for_segment(SopSegment::Ebis)
             .expect_err("mismatch");

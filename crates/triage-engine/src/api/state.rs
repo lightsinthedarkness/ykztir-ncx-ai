@@ -9,6 +9,7 @@ use sop_memory_rag::{SopRetriever, SopVectorStore};
 use uuid::Uuid;
 
 use crate::agent::provider::TriageModelClient;
+use crate::agent::skills::SkillLoader;
 use crate::audit::chain::AuditStore;
 use crate::audit::AuditSink;
 use crate::auth::jwt::JwtSigner;
@@ -51,6 +52,8 @@ pub struct ApiState {
     pub audit_store: Option<Arc<dyn AuditStore>>,
     /// Optional triage model; tests may leave it unset for deterministic replies.
     pub model: Option<Arc<dyn TriageModelClient>>,
+    /// Optional immutable soul.md + skills/*.md loader (F6-hermes-eval-loop).
+    pub skill_loader: Option<Arc<SkillLoader>>,
     /// True when an OTLP provider is installed, so turns can emit a real trace id.
     pub telemetry_active: bool,
     /// Agent-loop caps from `TriageConfig.agent`; the HTTP turn must honour them.
@@ -79,6 +82,7 @@ impl ApiState {
             database: None,
             audit_store: None,
             model: None,
+            skill_loader: None,
             telemetry_active: false,
             agent: AgentLoopConfig::default(),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -100,6 +104,11 @@ impl ApiState {
 
     pub fn with_hermes(mut self, hermes: Arc<dyn HermesRepository>) -> Self {
         self.hermes = hermes;
+        self
+    }
+
+    pub fn with_skill_loader(mut self, loader: Arc<SkillLoader>) -> Self {
+        self.skill_loader = Some(loader);
         self
     }
 

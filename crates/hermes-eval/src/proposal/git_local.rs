@@ -69,7 +69,11 @@ fn run_git(repo_dir: &Path, hooks_dir: &Path, args: &[&str]) -> Result<String, T
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(TriageError::new(
             TriageErrorCode::ProposalReviewConflict,
-            format!("git {:?} failed: {}", args.first().unwrap_or(&""), stderr.trim()),
+            format!(
+                "git {:?} failed: {}",
+                args.first().unwrap_or(&""),
+                stderr.trim()
+            ),
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -134,7 +138,15 @@ impl GitPrSink for LocalBranchPrSink {
             run_git(
                 &repo_root,
                 &hooks_dir,
-                &["worktree", "add", "-b", &branch_owned, "--", &wt_str, &base_ref],
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch_owned,
+                    "--",
+                    &wt_str,
+                    &base_ref,
+                ],
             )?;
             let _guard = WorktreeGuard {
                 repo_root: repo_root.clone(),
@@ -144,6 +156,14 @@ impl GitPrSink for LocalBranchPrSink {
 
             let file_path = wt_dir.join(&target_owned);
             if let Some(parent) = file_path.parent() {
+                if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                    if pmeta.file_type().is_symlink() {
+                        return Err(TriageError::new(
+                            TriageErrorCode::ProposalTargetForbidden,
+                            "refusing to write under symlinked skills directory in worktree",
+                        ));
+                    }
+                }
                 fs::create_dir_all(parent).map_err(|err| {
                     TriageError::new(
                         TriageErrorCode::Internal,
@@ -151,17 +171,21 @@ impl GitPrSink for LocalBranchPrSink {
                     )
                 })?;
             }
-            if file_path.exists() {
-                let meta = fs::symlink_metadata(&file_path).map_err(|err| {
-                    TriageError::new(
+            // Use symlink_metadata directly (never .exists()) so dangling symlinks cannot bypass.
+            match fs::symlink_metadata(&file_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(TriageError::new(
+                            TriageErrorCode::ProposalTargetForbidden,
+                            "refusing to write to symlinked skill target in worktree",
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(TriageError::new(
                         TriageErrorCode::Internal,
                         format!("failed to stat target in worktree: {err}"),
-                    )
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(TriageError::new(
-                        TriageErrorCode::ProposalTargetForbidden,
-                        "refusing to write to symlinked skill target in worktree",
                     ));
                 }
             }
@@ -233,7 +257,8 @@ mod tests {
         git(&repo, &["config", "user.name", "tester"]);
         git(&repo, &["config", "user.email", "tester@local.invalid"]);
         fs::create_dir_all(repo.join("skills")).expect("mkdir");
-        let initial = "---\nsegment: EBIS\nversion: 1\nupdated_at: 2026-12-04\n---\n\n# EBIS\nBase.\n";
+        let initial =
+            "---\nsegment: EBIS\nversion: 1\nupdated_at: 2026-12-04\n---\n\n# EBIS\nBase.\n";
         fs::write(repo.join("skills/ebis.md"), initial).expect("write");
         fs::write(repo.join("soul.md"), "# Immutable Soul\n").expect("write soul");
         git(&repo, &["add", "."]);
@@ -241,7 +266,8 @@ mod tests {
 
         let main_before = git(&repo, &["rev-parse", "main"]);
         let sink = LocalBranchPrSink::new(repo.clone(), "main").expect("sink");
-        let updated = "---\nsegment: EBIS\nversion: 2\nupdated_at: 2026-12-04\n---\n\n# EBIS\nUpdated.\n";
+        let updated =
+            "---\nsegment: EBIS\nversion: 2\nupdated_at: 2026-12-04\n---\n\n# EBIS\nUpdated.\n";
         let branch = "hermes/skill-ebis-20261204-deadbeef";
 
         let sub = sink

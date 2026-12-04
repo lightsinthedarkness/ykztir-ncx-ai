@@ -39,8 +39,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_benchmark_before_approval()
-{
+async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_benchmark_before_approval(
+) {
     let tmp = TempDir::new().expect("tmp");
     let repo_dir = tmp.path().to_path_buf();
     git(&repo_dir, &["init", "-b", "main"]);
@@ -123,7 +123,10 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
         .expect("list");
     assert_eq!(proposals.items.len(), 1);
     let pid = proposals.items[0].proposal_id;
-    assert_eq!(proposals.items[0].status, SkillProposalStatus::PendingBenchmark);
+    assert_eq!(
+        proposals.items[0].status,
+        SkillProposalStatus::PendingBenchmark
+    );
     assert_eq!(proposals.items[0].target_path, "skills/ebis.md");
 
     let admin_id = Uuid::new_v4();

@@ -11,14 +11,25 @@ use uuid::Uuid;
 use crate::sampler::TraceCandidate;
 use crate::source::TraceSource;
 
+pub const DEFAULT_IDLE_CUTOFF_SECS: i64 = 900;
+
 #[derive(Debug, Clone)]
 pub struct PostgresTraceSource {
     pool: PgPool,
+    idle_cutoff_secs: i64,
 }
 
 impl PostgresTraceSource {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            idle_cutoff_secs: DEFAULT_IDLE_CUTOFF_SECS,
+        }
+    }
+
+    pub fn with_idle_cutoff_secs(mut self, secs: i64) -> Self {
+        self.idle_cutoff_secs = secs.max(0);
+        self
     }
 }
 
@@ -44,8 +55,11 @@ impl TraceSource for PostgresTraceSource {
         limit: usize,
     ) -> Result<Vec<TraceCandidate>, TriageError> {
         let clamped_limit = i64::try_from(limit.clamp(1, 1_000)).unwrap_or(100);
-        // Uses live triage-engine schema: audit_log.event_type = 'STAGE_TRANSITION' + JSONB
-        // payload notices (`zero_db_refusal` / `injection_refused`) and verdict_kind = 'no_sop_match'.
+        let idle_cutoff = until - chrono::Duration::seconds(self.idle_cutoff_secs);
+        // Uses live triage-engine schema:
+        // - Refusals are recorded as AUTHZ_DENIED (with session_id in JSONB payload) or STAGE_TRANSITION.
+        // - Only completed (`closed_at IS NOT NULL`) or idle (`updated_at <= idle_cutoff`) sessions are
+        //   sampled so in-progress INTERVIEW sessions are never prematurely deduplicated.
         let rows = sqlx::query(
             "SELECT s.session_id,
                     COALESCE(s.segment, 'GENERAL') AS segment,
@@ -60,8 +74,8 @@ impl TraceSource for PostgresTraceSource {
                     ) AS had_gap,
                     EXISTS (
                         SELECT 1 FROM audit_log a
-                        WHERE a.session_id = s.session_id
-                          AND a.event_type = 'STAGE_TRANSITION'
+                        WHERE (a.session_id = s.session_id OR a.payload->>'session_id' = s.session_id::text)
+                          AND a.event_type IN ('AUTHZ_DENIED', 'STAGE_TRANSITION')
                           AND (
                               a.payload::text ILIKE '%zero_db_refusal%'
                               OR a.payload::text ILIKE '%injection_refused%'
@@ -80,13 +94,16 @@ impl TraceSource for PostgresTraceSource {
                         ) m
                     ), '') AS transcript_excerpt
              FROM triage_sessions s
-             WHERE s.created_at >= $1 AND s.created_at <= $2
+             WHERE s.created_at >= $1
+               AND s.created_at <= $2
+               AND (s.closed_at IS NOT NULL OR s.updated_at <= $4)
              ORDER BY s.created_at DESC
              LIMIT $3",
         )
         .bind(since)
         .bind(until)
         .bind(clamped_limit)
+        .bind(idle_cutoff)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_db_error("fetch postgres trace candidates", e))?;

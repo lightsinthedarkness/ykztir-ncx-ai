@@ -42,8 +42,10 @@ fn branch_regex() -> &'static Regex {
 fn ipv4_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b")
-            .unwrap_or_else(|_| unreachable!())
+        Regex::new(
+            r"\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b",
+        )
+        .unwrap_or_else(|_| unreachable!())
     })
 }
 
@@ -112,9 +114,8 @@ pub fn validate_proposed_skill_content(
     }
     if body.contains("```") {
         let lower = body.to_ascii_lowercase();
-        let has_advisory = lower.contains("manual")
-            || lower.contains("advisory")
-            || lower.contains("referensi");
+        let has_advisory =
+            lower.contains("manual") || lower.contains("advisory") || lower.contains("referensi");
         if !has_advisory {
             return Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
@@ -316,12 +317,17 @@ mod tests {
         // Literal IP must be rejected
         assert!(contains_forbidden_ip("connect to 192.168.10.22"));
         assert!(!contains_forbidden_ip("synthetic 10.0.0.10 and 127.0.0.1"));
-        let bad_ip = "---\nsegment: EBIS\nversion: 2\nupdated_at: 2026-12-04\n---\nServer 10.20.30.40\n";
-        assert!(validate_proposed_skill_content("skills/ebis.md", SopSegment::Ebis, bad_ip).is_err());
+        let bad_ip =
+            "---\nsegment: EBIS\nversion: 2\nupdated_at: 2026-12-04\n---\nServer 10.20.30.40\n";
+        assert!(
+            validate_proposed_skill_content("skills/ebis.md", SopSegment::Ebis, bad_ip).is_err()
+        );
 
         // Code block without advisory disclaimer must be rejected
         let no_adv = "---\nsegment: EBIS\nversion: 2\nupdated_at: 2026-12-04\n---\n```sql\nSELECT 1 FROM DUAL;\n```\n";
-        assert!(validate_proposed_skill_content("skills/ebis.md", SopSegment::Ebis, no_adv).is_err());
+        assert!(
+            validate_proposed_skill_content("skills/ebis.md", SopSegment::Ebis, no_adv).is_err()
+        );
 
         // soul.md target forbidden
         assert_eq!(

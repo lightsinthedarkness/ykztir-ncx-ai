@@ -734,7 +734,10 @@ async fn hermes_repository_enforces_db_constraints_and_review_locks() {
     .bind("a".repeat(64))
     .execute(database.pool())
     .await;
-    assert!(raw_soul.is_err(), "DB CHECK must reject soul.md target_path");
+    assert!(
+        raw_soul.is_err(),
+        "DB CHECK must reject soul.md target_path"
+    );
 
     // Valid proposal -> benchmark required before approval -> benchmark -> approve -> conflict
     let proposal_id = Uuid::new_v4();
@@ -743,7 +746,10 @@ async fn hermes_repository_enforces_db_constraints_and_review_locks() {
         run_id,
         segment: SopSegment::Ebis,
         target_path: "skills/ebis.md".to_string(),
-        branch_name: format!("hermes/skill-ebis-20261204-{}", &proposal_id.simple().to_string()[..8]),
+        branch_name: format!(
+            "hermes/skill-ebis-20261204-{}",
+            &proposal_id.simple().to_string()[..8]
+        ),
         pr_url: None,
         diff_summary: "tighten EBIS checklist".to_string(),
         proposed_content_sha256: "c".repeat(64),
@@ -783,7 +789,13 @@ async fn hermes_repository_enforces_db_constraints_and_review_locks() {
     assert_eq!(approved.status, SkillProposalStatus::Approved);
 
     let conflict = repo
-        .review_proposal(proposal_id, ProposalDecision::Rejected, admin_id, None, Utc::now())
+        .review_proposal(
+            proposal_id,
+            ProposalDecision::Rejected,
+            admin_id,
+            None,
+            Utc::now(),
+        )
         .await
         .expect_err("double review conflict");
     assert_eq!(conflict.code, TriageErrorCode::ProposalReviewConflict);

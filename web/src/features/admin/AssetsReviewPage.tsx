@@ -3,6 +3,7 @@ import { api } from "../../lib/api/client";
 import { ASSET_REVIEW_STATUSES } from "../../lib/api/wire";
 import type { AssetListResponse, AssetReviewStatus, AssetSummaryDto } from "../../lib/api/types";
 import { AuthenticatedImage } from "../../components/AuthenticatedImage";
+import type { ImageState } from "../../components/AuthenticatedImage";
 import { ScreenshotLightbox } from "../../components/ScreenshotLightbox";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
@@ -45,6 +46,7 @@ export function AssetsReviewPage() {
   const [failure, setFailure] = useState<StreamFailure | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [serverStatus, setServerStatus] = useState<Record<string, AssetReviewStatus>>({});
+  const [previewState, setPreviewState] = useState<Record<string, ImageState>>({});
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
   const savingRef = useRef<string | null>(null);
@@ -212,7 +214,12 @@ export function AssetsReviewPage() {
                 type="button"
                 className={styles.previewButton}
                 aria-label={
-                  "Perbesar pratinjau " + asset.asset_id + " (" + asset.section_heading + ")"
+                  "Perbesar pratinjau " +
+                  asset.asset_id +
+                  " (" +
+                  asset.section_heading +
+                  ")" +
+                  (previewState[asset.asset_id] === "error" ? " — Gambar tidak tersedia." : "")
                 }
                 onClick={() =>
                   setLightbox({
@@ -225,6 +232,13 @@ export function AssetsReviewPage() {
                   src={previewSrc}
                   alt={asset.section_heading}
                   className={styles.previewImage}
+                  onStateChange={(nextState) => {
+                    setPreviewState((previous) =>
+                      previous[asset.asset_id] === nextState
+                        ? previous
+                        : { ...previous, [asset.asset_id]: nextState },
+                    );
+                  }}
                   onReviewStatus={(headerStatus) => {
                     const parsed = ASSET_REVIEW_STATUSES.find((item) => item === headerStatus);
                     if (parsed === undefined) {

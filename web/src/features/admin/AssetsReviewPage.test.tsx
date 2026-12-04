@@ -198,4 +198,21 @@ describe("AssetsReviewPage", () => {
     expect(alert.textContent).toContain("ASSET_NOT_FOUND");
     expect(alert.textContent).toContain("r-3");
   });
+
+  it("includes fallback text in the preview button accessible name when image fails (WCAG 2.5.3)", async () => {
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 404,
+      headers: { get: () => null },
+      json: async () => ({ error: { code: "ASSET_NOT_FOUND", message: "missing" } }),
+    } as unknown as Response);
+
+    render(<AssetsReviewPage />);
+    await screen.findByText("Gambar tidak tersedia.");
+    expect(
+      screen.getByRole("button", {
+        name: "Perbesar pratinjau asset-1 (Konfigurasi) — Gambar tidak tersedia.",
+      }),
+    ).toBeTruthy();
+  });
 });

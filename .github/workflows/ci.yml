@@ -41,13 +41,14 @@ jobs:
           archive="gitleaks_${version}_linux_x64.tar.gz"
           sha256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-            --output "${archive}" \
+            --output "${RUNNER_TEMP}/${archive}" \
             "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${archive}"
-          echo "${sha256}  ${archive}" | sha256sum --check --strict
-          tar --extract --gzip --file "${archive}" gitleaks
-          ./gitleaks version
+          echo "${sha256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check --strict
+          tar --extract --gzip --file "${RUNNER_TEMP}/${archive}" --directory "${RUNNER_TEMP}" gitleaks
+          "${RUNNER_TEMP}/gitleaks" version
       - name: Scan rahasia (detect, redact)
-        run: ./gitleaks detect --source . --redact --no-banner
+        run: |
+          "${RUNNER_TEMP}/gitleaks" detect --source . --redact --no-banner
 
   evals-schema:
     name: evals-schema (validator + unit test)
@@ -77,7 +78,7 @@ jobs:
       - name: Validator workflow CI (fail-closed)
         run: node evals/scripts/validate_ci.mjs .github/workflows/ci.yml
       - name: Unit test tooling evals
-        run: node --test evals/tests
+        run: node --test evals/tests/*.test.mjs
 
   web:
     name: web (typecheck, lint, coverage, build, chunk <= 500000 B)
@@ -134,6 +135,8 @@ jobs:
       # Membuat postgres_live_test ikut berjalan (spec 6.2, I6). triage_live_test dan
       # portal_dist_e2e_test tetap early-return karena env Qdrant/model/dist tidak diset.
       TRIAGE_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/triage_test
+      # Selaras dengan init.sh: kurangi ukuran debuginfo agar runner tidak kehabisan disk saat llvm-cov.
+      CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # actions/checkout v4.2.2
@@ -169,7 +172,7 @@ jobs:
           set -euo pipefail
           out=$(cargo tree -i openssl-sys 2>&1 || true)
           echo "${out}"
-          if echo "${out}" | grep -q "did not match any packages"; then
+          if grep -Fq "did not match any packages" <<<"${out}"; then
             echo "OK openssl-sys tidak ikut workspace"
           else
             echo "FAIL openssl-sys hadir di workspace"

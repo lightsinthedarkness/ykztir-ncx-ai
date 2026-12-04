@@ -6,6 +6,7 @@ members = [
     "crates/sop-ingestion",
     "crates/sop-memory-rag",
     "crates/triage-engine",
+    "crates/hermes-eval",
 ]
 
 [workspace.package]

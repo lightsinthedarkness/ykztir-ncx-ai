@@ -25,7 +25,7 @@
 - [x] **Task 1** — Migration `0007_hermes_eval.sql` + `HermesRepository` (`InMemory` + `Sqlx` w/ `SELECT ... FOR UPDATE`) + 5 `TriageErrorCode` (+ `error_mapping_test.rs`) + `AuditEventKind::{SkillProposalBenchmarked, SkillProposalReviewed}`.
   - Acceptance: `eval_findings.evaluator_version` hadir + `UNIQUE (session_id, evaluator_version)`; DB CHECK menolak `soul.md` & menolak `pending_approval`/`approved` tanpa `benchmark_passed = TRUE`; composite cursor indexes; `postgres_live_test` PASS.
   - Verify: `cargo test -p triage-engine` (incl. `TRIAGE_TEST_DATABASE_URL`).
-- [ ] **Task 2** — Scaffold `crates/hermes-eval` + `build_pinned_local_client` + `HermesConfig` + `TraceSampler` + `PostgresTraceSource` & `LangfuseTraceSource`.
+- [x] **Task 2** — Scaffold `crates/hermes-eval` + `build_pinned_local_client` + `HermesConfig` + `TraceSampler` + `PostgresTraceSource` & `LangfuseTraceSource`.
   - Acceptance: 100% fail + 10–20% pass deterministik (`1000..=2000` bps); dedup; derivasi sinyal Postgres terdokumentasi & teruji; `build_pinned_local_client` (loopback/RFC1918/ULA only, blokir publik/IMDS/link-local) + cap 2 MiB; `zero_db_policy` mencakup `crates/hermes-eval` & `0 openssl-sys`.
   - Verify: `cargo test -p hermes-eval` + `cargo test zero_db_policy`.
 - [ ] **Task 3** — Dual-Mode `TraceEvaluator` (`LocalJudgeEvaluator` + `JevClient::score` Exception E1 di `crates/triage-engine/src/jev/score.rs`).

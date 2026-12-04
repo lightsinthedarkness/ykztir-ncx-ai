@@ -87,7 +87,10 @@ pub use db::{
     UserRecord, UserRepository,
 };
 pub use error::{TriageError, TriageErrorCode};
-pub use http_client::{build_outbound_client, OutboundClientConfig};
+pub use http_client::{
+    build_outbound_client, build_pinned_https_client, build_pinned_local_client,
+    is_allowed_private_ip, read_bounded_body, OutboundClientConfig,
+};
 pub use jev::{JevAnswer, JevClient, JevConfig, JevPayload, QuestionType, SlotPresenceFlags};
 pub use mcp::{
     run_mcp, tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry, TriageMcpServer,

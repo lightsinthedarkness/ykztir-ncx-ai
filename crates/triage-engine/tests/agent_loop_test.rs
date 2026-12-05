@@ -500,3 +500,113 @@ async fn temporal_provenance_is_framed_escaped_and_scrubbed_in_turn_input() {
     assert!(user_msg.contains("&lt;/temporal_provenance&gt;"));
     assert!(!user_msg.contains("TopSecret99"));
 }
+
+#[tokio::test]
+async fn stage_guidance_grounds_each_triage_stage_and_forbids_raw_xml_echo() {
+    let model = Arc::new(ScriptedModel::new(Vec::new(), "ok", 1));
+    let tool = Arc::new(FixedTool {
+        result: Ok(loop_result("unused")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut engine = build_loop(
+        AgentLoopConfig::default(),
+        model.clone(),
+        tool,
+        Arc::new(MonotonicClock::new()),
+    );
+
+    let cases: Vec<(TriageStage, bool, bool, &str, Option<&str>)> = vec![
+        (
+            TriageStage::Interview,
+            false,
+            false,
+            "stage=\"INTERVIEW\"",
+            None,
+        ),
+        (
+            TriageStage::Analyze,
+            false,
+            false,
+            "retrieval runs on the next turn",
+            None,
+        ),
+        (TriageStage::Analyze, true, false, "stage=\"ANALYZE\"", None),
+        (
+            TriageStage::Confirm,
+            true,
+            true,
+            "preserve any CLI or SQL code block",
+            None,
+        ),
+        (
+            TriageStage::Confirm,
+            false,
+            true,
+            "confirmation was ambiguous",
+            Some("NO SOP MATCH: state honestly"),
+        ),
+        (
+            TriageStage::Confirm,
+            false,
+            false,
+            "NO SOP MATCH: state honestly",
+            None,
+        ),
+        (
+            TriageStage::Verdict,
+            false,
+            true,
+            "NEVER introduce new CLI commands",
+            None,
+        ),
+    ];
+
+    for (stage, with_chunk, with_citation, expected_phrase, forbidden_phrase) in cases {
+        let mut input = TurnInput::new("pesan uji", stage);
+        if with_chunk {
+            input.chunks.push(triage_engine::PromptChunk {
+                doc_id: "doc-1".to_string(),
+                chunk_id: "doc-1:v1:0".to_string(),
+                doc_version: 1,
+                content_sha256: "a".repeat(64),
+                content: "keytool -list -v -alias <ALIAS_NAME>".to_string(),
+            });
+        }
+        if with_citation {
+            input.citations.push(triage_engine::Citation {
+                doc_id: "doc-1".to_string(),
+                source_filename: "sop-ebis-https-handover.md".to_string(),
+                segment: sop_core::SopSegment::Ebis,
+                doc_version: std::num::NonZeroU32::new(2).expect("nonzero"),
+                section_heading: "Prosedur".to_string(),
+                content_sha256: "a".repeat(64),
+                asset_ids: Vec::new(),
+            });
+        }
+        engine.run_turn(&input).await.expect("turn");
+        let seen = model.seen.lock().await;
+        let req = seen.last().expect("request");
+        assert!(
+            req.system.contains("<turn_guidance"),
+            "missing turn_guidance block for {stage:?}: {}",
+            req.system
+        );
+        assert!(
+            req.system.contains(expected_phrase),
+            "missing '{expected_phrase}' for {stage:?} (with_chunk={with_chunk}, with_citation={with_citation}): {}",
+            req.system
+        );
+        if let Some(forbidden) = forbidden_phrase {
+            assert!(
+                !req.system.contains(forbidden),
+                "unexpected '{forbidden}' for {stage:?} (with_chunk={with_chunk}, with_citation={with_citation}): {}",
+                req.system
+            );
+        }
+        assert!(
+            req.system.contains("Never echo XML wrapper tags"),
+            "missing XML-echo prohibition: {}",
+            req.system
+        );
+    }
+}

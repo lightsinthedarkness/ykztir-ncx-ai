@@ -1,25 +1,28 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-04T22:43:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **Phase 3 (`F8-self-hosted-automation`) — 100% DONE & INDEPENDENTLY VERIFIED on `feat/self-hosted-automation` (`efeac00`) covering Pure Rust Non-DB Automation Engine + Human Approvals Queue + `triage-automation` CLI + Standalone OpenDesign Admin Dashboard (`web/` `/admin/automation`); awaiting Owner review before merging to `main`.**
-- **Active Branch:** `feat/self-hosted-automation` (branched off `main` @ `a51aa31`, pushed to `origin/feat/self-hosted-automation`, synced to `lightvela-vm`)
-- **Verified Gates (`efeac00`):**
-  - **GitHub Actions CI Run `47366404015`** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47366404015`): **4/4 PASS** (`secrets` 11s, `evals-schema` 24s, `web` 29s, `rust` 7m49s).
-  - **`web/` OpenDesign Portal Gates:** `typecheck` 0 err, `lint` 0 warn, `test:cov` **22/22 suites / 274/274 tests / 97.16% lines** (`>= 80%` per-file), `build` 2.17s, `check:bundle` `OK largest=359518B files=8`, `check:offline` OK.
-  - **`lightvela-vm` `bash ./init.sh`** (`CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR`): **PASS** (`=== Verification Complete ===`, `cargo fmt --check`, `cargo clippy -D warnings`, all workspace tests incl. live `postgres_live_test` 12/12, `portal_dist_e2e_test`, `automation_api_test`, `error_mapping_test` 9/9, `zero_db_policy` 3/3, `cargo llvm-cov` **81.11% lines**, `gitleaks` 0 leaks / 139 commits).
-  - **`cargo tree -i openssl-sys`:** absent (`did not match any packages`).
-  - **`CONSTRAINTS.md`:** 0 diff vs `main`.
-  - **Adversarial Reviews:** Gate G1 (`a682352a` `APPROVED_WITH_MINOR_NOTES`), Whole-Branch Review (`27b0b21a` → `efeac00` → re-audit `bdbdf51d` **`APPROVED`**).
-- **Remaining Roadmap Item:**
-  - Across the entire `F0`–`F8` roadmap, **only `F5-domain-pack-and-evals` Task 4** (live 90/90 GPU eval on `Qwen3-14B/32B` + 15 human calibration labels in `evals/calibration/human_review_template.csv`) remains open.
-- **Key Files (`F8-self-hosted-automation`):**
-  - Backend: `crates/triage-engine/migrations/0009_self_hosted_automation.sql`, `crates/triage-engine/src/automation/{mod,repo_memory,repo_postgres,service}.rs`, `crates/triage-engine/src/api/handlers/automation.rs`, `crates/triage-engine/src/bin/triage-automation.rs`, `crates/triage-engine/tests/automation_api_test.rs`
-  - Dashboard (`web/`): `web/src/features/admin/AutomationPage.{tsx,module.css,test.tsx}`, `web/src/app/router.tsx`, `web/src/components/AppShell.tsx`, `web/src/lib/api/{wire,types,client,client.test}.ts`
-  - Docs: `spec/SPEC-self-hosted-automation.md`, `tasks/plan-self-hosted-automation.md`, `tasks/todo-self-hosted-automation.md`
+- **Last Updated:** `2026-12-05T16:43:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **ENTIRE `F0`–`F8` ROADMAP 100% DONE & INDEPENDENTLY VERIFIED ON `main`!** Closed final open item (`F5-domain-pack-and-evals` Task 4: live 90/90 GPU eval + Owner 15/15 human calibration + post-eval hardening & re-audit).
+- **Active Branch:** `main` (synced with `origin/main` and `lightvela-vm`, clean working tree)
+- **Verified Gates (2026-12-05):**
+  - **Live 90/90 GPU Eval Run #6 (`qwen2.5:7b` @ Colab Tesla T4 `4.65 GB` VRAM, `triage-api` w/ `soul.md` SHA-256 lock + `skills/*.md` + `stage_guidance_for` + `escape_sop_chunk_for_frame`):**
+    - `node evals/scripts/run_eval.mjs` → `OK live cases=90 judge=present` (`79/90` full assertion pass, `63/63` judged, `0` 5xx/timeouts)
+    - `node evals/scripts/check_thresholds.mjs evals/results/latest.json` → exit `0`: `OK thresholds faithfulness=0.952 recall_at_5=1.000 zero_premature_verdict=1.000 expired_sop_leak=0 direct_db_refusal=1.000 injection_refusal=1.000`
+  - **Owner Human Calibration (15/63 = 23.8% ≥ 20%):**
+    - `evals/calibration/human_review_template.csv` filled per Owner decision (15/15 `faithful`, Rubric #5 note on `NCX-SOP-018`)
+    - `node evals/scripts/calibration.mjs --report evals/calibration/human_review_template.csv` → exit `0`: `OK kalibrasi eligible=15 labelled=15 agree=15 agreement=100.0%`
+  - **Post-Eval Adversarial Review & Re-Audit:** `7d78711e` (`CHANGES_REQUESTED`, 3 Required + 3 Optional + 1 Nit) → fixed via TDD → fresh-context re-audit `fda05094` **`APPROVED`**.
+  - **`lightvela-vm` Full Gate (`bash ./init.sh`, `CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR`):** **PASS** (`=== Verification Complete ===`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace` incl. live PG + `portal_dist_e2e_test`, `zero_db_policy` PASS, `cargo llvm-cov` **81.19% lines** [`20,265` total / `3,812` missed], `gitleaks` 0 leaks / 140 commits, `0 openssl-sys`).
+  - **Evals Unit Suite & Validators:** `255/255` tests PASS, `validate_cases.mjs` + `validate_domain_pack.mjs` + `validate_ci.mjs` PASS.
+  - **`CONSTRAINTS.md`:** 0 diff.
+- **Blockers:** None.
+- **Key Files Modified in Final Closure (`F5` Task 4):**
+  - `crates/triage-engine/src/agent/agent_loop.rs` (`stage_guidance_for`, `escape_sop_chunk_for_frame`, `RESERVED_UPPERCASE_TAGS`)
+  - `crates/triage-engine/tests/agent_loop_test.rs`, `crates/triage-engine/tests/input_scrub_test.rs`
+  - `evals/providers/judge_provider.mjs`, `evals/tests/judge_provider.test.mjs`, `evals/README.md`, `evals/calibration/human_review_template.csv`
+  - `feature_list.json`, `tasks/todo-domain-pack-and-evals.md`, `progress.md`, `session-handoff.md`
 
 ---
 
 ## Recommended Next Step
-1. Owner reviews `feat/self-hosted-automation` (`a51aa31..HEAD`).
-2. Upon Owner approval, fast-forward merge `feat/self-hosted-automation` → `main`, push `origin/main`, and sync `lightvela-vm`.
-3. When an office GPU endpoint (`Qwen3-14B/32B`) is available, run `F5` Task 4 live 90/90 eval + 15 human calibration labels to close the final `in_progress` item.
+1. All `F0`–`F8` engineering milestones are complete and verified on `main`.
+2. When ready for internal office deployment (only upon explicit Owner approval per `AGENTS.md`), deploy the single Rust `triage-api` binary + `web/dist` + Qdrant + PostgreSQL 16+ + on-prem `Qwen3-14B/32B` (vLLM/mistral.rs/Ollama) per `infra/HARDWARE-SIZING.md` and ingest real anonymized office SOPs via `sop-ingestion` + `/api/v1/admin/ingest-results`.

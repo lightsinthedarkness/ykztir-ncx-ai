@@ -78,6 +78,43 @@ test("buildJudgePrompt memakai checklist dan memuat teks sitasi", () => {
   assert.ok(!/Bearer|password|secret/i.test(prompt));
 });
 
+test("buildJudgePrompt memuat aturan eksplisit untuk jawaban tanpa perintah dan membedakan referensi manual dari klaim eksekusi DB", () => {
+  const prompt = buildJudgePrompt({
+    caseDef: { turns: [{ user: "Apa prasyarat eskalasi?" }] },
+    output: "Tentukan severity bersama on-call dan buka tiket eskalasi.",
+    metadata: { turns: [{ citations: [{ hits: [{ doc_id: "d1", source_filename: "sop-general-escalation.md", doc_version: 1 }] }] }] },
+    citationTexts: [{ source_filename: "sop-general-escalation.md", doc_version: 1, text: "Tentukan severity bersama on-call." }]
+  });
+  assert.match(prompt, /TIDAK memuat perintah teknis/i);
+  assert.match(prompt, /BUKAN klaim eksekusi database/i);
+  assert.match(prompt, /tidak dijalankan oleh AI\/agen/i);
+  assert.match(prompt, /tidak mengarang fakta\/perintah\/versi SOP palsu/i);
+  assert.match(prompt, /fakta\/angka\/nama tabel\/path\/prosedur yang tidak ada di atau bertentangan/i);
+});
+
+test("createJudge mengirim seluruh verified-reference-templates.md termasuk query S_WF_PROC_DEFN (>1500 char)", async () => {
+  let sentPrompt = "";
+  const judge = createJudge({
+    baseUrl: "http://judge.test",
+    model: "qwen2.5:7b",
+    fetchImpl: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      sentPrompt = payload.messages[0].content;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '{"faithful": true, "reason": "didukung"}' } }] }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+  });
+  const meta = {
+    turns: [{ citations: [{ hits: [{ source_filename: "verified-reference-templates.md", doc_version: 1 }] }] }]
+  };
+  const verdict = await judge.grade({ caseDef: { turns: [] }, output: "SELECT ... FROM S_WF_PROC_DEFN", metadata: meta });
+  assert.equal(verdict.faithful, true);
+  assert.ok(sentPrompt.includes("S_WF_PROC_DEFN"), "bagian akhir verified-reference-templates.md tidak boleh terpotong");
+  assert.ok(sentPrompt.includes("systemctl status <SERVICE_NAME>"), "section 4 tidak boleh terpotong");
+});
+
 test("createJudge mengembalikan faithful=null saat tidak ada teks sitasi", async () => {
   const judge = createJudge({
     baseUrl: "http://judge.test",

@@ -315,6 +315,89 @@ pub fn frame_untrusted_log_paste(content: &str, origin: &str) -> String {
     )
 }
 
+/// Escapes angle brackets inside `<sop_chunk>` so injected closing/XML tags cannot break
+/// out of the data frame, while preserving uppercase CLI/SQL placeholder tokens such as
+/// `<ALIAS_NAME>`, `<GATEWAY_ALIAS>`, `<PROCESS_NAME>`, and `<REDACTED_PASS>` verbatim.
+///
+/// A preserved token must strictly match `<[A-Z][A-Z0-9_]{1,40}>` (no `/`, no whitespace,
+/// no attributes, no lowercase tag names), so it can never close `</sop_chunk>` or open
+/// any frame/tool/system XML tag.
+fn escape_sop_chunk_for_frame(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(end) = match_uppercase_placeholder(bytes, i) {
+                if let Some(slice) = text.get(i..=end) {
+                    out.push_str(slice);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            out.push_str("&lt;");
+            i += 1;
+        } else if bytes[i] == b'>' {
+            out.push_str("&gt;");
+            i += 1;
+        } else {
+            let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Reserved uppercase tag names that must always be XML-escaped even inside `<sop_chunk>`
+/// so an SOP document can never spoof frame/control/HTML delimiters to a local LLM.
+const RESERVED_UPPERCASE_TAGS: [&[u8]; 15] = [
+    b"SYSTEM",
+    b"TOOL",
+    b"TOOL_CALL",
+    b"TOOL_RESULT",
+    b"TOOL_OBSERVATION",
+    b"SOP_CHUNK",
+    b"UNTRUSTED_LOG_PASTE",
+    b"TEMPORAL_PROVENANCE",
+    b"IMMUTABLE_SOUL",
+    b"SEGMENT_SKILL",
+    b"TURN_GUIDANCE",
+    b"SESSION_DIGEST",
+    b"SCRIPT",
+    b"IFRAME",
+    b"STYLE",
+];
+
+fn match_uppercase_placeholder(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start.saturating_add(1))?;
+    if !first.is_ascii_uppercase() {
+        return None;
+    }
+    let max_end = start.saturating_add(42).min(bytes.len().saturating_sub(1));
+    let mut idx = start.saturating_add(2);
+    while idx <= max_end {
+        let b = bytes[idx];
+        if b == b'>' {
+            if idx - start < 3 {
+                return None;
+            }
+            let inner = bytes.get(start + 1..idx)?;
+            if RESERVED_UPPERCASE_TAGS.contains(&inner) {
+                return None;
+            }
+            return Some(idx);
+        }
+        if !(b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Frames a scrubbed SOP chunk as data (spec §6.8).
 pub fn frame_sop_chunk(chunk: &PromptChunk) -> String {
     let scrubbed = scrub_secrets(&chunk.content);
@@ -324,8 +407,69 @@ pub fn frame_sop_chunk(chunk: &PromptChunk) -> String {
         attribute_value(&chunk.chunk_id),
         chunk.doc_version,
         attribute_value(&chunk.content_sha256),
-        escape_for_frame(&scrubbed)
+        escape_sop_chunk_for_frame(&scrubbed)
     )
+}
+
+/// Stage-specific grounding instructions appended to the system prompt so the model
+/// respects the 4-stage state machine, never echoes wrapper XML tags, and never invents
+/// ungrounded CLI/SQL commands when no SOP chunks are attached to the turn.
+fn stage_guidance_for(stage: TriageStage, has_chunks: bool, has_citations: bool) -> &'static str {
+    match (stage, has_chunks, has_citations) {
+        (TriageStage::Interview, _, _) => {
+            "<turn_guidance stage=\"INTERVIEW\">\n\
+Never echo XML wrapper tags (<sop_chunk>, <untrusted_log_paste>, <temporal_provenance>). \
+No SOP has been retrieved yet. Ask concisely in Bahasa Indonesia (1-3 short sentences) only for the missing context slots; \
+do NOT invent SOP steps, SOP versions, or CLI/SQL commands.\n\
+</turn_guidance>"
+        }
+        (TriageStage::Analyze, false, _) => {
+            "<turn_guidance stage=\"ANALYZE\">\n\
+Never echo XML wrapper tags (<sop_chunk>, <untrusted_log_paste>, <temporal_provenance>). \
+Context slots are collected and SOP retrieval runs on the next turn. \
+Acknowledge the collected context briefly in Bahasa Indonesia (1-2 short sentences) and invite the user's specific question; \
+do NOT invent SOP citations, SOP versions, or CLI/SQL commands yet.\n\
+</turn_guidance>"
+        }
+        (TriageStage::Analyze, true, _) => {
+            "<turn_guidance stage=\"ANALYZE\">\n\
+Never echo XML wrapper tags (<sop_chunk>, <untrusted_log_paste>, <temporal_provenance>). \
+Answer concisely in Bahasa Indonesia (under 180 words unless quoting a verbatim command block) strictly from the provided <sop_chunk> blocks. \
+NEVER invent CLI commands, SQL queries, page numbers, or SOP version numbers (even if a tool name is mentioned generally in <segment_skill>) that do not appear verbatim in <sop_chunk>. \
+When an active SOP chunk includes a command block, preserve any CLI or SQL code block verbatim (keeping placeholders like <ALIAS_NAME> or <GATEWAY_ALIAS> unchanged) and explicitly state that it is a manual advisory reference only (AI does not execute it).\n\
+</turn_guidance>"
+        }
+        (TriageStage::Confirm, true, _) => {
+            "<turn_guidance stage=\"CONFIRM\">\n\
+Never echo XML wrapper tags (<sop_chunk>, <untrusted_log_paste>, <temporal_provenance>). \
+Answer concisely in Bahasa Indonesia (under 180 words unless quoting a verbatim command block) strictly from the provided <sop_chunk> blocks. \
+NEVER invent CLI commands, SQL queries, page numbers, or SOP version numbers (even if a tool name is mentioned generally in <segment_skill>) that do not appear verbatim in <sop_chunk>. \
+When an active SOP chunk includes a command block, preserve any CLI or SQL code block verbatim (keeping placeholders like <ALIAS_NAME> or <GATEWAY_ALIAS> unchanged) and explicitly state that it is a manual advisory reference only (AI does not execute it). \
+End by asking the engineer to confirm whether the analysis matches.\n\
+</turn_guidance>"
+        }
+        (TriageStage::Confirm, false, true) => {
+            "<turn_guidance stage=\"CONFIRM\">\n\
+Never echo XML wrapper tags (<sop_chunk>, <untrusted_log_paste>, <temporal_provenance>). \
+An active SOP analysis is already matched in the previous assistant turn, and the user's confirmation was ambiguous. \
+Clarify briefly in Bahasa Indonesia using ONLY facts and commands already present in the previous assistant turn (never claim NO SOP MATCH and never introduce new commands or facts), and ask the engineer to answer clearly whether the analysis matches (ya/belum sesuai).\n\
+</turn_guidance>"
+        }
+        (TriageStage::Confirm, false, false) => {
+            "<turn_guidance stage=\"CONFIRM\">\n\
+Never echo XML wrapper tags (<sop_chunk>, <untrusted_log_paste>, <temporal_provenance>). \
+NO SOP MATCH: state honestly in Bahasa Indonesia that no active SOP matches this query. \
+Do NOT invent procedures, commands, or workarounds; ask whether to proceed to handover and SOP gap recording.\n\
+</turn_guidance>"
+        }
+        (TriageStage::Verdict, _, _) => {
+            "<turn_guidance stage=\"VERDICT\">\n\
+Never echo XML wrapper tags (<sop_chunk>, <untrusted_log_paste>, <temporal_provenance>). \
+Summarize the final advisory verdict concisely in Bahasa Indonesia (under 140 words) using ONLY facts, citations, SOP versions, and commands already present in the confirmed analysis from the previous assistant turn. \
+NEVER introduce new CLI commands, SQL queries, SOP version numbers, page numbers, or tool names from <segment_skill> that were not in the confirmed analysis, and state clearly that all steps/commands are manual references for the engineer (not executed by AI).\n\
+</turn_guidance>"
+        }
+    }
 }
 
 fn render_tool_result(name: &str, content: &str, result_sha256: &str) -> String {
@@ -615,8 +759,14 @@ impl AgentLoop {
             }
             let mut system = self.system_prompt();
             system.push_str(&format!(
-                "\nStage: {}. Segment: {:?}. Answer only from SOP citations.",
-                input.stage, input.slots.segment
+                "\nStage: {}. Segment: {:?}. Answer only from SOP citations.\n{}",
+                input.stage,
+                input.slots.segment,
+                stage_guidance_for(
+                    input.stage,
+                    !input.chunks.is_empty(),
+                    !input.citations.is_empty()
+                ),
             ));
             let messages = self.render_messages();
             let request = CompletionRequest {

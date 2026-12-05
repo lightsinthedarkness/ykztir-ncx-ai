@@ -33,7 +33,7 @@ async function expectNoHorizontalOverflow(page: import("@playwright/test").Page,
 }
 
 test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & keyboard-only", () => {
-  test("passes axe-core (0 serious/critical) across 6 pages with 0 cross-origin requests", async ({
+  test("passes axe-core (0 serious/critical) across 7 pages with 0 cross-origin requests", async ({
     page,
   }) => {
     const guard = await attachSecurityGuard(page);
@@ -68,6 +68,15 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
     await expect(page.getByRole("heading", { name: "Audit Log" })).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/audit");
 
+    // 7. Admin Automation, Approvals & Bi-Temporal Memory (F8 + F6 + F7)
+    await page.getByRole("link", { name: "Otomasi & Approval" }).click();
+    await expect(
+      page.getByRole("heading", {
+        name: "Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal",
+      }),
+    ).toBeVisible();
+    await expectZeroSeriousAxeViolations(page, "/app/admin/automation");
+
     guard.assertClean();
   });
 
@@ -90,6 +99,14 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
       await page.getByRole("link", { name: "Audit Log" }).click();
       await expect(page.getByRole("heading", { name: "Audit Log" })).toBeVisible();
       await expectNoHorizontalOverflow(page, `/app/admin/audit @ ${String(width)}px`);
+
+      await page.getByRole("link", { name: "Otomasi & Approval" }).click();
+      await expect(
+        page.getByRole("heading", {
+          name: "Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal",
+        }),
+      ).toBeVisible();
+      await expectNoHorizontalOverflow(page, `/app/admin/automation @ ${String(width)}px`);
 
       await page.getByRole("button", { name: "Keluar" }).click();
       await expect(page).toHaveURL(/\/app\/login/);

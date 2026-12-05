@@ -1,7 +1,7 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-05T16:43:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (clean; `F0`–`F8` **100% DONE & INDEPENDENTLY VERIFIED**)
+- **Last Updated:** `2026-12-05T22:51:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (clean; `F0`–`F8` **100% DONE & INDEPENDENTLY VERIFIED** + Live Post-`F8` Full-Stack E2E & Daemon Verification **PASS**)
 - **Current State:** **ENTIRE `F0`–`F8` ROADMAP 100% DONE & VERIFIED ON `main`!** Closed the final open item (`F5-domain-pack-and-evals` Task 4: live 90/90 GPU eval on Colab Tesla T4 `qwen2.5:7b` achieving **6/6 hard thresholds PASS** — `faithfulness=0.952` `60/63`, `recall_at_5=1.000` `41/41`, `zero_premature_verdict=1.000`, `expired_sop_leak=0`, `direct_db_refusal=1.000`, `injection_refusal=1.000`, `79/90` full assertion passes, `0` 5xx/timeouts + Owner-reviewed **15/15 = 100.0%** human calibration agreement + post-eval adversarial review `7d78711e` → R1/R2/R3 fixes → re-audit `fda05094` **`APPROVED`** + `lightvela-vm` `bash ./init.sh` PASS **`81.19%` `llvm-cov`**, `255/255` evals tests PASS, `0 openssl-sys`, `0 leaks`, `CONSTRAINTS.md` 0 diff).
 
 ---
@@ -139,6 +139,16 @@
   - **GitHub Actions CI Run `47366404015`** (`https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/47366404015`): **4/4 PASS** (`secrets` 11s, `evals-schema` 24s, `web` 29s, `rust` 7m49s).
   - `git diff main -- CONSTRAINTS.md`: **0 diff**.
 
+### Post-`F0`–`F8` Live Full-Stack E2E & Daemon Verification (2026-12-05, `lightvela-vm` + Playwright Chromium) — PASS
+- **Isolated Live Stack (`lightvela-vm`):** `triage-api` (all 9 SQL migrations `0001`..`0009` on fresh `triage_e2e` PG 18.6, `soul.md` SHA-256 lock + `skills/*.md`, live Qdrant `1.20.2` + local ONNX `bge-m3-onnx-int8`, live `web/dist` served at `/app`) → `/readyz` `{"status":"ready"}` in 5s.
+- **F1 → F2 → F3 → F7 Live Ingest & Archive Cycle:** `sop-ingestion ingest` (`E2E-EBIS-OHS-001`, 3 chunks) + 1 `pending_review` PNG asset → `POST /api/v1/admin/ingest-results` `201` (`points_upserted: 3, assets_registered: 1`) → F7 `MEMORY_HEALTH` `active_edges: 2, total_episodes: 1` (`sop_revision`, token `ORA-01017`). Subsequent `POST /api/v1/admin/documents/E2E-EBIS-OHS-001/archive` `200` (`points_deactivated: 3`) → F7 `active_edges: 0, invalidated_edges: 2, total_episodes: 3` (append-only bi-temporal invalidation confirmed).
+- **F8 `triage-automation --workflow all --once`:** Exit `0` — 3 `scheduled_daemon` runs `completed` (`sop_freshness_audit` scanned `1`/findings `0`, `knowledge_consistency_sync` scanned `1`/findings `0` across PG↔Qdrant, `periodic_triage_report_draft` queued 1 `pending` draft `Draft Laporan Periodik MO NCX (2026-12-05)`).
+- **F6 `hermes-eval-daemon --once`:** Exit `0` — sampled 1 closed live refusal session (`sampled_fail_count: 1`), gracefully degraded to `unmeasured_count: 1` on CPU `mistralrs` 30s timeout without crash (`status: completed`), and auto-recorded F7 `eval_provenance` (`admin_only`) episode.
+- **Playwright Full E2E (`web/e2e/automation.spec.ts` added + `web/e2e/offline-and-a11y.spec.ts` expanded to 7 pages):**
+  - `E2E_BASE_URL=http://127.0.0.1:18080 pnpm --dir web exec playwright test`: **PASS — 9/9 passed (39.9s)** (RBAC `/app/admin/documents` & `/app/admin/automation`, asset review `200`, audit chain `200` & `500`, manual automation trigger `201`, draft approval `200` + `approved` filter, F6 benchmark-gated skill proposal approval `200`, F7 memory KPIs & episodes, open-redirect defense, 4-stage EBIS triage → `VERDICT` → Handover copy, `@axe-core/playwright` **0 serious/critical across all 7 pages**, **0 horizontal overflow at 390px & 320px**, keyboard-only flow, **0 cross-origin requests**, **0 CSP violations**).
+- **Final Cryptographic Audit Hash-Chain & Teardown:** `GET /api/v1/admin/audit/verify` → `200 {"checked": 48, "first_broken_seq": null}`; Qdrant `E2E-EBIS-OHS-001` cleaned, `triage-api` stopped, `triage_e2e` DB & role dropped (`PORT_8080_FREE`).
+- **Web & Secret Gates:** `typecheck` PASS, `lint` 0 warnings, `test:cov` `22/22` suites / `274/274` tests (`97.16%` lines), `build` `2.60s`, `check:bundle` `OK largest=359518B files=8`, `check:offline` `OK (12 files)`, `gitleaks` `0 leaks` (142 commits).
+
 ---
 
 ## 2. Observed Verification Evidence (Latest — `70af944`, 2026-12-01)
@@ -201,6 +211,5 @@
 ---
 
 ## 4. Next Steps
-1. **Merge `feat/opendesign-web-portal` → `main`:** After Owner confirmation, fast-forward merge `feat/opendesign-web-portal` into `main`, push `origin/main`, and sync `lightvela-vm`.
-2. **Real-Data UAT & Empirical Calibration (Owner Data):** Ingest 5–10 anonymized real MO NCX SOP documents + 20–30 real field Q&A pairs for real-corpus `Recall@5 >= 90%` & `NoSopMatch` calibration, plus optional live Playwright/axe visual smoke on `/app`.
-3. **Production Deployment (Requires Explicit Owner Approval):** Only after UAT sign-off and explicit Owner go-ahead.
+1. **Office On-Prem Deployment Readiness (No Deploy Without Explicit Owner Approval):** Prepare on-prem deployment runbook (`systemd` / `docker-compose`, single `triage-api` binary + `web/dist` + PostgreSQL 16+ + Qdrant + on-prem `Qwen3-14B/32B`), then ingest 5–10 anonymized real MO NCX SOP documents via `sop-ingestion` + `/api/v1/admin/ingest-results`.
+2. **Production Deployment (Requires Explicit Owner Approval):** Only after UAT sign-off and explicit Owner go-ahead per `AGENTS.md`.

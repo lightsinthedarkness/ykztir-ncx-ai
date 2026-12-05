@@ -650,3 +650,145 @@ async fn agent_loop_streaming_strips_qwen3_think_and_executes_oob_tool_call_with
     assert_eq!(outcome.usage.map(|u| u.total_tokens), Some(95));
     assert!(outcome.ttft_ms.is_some());
 }
+
+#[tokio::test]
+async fn agent_loop_streaming_accounts_tokens_for_tool_call_only_stream_without_usage_and_handles_preamble_and_delta_null(
+) {
+    let server = MockServer::start().await;
+    // Step 1: prose preamble + out-of-band native tool_calls + terminal `"delta": null` frame,
+    // with NO `usage` object returned by the server.
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Memeriksa SOP terkait. \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"sop_search\",\"arguments\":\"{\\\"query\\\":\\\"ORA-01017-invalid-credentials\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":null,\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    // Step 2: final answer without `usage` object and with `"delta": null` terminal frame.
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Silakan cek akun DB.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":null,\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(step1))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(step2))
+        .mount(&server)
+        .await;
+
+    let parser = ToolCallParser::new(vec![ToolSpec::new(
+        "sop_search",
+        json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+    )]);
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(local_client(&server)),
+        Arc::new(EchoTool),
+        parser,
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(DummyClock),
+    )
+    .expect("agent");
+
+    let mut sink = RecordingSink { deltas: Vec::new() };
+    let outcome = agent
+        .run_turn_streaming(
+            &TurnInput::new("Tolong cek ORA-01017", TriageStage::Analyze),
+            &mut sink,
+        )
+        .await
+        .expect("turn succeeds");
+
+    let emitted = sink.deltas.concat();
+    assert!(
+        !emitted.contains("tool_calls") && !emitted.contains("\"arguments\""),
+        "raw tool JSON must never leak to SSE sink: {emitted}"
+    );
+    assert!(emitted.contains("Silakan cek akun DB."));
+    assert_eq!(outcome.observations.len(), 1);
+    assert!(outcome.observations[0].ok);
+    assert!(
+        outcome.session_tokens > 0,
+        "session_tokens must account for tool-call-only and prose streams even without server usage"
+    );
+}
+
+#[tokio::test]
+async fn agent_loop_streaming_accounts_tokens_for_pure_tool_call_only_stream_without_usage() {
+    let server = MockServer::start().await;
+    // Step 1: pure out-of-band tool call (>4.5 KiB JSON arguments), zero prose, and no `usage`
+    // object -> must exceed the 1_024 token cap via the fallback tool_call_tokens counter.
+    let big_query = "ORA-00942 ".repeat(500);
+    let step1 = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"sop_search\",\"arguments\":\"{{\\\"query\\\":\\\"{big_query}\\\"}}\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(step1))
+        .mount(&server)
+        .await;
+
+    let parser = ToolCallParser::new(vec![ToolSpec::new(
+        "sop_search",
+        json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+    )]);
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig {
+            max_session_tokens: 1_024,
+            ..AgentLoopConfig::default()
+        },
+        Arc::new(local_client(&server)),
+        Arc::new(EchoTool),
+        parser,
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(DummyClock),
+    )
+    .expect("agent");
+
+    let mut sink = RecordingSink { deltas: Vec::new() };
+    let err = agent
+        .run_turn_streaming(
+            &TurnInput::new("Cek ORA-00942", TriageStage::Analyze),
+            &mut sink,
+        )
+        .await
+        .expect_err("tight token budget must trip on tool-call-only step");
+    assert_eq!(err.code, TriageErrorCode::SessionTokenBudgetExhausted);
+}
+
+#[tokio::test]
+async fn agent_loop_streaming_rejects_think_only_reply_with_model_unavailable() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<think>hanya pikiran internal\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\" tanpa jawaban</think>\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(local_client(&server)),
+        Arc::new(EchoTool),
+        ToolCallParser::new(Vec::new()),
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(DummyClock),
+    )
+    .expect("agent");
+
+    let mut sink = RecordingSink { deltas: Vec::new() };
+    let err = agent
+        .run_turn_streaming(&TurnInput::new("Halo", TriageStage::Interview), &mut sink)
+        .await
+        .expect_err("think-only streamed reply must fail");
+    assert_eq!(err.code, TriageErrorCode::ModelUnavailable);
+    assert!(
+        sink.deltas.concat().is_empty(),
+        "no think content may reach the sink"
+    );
+}

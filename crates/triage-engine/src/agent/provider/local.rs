@@ -169,7 +169,7 @@ struct StreamResponse {
 #[derive(Debug, Deserialize)]
 struct StreamChoice {
     #[serde(default)]
-    delta: StreamDelta,
+    delta: Option<StreamDelta>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -522,8 +522,12 @@ async fn pump_sse(
             if let Some(usage) = parsed.usage.as_ref().and_then(ChatUsage::to_token_usage) {
                 side.set_usage(usage);
             }
-            if let Some(choice) = parsed.choices.first() {
-                if let Some(deltas) = &choice.delta.tool_calls {
+            if let Some(delta) = parsed
+                .choices
+                .first()
+                .and_then(|choice| choice.delta.as_ref())
+            {
+                if let Some(deltas) = &delta.tool_calls {
                     for tc in deltas {
                         if !tool_calls.contains_key(&tc.index)
                             && tool_calls.len() >= MAX_ACCUMULATED_TOOL_CALLS
@@ -563,7 +567,7 @@ async fn pump_sse(
                         saw_content = true;
                     }
                 }
-                if let Some(content) = choice.delta.content.as_deref() {
+                if let Some(content) = delta.content.as_deref() {
                     if !content.trim().is_empty() {
                         saw_content = true;
                     }

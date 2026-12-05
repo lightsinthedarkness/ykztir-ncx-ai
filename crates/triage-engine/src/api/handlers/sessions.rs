@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use opentelemetry::trace::{Span, TraceContextExt, Tracer};
+use opentelemetry::trace::{Span, Status, TraceContextExt, Tracer};
 use opentelemetry::KeyValue;
 use serde_json::json;
 use sop_core::{scrub_secrets, SopSegment};
@@ -575,6 +575,31 @@ fn attach_span_attributes(span: &mut impl Span, attrs: Vec<(String, String)>) {
     }
 }
 
+fn finish_span_error(
+    span: &mut Option<impl Span>,
+    turn_span: &mut Option<impl Span>,
+    err: &TriageError,
+    duration_ms: u64,
+) {
+    let code = err.code.as_str();
+    if let Some(mut child) = span.take() {
+        attach_span_attributes(
+            &mut child,
+            crate::telemetry::span_error_attributes(code, duration_ms),
+        );
+        child.set_status(Status::error(code.to_string()));
+        child.end();
+    }
+    if let Some(mut parent) = turn_span.take() {
+        attach_span_attributes(
+            &mut parent,
+            crate::telemetry::span_error_attributes(code, duration_ms),
+        );
+        parent.set_status(Status::error(code.to_string()));
+        parent.end();
+    }
+}
+
 async fn emit_terminal(
     emitter: &mut TurnEmitter,
     request_id: &str,
@@ -694,8 +719,10 @@ async fn run_turn(
     } else {
         None
     };
+    // Build parent Context from a fresh Context::new() so pooled Tokio workers never inherit
+    // unrelated ambient thread-local trace contexts.
     let parent_cx = turn_span.as_ref().map(|span| {
-        opentelemetry::Context::current().with_remote_span_context(span.span_context().clone())
+        opentelemetry::Context::new().with_remote_span_context(span.span_context().clone())
     });
     let trace_id = turn_span.as_ref().and_then(|span| {
         let context = span.span_context();
@@ -716,14 +743,22 @@ async fn run_turn(
     let mut router_span = parent_cx.as_ref().map(|cx| {
         opentelemetry::global::tracer("triage-engine").start_with_context("triage.router", cx)
     });
-    let decision = router
+    let decision = match router
         .classify(&RouterRequest {
             stage: triage.stage,
             turn_index,
             message: &content,
             slots: &triage.slots,
         })
-        .await?;
+        .await
+    {
+        Ok(decision) => decision,
+        Err(err) => {
+            let elapsed = u64::try_from(router_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            finish_span_error(&mut router_span, &mut turn_span, &err, elapsed);
+            return Err(err);
+        }
+    };
     if let Some(mut span) = router_span.take() {
         let refusal_label = decision.refusal.map(|r| match r {
             crate::state::RefusalKind::Injection => "injection",
@@ -775,7 +810,7 @@ async fn run_turn(
                     opentelemetry::global::tracer("triage-engine")
                         .start_with_context("retrieval.hybrid", cx)
                 });
-                let outcome = retrieval
+                let outcome = match retrieval
                     .for_turn(TurnQuery {
                         principal,
                         query: &retrieval_query,
@@ -786,7 +821,16 @@ async fn run_turn(
                         session_id: Some(session.session_id),
                         now,
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        let elapsed = u64::try_from(retrieval_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX);
+                        finish_span_error(&mut retrieval_span, &mut turn_span, &err, elapsed);
+                        return Err(err);
+                    }
+                };
                 if let Some(mut span) = retrieval_span.take() {
                     let status = if outcome.is_match() {
                         "matched"
@@ -942,7 +986,7 @@ async fn run_turn(
         let mut llm_span = parent_cx.as_ref().map(|cx| {
             opentelemetry::global::tracer("triage-engine").start_with_context("llm.completion", cx)
         });
-        let (outcome, streamed) = run_agent_turn(
+        let (outcome, streamed) = match run_agent_turn(
             state,
             principal,
             session,
@@ -950,7 +994,15 @@ async fn run_turn(
             input,
             sink.as_deref_mut(),
         )
-        .await?;
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                let elapsed = u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                finish_span_error(&mut llm_span, &mut turn_span, &err, elapsed);
+                return Err(err);
+            }
+        };
         if let Some(mut span) = llm_span.take() {
             attach_span_attributes(
                 &mut span,

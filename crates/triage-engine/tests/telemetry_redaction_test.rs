@@ -153,13 +153,20 @@ fn telemetry_redaction_allows_numeric_genai_usage_while_dropping_secret_prompt_a
         .iter()
         .any(|(k, v)| k == "retrieval.hits" && v == "3"));
 
-    // Parent-child trace context propagation produces matching trace_id on child spans.
+    let err_attrs =
+        triage_engine::telemetry::span_error_attributes("MODEL_UNAVAILABLE password=hunter2", 77);
+    assert!(err_attrs
+        .iter()
+        .any(|(k, v)| k == "error.duration_ms" && v == "77"));
+    assert!(err_attrs.iter().all(|(_, v)| !v.contains("hunter2")));
+
+    // Parent-child trace context propagation from clean Context::new() produces matching trace_id.
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
     let tracer = provider.tracer("triage-engine-test");
     let parent = tracer.start("triage.turn");
     let parent_trace_id = parent.span_context().trace_id();
     let parent_cx =
-        opentelemetry::Context::current().with_remote_span_context(parent.span_context().clone());
+        opentelemetry::Context::new().with_remote_span_context(parent.span_context().clone());
     let child = tracer.start_with_context("llm.completion", &parent_cx);
     assert_eq!(child.span_context().trace_id(), parent_trace_id);
     assert_ne!(

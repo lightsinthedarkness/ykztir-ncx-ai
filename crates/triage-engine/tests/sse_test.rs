@@ -1855,14 +1855,22 @@ async fn history_compaction_folds_old_turns_when_over_the_budget() {
     assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
     let system = model.last_system();
     assert!(
-        system.contains("<session_digest>"),
-        "compaction digest is missing from the system prompt: {system}"
+        !system.contains("<session_digest>\n"),
+        "compaction digest must stay out of the static KV-cacheable system prompt: {system}"
     );
     let transcript = model.last_transcript();
     assert!(
         transcript.len() <= 8,
         "older turns must be folded into the digest: {}",
         transcript.len()
+    );
+    let last_user_text = transcript
+        .last()
+        .map(|(_, text)| text.as_str())
+        .unwrap_or("");
+    assert!(
+        last_user_text.contains("<session_digest>\n- "),
+        "compaction digest must be injected into the transient last user message: {last_user_text}"
     );
 }
 

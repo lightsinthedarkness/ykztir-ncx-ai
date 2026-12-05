@@ -62,6 +62,9 @@ fn defaults_are_applied_when_only_required_vars_are_present() {
     assert_eq!(cfg.lockout, LockoutConfig::default());
     assert_eq!(cfg.http, OutboundClientConfig::default());
     assert!(cfg.assets_root.is_absolute());
+    assert!(cfg.llm_router_enabled);
+    assert_eq!(cfg.router_timeout_ms, 8_000);
+    assert_eq!(cfg.tokenizer_path, None);
 }
 
 #[test]

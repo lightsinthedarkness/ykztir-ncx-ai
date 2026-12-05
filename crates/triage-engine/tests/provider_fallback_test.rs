@@ -309,13 +309,36 @@ async fn provider_chain_streams_with_pre_first_chunk_failover_and_rig_preserves_
     assert_eq!(events[0].detail["from"], "mistral-rs-local");
     assert_eq!(events[0].detail["to"], "openai-compat-local");
 
-    // RigAdapter::complete_stream preserves PROVIDER_LOCAL_RIG on direct success.
-    let rig_ok = RigAdapter::new(local_client(&backup));
-    let rig_stream = rig_ok
-        .complete_stream(CompletionRequest::new("system", "question"))
-        .await
-        .expect("rig stream");
+    // RigAdapter::complete_stream preserves PROVIDER_LOCAL_RIG and forwards tools & response_format.
+    let rig_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Rig stream ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .mount(&rig_srv)
+        .await;
+    let rig_ok = RigAdapter::new(local_client(&rig_srv));
+    let rig_req = CompletionRequest::new("system", "question")
+        .with_tools(vec![
+            triage_engine::agent::provider::OpenAiToolDef::function(
+                "sop_search",
+                "Search SOP chunks",
+                json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+            ),
+        ])
+        .with_response_format(triage_engine::agent::provider::ResponseFormat::JsonSchema {
+            name: "rig_schema".to_string(),
+            schema: json!({"type":"object"}),
+            strict: false,
+        });
+    let rig_stream = rig_ok.complete_stream(rig_req).await.expect("rig stream");
     assert_eq!(rig_stream.provider_id(), "mistral-rs-local");
+    let sent = rig_srv.received_requests().await.expect("rig requests");
+    let sent_body: serde_json::Value = serde_json::from_slice(&sent[0].body).expect("rig json");
+    assert_eq!(sent_body["tool_choice"], "auto");
+    assert_eq!(sent_body["tools"][0]["function"]["name"], "sop_search");
+    assert_eq!(sent_body["response_format"]["type"], "json_schema");
 }
 
 #[tokio::test]

@@ -311,8 +311,10 @@ async fn streamed_reply(
         forwarder.observe(&tail_visible).await;
     }
     let usage = stream.reported_usage();
+    let mut tool_call_tokens: usize = 0;
     let (reply, parsed) = if let Some(raw_tool_calls) = stream.take_tool_calls() {
         let scrubbed_tc = scrub_secrets(&raw_tool_calls);
+        tool_call_tokens = counter.count_tokens(&scrubbed_tc);
         let parsed = parser.parse(&scrubbed_tc);
         forwarder.finish(false).await;
         (scrubbed_tc, parsed)
@@ -330,9 +332,12 @@ async fn streamed_reply(
             .await;
         (reply, parsed)
     };
-    let estimated_tokens = usage
-        .map(|u| u.total_tokens)
-        .unwrap_or_else(|| u32::try_from(counter.count_tokens(&accumulated)).unwrap_or(u32::MAX));
+    let estimated_tokens = usage.map(|u| u.total_tokens).unwrap_or_else(|| {
+        let fallback = counter
+            .count_tokens(&accumulated)
+            .saturating_add(tool_call_tokens);
+        u32::try_from(fallback).unwrap_or(u32::MAX)
+    });
     Ok(StreamedOutcome {
         reply,
         estimated_tokens,

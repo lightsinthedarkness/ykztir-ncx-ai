@@ -301,3 +301,11 @@ pub fn retrieval_span_attributes(
         ("retrieval.duration_ms".to_string(), duration_ms.to_string()),
     ])
 }
+
+/// Typed error attributes attached to child/parent spans before closing on an error path.
+pub fn span_error_attributes(error_code: &str, duration_ms: u64) -> Vec<(String, String)> {
+    sanitized_attributes(vec![
+        ("error.code".to_string(), error_code.to_string()),
+        ("error.duration_ms".to_string(), duration_ms.to_string()),
+    ])
+}

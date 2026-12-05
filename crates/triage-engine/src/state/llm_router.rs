@@ -70,12 +70,17 @@ impl HybridStructuredRouter {
         let scrubbed = scrub_secrets(request.message);
         let bounded: String = scrubbed.chars().take(MAX_ROUTER_INPUT_CHARS).collect();
         let escaped = escape_angles(&bounded);
+        let existing_component = request
+            .slots
+            .component
+            .as_deref()
+            .map(|c| escape_angles(&scrub_secrets(c)));
         let prompt = format!(
             "stage: {}\nexisting_segment: {:?}\nexisting_environment: {:?}\nexisting_component: {:?}\nhas_log_paste: {}\nheuristic_error_codes: {:?}\n<user_message>\n{}\n</user_message>",
             request.stage,
             request.slots.segment,
             request.slots.environment,
-            request.slots.component,
+            existing_component,
             request.slots.has_log_paste || heuristic.patch.has_log_paste,
             heuristic.error_codes,
             escaped,

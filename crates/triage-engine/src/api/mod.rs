@@ -213,13 +213,19 @@ pub struct ModelEnv {
 impl std::fmt::Debug for ModelEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModelEnv")
-            .field("primary_base_url", &self.primary_base_url)
+            .field(
+                "primary_base_url",
+                &self.primary_base_url.as_ref().map(|_| "<REDACTED>"),
+            )
             .field("primary_model", &self.primary_model)
             .field(
                 "primary_api_key",
                 &self.primary_api_key.as_ref().map(|_| "<REDACTED>"),
             )
-            .field("fallback_base_url", &self.fallback_base_url)
+            .field(
+                "fallback_base_url",
+                &self.fallback_base_url.as_ref().map(|_| "<REDACTED>"),
+            )
             .field("fallback_model", &self.fallback_model)
             .field(
                 "fallback_api_key",

@@ -1,0 +1,19 @@
+# Todo (v2) — Slice U1: Runtime Intelligence (`F9-u1-runtime-intelligence`)
+
+- **Spec:** [spec/SPEC-u1-runtime-intelligence.md](../spec/SPEC-u1-runtime-intelligence.md) (v2)
+- **Plan:** [tasks/plan-u1-runtime-intelligence.md](plan-u1-runtime-intelligence.md) (v2)
+
+## Gate G1 — Design Audit
+- [x] Initial fresh-context adversarial review (`7026da67` → `CHANGES_REQUESTED`: 4 Critical `C1`–`C4`, 5 Required `R1`–`R5`, 3 Minor `M1`–`M3`)
+- [x] Gate G1 v2 re-audit confirming all `C1`–`C4` & `R1`–`R5` closed (`7295c1ee` → `APPROVED_WITH_MINOR_NOTES`)
+
+## Implementation Checklist (Strict Sequential TDD)
+- [ ] **Task 0:** `ThinkStripper` (`MAX_THINK_BYTES = 64 KiB` O(1) tail, ASCII-safe) + Provider contract (`tools`, `response_format`, `TokenUsage`, out-of-band `CompletionStream::take_tool_calls()` w/ `BTreeMap` cap 8, `reasoning_content` suppression, `RigAdapter::complete_stream` preserving `PROVIDER_LOCAL_RIG`, `ProviderChain` `impl TriageModelClient` streaming failover) + tests GREEN
+- [ ] **Task 1:** Workspace `tokenizers 0.23.2` (`HfTokenizerCounter` bounded `32 MiB` + `HeuristicTokenCounter`), static KV-cache `system_prompt()`, transient `render_messages()` `<session_digest>`/`<turn_guidance>`, `RESERVED_UPPERCASE_TAGS` (`USER_MESSAGE`, `THINK`), `Interview` tool advertisement + execution-time `ToolNotAllowed` guard + `TriageConfig` bounds + tests GREEN
+- [ ] **Task 2:** `HybridStructuredRouter` (full-message `HeuristicRouter` pre-filter, `2_000`-char bounded scrubbed input, stage gating, monotonic refusal, `Confirmation::No` guard, non-destructive slot merge, `#[serde(default)]` + `deny_unknown_fields`, graceful fallback) wired via `ApiState::with_router` + tests GREEN
+- [ ] **Task 3:** Testable `ModelEnv` + local-only `ProviderChain` wiring + eager `HfTokenizerCounter` load in `api/mod.rs` + OTel parent `Context` & child spans (`triage.router`, `retrieval.hybrid`, `llm.completion` w/ exact-match numeric `gen_ai.usage.*` allowlist & visible `llm.ttft_ms`) + tests GREEN
+
+## Final Review & Ship Gates
+- [ ] Whole-branch fresh-context adversarial review (`code-reviewer`) → fix any Required/Important via TDD → fresh-context re-audit `APPROVED`
+- [ ] Full `lightvela-vm` `bash ./init.sh` PASS (`fmt`, `clippy -D warnings`, workspace tests incl. live PG, `zero_db_policy`, `llvm-cov >= 80%`, `gitleaks 0 leaks`, `0 openssl-sys`, `CONSTRAINTS.md 0 diff`)
+- [ ] Update `feature_list.json`, `progress.md`, `session-handoff.md`; merge `feat/u1-runtime-intelligence` → `main`; push & verify GitHub Actions CI 4/4 `success`; sync `lightvela-vm`

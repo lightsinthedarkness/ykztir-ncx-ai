@@ -484,10 +484,7 @@ impl ProviderChain {
                                         "reason": error.code.as_str(),
                                     }),
                                 )
-                                .with_request_id(format!(
-                                    "provider-stream-fallback-{}",
-                                    index + 1
-                                )),
+                                .with_request_id(format!("provider-stream-fallback-{}", index + 1)),
                             )
                             .await?;
                     }

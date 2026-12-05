@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sop_core::scrub_secrets;
 
+use crate::agent::provider::TokenUsage;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
 
@@ -190,10 +191,17 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<TelemetryGuard, Triage
     })
 }
 
+/// Exact numeric GenAI semantic convention keys allowed despite containing `"prompt"` / `"token"`.
+pub const ALLOWED_GENAI_USAGE_KEYS: [&str; 3] = [
+    "gen_ai.usage.prompt_tokens",
+    "gen_ai.usage.completion_tokens",
+    "gen_ai.usage.total_tokens",
+];
+
 /// Returns true when the key must never be recorded.
 pub fn is_forbidden_attribute(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    if lower == "db.query" {
+    if lower == "db.query" || ALLOWED_GENAI_USAGE_KEYS.contains(&lower.as_str()) {
         return false;
     }
     FORBIDDEN_ATTRIBUTE_MARKERS
@@ -230,4 +238,66 @@ pub fn db_query_attributes(statement_name: &str) -> Vec<(String, String)> {
         "statement_name".to_string(),
         statement_name.to_string(),
     )])
+}
+
+/// Typed GenAI attributes for one `llm.completion` child span (never accepts raw prompt/chat text).
+pub fn llm_completion_attributes(
+    provider_id: &str,
+    usage: Option<TokenUsage>,
+    ttft_ms: Option<u64>,
+    duration_ms: u64,
+    steps: u8,
+) -> Vec<(String, String)> {
+    let mut raw = vec![
+        ("gen_ai.provider".to_string(), provider_id.to_string()),
+        ("llm.duration_ms".to_string(), duration_ms.to_string()),
+        ("llm.steps".to_string(), steps.to_string()),
+    ];
+    if let Some(ttft) = ttft_ms {
+        raw.push(("llm.ttft_ms".to_string(), ttft.to_string()));
+    }
+    if let Some(u) = usage {
+        raw.push((
+            "gen_ai.usage.prompt_tokens".to_string(),
+            u.prompt_tokens.to_string(),
+        ));
+        raw.push((
+            "gen_ai.usage.completion_tokens".to_string(),
+            u.completion_tokens.to_string(),
+        ));
+        raw.push((
+            "gen_ai.usage.total_tokens".to_string(),
+            u.total_tokens.to_string(),
+        ));
+    }
+    sanitized_attributes(raw)
+}
+
+/// Typed attributes for one `triage.router` child span.
+pub fn router_span_attributes(
+    stage: &str,
+    refusal: Option<&str>,
+    duration_ms: u64,
+) -> Vec<(String, String)> {
+    sanitized_attributes(vec![
+        ("router.stage".to_string(), stage.to_string()),
+        (
+            "router.refusal".to_string(),
+            refusal.unwrap_or("none").to_string(),
+        ),
+        ("router.duration_ms".to_string(), duration_ms.to_string()),
+    ])
+}
+
+/// Typed attributes for one `retrieval.hybrid` child span.
+pub fn retrieval_span_attributes(
+    status: &str,
+    hits: usize,
+    duration_ms: u64,
+) -> Vec<(String, String)> {
+    sanitized_attributes(vec![
+        ("retrieval.status".to_string(), status.to_string()),
+        ("retrieval.hits".to_string(), hits.to_string()),
+        ("retrieval.duration_ms".to_string(), duration_ms.to_string()),
+    ])
 }

@@ -1886,7 +1886,7 @@ async fn model_tool_call_runs_through_registry_and_writes_receipt() {
         "POST",
         &format!("/api/v1/sessions/{session_id}/messages"),
         Some(&harness.engineer_token),
-        Some(json!({ "content": "halo" })),
+        Some(json!({ "content": "EBIS prod gagal login OHS dengan error ORA-00942" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1939,7 +1939,7 @@ async fn tool_calls_outside_the_whitelist_never_execute_or_receipt() {
         "POST",
         &format!("/api/v1/sessions/{session_id}/messages"),
         Some(&harness.engineer_token),
-        Some(json!({ "content": "halo" })),
+        Some(json!({ "content": "EBIS prod gagal login OHS dengan error ORA-00942" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2182,7 +2182,7 @@ async fn streamed_xml_tool_call_after_preamble_never_reaches_tokens() {
         "POST",
         &format!("/api/v1/sessions/{session_id}/messages"),
         Some(&harness.engineer_token),
-        Some(json!({ "content": "halo" })),
+        Some(json!({ "content": "EBIS prod gagal login OHS dengan error ORA-00942" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2224,7 +2224,7 @@ async fn streamed_fenced_tool_call_after_preamble_never_reaches_tokens() {
         "POST",
         &format!("/api/v1/sessions/{session_id}/messages"),
         Some(&harness.engineer_token),
-        Some(json!({ "content": "halo" })),
+        Some(json!({ "content": "EBIS prod gagal login OHS dengan error ORA-00942" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

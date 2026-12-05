@@ -15,7 +15,8 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use opentelemetry::trace::{Span, Tracer};
+use opentelemetry::trace::{Span, TraceContextExt, Tracer};
+use opentelemetry::KeyValue;
 use serde_json::json;
 use sop_core::{scrub_secrets, SopSegment};
 use tokio::sync::mpsc;
@@ -23,7 +24,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-use crate::agent::agent_loop::{AgentLoop, PromptChunk, TokenSink, TurnInput};
+use crate::agent::agent_loop::{AgentLoop, LoopOutcome, PromptChunk, TokenSink, TurnInput};
 use crate::agent::compaction::{ConversationTurn, TurnRole};
 use crate::agent::parser::ToolCallParser;
 use crate::api::handlers::request_id_from;
@@ -505,7 +506,7 @@ async fn run_agent_turn(
     triage: &crate::state::TriageState,
     input: TurnInput,
     sink: Option<&mut TurnEmitter>,
-) -> Result<(String, bool), TriageError> {
+) -> Result<(LoopOutcome, bool), TriageError> {
     let model = state.model().ok_or_else(|| {
         TriageError::new(TriageErrorCode::Internal, "the turn has no model to call")
     })?;
@@ -565,7 +566,13 @@ async fn run_agent_turn(
         }
         None => agent.run_turn(&input).await?,
     };
-    Ok((outcome.reply, streamed))
+    Ok((outcome, streamed))
+}
+
+fn attach_span_attributes(span: &mut impl Span, attrs: Vec<(String, String)>) {
+    for (k, v) in attrs {
+        span.set_attribute(KeyValue::new(k, v));
+    }
 }
 
 async fn emit_terminal(
@@ -687,6 +694,9 @@ async fn run_turn(
     } else {
         None
     };
+    let parent_cx = turn_span.as_ref().map(|span| {
+        opentelemetry::Context::current().with_remote_span_context(span.span_context().clone())
+    });
     let trace_id = turn_span.as_ref().and_then(|span| {
         let context = span.span_context();
         if context.is_valid() {
@@ -702,6 +712,10 @@ async fn run_turn(
         content.push_str(paste);
         triage.slots.has_log_paste = true;
     }
+    let router_started = std::time::Instant::now();
+    let mut router_span = parent_cx.as_ref().map(|cx| {
+        opentelemetry::global::tracer("triage-engine").start_with_context("triage.router", cx)
+    });
     let decision = router
         .classify(&RouterRequest {
             stage: triage.stage,
@@ -710,6 +724,21 @@ async fn run_turn(
             slots: &triage.slots,
         })
         .await?;
+    if let Some(mut span) = router_span.take() {
+        let refusal_label = decision.refusal.map(|r| match r {
+            crate::state::RefusalKind::Injection => "injection",
+            crate::state::RefusalKind::ExecutionRequest => "execution_request",
+        });
+        attach_span_attributes(
+            &mut span,
+            crate::telemetry::router_span_attributes(
+                triage.stage.as_str(),
+                refusal_label,
+                u64::try_from(router_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ),
+        );
+        span.end();
+    }
 
     let mut citations: Vec<crate::state::Citation> = Vec::new();
     let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
@@ -741,6 +770,11 @@ async fn run_turn(
                 // Slot sudah diperbarui: gabungkan symptom/component yang terkumpul
                 // dengan pesan turn ini sebelum retrieval.
                 let retrieval_query = build_retrieval_query(&triage.slots, &content);
+                let retrieval_started = std::time::Instant::now();
+                let mut retrieval_span = parent_cx.as_ref().map(|cx| {
+                    opentelemetry::global::tracer("triage-engine")
+                        .start_with_context("retrieval.hybrid", cx)
+                });
                 let outcome = retrieval
                     .for_turn(TurnQuery {
                         principal,
@@ -753,6 +787,23 @@ async fn run_turn(
                         now,
                     })
                     .await?;
+                if let Some(mut span) = retrieval_span.take() {
+                    let status = if outcome.is_match() {
+                        "matched"
+                    } else {
+                        "no_sop_match"
+                    };
+                    attach_span_attributes(
+                        &mut span,
+                        crate::telemetry::retrieval_span_attributes(
+                            status,
+                            outcome.citations.len(),
+                            u64::try_from(retrieval_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        ),
+                    );
+                    span.end();
+                }
                 machine.apply(
                     &mut triage,
                     StageSignal::RetrievalDone {
@@ -887,7 +938,11 @@ async fn run_turn(
             stage: triage.stage,
             citations: citations.clone(),
         };
-        let (model_reply, streamed) = run_agent_turn(
+        let llm_started = std::time::Instant::now();
+        let mut llm_span = parent_cx.as_ref().map(|cx| {
+            opentelemetry::global::tracer("triage-engine").start_with_context("llm.completion", cx)
+        });
+        let (outcome, streamed) = run_agent_turn(
             state,
             principal,
             session,
@@ -896,8 +951,21 @@ async fn run_turn(
             sink.as_deref_mut(),
         )
         .await?;
+        if let Some(mut span) = llm_span.take() {
+            attach_span_attributes(
+                &mut span,
+                crate::telemetry::llm_completion_attributes(
+                    &outcome.provider_id,
+                    outcome.usage,
+                    outcome.ttft_ms,
+                    u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    outcome.steps,
+                ),
+            );
+            span.end();
+        }
         tokens_streamed = streamed;
-        reply = model_reply;
+        reply = outcome.reply;
     }
     reply = scrub_secrets(&reply);
     triage.turn_count = triage.turn_count.saturating_add(1);

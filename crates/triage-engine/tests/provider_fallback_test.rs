@@ -292,12 +292,10 @@ async fn provider_chain_streams_with_pre_first_chunk_failover_and_rig_preserves_
     let secondary = Arc::new(local_client(&backup));
     let chain = ProviderChain::new(vec![primary_rig, secondary]).with_audit(audit.clone());
 
-    let mut stream = TriageModelClient::complete_stream(
-        &chain,
-        CompletionRequest::new("system", "question"),
-    )
-    .await
-    .expect("fallback stream opens");
+    let mut stream =
+        TriageModelClient::complete_stream(&chain, CompletionRequest::new("system", "question"))
+            .await
+            .expect("fallback stream opens");
     assert_eq!(stream.provider_id(), "openai-compat-local");
     let mut collected = String::new();
     while let Some(item) = stream.next_chunk().await {
@@ -367,4 +365,86 @@ async fn local_client_complete_parses_native_tool_calls_and_rejects_think_only_r
         .await
         .expect_err("think-only reply must fail");
     assert_eq!(err.code, TriageErrorCode::ModelUnavailable);
+}
+
+#[tokio::test]
+async fn build_model_from_validates_partial_env_and_wires_two_hop_local_provider_chain() {
+    use triage_engine::api::{build_model_from, ModelEnv};
+    use triage_engine::TriageConfig;
+
+    let config = TriageConfig::from_env(|key| match key {
+        "TRIAGE_DATABASE_URL" => Some("postgres://u:p@127.0.0.1:5432/db".to_string()),
+        "TRIAGE_JWT_SECRET" => Some("0123456789abcdef0123456789abcdef".to_string()),
+        "TRIAGE_ASSETS_ROOT" => Some("/tmp/assets".to_string()),
+        _ => None,
+    })
+    .expect("base config");
+    let audit = Arc::new(InMemoryAuditSink::new());
+
+    // Empty env -> None.
+    assert!(
+        build_model_from(&ModelEnv::default(), &config, audit.clone())
+            .expect("empty ok")
+            .is_none()
+    );
+
+    // Partial/orphan env -> fail-closed ConfigInvalid.
+    for bad in [
+        ModelEnv {
+            primary_api_key: Some("secret".to_string()),
+            ..ModelEnv::default()
+        },
+        ModelEnv {
+            fallback_base_url: Some("http://127.0.0.1:8001".to_string()),
+            ..ModelEnv::default()
+        },
+        ModelEnv {
+            primary_base_url: Some("http://127.0.0.1:8000".to_string()),
+            fallback_api_key: Some("secret".to_string()),
+            ..ModelEnv::default()
+        },
+    ] {
+        let err = build_model_from(&bad, &config, audit.clone())
+            .err()
+            .expect("partial env must fail");
+        assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
+    }
+
+    // Two-hop local chain: primary fails 503 -> fallback answers 200 & logs ProviderFallback.
+    let primary_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&primary_srv)
+        .await;
+    let fallback_srv = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "content": "Fallback answered" } }]
+        })))
+        .mount(&fallback_srv)
+        .await;
+
+    let env = ModelEnv {
+        primary_base_url: Some(primary_srv.uri()),
+        primary_model: Some("qwen3-14b".to_string()),
+        primary_api_key: None,
+        fallback_base_url: Some(fallback_srv.uri()),
+        fallback_model: Some("qwen3-fallback".to_string()),
+        fallback_api_key: None,
+    };
+    let model = build_model_from(&env, &config, audit.clone())
+        .expect("build chain")
+        .expect("some model");
+    assert_eq!(model.provider_id(), "provider-chain");
+
+    let reply = model
+        .complete(CompletionRequest::new("system", "question"))
+        .await
+        .expect("fallback succeeds");
+    assert_eq!(reply.content, "Fallback answered");
+    let events = audit.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, AuditEventKind::ProviderFallback);
 }

@@ -143,7 +143,9 @@ impl ChatUsage {
     fn to_token_usage(&self) -> Option<TokenUsage> {
         let prompt = self.prompt_tokens.unwrap_or(0);
         let completion = self.completion_tokens.unwrap_or(0);
-        let total = self.total_tokens.unwrap_or_else(|| prompt.saturating_add(completion));
+        let total = self
+            .total_tokens
+            .unwrap_or_else(|| prompt.saturating_add(completion));
         if prompt == 0 && completion == 0 && total == 0 {
             None
         } else {
@@ -370,9 +372,7 @@ impl LocalModelClient {
         {
             json!({ "tool_calls": tool_calls }).to_string()
         } else {
-            let raw = message
-                .and_then(|msg| msg.content.as_deref())
-                .unwrap_or("");
+            let raw = message.and_then(|msg| msg.content.as_deref()).unwrap_or("");
             let stripped = strip_think_blocks(raw).map_err(AttemptError::Fatal)?;
             stripped.trim().to_string()
         };
@@ -553,8 +553,11 @@ async fn pump_sse(
                             }
                         }
                         if content_bytes.saturating_add(tool_bytes) > MAX_MODEL_REPLY_BYTES {
-                            stream_failure(&sender, "local model stream exceeded the response bound")
-                                .await;
+                            stream_failure(
+                                &sender,
+                                "local model stream exceeded the response bound",
+                            )
+                            .await;
                             return;
                         }
                         saw_content = true;

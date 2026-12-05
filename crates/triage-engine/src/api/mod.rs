@@ -17,8 +17,11 @@ use sop_memory_rag::{
 };
 use tokio::net::TcpListener;
 
-use crate::agent::provider::{LocalModelClient, OpenAiCompatConfig, TriageModelClient};
+use crate::agent::provider::{
+    LocalModelClient, OpenAiCompatConfig, ProviderChain, RigAdapter, TriageModelClient,
+};
 use crate::agent::skills::SkillLoader;
+use crate::agent::tokenizer::HfTokenizerCounter;
 use crate::audit::chain::AuditStore;
 use crate::audit::events::ChainedAuditSink;
 use crate::audit::store_postgres::PostgresAuditStore;
@@ -50,6 +53,10 @@ pub const RERANKER_MODEL_PATH_ENV: &str = "TRIAGE_RERANKER_MODEL_PATH";
 pub const RERANKER_TOKENIZER_DIR_ENV: &str = "TRIAGE_RERANKER_TOKENIZER_DIR";
 pub const MODEL_BASE_URL_ENV: &str = "TRIAGE_MODEL_BASE_URL";
 pub const MODEL_NAME_ENV: &str = "TRIAGE_MODEL_NAME";
+pub const MODEL_API_KEY_ENV: &str = "TRIAGE_MODEL_API_KEY";
+pub const FALLBACK_MODEL_BASE_URL_ENV: &str = "TRIAGE_FALLBACK_MODEL_BASE_URL";
+pub const FALLBACK_MODEL_NAME_ENV: &str = "TRIAGE_FALLBACK_MODEL_NAME";
+pub const FALLBACK_MODEL_API_KEY_ENV: &str = "TRIAGE_FALLBACK_MODEL_API_KEY";
 pub const DEFAULT_MODEL_NAME: &str = "local-model";
 
 /// Builds the production stdio-independent API process: DB, auth, telemetry and the router.
@@ -109,7 +116,13 @@ pub async fn run_api() -> Result<(), TriageError> {
         limiter.clone(),
         AuthServiceConfig::from_triage_config(&config),
     )?);
-    let app_state = AppState::new(jwt, users, limiter, config.rate_limit.clone(), audit);
+    let app_state = AppState::new(
+        jwt,
+        users,
+        limiter,
+        config.rate_limit.clone(),
+        audit.clone(),
+    );
     let (retriever, vector_store) = build_retrieval_stack()?;
     let mut state = ApiState::new(app_state, config.assets_root.clone())
         .with_dependencies(documents, assets, gaps)
@@ -125,7 +138,18 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_telemetry_active(telemetry.is_active())
         .with_agent_config(config.agent.clone())
         .with_turn_timeout(std::time::Duration::from_millis(config.agent.wall_clock_ms));
-    if let Some(model) = build_model(&config)? {
+    if let Some(tokenizer_path) = &config.tokenizer_path {
+        let counter = HfTokenizerCounter::from_file(tokenizer_path)?;
+        state = state.with_token_counter(Arc::new(counter));
+    }
+    if let Some(model) = build_model_from(&ModelEnv::from_process_env(), &config, audit)? {
+        if config.llm_router_enabled {
+            let hybrid = crate::state::HybridStructuredRouter::new(
+                Arc::clone(&model),
+                std::time::Duration::from_millis(config.router_timeout_ms),
+            );
+            state = state.with_router(Arc::new(hybrid));
+        }
         state = state.with_model(model);
     }
     if let Some(soul_path) = config.soul_path.clone() {
@@ -175,24 +199,102 @@ async fn shutdown_signal() {
     }
 }
 
-/// Builds the optional triage model. Offline tests leave the env unset and keep the
-/// deterministic state-machine reply.
-fn build_model(config: &TriageConfig) -> Result<Option<Arc<dyn TriageModelClient>>, TriageError> {
-    let Some(base_url) = std::env::var(MODEL_BASE_URL_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    else {
+/// Model settings read from process environment as pure data so tests never mutate globals.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ModelEnv {
+    pub primary_base_url: Option<String>,
+    pub primary_model: Option<String>,
+    pub primary_api_key: Option<String>,
+    pub fallback_base_url: Option<String>,
+    pub fallback_model: Option<String>,
+    pub fallback_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for ModelEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelEnv")
+            .field("primary_base_url", &self.primary_base_url)
+            .field("primary_model", &self.primary_model)
+            .field(
+                "primary_api_key",
+                &self.primary_api_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("fallback_base_url", &self.fallback_base_url)
+            .field("fallback_model", &self.fallback_model)
+            .field(
+                "fallback_api_key",
+                &self.fallback_api_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .finish()
+    }
+}
+
+impl ModelEnv {
+    pub fn from_process_env() -> Self {
+        Self {
+            primary_base_url: env_nonempty(MODEL_BASE_URL_ENV),
+            primary_model: env_nonempty(MODEL_NAME_ENV),
+            primary_api_key: env_nonempty(MODEL_API_KEY_ENV),
+            fallback_base_url: env_nonempty(FALLBACK_MODEL_BASE_URL_ENV),
+            fallback_model: env_nonempty(FALLBACK_MODEL_NAME_ENV),
+            fallback_api_key: env_nonempty(FALLBACK_MODEL_API_KEY_ENV),
+        }
+    }
+}
+
+/// Builds the local-only prose model or [ProviderChain] from [ModelEnv].
+///
+/// Fails closed with `ConfigInvalid` on orphan fallback/API-key settings. Never places
+/// `JevProvider` (E1 Choice/Score) into the prose generation chain.
+pub fn build_model_from(
+    env: &ModelEnv,
+    config: &TriageConfig,
+    audit: Arc<dyn AuditSink>,
+) -> Result<Option<Arc<dyn TriageModelClient>>, TriageError> {
+    let Some(primary_url) = env.primary_base_url.as_deref() else {
+        if env.primary_model.is_some()
+            || env.primary_api_key.is_some()
+            || env.fallback_base_url.is_some()
+            || env.fallback_model.is_some()
+            || env.fallback_api_key.is_some()
+        {
+            return Err(config_invalid(
+                "TRIAGE_MODEL_BASE_URL is required when model name, API key, or fallback model settings are provided",
+            ));
+        }
         return Ok(None);
     };
-    let model_name = std::env::var(MODEL_NAME_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+    let primary_model = env
+        .primary_model
+        .clone()
         .unwrap_or_else(|| DEFAULT_MODEL_NAME.to_string());
-    let client =
-        LocalModelClient::new(OpenAiCompatConfig::new(base_url, model_name), &config.http)?;
-    Ok(Some(Arc::new(client)))
+    let mut primary_cfg = OpenAiCompatConfig::new(primary_url, primary_model.clone());
+    if let Some(key) = &env.primary_api_key {
+        primary_cfg = primary_cfg.with_api_key(key.clone());
+    }
+    let primary: Arc<dyn TriageModelClient> = Arc::new(RigAdapter::new(LocalModelClient::new(
+        primary_cfg,
+        &config.http,
+    )?));
+
+    if let Some(fallback_url) = env.fallback_base_url.as_deref() {
+        let fallback_model = env.fallback_model.clone().unwrap_or(primary_model);
+        let mut fallback_cfg = OpenAiCompatConfig::new(fallback_url, fallback_model);
+        if let Some(key) = &env.fallback_api_key {
+            fallback_cfg = fallback_cfg.with_api_key(key.clone());
+        }
+        let secondary: Arc<dyn TriageModelClient> =
+            Arc::new(LocalModelClient::new(fallback_cfg, &config.http)?);
+        let chain = ProviderChain::new(vec![primary, secondary]).with_audit(audit);
+        Ok(Some(Arc::new(chain)))
+    } else {
+        if env.fallback_model.is_some() || env.fallback_api_key.is_some() {
+            return Err(config_invalid(
+                "TRIAGE_FALLBACK_MODEL_BASE_URL is required when fallback model name or API key is set",
+            ));
+        }
+        Ok(Some(primary))
+    }
 }
 
 fn env_nonempty(name: &str) -> Option<String> {

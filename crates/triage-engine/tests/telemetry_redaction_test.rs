@@ -86,3 +86,84 @@ fn telemetry_redaction_db_query_keeps_only_the_statement_name() {
     assert_eq!(attributes[0].0, "statement_name");
     assert_eq!(attributes[0].1, "select_sop_documents");
 }
+
+#[test]
+fn telemetry_redaction_allows_numeric_genai_usage_while_dropping_secret_prompt_and_token_keys() {
+    use opentelemetry::trace::{Span, TraceContextExt, Tracer, TracerProvider};
+    use triage_engine::telemetry::{
+        llm_completion_attributes, retrieval_span_attributes, router_span_attributes,
+    };
+    use triage_engine::TokenUsage;
+
+    // Exact numeric GenAI usage keys are allowed, while raw prompt/token keys remain forbidden.
+    for allowed in [
+        "gen_ai.usage.prompt_tokens",
+        "gen_ai.usage.completion_tokens",
+        "gen_ai.usage.total_tokens",
+    ] {
+        assert!(
+            !is_forbidden_attribute(allowed),
+            "{allowed} must be allowed"
+        );
+    }
+    for blocked in [
+        "gen_ai.prompt",
+        "prompt",
+        "token",
+        "access_token",
+        "refresh_token",
+        "gen_ai.usage.prompt_tokens_raw",
+    ] {
+        assert!(
+            is_forbidden_attribute(blocked),
+            "{blocked} must stay forbidden"
+        );
+    }
+
+    let llm_attrs = llm_completion_attributes(
+        "mistral-rs-local",
+        Some(TokenUsage {
+            prompt_tokens: 120,
+            completion_tokens: 45,
+            total_tokens: 165,
+        }),
+        Some(320),
+        980,
+        2,
+    );
+    assert!(llm_attrs
+        .iter()
+        .any(|(k, v)| k == "gen_ai.usage.prompt_tokens" && v == "120"));
+    assert!(llm_attrs
+        .iter()
+        .any(|(k, v)| k == "gen_ai.usage.completion_tokens" && v == "45"));
+    assert!(llm_attrs
+        .iter()
+        .any(|(k, v)| k == "gen_ai.usage.total_tokens" && v == "165"));
+    assert!(llm_attrs
+        .iter()
+        .any(|(k, v)| k == "llm.ttft_ms" && v == "320"));
+
+    let router_attrs = router_span_attributes("INTERVIEW", None, 12);
+    assert!(router_attrs
+        .iter()
+        .any(|(k, v)| k == "router.stage" && v == "INTERVIEW"));
+    let ret_attrs = retrieval_span_attributes("matched", 3, 28);
+    assert!(ret_attrs
+        .iter()
+        .any(|(k, v)| k == "retrieval.hits" && v == "3"));
+
+    // Parent-child trace context propagation produces matching trace_id on child spans.
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    let tracer = provider.tracer("triage-engine-test");
+    let parent = tracer.start("triage.turn");
+    let parent_trace_id = parent.span_context().trace_id();
+    let parent_cx =
+        opentelemetry::Context::current().with_remote_span_context(parent.span_context().clone());
+    let child = tracer.start_with_context("llm.completion", &parent_cx);
+    assert_eq!(child.span_context().trace_id(), parent_trace_id);
+    assert_ne!(
+        child.span_context().span_id(),
+        parent.span_context().span_id()
+    );
+}

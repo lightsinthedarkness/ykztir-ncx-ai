@@ -347,7 +347,11 @@ async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_a
         .await
         .expect("classify");
     assert_eq!(refused.refusal, Some(RefusalKind::ExecutionRequest));
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "LLM must not run on heuristic refusal");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "LLM must not run on heuristic refusal"
+    );
 
     // 2. Paraphrased Indonesian slots + <think> wrapper + 200 KiB log_paste cap + secret scrub.
     let calls2 = Arc::new(AtomicUsize::new(0));
@@ -375,7 +379,10 @@ async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_a
     assert_eq!(extracted.patch.environment, Some(Environment::Prod));
     assert_eq!(extracted.patch.component.as_deref(), Some("OHS Wallet"));
     let sym = extracted.patch.symptom.expect("symptom");
-    assert!(!sym.contains("supersecret"), "extracted symptom must be scrubbed: {sym}");
+    assert!(
+        !sym.contains("supersecret"),
+        "extracted symptom must be scrubbed: {sym}"
+    );
     assert!(extracted.error_codes.contains(&"ORA-01017".to_string()));
     let sent_prompt = &seen2.lock().await[0].messages[0].content;
     assert!(
@@ -414,8 +421,14 @@ async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_a
         Some(Confirmation::No),
         "LLM must NEVER override heuristic Confirmation::No to Yes"
     );
-    assert_eq!(confirm_no.patch.segment, None, "existing segment must not be overwritten");
-    assert_eq!(confirm_no.patch.environment, None, "existing env must not be overwritten");
+    assert_eq!(
+        confirm_no.patch.segment, None,
+        "existing segment must not be overwritten"
+    );
+    assert_eq!(
+        confirm_no.patch.environment, None,
+        "existing env must not be overwritten"
+    );
 
     // 4. Timeout and malformed JSON gracefully fall back to HeuristicRouter.
     let timeout_model = Arc::new(ScriptedRouterModel {

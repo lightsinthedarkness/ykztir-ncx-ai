@@ -169,9 +169,9 @@ fn merge_decisions(
     // 2. Confirmation guard: only allowed in Confirm, never override heuristic No -> Yes.
     let confirmation = if request.stage != TriageStage::Confirm {
         None
-    } else if heuristic.confirmation == Some(Confirmation::No) {
-        Some(Confirmation::No)
-    } else if llm.confirmation == Some(Confirmation::No) {
+    } else if heuristic.confirmation == Some(Confirmation::No)
+        || llm.confirmation == Some(Confirmation::No)
+    {
         Some(Confirmation::No)
     } else if heuristic.confirmation == Some(Confirmation::Yes) {
         Some(Confirmation::Yes)

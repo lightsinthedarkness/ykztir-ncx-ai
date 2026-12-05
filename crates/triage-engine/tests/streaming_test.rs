@@ -10,8 +10,8 @@ use triage_engine::agent::provider::{
 };
 use triage_engine::{
     strip_think_blocks, AgentLoop, AgentLoopConfig, InMemoryAuditSink, LoopClock, LoopToolExecutor,
-    LoopToolResult, OutboundClientConfig, SecretStreamScrubber, ThinkStripper, TokenSink,
-    ToolCall, ToolCallParser, ToolSpec, TriageError, TriageErrorCode, TriageStage, TurnInput,
+    LoopToolResult, OutboundClientConfig, SecretStreamScrubber, ThinkStripper, TokenSink, ToolCall,
+    ToolCallParser, ToolSpec, TriageError, TriageErrorCode, TriageStage, TurnInput,
 };
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -442,7 +442,11 @@ fn think_stripper_handles_split_deltas_utf8_placeholders_and_overflow() {
     // Uppercase <THINK> and unclosed <think> tail are suppressed without leaking.
     let mut unclosed = ThinkStripper::new();
     let mut out = unclosed.push("Halo ").expect("before");
-    out.push_str(&unclosed.push("<THINK>secret internal reasoning").expect("inside"));
+    out.push_str(
+        &unclosed
+            .push("<THINK>secret internal reasoning")
+            .expect("inside"),
+    );
     out.push_str(&unclosed.finish().expect("finish"));
     assert_eq!(out, "Halo ");
 
@@ -495,7 +499,10 @@ async fn stream_captures_usage_ignores_reasoning_and_assembles_oob_tool_calls() 
     while let Some(item) = stream.next_chunk().await {
         deltas.push(item.expect("no stream error"));
     }
-    assert!(deltas.is_empty(), "reasoning_content must never leak as prose");
+    assert!(
+        deltas.is_empty(),
+        "reasoning_content must never leak as prose"
+    );
     assert_eq!(
         stream.reported_usage(),
         Some(TokenUsage {
@@ -510,8 +517,7 @@ async fn stream_captures_usage_ignores_reasoning_and_assembles_oob_tool_calls() 
 
     // Verify wire request serialized tools, tool_choice, response_format, stream_options.
     let sent = server.received_requests().await.expect("requests");
-    let sent_body: serde_json::Value =
-        serde_json::from_slice(&sent[0].body).expect("request json");
+    let sent_body: serde_json::Value = serde_json::from_slice(&sent[0].body).expect("request json");
     assert_eq!(sent_body["tool_choice"], "auto");
     assert_eq!(sent_body["tools"][0]["function"]["name"], "sop_search");
     assert_eq!(sent_body["response_format"]["type"], "json_schema");
@@ -634,7 +640,10 @@ async fn agent_loop_streaming_strips_qwen3_think_and_executes_oob_tool_call_with
 
     let emitted = sink.deltas.concat();
     assert!(!emitted.contains("<think>"), "think leaked: {emitted}");
-    assert!(!emitted.contains("tool_calls"), "raw tool json leaked: {emitted}");
+    assert!(
+        !emitted.contains("tool_calls"),
+        "raw tool json leaked: {emitted}"
+    );
     assert!(emitted.contains("Langkah verifikasi manual OHS."));
     assert_eq!(outcome.observations.len(), 1);
     assert!(outcome.observations[0].ok);

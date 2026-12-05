@@ -658,7 +658,10 @@ async fn kv_cache_system_prompt_is_byte_identical_across_stages_and_interview_bl
     .with_system_prefix("<immutable_soul>Zero DB</immutable_soul>");
 
     let interview_outcome = engine
-        .run_turn(&TurnInput::new("Halo butuh bantuan", TriageStage::Interview))
+        .run_turn(&TurnInput::new(
+            "Halo butuh bantuan",
+            TriageStage::Interview,
+        ))
         .await
         .expect("interview turn succeeds after ToolNotAllowed observation");
     assert_eq!(

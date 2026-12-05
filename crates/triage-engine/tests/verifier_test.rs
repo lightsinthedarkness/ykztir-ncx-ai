@@ -337,6 +337,7 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
             Ok("Slot lengkap.".to_string()),
             Ok("Draft analisis OHS dengan langkah tidak resmi.".to_string()),
             Ok("Verdict final OHS.".to_string()),
+            Ok("Follow-up verdict.".to_string()),
         ],
         Duration::ZERO,
     ));
@@ -377,6 +378,7 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         .with_auth_service(auth_service)
         .with_model(triage_model)
         .with_grounding_verifier(verifier);
+    let temporal_memory = state.temporal_memory.clone();
     let app = router(state);
 
     let req = Request::builder()
@@ -478,6 +480,35 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         "CONFIRM -> VERDICT critic must receive confirmed_analysis_excerpt: {verdict_critic_prompt}"
     );
     assert!(verdict_critic_prompt.contains("Analisis terverifikasi"));
+
+    // Turn 4 (VERDICT follow-up): must NOT re-trigger verifier or duplicate incident_summary episode.
+    let turn4 = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/api/v1/sessions/{session_id}/messages?stream=false"
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"content": "terima kasih, ada catatan tambahan?"}).to_string(),
+        ))
+        .expect("turn4");
+    let r4 = app.clone().oneshot(turn4).await.expect("r4");
+    assert_eq!(r4.status(), StatusCode::OK);
+    assert_eq!(verifier_model.calls.load(Ordering::SeqCst), 3);
+
+    // Exactly 1 F7 incident_summary episode distilled on CONFIRM -> VERDICT (never duplicated on follow-up).
+    let eps = temporal_memory
+        .list_episodes(triage_engine::memory::EpisodeListFilter {
+            episode_kind: Some(triage_engine::memory::EpisodeKind::IncidentSummary),
+            segment: Some(SopSegment::Ebis),
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("list incident episodes");
+    assert_eq!(eps.items.len(), 1);
+    assert_eq!(eps.items[0].source_ref, format!("session:{session_id}"));
 
     // Audit recorded 2 GroundingVerified events (ANALYZE->CONFIRM and CONFIRM->VERDICT) with zero raw text.
     let events = audit.events().await;

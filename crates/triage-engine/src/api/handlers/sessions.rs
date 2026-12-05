@@ -1168,6 +1168,44 @@ async fn run_turn(
                     .with_request_id(request_id),
                 )
                 .await?;
+            // Distill confirmed CONFIRM -> VERDICT outcome into F7 bi-temporal memory once,
+            // non-fatally (skipping VERDICT follow-ups and refusal turns per spec §5.2).
+            if previous_stage == TriageStage::Confirm && decision.refusal.is_none() {
+                if let Some(vk) = triage.verdict_kind {
+                    let cited_docs: Vec<(String, i32)> = citations
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.doc_id.clone(),
+                                i32::try_from(c.doc_version.get()).unwrap_or(1),
+                            )
+                        })
+                        .collect();
+                    let sync_input = crate::memory::IncidentSummarySyncInput {
+                        session_id: session.session_id,
+                        segment: triage.slots.segment.unwrap_or(SopSegment::General),
+                        verdict_kind: vk,
+                        symptom: triage.slots.symptom.clone(),
+                        component: triage.slots.component.clone(),
+                        error_codes: decision.error_codes.clone(),
+                        cited_docs,
+                        reply_excerpt: reply.clone(),
+                        valid_at: now,
+                        actor_user_id: Some(principal.user_id),
+                        request_id: Some(request_id.to_string()),
+                    };
+                    if let Err(err) = state
+                        .temporal_memory
+                        .sync_incident_summary(sync_input)
+                        .await
+                    {
+                        tracing::warn!(
+                            error_code = err.code.as_str(),
+                            "incident summary episodic distillation skipped"
+                        );
+                    }
+                }
+            }
         }
         if let Some(v_out) = &verification_outcome {
             state

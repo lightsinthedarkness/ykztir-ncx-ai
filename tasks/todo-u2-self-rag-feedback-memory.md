@@ -8,10 +8,10 @@
 - [x] Gate G1 v2 re-audit confirming all `C1`–`C2`, `R1`–`R4`, `M1`–`M4` closed (`38cd4417` → `APPROVED_WITH_MINOR_NOTES`)
 
 ## Implementation Checklist (Strict Sequential TDD)
-- [ ] **Task 0:** OOS `domain_pack` vs `sop` retrieval admission guard (`SopMemoryConfig` + exhaustive `match` in `HybridRetriever` + unit/retrieval gate tests)
-- [ ] **Task 1:** Self-RAG Grounding Verifier Critic (`verifier.rs` w/ required `grounded`, monotonic `claims_direct_execution`, turn-budget clamp, `ANALYZE -> CONFIRM` + `CONFIRM -> VERDICT` triggers, single post-commit SSE emission, `triage.verifier` span, `GroundingVerified` audit + tests)
-- [ ] **Task 2:** User Feedback (`👍/👎` + scrubbed note) Loop (`0010_triage_feedback.sql` w/ `CHECK`, `FeedbackRepository` InMemory+Sqlx, session/admin REST handlers, `AuditEventKind::FeedbackSubmitted`, `useTriageSession.ts` `turn_index` reconciliation + `FeedbackControls.tsx` + 6/6 `web/` gates)
-- [ ] **Task 3:** Automatic scrubbed episodic distillation on `CONFIRM -> VERDICT` into F7 `temporal_episodes` (`IncidentSummarySyncInput`, `sync_incident_summary` w/ templated edge facts & `<= 32` cap & `invalidate_active_doc_id: None`, non-fatal post-commit wiring in `sessions.rs` + tests)
+- [x] **Task 0:** OOS `domain_pack` vs `sop` retrieval admission guard (`SopMemoryConfig` + exhaustive `match` in `HybridRetriever` + unit/retrieval gate tests, 35/35 PASS)
+- [x] **Task 1:** Self-RAG Grounding Verifier Critic (`verifier.rs` w/ required `grounded`, monotonic `claims_direct_execution`, turn-budget clamp, `ANALYZE -> CONFIRM` + `CONFIRM -> VERDICT` triggers, single post-commit SSE emission, `triage.verifier` span, `GroundingVerified` audit + 61/61 PASS)
+- [x] **Task 2:** User Feedback (`👍/👎` + scrubbed note) Loop (`0010_triage_feedback.sql` w/ `CHECK`, `FeedbackRepository` InMemory+Sqlx, session/admin REST handlers, `AuditEventKind::FeedbackSubmitted`, `useTriageSession.ts` `turn_index` reconciliation + `FeedbackControls.tsx` + 6/6 `web/` gates 278/278 PASS + `postgres_live_test` 13/13 PASS)
+- [x] **Task 3:** Automatic scrubbed episodic distillation on `CONFIRM -> VERDICT` into F7 `temporal_episodes` (`IncidentSummarySyncInput`, `sync_incident_summary` w/ templated edge facts & `<= 32` cap & `invalidate_active_doc_id: None`, non-fatal post-commit wiring in `sessions.rs` + 42/42 PASS)
 
 ## Final Review & Ship Gates
 - [ ] Whole-branch fresh-context adversarial review (`code-reviewer`, Rust + `web/`) → fix findings via TDD → re-audit `APPROVED`

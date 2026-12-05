@@ -29,6 +29,11 @@ use crate::memory::{
 pub const MAX_ERROR_TOKENS_PER_REVISION: usize = 32;
 pub const MAX_PROMPT_PROVENANCE_ITEMS: usize = 5;
 pub const MAX_PROMPT_PROVENANCE_CHARS: usize = 1_500;
+pub const MAX_INCIDENT_CITED_DOCS: usize = 5;
+pub const MAX_INCIDENT_ERROR_CODES: usize = 8;
+pub const MAX_INCIDENT_EDGES: usize = 32;
+pub const MAX_INCIDENT_COMPONENT_CHARS: usize = 64;
+pub const MAX_INCIDENT_EXCERPT_CHARS: usize = 600;
 
 #[derive(Debug, Clone)]
 pub struct SopRevisionSyncInput {
@@ -73,6 +78,23 @@ pub struct EvalProvenanceSyncInput {
     pub valid_at: DateTime<Utc>,
 }
 
+/// Scrubbed episodic summary distilled automatically when a triage session reaches `VERDICT`
+/// from `CONFIRM` (F10-u2-self-rag-feedback-memory, spec §5).
+#[derive(Debug, Clone)]
+pub struct IncidentSummarySyncInput {
+    pub session_id: Uuid,
+    pub segment: SopSegment,
+    pub verdict_kind: crate::state::VerdictKind,
+    pub symptom: Option<String>,
+    pub component: Option<String>,
+    pub error_codes: Vec<String>,
+    pub cited_docs: Vec<(String, i32)>,
+    pub reply_excerpt: String,
+    pub valid_at: DateTime<Utc>,
+    pub actor_user_id: Option<Uuid>,
+    pub request_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProvenanceQueryInput {
     pub q: Option<String>,
@@ -108,6 +130,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn sanitize_single_line_component(raw: &str) -> Option<String> {
+    let scrubbed = scrub_secrets(raw);
+    let collapsed: String = scrubbed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, MAX_INCIDENT_COMPONENT_CHARS))
+    }
 }
 
 /// Deterministic extractor for NCX error codes and Siebel/Oracle table identifiers
@@ -614,6 +653,269 @@ impl TemporalMemoryService {
                 episode_kind: EpisodeKind::EvalProvenance,
                 segment: ep_segment,
                 role_acl: MemoryRoleAcl::AdminOnly,
+                source_ref,
+                summary,
+                valid_at: input.valid_at,
+                created_at: Utc::now(),
+                sidecar_synced: false,
+                content_sha256,
+            };
+            self.best_effort_sidecar_sync(&ep).await;
+        }
+        Ok(outcome)
+    }
+
+    /// Distills a confirmed `VERDICT` triage outcome into an append-only F7 `incident_summary`
+    /// episode (`all_office`) with strictly templated, injection-free graph edges and bounded fan-out.
+    pub async fn sync_incident_summary(
+        &self,
+        input: IncidentSummarySyncInput,
+    ) -> Result<RecordEpisodeOutcome, TriageError> {
+        let seg_str = segment_as_str(input.segment);
+        let verdict_str = input.verdict_kind.as_str();
+        let source_ref = truncate_chars(
+            &format!("session:{}", input.session_id),
+            MAX_SOURCE_REF_CHARS,
+        );
+
+        let scrubbed_symptom = input
+            .symptom
+            .as_deref()
+            .map(|s| truncate_chars(scrub_secrets(s).trim(), 300))
+            .filter(|s| !s.is_empty());
+        let clean_component = input
+            .component
+            .as_deref()
+            .and_then(sanitize_single_line_component);
+        let scrubbed_excerpt = truncate_chars(
+            scrub_secrets(&input.reply_excerpt).trim(),
+            MAX_INCIDENT_EXCERPT_CHARS,
+        );
+
+        // Deduplicate & validate cited docs against DB CHECK bounds (doc_id <= 64, doc_version >= 1).
+        let mut vetted_docs: Vec<(String, i32)> = Vec::new();
+        let mut seen_docs = BTreeSet::new();
+        for (raw_doc_id, ver) in &input.cited_docs {
+            let trimmed = raw_doc_id.trim();
+            if trimmed.is_empty() || *ver < 1 {
+                continue;
+            }
+            let doc_id = truncate_chars(&scrub_secrets(trimmed), MAX_DOC_ID_CHARS);
+            if doc_id.is_empty() {
+                continue;
+            }
+            if seen_docs.insert((doc_id.clone(), *ver)) {
+                vetted_docs.push((doc_id, *ver));
+                if vetted_docs.len() >= MAX_INCIDENT_CITED_DOCS {
+                    break;
+                }
+            }
+        }
+
+        // Only canonical NCX error/table tokens (`ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*`) enter graph entities.
+        let mut token_sources = Vec::new();
+        if let Some(sym) = &scrubbed_symptom {
+            token_sources.push(sym.clone());
+        }
+        if !scrubbed_excerpt.is_empty() {
+            token_sources.push(scrubbed_excerpt.clone());
+        }
+        for code in &input.error_codes {
+            token_sources.push(code.clone());
+        }
+        let mut vetted_codes = extract_ncx_error_tokens(&token_sources);
+        vetted_codes.truncate(MAX_INCIDENT_ERROR_CODES);
+
+        // Episode summary stays in temporal_episodes.summary (never interpolated into cross-user edge facts).
+        let mut summary_parts = vec![format!(
+            "Ringkasan insiden sesi {} ({seg_str}, verdict={verdict_str}).",
+            input.session_id
+        )];
+        if let Some(comp) = &clean_component {
+            summary_parts.push(format!("Komponen: {comp}."));
+        }
+        if let Some(sym) = &scrubbed_symptom {
+            summary_parts.push(format!("Gejala: {sym}."));
+        }
+        if !vetted_codes.is_empty() {
+            summary_parts.push(format!("Kode NCX: {}.", vetted_codes.join(", ")));
+        }
+        if !vetted_docs.is_empty() {
+            let refs: Vec<String> = vetted_docs
+                .iter()
+                .map(|(doc, ver)| format!("{doc} v{ver}"))
+                .collect();
+            summary_parts.push(format!("Sitasi SOP: {}.", refs.join(", ")));
+        }
+        if !scrubbed_excerpt.is_empty() {
+            summary_parts.push(format!("Ringkasan: {scrubbed_excerpt}"));
+        }
+        let summary = truncate_chars(&scrub_secrets(&summary_parts.join(" ")), MAX_SUMMARY_CHARS);
+        let content_sha256 = sha256_hex(summary.as_bytes());
+
+        let seg_entity = NewTemporalEntity {
+            entity_kind: EntityKind::Segment,
+            canonical_key: format!("seg:{seg_str}"),
+            display_name: seg_str.to_string(),
+            segment: input.segment,
+        };
+
+        // Build strictly templated edges from vetted identifiers only (capped at MAX_INCIDENT_EDGES).
+        let mut edges = Vec::new();
+        let mut push_edge = |edge: NewTemporalEdge| {
+            if edges.len() < MAX_INCIDENT_EDGES {
+                edges.push(edge);
+            }
+        };
+
+        if !vetted_docs.is_empty() {
+            for (doc_id, doc_version) in &vetted_docs {
+                let doc_entity = NewTemporalEntity {
+                    entity_kind: EntityKind::SopDocument,
+                    canonical_key: truncate_chars(
+                        &format!("sop:{doc_id}"),
+                        MAX_CANONICAL_KEY_CHARS,
+                    ),
+                    display_name: truncate_chars(doc_id, MAX_DISPLAY_NAME_CHARS),
+                    segment: input.segment,
+                };
+                push_edge(NewTemporalEdge {
+                    source: doc_entity.clone(),
+                    target: seg_entity.clone(),
+                    relation: TemporalRelation::AppliesToSegment,
+                    fact: truncate_chars(
+                        &format!(
+                            "Incident verdict ({verdict_str}) in segment {seg_str} cited SOP {doc_id} v{doc_version}"
+                        ),
+                        MAX_FACT_CHARS,
+                    ),
+                    doc_id: Some(doc_id.clone()),
+                    doc_version: Some(*doc_version),
+                    segment: input.segment,
+                    role_acl: MemoryRoleAcl::AllOffice,
+                    valid_at: input.valid_at,
+                });
+                for code in &vetted_codes {
+                    push_edge(NewTemporalEdge {
+                        source: doc_entity.clone(),
+                        target: NewTemporalEntity {
+                            entity_kind: EntityKind::ErrorCode,
+                            canonical_key: truncate_chars(
+                                &format!("err:{code}"),
+                                MAX_CANONICAL_KEY_CHARS,
+                            ),
+                            display_name: truncate_chars(code, MAX_DISPLAY_NAME_CHARS),
+                            segment: input.segment,
+                        },
+                        relation: TemporalRelation::ReferencesErrorCode,
+                        fact: truncate_chars(
+                            &format!(
+                                "Incident ({verdict_str}, {seg_str}) linked SOP {doc_id} v{doc_version} to {code}"
+                            ),
+                            MAX_FACT_CHARS,
+                        ),
+                        doc_id: Some(doc_id.clone()),
+                        doc_version: Some(*doc_version),
+                        segment: input.segment,
+                        role_acl: MemoryRoleAcl::AllOffice,
+                        valid_at: input.valid_at,
+                    });
+                }
+                if let Some(comp) = &clean_component {
+                    push_edge(NewTemporalEdge {
+                        source: doc_entity,
+                        target: NewTemporalEntity {
+                            entity_kind: EntityKind::Component,
+                            canonical_key: truncate_chars(
+                                &format!("comp:{}", comp.to_ascii_lowercase()),
+                                MAX_CANONICAL_KEY_CHARS,
+                            ),
+                            display_name: truncate_chars(comp, MAX_DISPLAY_NAME_CHARS),
+                            segment: input.segment,
+                        },
+                        relation: TemporalRelation::TargetsComponent,
+                        fact: truncate_chars(
+                            &format!(
+                                "Incident ({verdict_str}, {seg_str}) cited SOP {doc_id} v{doc_version} for component {comp}"
+                            ),
+                            MAX_FACT_CHARS,
+                        ),
+                        doc_id: Some(doc_id.clone()),
+                        doc_version: Some(*doc_version),
+                        segment: input.segment,
+                        role_acl: MemoryRoleAcl::AllOffice,
+                        valid_at: input.valid_at,
+                    });
+                }
+            }
+        } else {
+            for code in &vetted_codes {
+                push_edge(NewTemporalEdge {
+                    source: NewTemporalEntity {
+                        entity_kind: EntityKind::ErrorCode,
+                        canonical_key: truncate_chars(
+                            &format!("err:{code}"),
+                            MAX_CANONICAL_KEY_CHARS,
+                        ),
+                        display_name: truncate_chars(code, MAX_DISPLAY_NAME_CHARS),
+                        segment: input.segment,
+                    },
+                    target: seg_entity.clone(),
+                    relation: TemporalRelation::AppliesToSegment,
+                    fact: truncate_chars(
+                        &format!(
+                            "Unmatched incident ({verdict_str}) in segment {seg_str} reported error {code}"
+                        ),
+                        MAX_FACT_CHARS,
+                    ),
+                    doc_id: None,
+                    doc_version: None,
+                    segment: input.segment,
+                    role_acl: MemoryRoleAcl::AllOffice,
+                    valid_at: input.valid_at,
+                });
+            }
+        }
+
+        let episode_id = Uuid::new_v4();
+        let outcome = self
+            .repo
+            .record_episode(RecordEpisodeInput {
+                episode_id,
+                episode_kind: EpisodeKind::IncidentSummary,
+                segment: input.segment,
+                role_acl: MemoryRoleAcl::AllOffice,
+                source_ref: source_ref.clone(),
+                summary: summary.clone(),
+                valid_at: input.valid_at,
+                content_sha256: content_sha256.clone(),
+                invalidate_active_doc_id: None,
+                edges,
+            })
+            .await?;
+
+        if outcome.inserted {
+            let _ = self
+                .audit
+                .append(AuditEvent {
+                    kind: AuditEventKind::TemporalEpisodeRecorded,
+                    actor_user_id: input.actor_user_id,
+                    request_id: input.request_id,
+                    detail: json!({
+                        "episode_id": outcome.episode_id,
+                        "episode_kind": "incident_summary",
+                        "session_id": input.session_id,
+                        "verdict_kind": verdict_str,
+                        "created_edges": outcome.created_edges,
+                    }),
+                })
+                .await;
+
+            let ep = TemporalEpisode {
+                episode_id: outcome.episode_id,
+                episode_kind: EpisodeKind::IncidentSummary,
+                segment: input.segment,
+                role_acl: MemoryRoleAcl::AllOffice,
                 source_ref,
                 summary,
                 valid_at: input.valid_at,

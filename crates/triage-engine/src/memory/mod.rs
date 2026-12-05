@@ -360,8 +360,9 @@ pub use graphiti_http::{
 pub use repo_memory::InMemoryTemporalMemoryRepository;
 pub use repo_postgres::SqlxTemporalMemoryRepository;
 pub use service::{
-    extract_ncx_error_tokens, EvalProposalProvenance, EvalProvenanceSyncInput, MemoryHealthReport,
-    ProvenanceQueryInput, SopArchiveSyncInput, SopRevisionSyncInput, TemporalMemoryService,
+    extract_ncx_error_tokens, EvalProposalProvenance, EvalProvenanceSyncInput,
+    IncidentSummarySyncInput, MemoryHealthReport, ProvenanceQueryInput, SopArchiveSyncInput,
+    SopRevisionSyncInput, TemporalMemoryService,
 };
 
 #[cfg(test)]

@@ -285,7 +285,7 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
     let refresh = Arc::new(InMemoryRefreshTokenRepository::new());
     let jwt = Arc::new(
         JwtSigner::new(JwtConfig {
-            secret: "0123456789abcdef0123456789abcdef".to_string(),
+            secret: "v".repeat(32),
             issuer: "ykztir-ncx-ai".to_string(),
             audience: "triage-api".to_string(),
             access_token_ttl_secs: 900,

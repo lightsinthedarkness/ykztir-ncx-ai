@@ -56,7 +56,7 @@ async fn setup() -> FeedbackHarness {
     ]));
     let jwt = Arc::new(
         JwtSigner::new(JwtConfig {
-            secret: "0123456789abcdef0123456789abcdef".to_string(),
+            secret: "f".repeat(32),
             issuer: "ykztir-ncx-ai".to_string(),
             audience: "triage-api".to_string(),
             access_token_ttl_secs: 900,

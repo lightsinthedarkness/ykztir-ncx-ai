@@ -13,8 +13,8 @@ use crate::error::{TriageError, TriageErrorCode};
 
 use super::local::LocalModelClient;
 use super::{
-    ChatMessage, ChatRole, CompletionRequest, CompletionResponse, TriageModelClient,
-    PROVIDER_LOCAL_RIG,
+    ChatMessage, ChatRole, CompletionRequest, CompletionResponse, CompletionStream,
+    TriageModelClient, PROVIDER_LOCAL_RIG,
 };
 
 pub struct RigAdapter {
@@ -105,7 +105,23 @@ impl RigAdapter {
             messages,
             max_tokens,
             temperature,
+            tools: Vec::new(),
+            response_format: None,
         })
+    }
+
+    fn normalize(&self, request: CompletionRequest) -> Result<CompletionRequest, TriageError> {
+        let rig = Self::build_rig_request(&request);
+        rig.validate_message_content().map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "rig request failed its message-content validation",
+            )
+        })?;
+        let mut normalized = Self::from_rig_request(&rig, request.max_tokens, request.temperature)?;
+        normalized.tools = request.tools;
+        normalized.response_format = request.response_format;
+        Ok(normalized)
     }
 }
 
@@ -119,17 +135,19 @@ impl TriageModelClient for RigAdapter {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, TriageError> {
-        let rig = Self::build_rig_request(&request);
-        rig.validate_message_content().map_err(|_| {
-            TriageError::new(
-                TriageErrorCode::InvalidArgument,
-                "rig request failed its message-content validation",
-            )
-        })?;
-        let normalized = Self::from_rig_request(&rig, request.max_tokens, request.temperature)?;
+        let normalized = self.normalize(request)?;
         let mut response = self.inner.complete(normalized).await?;
         response.provider_id = PROVIDER_LOCAL_RIG.to_string();
         Ok(response)
+    }
+
+    async fn complete_stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, TriageError> {
+        let normalized = self.normalize(request)?;
+        let stream = self.inner.complete_stream(normalized).await?;
+        Ok(stream.with_provider_id(PROVIDER_LOCAL_RIG))
     }
 
     async fn health(&self) -> Result<(), TriageError> {

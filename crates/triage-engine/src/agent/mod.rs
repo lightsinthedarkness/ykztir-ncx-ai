@@ -13,6 +13,7 @@ pub mod provider;
 pub mod receipts;
 pub mod skills;
 pub mod stream_scrubber;
+pub mod think_filter;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -35,8 +36,9 @@ pub use parser::{
 };
 pub use provider::{
     optional_jev_hop, ChatMessage, ChatRole, CompletionRequest, CompletionResponse,
-    CompletionStream, JevProvider, LocalModelClient, OpenAiCompatConfig, ProviderChain,
-    ProviderFallback, RigAdapter, TriageModelClient, DEFAULT_MAX_TOKENS, PROVIDER_JEV,
+    CompletionStream, JevProvider, LocalModelClient, OpenAiCompatConfig, OpenAiFunctionDef,
+    OpenAiToolDef, ProviderChain, ProviderFallback, ResponseFormat, RigAdapter, StreamSideChannel,
+    TokenUsage, TriageModelClient, DEFAULT_MAX_TOKENS, PROVIDER_CHAIN, PROVIDER_JEV,
     PROVIDER_LOCAL_OPENAI, PROVIDER_LOCAL_RIG, STREAM_CHANNEL_CAPACITY,
 };
 pub use receipts::{ReceiptChain, ToolReceipt};
@@ -47,6 +49,7 @@ pub use skills::{
     MAX_SOUL_BYTES,
 };
 pub use stream_scrubber::{SecretStreamScrubber, FLUSH_TAIL_GUARD_CHARS, MAX_PENDING_CHARS};
+pub use think_filter::{strip_think_blocks, ThinkStripper, MAX_THINK_BYTES};
 
 /// A tool observation is always short, scrubbed and actionable (spec §6.4).
 pub const MAX_OBSERVATION_MESSAGE_CHARS: usize = 500;

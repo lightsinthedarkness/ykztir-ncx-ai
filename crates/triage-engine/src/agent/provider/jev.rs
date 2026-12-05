@@ -55,6 +55,7 @@ impl TriageModelClient for JevProvider {
             provider_id: PROVIDER_JEV.to_string(),
             content: answer.content,
             estimated_tokens,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }

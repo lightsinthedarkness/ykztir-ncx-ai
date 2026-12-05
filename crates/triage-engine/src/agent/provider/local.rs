@@ -4,22 +4,28 @@
 //! repaired by retrying once (spec §6.6), and transport/5xx failures go straight to the
 //! provider chain so the next hop can answer.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use crate::agent::think_filter::strip_think_blocks;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
 
 use super::{
-    CompletionRequest, CompletionResponse, CompletionStream, TriageModelClient,
-    PROVIDER_LOCAL_OPENAI,
+    CompletionRequest, CompletionResponse, CompletionStream, ResponseFormat, StreamSideChannel,
+    TokenUsage, TriageModelClient, PROVIDER_LOCAL_OPENAI,
 };
 
 pub const DEFAULT_COMPLETION_PATH: &str = "/v1/chat/completions";
 pub const DEFAULT_HEALTH_PATH: &str = "/health";
 pub const MAX_MODEL_REPLY_BYTES: usize = 256 * 1024;
+/// Hard bound on distinct `delta.tool_calls[i].index` entries accumulated during streaming.
+pub const MAX_ACCUMULATED_TOOL_CALLS: usize = 8;
 /// Hard bound on the raw SSE bytes (JSON framing and keepalives included). The assistant
 /// content has its own, tighter bound equal to `MAX_MODEL_REPLY_BYTES`: bounding the wire
 /// at the content size would reject a perfectly valid answer because every token also
@@ -117,18 +123,45 @@ struct ChatChoice {
 struct ChatReplyMessage {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default, rename = "reasoning_content")]
+    _reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatUsage {
     #[serde(default)]
+    prompt_tokens: Option<u32>,
+    #[serde(default)]
+    completion_tokens: Option<u32>,
+    #[serde(default)]
     total_tokens: Option<u32>,
+}
+
+impl ChatUsage {
+    fn to_token_usage(&self) -> Option<TokenUsage> {
+        let prompt = self.prompt_tokens.unwrap_or(0);
+        let completion = self.completion_tokens.unwrap_or(0);
+        let total = self.total_tokens.unwrap_or_else(|| prompt.saturating_add(completion));
+        if prompt == 0 && completion == 0 && total == 0 {
+            None
+        } else {
+            Some(TokenUsage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                total_tokens: total,
+            })
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct StreamResponse {
     #[serde(default)]
     choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<ChatUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,9 +171,38 @@ struct StreamChoice {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct StreamToolFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct StreamToolCallDelta {
+    #[serde(default)]
+    index: u32,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<StreamToolFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct StreamDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default, rename = "reasoning_content")]
+    _reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<StreamToolCallDelta>>,
+}
+
+#[derive(Debug, Default)]
+struct AccumulatedToolCall {
+    id: Option<String>,
+    name: String,
+    arguments: String,
 }
 
 enum AttemptError {
@@ -198,14 +260,37 @@ impl LocalModelClient {
                 "content": message.content,
             }));
         }
-        let mut body = serde_json::json!({
+        let mut body = json!({
             "model": self.config.model,
             "messages": messages,
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
         });
+        if !request.tools.is_empty() {
+            body["tools"] = json!(request.tools);
+            body["tool_choice"] = json!("auto");
+        }
+        if let Some(format) = &request.response_format {
+            match format {
+                ResponseFormat::JsonSchema {
+                    name,
+                    schema,
+                    strict,
+                } => {
+                    body["response_format"] = json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": name,
+                            "schema": schema,
+                            "strict": strict,
+                        }
+                    });
+                }
+            }
+        }
         if stream {
-            body["stream"] = serde_json::json!(true);
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({ "include_usage": true });
         }
         body
     }
@@ -242,7 +327,10 @@ impl LocalModelClient {
         Ok(response)
     }
 
-    async fn post_once(&self, request: &CompletionRequest) -> Result<(String, u32), AttemptError> {
+    async fn post_once(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<(String, u32, Option<TokenUsage>), AttemptError> {
         let url = format!(
             "{}{DEFAULT_COMPLETION_PATH}",
             self.config.base_url.trim_end_matches('/')
@@ -275,23 +363,29 @@ impl LocalModelClient {
             })?;
         let parsed: ChatResponse = serde_json::from_slice(&bytes)
             .map_err(|_| AttemptError::retryable("local model reply was not valid JSON"))?;
-        let content = parsed
-            .choices
-            .first()
-            .and_then(|choice| choice.message.content.as_deref())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let message = parsed.choices.first().map(|choice| &choice.message);
+        let content = if let Some(tool_calls) = message
+            .and_then(|msg| msg.tool_calls.as_ref())
+            .filter(|calls| !calls.is_empty())
+        {
+            json!({ "tool_calls": tool_calls }).to_string()
+        } else {
+            let raw = message
+                .and_then(|msg| msg.content.as_deref())
+                .unwrap_or("");
+            let stripped = strip_think_blocks(raw).map_err(AttemptError::Fatal)?;
+            stripped.trim().to_string()
+        };
         if content.is_empty() {
             return Err(AttemptError::retryable(
                 "local model reply carried no assistant content",
             ));
         }
-        let tokens = parsed
-            .usage
-            .and_then(|usage| usage.total_tokens)
+        let usage = parsed.usage.as_ref().and_then(ChatUsage::to_token_usage);
+        let tokens = usage
+            .map(|u| u.total_tokens)
             .unwrap_or_else(|| estimate_tokens(&content));
-        Ok((content, tokens))
+        Ok((content, tokens, usage))
     }
 }
 
@@ -308,11 +402,12 @@ impl TriageModelClient for LocalModelClient {
         let mut attempts = 0u8;
         loop {
             match self.post_once(&request).await {
-                Ok((content, tokens)) => {
+                Ok((content, tokens, usage)) => {
                     return Ok(CompletionResponse {
                         provider_id: PROVIDER_LOCAL_OPENAI.to_string(),
                         content,
                         estimated_tokens: tokens,
+                        usage,
                         fallbacks: Vec::new(),
                     })
                 }
@@ -332,9 +427,9 @@ impl TriageModelClient for LocalModelClient {
         request: CompletionRequest,
     ) -> Result<CompletionStream, TriageError> {
         let response = self.open_stream(&request).await?;
-        let (sender, stream) = CompletionStream::channel(PROVIDER_LOCAL_OPENAI);
+        let (sender, side, stream) = CompletionStream::channel_with_side(PROVIDER_LOCAL_OPENAI);
         tokio::spawn(async move {
-            pump_sse(response, sender).await;
+            pump_sse(response, sender, side).await;
         });
         Ok(stream)
     }
@@ -370,10 +465,13 @@ impl TriageModelClient for LocalModelClient {
 async fn pump_sse(
     mut response: reqwest::Response,
     sender: mpsc::Sender<Result<String, TriageError>>,
+    side: Arc<StreamSideChannel>,
 ) {
     let mut raw_bytes: usize = 0;
     let mut content_bytes: usize = 0;
+    let mut tool_bytes: usize = 0;
     let mut buffer: Vec<u8> = Vec::new();
+    let mut tool_calls: BTreeMap<u32, AccumulatedToolCall> = BTreeMap::new();
     let mut saw_content = false;
     let mut finished = false;
 
@@ -421,23 +519,64 @@ async fn pump_sse(
                 stream_failure(&sender, "local model stream carried invalid JSON").await;
                 return;
             };
-            if let Some(content) = parsed
-                .choices
-                .first()
-                .and_then(|choice| choice.delta.content.as_deref())
-            {
-                if !content.trim().is_empty() {
-                    saw_content = true;
-                }
-                if !content.is_empty() {
-                    content_bytes = content_bytes.saturating_add(content.len());
-                    if content_bytes > MAX_MODEL_REPLY_BYTES {
-                        stream_failure(&sender, "local model stream exceeded the response bound")
+            if let Some(usage) = parsed.usage.as_ref().and_then(ChatUsage::to_token_usage) {
+                side.set_usage(usage);
+            }
+            if let Some(choice) = parsed.choices.first() {
+                if let Some(deltas) = &choice.delta.tool_calls {
+                    for tc in deltas {
+                        if !tool_calls.contains_key(&tc.index)
+                            && tool_calls.len() >= MAX_ACCUMULATED_TOOL_CALLS
+                        {
+                            stream_failure(
+                                &sender,
+                                "local model stream exceeded tool_calls index bound",
+                            )
                             .await;
-                        return;
+                            return;
+                        }
+                        let entry = tool_calls.entry(tc.index).or_default();
+                        if let Some(id) = &tc.id {
+                            if entry.id.is_none() {
+                                tool_bytes = tool_bytes.saturating_add(id.len());
+                                entry.id = Some(id.clone());
+                            }
+                        }
+                        if let Some(func) = &tc.function {
+                            if let Some(name) = &func.name {
+                                tool_bytes = tool_bytes.saturating_add(name.len());
+                                entry.name.push_str(name);
+                            }
+                            if let Some(args) = &func.arguments {
+                                tool_bytes = tool_bytes.saturating_add(args.len());
+                                entry.arguments.push_str(args);
+                            }
+                        }
+                        if content_bytes.saturating_add(tool_bytes) > MAX_MODEL_REPLY_BYTES {
+                            stream_failure(&sender, "local model stream exceeded the response bound")
+                                .await;
+                            return;
+                        }
+                        saw_content = true;
                     }
-                    if sender.send(Ok(content.to_string())).await.is_err() {
-                        return;
+                }
+                if let Some(content) = choice.delta.content.as_deref() {
+                    if !content.trim().is_empty() {
+                        saw_content = true;
+                    }
+                    if !content.is_empty() {
+                        content_bytes = content_bytes.saturating_add(content.len());
+                        if content_bytes.saturating_add(tool_bytes) > MAX_MODEL_REPLY_BYTES {
+                            stream_failure(
+                                &sender,
+                                "local model stream exceeded the response bound",
+                            )
+                            .await;
+                            return;
+                        }
+                        if sender.send(Ok(content.to_string())).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -456,6 +595,27 @@ async fn pump_sse(
     }
     if !saw_content {
         stream_failure(&sender, "local model stream carried no assistant content").await;
+        return;
+    }
+    // Store assembled native tool calls BEFORE dropping `sender` for happens-before visibility.
+    if !tool_calls.is_empty() {
+        let array: Vec<Value> = tool_calls
+            .into_values()
+            .map(|tc| {
+                let mut obj = json!({
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                    }
+                });
+                if let Some(id) = tc.id {
+                    obj["id"] = json!(id);
+                }
+                obj
+            })
+            .collect();
+        side.set_tool_calls(json!({ "tool_calls": array }).to_string());
     }
 }
 

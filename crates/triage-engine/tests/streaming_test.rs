@@ -1,10 +1,18 @@
 //! Gate: true token streaming for the OpenAI-compatible local model client and the
 //! cross-chunk secret scrubber used by the SSE token path (P0 AI Runtime Wiring).
 
+use std::sync::Arc;
+
+use serde_json::json;
 use triage_engine::agent::provider::{
-    CompletionRequest, LocalModelClient, OpenAiCompatConfig, TriageModelClient,
+    CompletionRequest, LocalModelClient, OpenAiCompatConfig, OpenAiToolDef, ResponseFormat,
+    TokenUsage, TriageModelClient,
 };
-use triage_engine::{OutboundClientConfig, SecretStreamScrubber, TriageErrorCode};
+use triage_engine::{
+    strip_think_blocks, AgentLoop, AgentLoopConfig, InMemoryAuditSink, LoopClock, LoopToolExecutor,
+    LoopToolResult, OutboundClientConfig, SecretStreamScrubber, ThinkStripper, TokenSink,
+    ToolCall, ToolCallParser, ToolSpec, TriageError, TriageErrorCode, TriageStage, TurnInput,
+};
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -411,4 +419,225 @@ async fn whitespace_only_content_is_not_an_answer() {
         message.contains("no assistant content"),
         "whitespace-only content must not count: {message}"
     );
+}
+
+#[test]
+fn think_stripper_handles_split_deltas_utf8_placeholders_and_overflow() {
+    let mut stripper = ThinkStripper::new();
+    let mut visible = String::new();
+    for delta in [
+        "<th",
+        "ink>Analisa internal 思考 <ALIAS_IGNORED>",
+        "</thi",
+        "nk>Langkah 1: cek <ALIAS_NAME> & <tool_call>{\"name\":\"x\"}</tool_call>",
+    ] {
+        visible.push_str(&stripper.push(delta).expect("valid think delta"));
+    }
+    visible.push_str(&stripper.finish().expect("finish"));
+    assert_eq!(
+        visible,
+        "Langkah 1: cek <ALIAS_NAME> & <tool_call>{\"name\":\"x\"}</tool_call>"
+    );
+
+    // Uppercase <THINK> and unclosed <think> tail are suppressed without leaking.
+    let mut unclosed = ThinkStripper::new();
+    let mut out = unclosed.push("Halo ").expect("before");
+    out.push_str(&unclosed.push("<THINK>secret internal reasoning").expect("inside"));
+    out.push_str(&unclosed.finish().expect("finish"));
+    assert_eq!(out, "Halo ");
+
+    // Exceeding max_think_bytes returns ModelUnavailable without leaking thoughts.
+    let mut bounded = ThinkStripper::with_max_think_bytes(16);
+    assert_eq!(bounded.push("<think>12345678").expect("under"), "");
+    let err = bounded
+        .push("901234567890</think>answer")
+        .expect_err("must fail on think overflow");
+    assert_eq!(err.code, TriageErrorCode::ModelUnavailable);
+
+    // Non-streaming helper enforces identical stripping.
+    let stripped = strip_think_blocks("<think>plan</think>Jawaban resmi.").expect("strip");
+    assert_eq!(stripped, "Jawaban resmi.");
+}
+
+#[tokio::test]
+async fn stream_captures_usage_ignores_reasoning_and_assembles_oob_tool_calls() {
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"internal chain of thought\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"sop_search\",\"arguments\":\"{\\\"query\\\":\\\"\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ORA-01017\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":25,\"total_tokens\":145}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let req = CompletionRequest::new("system", "question")
+        .with_tools(vec![OpenAiToolDef::function(
+            "sop_search",
+            "Search SOP chunks",
+            json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+        )])
+        .with_response_format(ResponseFormat::JsonSchema {
+            name: "test_schema".to_string(),
+            schema: json!({"type":"object"}),
+            strict: false,
+        });
+    let mut stream = local_client(&server)
+        .complete_stream(req)
+        .await
+        .expect("stream opens");
+
+    // No text deltas emitted for tool-call-only + reasoning_content stream.
+    let mut deltas = Vec::new();
+    while let Some(item) = stream.next_chunk().await {
+        deltas.push(item.expect("no stream error"));
+    }
+    assert!(deltas.is_empty(), "reasoning_content must never leak as prose");
+    assert_eq!(
+        stream.reported_usage(),
+        Some(TokenUsage {
+            prompt_tokens: 120,
+            completion_tokens: 25,
+            total_tokens: 145,
+        })
+    );
+    let tc_json = stream.take_tool_calls().expect("oob tool_calls captured");
+    assert!(tc_json.contains("sop_search"));
+    assert!(tc_json.contains("ORA-01017"));
+
+    // Verify wire request serialized tools, tool_choice, response_format, stream_options.
+    let sent = server.received_requests().await.expect("requests");
+    let sent_body: serde_json::Value =
+        serde_json::from_slice(&sent[0].body).expect("request json");
+    assert_eq!(sent_body["tool_choice"], "auto");
+    assert_eq!(sent_body["tools"][0]["function"]["name"], "sop_search");
+    assert_eq!(sent_body["response_format"]["type"], "json_schema");
+    assert_eq!(sent_body["stream_options"]["include_usage"], true);
+}
+
+#[tokio::test]
+async fn stream_rejects_excessive_tool_call_indices_dos() {
+    let server = MockServer::start().await;
+    let mut sse = String::new();
+    for idx in 0..9 {
+        sse.push_str(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{idx},\"function\":{{\"name\":\"t\",\"arguments\":\"{{}}\"}}}}]}}}}]}}\n\n"
+        ));
+    }
+    sse.push_str("data: [DONE]\n\n");
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sse))
+        .mount(&server)
+        .await;
+
+    let mut stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream opens");
+    let mut saw_err = false;
+    while let Some(item) = stream.next_chunk().await {
+        if item.is_err() {
+            saw_err = true;
+        }
+    }
+    assert!(saw_err, "9th tool_call index must fail with error");
+    assert!(
+        stream.take_tool_calls().is_none(),
+        "failed stream must not store partial tool_calls"
+    );
+}
+
+struct RecordingSink {
+    deltas: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl TokenSink for RecordingSink {
+    async fn emit(&mut self, delta: &str) {
+        self.deltas.push(delta.to_string());
+    }
+}
+
+struct DummyClock;
+impl LoopClock for DummyClock {
+    fn now_ms(&self) -> u64 {
+        42
+    }
+}
+
+struct EchoTool;
+#[async_trait::async_trait]
+impl LoopToolExecutor for EchoTool {
+    async fn execute(&self, call: &ToolCall) -> Result<LoopToolResult, TriageError> {
+        let text = format!("tool ok: {}", call.name);
+        Ok(LoopToolResult {
+            full_result_sha256: sop_core::sha256_bytes(text.as_bytes()),
+            text,
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn agent_loop_streaming_strips_qwen3_think_and_executes_oob_tool_call_without_leaking_json() {
+    let server = MockServer::start().await;
+    // Turn 1: Qwen3 <think> + brief prose + out-of-band native tool_calls.
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<think>cek sop dulu</think>\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"sop_search\",\"arguments\":\"{\\\"query\\\":\\\"ORA-01017\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"total_tokens\":60}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    // Turn 2: Qwen3 <think> followed by visible Bahasa Indonesia advisory answer.
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<think>ringkas hasil</think>\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Langkah verifikasi manual OHS. \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Selesai.\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":15,\"total_tokens\":95}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(step1))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(step2))
+        .mount(&server)
+        .await;
+
+    let parser = ToolCallParser::new(vec![ToolSpec::new(
+        "sop_search",
+        json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+    )]);
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(local_client(&server)),
+        Arc::new(EchoTool),
+        parser,
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(DummyClock),
+    )
+    .expect("agent");
+
+    let mut sink = RecordingSink { deltas: Vec::new() };
+    let outcome = agent
+        .run_turn_streaming(
+            &TurnInput::new("Tolong cek ORA-01017", TriageStage::Analyze),
+            &mut sink,
+        )
+        .await
+        .expect("turn succeeds");
+
+    let emitted = sink.deltas.concat();
+    assert!(!emitted.contains("<think>"), "think leaked: {emitted}");
+    assert!(!emitted.contains("tool_calls"), "raw tool json leaked: {emitted}");
+    assert!(emitted.contains("Langkah verifikasi manual OHS."));
+    assert_eq!(outcome.observations.len(), 1);
+    assert!(outcome.observations[0].ok);
+    assert_eq!(outcome.usage.map(|u| u.total_tokens), Some(95));
+    assert!(outcome.ttft_ms.is_some());
 }

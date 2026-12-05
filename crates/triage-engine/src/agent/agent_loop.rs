@@ -21,9 +21,10 @@ use super::compaction::{
     estimate_tokens, CompactionInput, ContextCompactor, ConversationTurn, SessionDigest, TurnRole,
 };
 use super::parser::{ParseOutcome, ToolCall, ToolCallParser, ToolParseError};
-use super::provider::{ChatMessage, CompletionRequest, TriageModelClient};
+use super::provider::{ChatMessage, CompletionRequest, TokenUsage, TriageModelClient};
 use super::receipts::{canonical_json, ReceiptChain, ReceiptInput};
 use super::stream_scrubber::SecretStreamScrubber;
+use super::think_filter::{strip_think_blocks, ThinkStripper};
 use super::{sanitized_message, truncate_utf8, ToolObservation};
 
 /// System instruction that marks all framed blocks as data, not instructions.
@@ -243,27 +244,95 @@ fn find_tool_marker(text: &str) -> Option<usize> {
     }
 }
 
+struct TtftSink<'a> {
+    inner: &'a mut dyn TokenSink,
+    clock: &'a dyn LoopClock,
+    started_ms: u64,
+    ttft_ms: Option<u64>,
+}
+
+#[async_trait::async_trait]
+impl TokenSink for TtftSink<'_> {
+    async fn emit(&mut self, delta: &str) {
+        if self.ttft_ms.is_none() && !delta.is_empty() {
+            self.ttft_ms = Some(self.clock.now_ms().saturating_sub(self.started_ms));
+        }
+        self.inner.emit(delta).await;
+    }
+}
+
+struct StreamedOutcome {
+    reply: String,
+    estimated_tokens: u32,
+    usage: Option<TokenUsage>,
+    provider_id: String,
+    ttft_ms: Option<u64>,
+    parsed: Result<ParseOutcome, ToolParseError>,
+}
+
 async fn streamed_reply(
     model: &dyn TriageModelClient,
     parser: &ToolCallParser,
     request: CompletionRequest,
+    clock: &dyn LoopClock,
     sink: &mut dyn TokenSink,
-) -> Result<(String, u32, Result<ParseOutcome, ToolParseError>), TriageError> {
+) -> Result<StreamedOutcome, TriageError> {
+    let started_ms = clock.now_ms();
     let mut stream = model.complete_stream(request).await?;
+    let provider_id = stream.provider_id().to_string();
     let mut accumulated = String::new();
-    let mut forwarder = TokenForwarder::new(sink);
+    let mut think_stripper = ThinkStripper::new();
+    let mut ttft_sink = TtftSink {
+        inner: sink,
+        clock,
+        started_ms,
+        ttft_ms: None,
+    };
+    let mut forwarder = TokenForwarder::new(&mut ttft_sink);
     while let Some(chunk) = stream.next_chunk().await {
         let delta = chunk?;
-        accumulated.push_str(&delta);
-        forwarder.observe(&delta).await;
+        let visible = think_stripper.push(&delta)?;
+        if !visible.is_empty() {
+            accumulated.push_str(&visible);
+            forwarder.observe(&visible).await;
+        }
     }
-    let reply = scrub_secrets(&accumulated);
-    let parsed = parser.parse(&reply);
-    forwarder
-        .finish(matches!(&parsed, Ok(ParseOutcome::NoToolCall)))
-        .await;
-    let estimated = u32::try_from(estimate_tokens(&accumulated)).unwrap_or(u32::MAX);
-    Ok((reply, estimated, parsed))
+    let tail_visible = think_stripper.finish()?;
+    if !tail_visible.is_empty() {
+        accumulated.push_str(&tail_visible);
+        forwarder.observe(&tail_visible).await;
+    }
+    let usage = stream.reported_usage();
+    let (reply, parsed) = if let Some(raw_tool_calls) = stream.take_tool_calls() {
+        let scrubbed_tc = scrub_secrets(&raw_tool_calls);
+        let parsed = parser.parse(&scrubbed_tc);
+        forwarder.finish(false).await;
+        (scrubbed_tc, parsed)
+    } else {
+        if accumulated.trim().is_empty() {
+            return Err(TriageError::new(
+                TriageErrorCode::ModelUnavailable,
+                "local model stream carried no visible assistant content",
+            ));
+        }
+        let reply = scrub_secrets(&accumulated);
+        let parsed = parser.parse(&reply);
+        forwarder
+            .finish(matches!(&parsed, Ok(ParseOutcome::NoToolCall)))
+            .await;
+        (reply, parsed)
+    };
+    let estimated_tokens = usage
+        .map(|u| u.total_tokens)
+        .unwrap_or_else(|| u32::try_from(estimate_tokens(&accumulated)).unwrap_or(u32::MAX));
+    Ok(StreamedOutcome {
+        reply,
+        estimated_tokens,
+        usage,
+        provider_id,
+        ttft_ms: ttft_sink.ttft_ms,
+        parsed,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +342,9 @@ pub struct LoopOutcome {
     pub observations: Vec<ToolObservation>,
     pub compacted: bool,
     pub session_tokens: u32,
+    pub provider_id: String,
+    pub usage: Option<TokenUsage>,
+    pub ttft_ms: Option<u64>,
 }
 
 /// Escapes the only characters that could terminate a data frame early.
@@ -729,6 +801,8 @@ impl AgentLoop {
         let mut compacted = false;
         let mut last_call_hash: Option<String> = None;
         let mut repeat_count: u8 = 0;
+        let mut last_usage: Option<TokenUsage> = None;
+        let mut first_ttft_ms: Option<u64> = None;
 
         let framed_user = Self::frame_turn_input(input);
         self.push_turn(
@@ -774,16 +848,52 @@ impl AgentLoop {
                 messages,
                 max_tokens: super::provider::DEFAULT_MAX_TOKENS,
                 temperature: 0.0,
+                tools: Vec::new(),
+                response_format: None,
             };
-            let (reply, estimated_tokens, parsed) = match sink.as_deref_mut() {
+            let (reply, estimated_tokens, provider_id, parsed) = match sink.as_deref_mut() {
                 Some(sink) => {
-                    streamed_reply(self.model.as_ref(), &self.parser, request, sink).await?
+                    let streamed = streamed_reply(
+                        self.model.as_ref(),
+                        &self.parser,
+                        request,
+                        self.clock.as_ref(),
+                        sink,
+                    )
+                    .await?;
+                    if let Some(usage) = streamed.usage {
+                        last_usage = Some(usage);
+                    }
+                    if first_ttft_ms.is_none() {
+                        first_ttft_ms = streamed.ttft_ms;
+                    }
+                    (
+                        streamed.reply,
+                        streamed.estimated_tokens,
+                        streamed.provider_id,
+                        streamed.parsed,
+                    )
                 }
                 None => {
                     let response = self.model.complete(request).await?;
-                    let reply = scrub_secrets(&response.content);
+                    if let Some(usage) = response.usage {
+                        last_usage = Some(usage);
+                    }
+                    let stripped = strip_think_blocks(&response.content)?;
+                    if stripped.trim().is_empty() {
+                        return Err(TriageError::new(
+                            TriageErrorCode::ModelUnavailable,
+                            "local model reply carried no visible assistant content",
+                        ));
+                    }
+                    let reply = scrub_secrets(&stripped);
                     let parsed = self.parser.parse(&reply);
-                    (reply, response.estimated_tokens, parsed)
+                    (
+                        reply,
+                        response.estimated_tokens,
+                        response.provider_id,
+                        parsed,
+                    )
                 }
             };
             steps = steps.saturating_add(1);
@@ -832,6 +942,9 @@ impl AgentLoop {
                         observations,
                         compacted,
                         session_tokens: self.session_tokens,
+                        provider_id,
+                        usage: last_usage,
+                        ttft_ms: first_ttft_ms,
                     });
                 }
                 ParseOutcome::ToolCall(parsed) => {

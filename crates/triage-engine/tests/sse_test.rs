@@ -1105,6 +1105,7 @@ impl TriageModelClient for ScriptedModel {
             provider_id: "scripted-model".to_string(),
             content: "MODEL ANSWER".to_string(),
             estimated_tokens: 1,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }
@@ -1133,6 +1134,7 @@ impl TriageModelClient for CountingModel {
             provider_id: "counting-model".to_string(),
             content: "MODEL_SHOULD_NOT_RUN".to_string(),
             estimated_tokens: 1,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }
@@ -1346,6 +1348,7 @@ impl TriageModelClient for CapturingModel {
             provider_id: "capturing-test".to_string(),
             content: "Model framed reply".to_string(),
             estimated_tokens: 4,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }
@@ -1651,6 +1654,7 @@ impl TriageModelClient for TranscriptModel {
             provider_id: "transcript-model".to_string(),
             content: reply,
             estimated_tokens: 8,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }
@@ -1980,6 +1984,7 @@ impl TriageModelClient for StreamingModel {
             provider_id: "streaming-model".to_string(),
             content: self.chunks.concat(),
             estimated_tokens: 8,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }
@@ -2124,6 +2129,7 @@ impl TriageModelClient for ScriptedStreamModel {
             provider_id: "scripted-stream-model".to_string(),
             content: script.concat(),
             estimated_tokens: 8,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }

@@ -52,6 +52,7 @@ impl TriageModelClient for ScriptedModel {
             provider_id: self.provider_id().to_string(),
             content: reply,
             estimated_tokens: 1,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }

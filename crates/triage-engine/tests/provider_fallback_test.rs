@@ -64,6 +64,7 @@ impl TriageModelClient for OkClient {
             provider_id: self.id.to_string(),
             content: self.content.clone(),
             estimated_tokens: 7,
+            usage: None,
             fallbacks: Vec::new(),
         })
     }
@@ -229,6 +230,8 @@ async fn rig_adapter_normalises_the_prompt_and_delegates() {
         messages: Vec::new(),
         max_tokens: 8,
         temperature: 0.0,
+        tools: Vec::new(),
+        response_format: None,
     };
     let rig = RigAdapter::build_rig_request(&empty);
     assert!(RigAdapter::from_rig_request(&rig, 8, 0.0).is_err());
@@ -264,4 +267,104 @@ async fn disabled_jev_is_never_called() {
             .len(),
         0
     );
+}
+
+#[tokio::test]
+async fn provider_chain_streams_with_pre_first_chunk_failover_and_rig_preserves_provider_id() {
+    let failing = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&failing)
+        .await;
+
+    let backup = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Fallback stream ok\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .mount(&backup)
+        .await;
+
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let primary_rig = Arc::new(RigAdapter::new(local_client(&failing)));
+    let secondary = Arc::new(local_client(&backup));
+    let chain = ProviderChain::new(vec![primary_rig, secondary]).with_audit(audit.clone());
+
+    let mut stream = TriageModelClient::complete_stream(
+        &chain,
+        CompletionRequest::new("system", "question"),
+    )
+    .await
+    .expect("fallback stream opens");
+    assert_eq!(stream.provider_id(), "openai-compat-local");
+    let mut collected = String::new();
+    while let Some(item) = stream.next_chunk().await {
+        collected.push_str(&item.expect("delta"));
+    }
+    assert_eq!(collected, "Fallback stream ok");
+
+    let events = audit.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, AuditEventKind::ProviderFallback);
+    assert_eq!(events[0].detail["from"], "mistral-rs-local");
+    assert_eq!(events[0].detail["to"], "openai-compat-local");
+
+    // RigAdapter::complete_stream preserves PROVIDER_LOCAL_RIG on direct success.
+    let rig_ok = RigAdapter::new(local_client(&backup));
+    let rig_stream = rig_ok
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("rig stream");
+    assert_eq!(rig_stream.provider_id(), "mistral-rs-local");
+}
+
+#[tokio::test]
+async fn local_client_complete_parses_native_tool_calls_and_rejects_think_only_reply() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "reasoning_content": "checking tool",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "sop_search", "arguments": "{\"query\":\"ORA-01017\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let resp = local_client(&server)
+        .complete(CompletionRequest::new("system", "question"))
+        .await
+        .expect("tool call reply");
+    assert!(resp.content.contains("sop_search"));
+    assert_eq!(resp.estimated_tokens, 15);
+    assert_eq!(resp.usage.map(|u| u.prompt_tokens), Some(10));
+
+    // Think-only reply with no visible text is rejected after retry.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": { "content": "<think>only internal reasoning</think>" }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let err = local_client(&server)
+        .complete(CompletionRequest::new("system", "question"))
+        .await
+        .expect_err("think-only reply must fail");
+    assert_eq!(err.code, TriageErrorCode::ModelUnavailable);
 }

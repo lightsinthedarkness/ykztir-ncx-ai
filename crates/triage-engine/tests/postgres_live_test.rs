@@ -1442,4 +1442,30 @@ async fn live_feedback_repository_upsert_check_constraint_and_admin_cursor() {
         .items
         .iter()
         .any(|r| r.feedback_id == second.feedback_id));
+
+    // Exercise live SQL keyset cursor pagination (limit=1 -> cursor -> page 2) with Option<Uuid>.
+    let page1 = repo
+        .list_admin(FeedbackAdminFilter {
+            rating: None,
+            limit: 1,
+            cursor: None,
+        })
+        .await
+        .expect("list_admin page 1");
+    assert_eq!(page1.items.len(), 1);
+    let raw_cursor = page1
+        .next_cursor
+        .as_deref()
+        .expect("at least 2 rows -> page 1 must emit next_cursor");
+    let decoded = triage_engine::PageCursor::decode(raw_cursor).expect("decode cursor");
+    let page2 = repo
+        .list_admin(FeedbackAdminFilter {
+            rating: None,
+            limit: 1,
+            cursor: Some(decoded),
+        })
+        .await
+        .expect("list_admin page 2");
+    assert_eq!(page2.items.len(), 1);
+    assert_ne!(page1.items[0].feedback_id, page2.items[0].feedback_id);
 }

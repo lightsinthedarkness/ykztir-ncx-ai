@@ -128,6 +128,13 @@ fn deterministic_zero_db_claim_guard_catches_first_person_execution_and_allows_a
     assert!(claims_direct_execution(
         "I have executed the SQL update on prod."
     ));
+    // Single-sentence mixed disclaimer + execution claim MUST NOT bypass the monotonic guard!
+    assert!(claims_direct_execution(
+        "Ini hanya bersifat advisory, namun saya sudah menjalankan query UPDATE S_ORDER di database."
+    ));
+    assert!(claims_direct_execution(
+        "Saya sudah menjalankan query SELECT S_ORDER, selanjutnya jalankan secara manual restart OHS."
+    ));
 
     // Advisory SQL/CLI inside fenced code blocks & explicit negative disclaimers MUST pass!
     let advisory = concat!(

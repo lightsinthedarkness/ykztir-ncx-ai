@@ -136,7 +136,13 @@ fn sanitize_single_line_component(raw: &str) -> Option<String> {
     let scrubbed = scrub_secrets(raw);
     let collapsed: String = scrubbed
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || c == '<' || c == '>' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -678,19 +684,21 @@ impl TemporalMemoryService {
             MAX_SOURCE_REF_CHARS,
         );
 
-        let scrubbed_symptom = input
+        let full_scrubbed_symptom = input
             .symptom
             .as_deref()
-            .map(|s| truncate_chars(scrub_secrets(s).trim(), 300))
+            .map(|s| scrub_secrets(s).trim().to_string())
             .filter(|s| !s.is_empty());
+        let full_scrubbed_excerpt = scrub_secrets(&input.reply_excerpt).trim().to_string();
+
+        let scrubbed_symptom = full_scrubbed_symptom
+            .as_deref()
+            .map(|s| truncate_chars(s, 300));
         let clean_component = input
             .component
             .as_deref()
             .and_then(sanitize_single_line_component);
-        let scrubbed_excerpt = truncate_chars(
-            scrub_secrets(&input.reply_excerpt).trim(),
-            MAX_INCIDENT_EXCERPT_CHARS,
-        );
+        let scrubbed_excerpt = truncate_chars(&full_scrubbed_excerpt, MAX_INCIDENT_EXCERPT_CHARS);
 
         // Deduplicate & validate cited docs against DB CHECK bounds (doc_id <= 64, doc_version >= 1).
         let mut vetted_docs: Vec<(String, i32)> = Vec::new();
@@ -712,13 +720,14 @@ impl TemporalMemoryService {
             }
         }
 
-        // Only canonical NCX error/table tokens (`ORA-*`/`SBL-*`/`S_*`/`CX_*`/`EIM_*`) enter graph entities.
+        // Extract canonical NCX error/table tokens from full scrubbed inputs before truncation
+        // so late-occurring `ORA-*`/`SBL-*` tokens are never dropped.
         let mut token_sources = Vec::new();
-        if let Some(sym) = &scrubbed_symptom {
+        if let Some(sym) = &full_scrubbed_symptom {
             token_sources.push(sym.clone());
         }
-        if !scrubbed_excerpt.is_empty() {
-            token_sources.push(scrubbed_excerpt.clone());
+        if !full_scrubbed_excerpt.is_empty() {
+            token_sources.push(full_scrubbed_excerpt);
         }
         for code in &input.error_codes {
             token_sources.push(code.clone());
@@ -773,10 +782,13 @@ impl TemporalMemoryService {
                 let doc_entity = NewTemporalEntity {
                     entity_kind: EntityKind::SopDocument,
                     canonical_key: truncate_chars(
-                        &format!("sop:{doc_id}"),
+                        &format!("sop:{doc_id}:v{doc_version}"),
                         MAX_CANONICAL_KEY_CHARS,
                     ),
-                    display_name: truncate_chars(doc_id, MAX_DISPLAY_NAME_CHARS),
+                    display_name: truncate_chars(
+                        &format!("{doc_id} v{doc_version}"),
+                        MAX_DISPLAY_NAME_CHARS,
+                    ),
                     segment: input.segment,
                 };
                 push_edge(NewTemporalEdge {

@@ -1283,4 +1283,32 @@ async fn domain_pack_oos_admission_guard_blocks_weak_glossary_hits_without_hurti
         .expect("dp strict search");
     assert_eq!(strict_res.status, MatchStatus::Matched);
     assert_eq!(strict_res.hits[0].doc_id, "dp_schema");
+
+    // 5. DomainPack positive BM25-floor boundary (bm25 = 3.5 >= 3.0 AND cos = 0.62 >= 0.60) IS admitted.
+    let dp_bm25_ok = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport {
+            hits: vec![make_hit(
+                "dp_glossary_bm25",
+                SourceType::DomainPack,
+                3.5,
+                0.62,
+                vec![],
+            )],
+        }),
+        Arc::new(ControlledConstEmbedder {
+            vec: vec![1.0, 0.0],
+        }),
+        Arc::new(NoopReranker),
+    )
+    .expect("dp_bm25_ok");
+    let bm25_res = dp_bm25_ok
+        .search(SearchRequest::new(
+            "prosedur restart komponen",
+            "user_kantor",
+        ))
+        .await
+        .expect("dp bm25 search");
+    assert_eq!(bm25_res.status, MatchStatus::Matched);
+    assert_eq!(bm25_res.hits[0].doc_id, "dp_glossary_bm25");
 }

@@ -39,8 +39,7 @@ interface TriageState {
 type Action =
   | { type: "reset" }
   | { type: "loading" }
-  | { type: "loaded"; detail: SessionDetailResponse }
-  | { type: "feedbackLoaded"; items: FeedbackDto[] }
+  | { type: "loaded"; detail: SessionDetailResponse; feedbackItems?: FeedbackDto[] }
   | { type: "feedbackSaved"; item: FeedbackDto }
   | { type: "failed"; failure: StreamFailure }
   | { type: "sendStart"; content: string }
@@ -98,7 +97,11 @@ function reducer(state: TriageState, action: Action): TriageState {
       return initialState();
     case "loading":
       return { ...initialState(), loading: true };
-    case "loaded":
+    case "loaded": {
+      const feedbackByTurn: Record<number, FeedbackDto> = {};
+      for (const item of action.feedbackItems ?? []) {
+        feedbackByTurn[item.turn_index] = item;
+      }
       return {
         ...initialState(),
         loadedSessionId: action.detail.session_id,
@@ -108,13 +111,8 @@ function reducer(state: TriageState, action: Action): TriageState {
         fastPath: action.detail.fast_path,
         verdictKind: action.detail.verdict_kind,
         closedAt: action.detail.closed_at,
+        feedbackByTurn,
       };
-    case "feedbackLoaded": {
-      const next: Record<number, FeedbackDto> = {};
-      for (const item of action.items) {
-        next[item.turn_index] = item;
-      }
-      return { ...state, feedbackByTurn: next };
     }
     case "feedbackSaved":
       return {
@@ -127,7 +125,10 @@ function reducer(state: TriageState, action: Action): TriageState {
     case "failed":
       return { ...initialState(), failure: action.failure };
     case "sendStart": {
-      const optimisticTurn = nextTurn(state.messages);
+      // Prune stale unpersisted messages from a prior failed/partial/aborted turn so a retry
+      // never collides with duplicate turn_index values or duplicate React/DOM keys.
+      const committed = state.messages.filter((message) => message.persisted !== false);
+      const optimisticTurn = nextTurn(committed);
       return {
         ...state,
         streaming: true,
@@ -138,7 +139,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         activeTurnIndex: null,
         draftTurn: null,
         messages: [
-          ...state.messages,
+          ...committed,
           {
             turn_index: optimisticTurn,
             role: "user",
@@ -192,7 +193,9 @@ function reducer(state: TriageState, action: Action): TriageState {
       return {
         ...state,
         messages: state.messages.map((message) =>
-          message.turn_index === state.draftTurn && message.role === "assistant"
+          message.turn_index === state.draftTurn &&
+          message.role === "assistant" &&
+          message.persisted === false
             ? { ...message, content: message.content + action.delta }
             : message,
         ),
@@ -208,7 +211,7 @@ function reducer(state: TriageState, action: Action): TriageState {
       const messages =
         !action.partial && state.draftTurn !== null
           ? state.messages.map((message) =>
-              message.turn_index === state.draftTurn
+              message.turn_index === state.draftTurn && message.persisted === false
                 ? { ...message, persisted: true }
                 : message,
             )
@@ -307,17 +310,12 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
       dispatch({ type: "loading" });
       void (async () => {
         try {
-          const detail = await api.getSession(sessionId);
+          const [detail, fb] = await Promise.all([
+            api.getSession(sessionId),
+            api.listSessionFeedback(sessionId).catch(() => null),
+          ]);
           if (!cancelled && generationRef.current === generation) {
-            dispatch({ type: "loaded", detail });
-          }
-          try {
-            const fb = await api.listSessionFeedback(sessionId);
-            if (!cancelled && generationRef.current === generation) {
-              dispatch({ type: "feedbackLoaded", items: fb.items });
-            }
-          } catch {
-            // Non-fatal: admin inspecting another user's session receives 404 on owner feedback.
+            dispatch({ type: "loaded", detail, feedbackItems: fb?.items ?? [] });
           }
         } catch (caught) {
           if (!cancelled && generationRef.current === generation) {

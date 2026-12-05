@@ -339,7 +339,7 @@ fn map_sqlx_error(err: sqlx::Error) -> TriageError {
             }
         }
     }
-    TriageError::new(TriageErrorCode::Internal, "feedback database error")
+    crate::db::map_db_error("feedback query", err)
 }
 
 #[async_trait]

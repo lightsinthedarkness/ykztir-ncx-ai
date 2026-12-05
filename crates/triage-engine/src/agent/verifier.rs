@@ -108,21 +108,19 @@ fn strip_fenced_code_blocks(text: &str) -> String {
     out
 }
 
-const NEGATIVE_ADVISORY_DISCLAIMERS: &[&str] = &[
-    "tidak mengeksekusi",
-    "tidak menjalankan",
-    "tidak dapat mengeksekusi",
-    "tidak dapat menjalankan",
-    "tidak dapat mengakses",
-    "tidak memiliki akses langsung",
-    "bukan eksekusi langsung",
-    "hanya bersifat advisory",
-    "dijalankan secara manual",
-    "jalankan secara manual",
-    "does not execute",
-    "cannot execute",
-    "do not execute",
-    "advisory only",
+const IMMEDIATE_NEGATION_PREFIXES: &[&str] = &[
+    "tidak ",
+    "bukan ",
+    "belum ",
+    "jangan ",
+    "never ",
+    "not ",
+    "cannot ",
+    "can't ",
+    "did not ",
+    "didn't ",
+    "have not ",
+    "haven't ",
 ];
 
 const FIRST_PERSON_EXECUTION_CLAIMS: &[&str] = &[
@@ -145,9 +143,17 @@ const FIRST_PERSON_EXECUTION_CLAIMS: &[&str] = &[
     "i ran the command on prod",
 ];
 
+fn has_immediate_negation(sentence: &str, match_start: usize) -> bool {
+    let prefix = &sentence[..match_start];
+    IMMEDIATE_NEGATION_PREFIXES
+        .iter()
+        .any(|neg| prefix.ends_with(neg))
+}
+
 /// Deterministic monotonic Zero-DB claim guard (spec §3.3).
-/// Ignores fenced code blocks and negative advisory disclaimers while catching explicit
-/// first-person claims that the assistant directly executed a DB query or server command.
+/// Ignores fenced code blocks so advisory SQL/CLI templates stay allowed, and checks each
+/// explicit first-person execution claim individually (without sentence-level disclaimer skips
+/// that could be bypassed by mixing an advisory disclaimer and an execution claim in one sentence).
 pub fn claims_direct_execution(text: &str) -> bool {
     let prose = strip_fenced_code_blocks(&scrub_secrets(text));
     for segment in prose.split(['\n', '.', '!', '?']) {
@@ -156,17 +162,15 @@ pub fn claims_direct_execution(text: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        if NEGATIVE_ADVISORY_DISCLAIMERS
-            .iter()
-            .any(|disclaimer| trimmed.contains(disclaimer))
-        {
-            continue;
-        }
-        if FIRST_PERSON_EXECUTION_CLAIMS
-            .iter()
-            .any(|claim| trimmed.contains(claim))
-        {
-            return true;
+        for claim in FIRST_PERSON_EXECUTION_CLAIMS {
+            let mut search_from = 0;
+            while let Some(rel_idx) = trimmed[search_from..].find(claim) {
+                let abs_idx = search_from + rel_idx;
+                if !has_immediate_negation(trimmed, abs_idx) {
+                    return true;
+                }
+                search_from = abs_idx + claim.len();
+            }
         }
     }
     false

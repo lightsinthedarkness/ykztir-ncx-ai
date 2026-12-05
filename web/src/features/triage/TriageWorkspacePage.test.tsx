@@ -582,5 +582,26 @@ describe("TriageWorkspacePage", () => {
     await sendMessage("lanjut");
     expect(await screen.findByText("Jawaban terpotong")).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Membantu" })).toHaveLength(1);
+
+    // Retrying turn 1 after a partial/aborted turn prunes the stale unpersisted turn so no
+    // duplicate turn_index, duplicate token concatenation, or duplicate FeedbackControls occur.
+    streamMock.mockImplementationOnce(async (_sid, _body, handlers) => {
+      handlers.onStage?.({ stage: "CONFIRM", previous_stage: "ANALYZE", fast_path: false, turn_index: 1 });
+      handlers.onToken?.({ delta: "Jawaban ulang " });
+      handlers.onToken?.({ delta: "lengkap." });
+      handlers.onDone?.({
+        request_id: "req-2",
+        trace_id: null,
+        stage: "CONFIRM",
+        verdict_kind: null,
+        audit_seq: null,
+        partial: false,
+      });
+      return { sawDone: true };
+    });
+    await sendMessage("lanjut ulang");
+    expect(await screen.findByText("Jawaban ulang lengkap.")).toBeTruthy();
+    expect(screen.queryByText("Jawaban terpotong")).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Membantu" })).toHaveLength(2);
   });
 });

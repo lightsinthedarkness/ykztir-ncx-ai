@@ -398,9 +398,15 @@
 
 .feedbackButtonActive {
   color: var(--accent-fg);
-  background: var(--accent-bg);
-  border-color: var(--accent-bg);
+  background: var(--accent);
+  border-color: var(--accent);
   font-weight: 600;
+}
+
+.feedbackButton:disabled,
+.feedbackSubmit:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .feedbackForm {
@@ -449,8 +455,8 @@
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--accent-fg);
-  background: var(--accent-bg);
-  border: 1px solid var(--accent-bg);
+  background: var(--accent);
+  border: 1px solid var(--accent);
   border-radius: var(--radius-sm);
   cursor: pointer;
 }

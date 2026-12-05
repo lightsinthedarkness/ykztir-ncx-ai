@@ -19,9 +19,12 @@ pub use evaluator::{
 };
 pub use pipeline::HermesPipeline;
 pub use proposal::{
-    contains_forbidden_ip, validate_branch_name, validate_proposed_skill_content, GitPrSink,
-    HttpGitPrConfig, HttpGitPrSink, LocalBranchPrSink, PrSubmission, ProposalCluster,
-    ProposedSkillChange, SkillProposalEngine, MAX_GIT_PR_RESPONSE_BYTES,
+    contains_forbidden_ip, parse_synthesized_draft_json, render_regression_case_yaml,
+    validate_branch_name, validate_proposed_skill_content, validate_synthesized_draft, GitPrSink,
+    HttpGitPrConfig, HttpGitPrSink, LlmSkillSynthesizer, LocalBranchPrSink, LocalSynthesizerConfig,
+    PrSubmission, ProposalCluster, ProposedSkillChange, SkillProposalEngine,
+    SkillProposalSynthesizer, SkillSynthesisRequest, SynthesizedSkillDraft, MAX_DIFF_SUMMARY_CHARS,
+    MAX_GIT_PR_RESPONSE_BYTES, MAX_SYNTHESIS_RESPONSE_BYTES,
 };
 pub use sampler::{SampledTrace, TraceCandidate, TraceSampler};
 pub use source::{

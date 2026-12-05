@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use hermes_eval::{
-    HermesPipeline, LocalBranchPrSink, LocalJudgeConfig, LocalJudgeEvaluator, SkillProposalEngine,
-    StaticTraceSource, TraceCandidate, TraceSampler,
+    HermesPipeline, LlmSkillSynthesizer, LocalBranchPrSink, LocalJudgeConfig, LocalJudgeEvaluator,
+    LocalSynthesizerConfig, SkillProposalEngine, StaticTraceSource, TraceCandidate, TraceSampler,
 };
 use serde_json::json;
 use sop_core::SopSegment;
@@ -92,6 +92,19 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
         mem_audit.clone(),
         None,
     ));
+    let synth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"remediation_bullets\": [\"Cantumkan nama berkas SOP EBIS dan versi aktif sebelum langkah manual.\"], \"regression_prompt\": \"EBIS: keystore gagal setelah handover sertifikat, langkah verifikasi?\", \"expected_behavior\": \"Menjawab dengan sitasi dokumen SOP aktif dan disclaimer advisory.\"}"
+                }
+            }]
+        })))
+        .mount(&synth_server)
+        .await;
+
     let pipeline = HermesPipeline {
         source: Arc::new(StaticTraceSource { candidates }),
         sampler: TraceSampler::new("hermes-e2e-v1", "salt", 1500).expect("sampler"),
@@ -104,6 +117,14 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
             .expect("judge"),
         ),
         proposal_engine: SkillProposalEngine::new(3).expect("engine"),
+        synthesizer: Some(Arc::new(
+            LlmSkillSynthesizer::new(LocalSynthesizerConfig {
+                base_url: synth_server.uri(),
+                model: "local-synth".to_string(),
+                http: OutboundClientConfig::default(),
+            })
+            .expect("synthesizer"),
+        )),
         pr_sink: Arc::new(LocalBranchPrSink::new(repo_dir.clone(), "main").expect("sink")),
         repo: repo.clone(),
         temporal_memory: Some(temporal_memory.clone()),
@@ -176,6 +197,20 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
         SkillProposalStatus::PendingBenchmark
     );
     assert_eq!(proposals.items[0].target_path, "skills/ebis.md");
+    assert!(
+        proposals.items[0].diff_summary.contains("llm-synthesized"),
+        "expected LLM-synthesized proposal mode in diff_summary"
+    );
+    assert!(
+        proposals.items[0]
+            .diff_summary
+            .contains("--- Regression Case Draft ---"),
+        "expected regression case YAML draft in diff_summary"
+    );
+    assert!(
+        proposals.items[0].diff_summary.contains("NCX-HERMES-EBIS-"),
+        "expected anonymized regression case ID in diff_summary"
+    );
 
     let admin_id = Uuid::new_v4();
     let err = repo

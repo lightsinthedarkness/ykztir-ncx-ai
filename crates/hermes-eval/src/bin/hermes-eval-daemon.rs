@@ -9,8 +9,9 @@ use chrono::{Duration as ChronoDuration, Utc};
 use clap::Parser;
 use hermes_eval::{
     HermesConfig, HermesPipeline, JevScoreEvaluator, LangfuseSourceConfig, LangfuseTraceSource,
-    LocalBranchPrSink, LocalJudgeConfig, LocalJudgeEvaluator, PostgresTraceSource,
-    SkillProposalEngine, TraceSampler, TraceSource, MIN_INTERVAL_SECS,
+    LlmSkillSynthesizer, LocalBranchPrSink, LocalJudgeConfig, LocalJudgeEvaluator,
+    LocalSynthesizerConfig, PostgresTraceSource, SkillProposalEngine, SkillProposalSynthesizer,
+    TraceSampler, TraceSource, MIN_INTERVAL_SECS,
 };
 use triage_engine::db::pool::{Database, DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
 use triage_engine::{JevClient, SqlxHermesRepository, TriageError, TriageErrorCode};
@@ -82,6 +83,13 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         cfg.pass_sample_rate_bps,
     )?;
     let proposal_engine = SkillProposalEngine::new(cfg.min_cluster_size)?;
+    let synthesizer: Option<Arc<dyn SkillProposalSynthesizer>> = Some(Arc::new(
+        LlmSkillSynthesizer::new(LocalSynthesizerConfig {
+            base_url: cfg.judge_base_url.clone(),
+            model: cfg.judge_model.clone(),
+            http: cfg.http.clone(),
+        })?,
+    ));
     let pr_sink = Arc::new(LocalBranchPrSink::new(
         cfg.repo_root.clone(),
         cfg.base_ref.clone(),
@@ -104,6 +112,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         sampler,
         evaluator,
         proposal_engine,
+        synthesizer,
         pr_sink,
         repo,
         temporal_memory,

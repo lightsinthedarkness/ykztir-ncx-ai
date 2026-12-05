@@ -15,7 +15,7 @@ use triage_engine::{
 use uuid::Uuid;
 
 use crate::evaluator::TraceEvaluator;
-use crate::proposal::{GitPrSink, SkillProposalEngine};
+use crate::proposal::{GitPrSink, SkillProposalEngine, SkillProposalSynthesizer};
 use crate::sampler::TraceSampler;
 use crate::source::TraceSource;
 
@@ -24,6 +24,7 @@ pub struct HermesPipeline {
     pub sampler: TraceSampler,
     pub evaluator: Arc<dyn TraceEvaluator>,
     pub proposal_engine: SkillProposalEngine,
+    pub synthesizer: Option<Arc<dyn SkillProposalSynthesizer>>,
     pub pr_sink: Arc<dyn GitPrSink>,
     pub repo: Arc<dyn HermesRepository>,
     pub temporal_memory: Option<Arc<TemporalMemoryService>>,
@@ -133,11 +134,16 @@ impl HermesPipeline {
                     continue;
                 }
             };
-            let change = match self.proposal_engine.build_proposal(
-                &cluster,
-                &existing_md,
-                Utc::now(),
-            ) {
+            let change = match self
+                .proposal_engine
+                .build_proposal_with_synthesizer(
+                    &cluster,
+                    &existing_md,
+                    self.synthesizer.as_deref(),
+                    Utc::now(),
+                )
+                .await
+            {
                 Ok(c) => c,
                 Err(err) => {
                     tracing::warn!(target = target_rel, error = %err, "proposal rejected by guard");

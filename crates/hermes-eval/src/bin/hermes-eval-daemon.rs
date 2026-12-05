@@ -127,7 +127,11 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
     };
 
     let default_lookback_hours = cli.lookback_hours.clamp(1, 720);
-    let worker_id = format!("hermes-eval-daemon:{}", std::process::id());
+    let worker_id = format!(
+        "hermes-eval-daemon:{}:{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
     let allowed_kinds = [DurableJobKind::HermesEvalCycle];
     let bucket_secs = i64::try_from(cli.interval_secs.max(1)).unwrap_or(300);
 
@@ -168,17 +172,25 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             let since = until - ChronoDuration::hours(lookback_hours);
             match pipeline.run_once(since, until).await {
                 Ok(run) => {
-                    let _ = job_repo
+                    let completed = job_repo
                         .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
                         .await?;
-                    tracing::info!(
-                        job_id = %claimed.job_id,
-                        run_id = %run.run_id,
-                        evaluated = run.evaluated_count,
-                        unmeasured = run.unmeasured_count,
-                        proposals = run.proposals_created,
-                        "hermes-eval durable job completed"
-                    );
+                    if completed {
+                        tracing::info!(
+                            job_id = %claimed.job_id,
+                            run_id = %run.run_id,
+                            evaluated = run.evaluated_count,
+                            unmeasured = run.unmeasured_count,
+                            proposals = run.proposals_created,
+                            "hermes-eval durable job completed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            job_id = %claimed.job_id,
+                            attempt = claimed.attempts,
+                            "hermes-eval lease lost before complete fence"
+                        );
+                    }
                 }
                 Err(err) => {
                     let _ = job_repo

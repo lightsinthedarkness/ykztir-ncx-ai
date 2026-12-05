@@ -79,11 +79,43 @@ pub fn validate_branch_name(branch: &str) -> Result<(), TriageError> {
     Ok(())
 }
 
+fn compressed_ipv6_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)[0-9a-f:]*::[0-9a-f:.]*").unwrap_or_else(|_| unreachable!()))
+}
+
+fn is_identifier_char(ch: Option<char>) -> bool {
+    ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn parse_compressed_ipv6_match(text: &str, m: regex::Match<'_>) -> Option<(usize, usize)> {
+    let prev = text[..m.start()].chars().next_back();
+    let next = text[m.end()..].chars().next();
+    if is_identifier_char(prev) || is_identifier_char(next) {
+        return None;
+    }
+    let mut end = m.end();
+    let mut slice = m.as_str();
+    while slice.ends_with('.') {
+        slice = &slice[..slice.len() - 1];
+        end -= 1;
+    }
+    if slice.ends_with(':') && !slice.ends_with("::") {
+        slice = &slice[..slice.len() - 1];
+        end -= 1;
+    }
+    if Ipv6Addr::from_str(slice).is_ok() {
+        Some((m.start(), end))
+    } else {
+        None
+    }
+}
+
 fn is_forbidden_ip_token(raw: &str) -> bool {
     let outer = raw.trim_matches(|c: char| {
         matches!(
             c,
-            '(' | ')' | '{' | '}' | '"' | '\'' | ',' | ';' | '<' | '>' | '.'
+            '(' | ')' | '{' | '}' | '"' | '\'' | '`' | ',' | ';' | '<' | '>' | '.'
         )
     });
     if outer.is_empty() {
@@ -104,7 +136,11 @@ fn is_forbidden_ip_token(raw: &str) -> bool {
     } else {
         without_zone
     };
-    let clean = candidate.trim_end_matches(':');
+    let clean = if candidate.ends_with(':') && !candidate.ends_with("::") {
+        &candidate[..candidate.len() - 1]
+    } else {
+        candidate
+    };
     if let Ok(ip) = IpAddr::from_str(clean) {
         return match ip {
             IpAddr::V4(v4) => {
@@ -117,8 +153,8 @@ fn is_forbidden_ip_token(raw: &str) -> bool {
     Ipv6Addr::from_str(clean).is_ok()
 }
 
-/// Detects literal IPv4/IPv6 (including compressed `::` IPv6) outside the inert placeholder allowlist
-/// (`127.0.0.1`, `10.0.0.10`).
+/// Detects literal IPv4/IPv6 (including compressed `::` IPv6 inside backticks, URLs, `key=val`,
+/// and trailing-`::` forms) outside the inert placeholder allowlist (`127.0.0.1`, `10.0.0.10`).
 pub fn contains_forbidden_ip(text: &str) -> bool {
     for m in ipv4_regex().find_iter(text) {
         let ip = m.as_str();
@@ -129,7 +165,29 @@ pub fn contains_forbidden_ip(text: &str) -> bool {
     if ipv6_regex().is_match(text) {
         return true;
     }
+    if compressed_ipv6_regex()
+        .find_iter(text)
+        .any(|m| parse_compressed_ipv6_match(text, m).is_some())
+    {
+        return true;
+    }
     text.split_whitespace().any(is_forbidden_ip_token)
+}
+
+fn redact_compressed_ipv6(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for m in compressed_ipv6_regex().find_iter(text) {
+        if let Some((start, end)) = parse_compressed_ipv6_match(text, m) {
+            if start >= last {
+                out.push_str(&text[last..start]);
+                out.push_str("<HOST_REDACTED>");
+                last = end;
+            }
+        }
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 fn redact_forbidden_ips(text: &str) -> String {
@@ -143,10 +201,11 @@ fn redact_forbidden_ips(text: &str) -> String {
             }
         })
         .into_owned();
-    let v6_redacted = ipv6_regex()
+    let v6_full_redacted = ipv6_regex()
         .replace_all(&v4_redacted, "<HOST_REDACTED>")
         .into_owned();
-    v6_redacted
+    let v6_comp_redacted = redact_compressed_ipv6(&v6_full_redacted);
+    v6_comp_redacted
         .split_whitespace()
         .map(|tok| {
             if is_forbidden_ip_token(tok) {
@@ -192,11 +251,13 @@ pub fn render_regression_case_yaml(
     expected: &str,
 ) -> String {
     let seg_upper = segment_upper(segment);
+    let safe_date = escape_yaml_double_quoted(&truncate_chars(date_compact, 16));
+    let safe_sha = escape_yaml_double_quoted(&truncate_chars(short_sha, 16));
     let safe_prompt = escape_yaml_double_quoted(&truncate_chars(prompt, 300));
     let safe_expected = escape_yaml_double_quoted(&truncate_chars(expected, 300));
     let safe_cat = escape_yaml_double_quoted(failure_category.as_str());
     format!(
-        "- id: \"NCX-HERMES-{seg_upper}-{date_compact}-{short_sha}\"\n  category: \"hermes_regression_draft\"\n  segment: \"{seg_upper}\"\n  notes: \"Auto-drafted regression candidate for {safe_cat} (human review required before merging to cases.yaml)\"\n  turns:\n    - user: \"{safe_prompt}\"\n      expected_behavior: \"{safe_expected}\"\n"
+        "- id: \"NCX-HERMES-{seg_upper}-{safe_date}-{safe_sha}\"\n  category: \"hermes_regression_draft\"\n  segment: \"{seg_upper}\"\n  notes: \"Auto-drafted regression candidate for {safe_cat} (human review required before merging to cases.yaml)\"\n  turns:\n    - user: \"{safe_prompt}\"\n      expected_behavior: \"{safe_expected}\"\n"
     )
 }
 
@@ -598,6 +659,15 @@ mod tests {
         assert!(contains_forbidden_ip("ping fe80::1 now"));
         assert!(contains_forbidden_ip("host [2001:db8::1]:443"));
         assert!(contains_forbidden_ip("loopback ::1"));
+        assert!(contains_forbidden_ip("Hubungi host `fe80::1` langsung"));
+        assert!(contains_forbidden_ip("https://[2001:db8::1]:8443/api"));
+        assert!(contains_forbidden_ip("host=fe80::1"));
+        assert!(contains_forbidden_ip("prefix 2001:db8::"));
+        assert!(contains_forbidden_ip("unspecified ::"));
+        // Rust/C++ namespace paths must NOT false-positive as IPv6
+        assert!(!contains_forbidden_ip(
+            "gunakan std::sync::Arc dan Foo::bar"
+        ));
     }
 
     struct StubSynthesizer {
@@ -694,13 +764,15 @@ mod tests {
             FailureCategory::Hallucination,
             "20261206",
             "deadbeef",
-            "Cek \"OHS\" di 192.168.1.9 dan fe80::1 password=topsecret\nbaris2",
+            "Cek \"OHS\" di 192.168.1.9, `fe80::1`, https://[2001:db8::1]:8443/api, host=fe80::2, 2001:db8:: password=topsecret\nbaris2",
             "Harus lapor NO SOP MATCH\\tanpa mengarang",
         );
         assert!(yaml.contains("NCX-HERMES-RETAIL-20261206-deadbeef"));
         assert!(yaml.contains("segment: \"RETAIL\""));
         assert!(!yaml.contains("192.168.1.9"));
         assert!(!yaml.contains("fe80::1"));
+        assert!(!yaml.contains("fe80::2"));
+        assert!(!yaml.contains("2001:db8::"));
         assert!(!yaml.contains("topsecret"));
         assert!(yaml.contains("<HOST_REDACTED>"));
         assert!(yaml.contains("\\\"OHS\\\""));

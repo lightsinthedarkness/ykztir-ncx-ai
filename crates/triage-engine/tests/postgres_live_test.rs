@@ -1685,4 +1685,105 @@ async fn durable_jobs_skip_locked_fencing_backoff_requeue_conflict_and_cursor_wo
         .expect("list page 2");
     assert_eq!(p2.items.len(), 1);
     assert_ne!(p1.items[0].job_id, p2.items[0].job_id);
+
+    // 8. Live PostgreSQL retry-backoff (attempts < max_attempts) + LEASE_EXPIRED CTE dead-lettering
+    let t3 = t2 + chrono::Duration::hours(1);
+    let backoff_key = format!("live-job-{run_tag}-backoff");
+    let bj = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::KnowledgeConsistencySync,
+            idempotency_key: backoff_key,
+            payload: serde_json::json!({}),
+            priority: 100,
+            max_attempts: 2,
+            run_after: t3,
+            now: t3,
+        })
+        .await
+        .expect("enqueue backoff pg")
+        .job;
+    let b1 = repo
+        .claim_next(
+            "pg-worker-backoff",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            t3,
+        )
+        .await
+        .expect("claim b1 pg")
+        .expect("b1 pg");
+    assert_eq!(b1.job_id, bj.job_id);
+    assert_eq!(b1.attempts, 1);
+
+    let retry_row = repo
+        .fail(
+            b1.job_id,
+            "pg-worker-backoff",
+            b1.attempts,
+            "TURN_TIMEOUT",
+            t3,
+        )
+        .await
+        .expect("fail retry pg")
+        .expect("retry row");
+    assert_eq!(retry_row.status, DurableJobStatus::Queued);
+    assert_eq!(retry_row.leased_by, None);
+    assert_eq!(retry_row.finished_at, None);
+    assert_eq!(retry_row.last_error_code.as_deref(), Some("TURN_TIMEOUT"));
+    assert_eq!(
+        retry_row.run_after.timestamp_micros(),
+        (t3 + chrono::Duration::seconds(30)).timestamp_micros()
+    );
+
+    // Not claimable at t3 + 29s; claimable at t3 + 30s (attempt 2/2)
+    assert!(repo
+        .claim_next(
+            "pg-worker-backoff",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            t3 + chrono::Duration::seconds(29)
+        )
+        .await
+        .expect("before backoff pg")
+        .is_none());
+    let b2 = repo
+        .claim_next(
+            "pg-worker-backoff",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            t3 + chrono::Duration::seconds(30),
+        )
+        .await
+        .expect("at backoff pg")
+        .expect("b2 pg");
+    assert_eq!(b2.job_id, bj.job_id);
+    assert_eq!(b2.attempts, 2);
+
+    // Let attempt 2/2 lease expire -> claim_next Step 1 CTE transitions to dead_letter (LEASE_EXPIRED)
+    assert!(repo
+        .claim_next(
+            "pg-worker-backoff",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            t3 + chrono::Duration::seconds(61),
+        )
+        .await
+        .expect("expire cte pg")
+        .is_none());
+    let dead_pg = repo
+        .list_admin(DurableJobFilter {
+            status: Some(DurableJobStatus::DeadLetter),
+            job_kind: Some(DurableJobKind::KnowledgeConsistencySync),
+            limit: 20,
+            cursor: None,
+        })
+        .await
+        .expect("list dead pg");
+    let expired_pg = dead_pg
+        .items
+        .iter()
+        .find(|r| r.job_id == bj.job_id)
+        .expect("expired pg dead_letter");
+    assert_eq!(expired_pg.last_error_code.as_deref(), Some("LEASE_EXPIRED"));
+    assert!(expired_pg.finished_at.is_some());
 }

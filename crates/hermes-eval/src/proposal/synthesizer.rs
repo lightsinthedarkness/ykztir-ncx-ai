@@ -387,6 +387,10 @@ mod tests {
             ("newline", "Baris pertama\nBaris kedua"),
             ("ipv4", "Hubungi host 10.20.30.40 langsung"),
             ("ipv6 compressed", "Hubungi host fe80::1 langsung"),
+            ("ipv6 backtick", "Hubungi host `fe80::1` langsung"),
+            ("ipv6 url", "Buka https://[2001:db8::1]:8443/api sekarang"),
+            ("ipv6 kv", "Set host=fe80::1 pada konfigurasi"),
+            ("ipv6 trailing", "Subnet 2001:db8:: tidak diizinkan"),
             ("ipv6 doc", "Hubungi host 2001:db8::1 langsung"),
         ];
         for (label, bullet) in bad_cases {

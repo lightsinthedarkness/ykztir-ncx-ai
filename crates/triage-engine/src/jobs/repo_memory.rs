@@ -222,13 +222,18 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
             .collect();
         filtered.sort_by(|a, b| {
             b.created_at
-                .cmp(&a.created_at)
+                .timestamp_micros()
+                .cmp(&a.created_at.timestamp_micros())
                 .then_with(|| b.job_id.cmp(&a.job_id))
         });
         if let Some((cts, cid)) = cursor_key {
+            let cursor_micros = cts.timestamp_micros();
             filtered.retain(|j| {
                 matches!(
-                    j.created_at.cmp(&cts).then_with(|| j.job_id.cmp(&cid)),
+                    j.created_at
+                        .timestamp_micros()
+                        .cmp(&cursor_micros)
+                        .then_with(|| j.job_id.cmp(&cid)),
                     Ordering::Less
                 )
             });

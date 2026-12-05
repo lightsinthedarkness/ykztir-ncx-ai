@@ -145,7 +145,11 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         audit,
     );
 
-    let worker_id = format!("triage-automation:{}", std::process::id());
+    let worker_id = format!(
+        "triage-automation:{}:{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
     let allowed_kinds: Vec<DurableJobKind> = workflows
         .iter()
         .copied()
@@ -209,18 +213,27 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                 .await
             {
                 Ok(outcome) => {
-                    let _ = job_repo
+                    let completed = job_repo
                         .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
                         .await?;
-                    tracing::info!(
-                        job_id = %claimed.job_id,
-                        run_id = %outcome.run.run_id,
-                        workflow = wf_kind.as_str(),
-                        scanned = outcome.run.items_scanned,
-                        findings = outcome.run.findings_count,
-                        queued_approval = outcome.approval.is_some(),
-                        "triage-automation durable job completed"
-                    );
+                    if completed {
+                        tracing::info!(
+                            job_id = %claimed.job_id,
+                            run_id = %outcome.run.run_id,
+                            workflow = wf_kind.as_str(),
+                            scanned = outcome.run.items_scanned,
+                            findings = outcome.run.findings_count,
+                            queued_approval = outcome.approval.is_some(),
+                            "triage-automation durable job completed"
+                        );
+                    } else {
+                        tracing::warn!(
+                            job_id = %claimed.job_id,
+                            workflow = wf_kind.as_str(),
+                            attempt = claimed.attempts,
+                            "triage-automation lease lost before complete fence"
+                        );
+                    }
                 }
                 Err(err) => {
                     let _ = job_repo

@@ -192,3 +192,37 @@ fn ocr_config_and_local_engine_enforce_bounds_and_reject_invalid_model_files() {
         assert_eq!(sym_err.code, SopIngestionErrorCode::InvalidPath);
     }
 }
+
+#[test]
+fn cli_binary_rejects_half_configured_ocr_model_flags() {
+    let tmp = TempDir::new().expect("tmp");
+    let dummy_file = tmp.path().join("doc.md");
+    fs::write(&dummy_file, "# Dummy SOP\n").expect("write doc");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sop-ingestion"))
+        .args([
+            "ingest",
+            "--file",
+            dummy_file.to_str().expect("utf8 path"),
+            "--segment",
+            "ebis",
+            "--version",
+            "1",
+            "--output-dir",
+            tmp.path().join("out").to_str().expect("utf8 out"),
+            "--ocr-detection-model",
+            tmp.path().join("only_det.rten").to_str().expect("utf8 det"),
+        ])
+        .output()
+        .expect("run sop-ingestion binary");
+    assert!(
+        !out.status.success(),
+        "half-configured OCR flags must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "--ocr-detection-model and --ocr-recognition-model must be provided together"
+        ),
+        "unexpected stderr: {stderr}"
+    );
+}

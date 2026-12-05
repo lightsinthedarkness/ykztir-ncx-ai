@@ -177,6 +177,99 @@ async fn durable_job_idempotency_fencing_same_worker_backoff_and_lease_reclaim()
         Some("DEPENDENCY_UNAVAILABLE")
     );
     assert!(failed.finished_at.is_some());
+
+    // Exponential backoff retry (attempts < max_attempts) + LEASE_EXPIRED dead-lettering
+    let backoff_job = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::KnowledgeConsistencySync,
+            idempotency_key: "backoff:1".to_string(),
+            payload: serde_json::json!({}),
+            priority: 5,
+            max_attempts: 2,
+            run_after: t1,
+            now: t1,
+        })
+        .await
+        .expect("enqueue backoff")
+        .job;
+    let b1 = repo
+        .claim_next(
+            "worker-b",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            t1,
+        )
+        .await
+        .expect("claim b1")
+        .expect("b1");
+    assert_eq!(b1.job_id, backoff_job.job_id);
+    assert_eq!(b1.attempts, 1);
+
+    // Fail attempt 1 of 2 -> queued with run_after = t1 + 30s
+    let requeued_retry = repo
+        .fail(b1.job_id, "worker-b", b1.attempts, "MODEL_UNAVAILABLE", t1)
+        .await
+        .expect("fail b1")
+        .expect("retry");
+    assert_eq!(requeued_retry.status, DurableJobStatus::Queued);
+    assert_eq!(requeued_retry.leased_by, None);
+    assert_eq!(requeued_retry.finished_at, None);
+    assert_eq!(requeued_retry.run_after, t1 + ChronoDuration::seconds(30));
+
+    // Not claimable at t1 + 29s, claimable at t1 + 30s (attempt 2/2)
+    assert!(repo
+        .claim_next(
+            "worker-b",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            t1 + ChronoDuration::seconds(29)
+        )
+        .await
+        .expect("before backoff")
+        .is_none());
+    let b2 = repo
+        .claim_next(
+            "worker-b",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            t1 + ChronoDuration::seconds(30),
+        )
+        .await
+        .expect("at backoff")
+        .expect("b2");
+    assert_eq!(b2.attempts, 2);
+
+    // Let attempt 2/2 lease expire -> claim_next transitions it to dead_letter (LEASE_EXPIRED)
+    let after_expiry = t1 + ChronoDuration::seconds(61);
+    assert!(repo
+        .claim_next(
+            "worker-b",
+            &[DurableJobKind::KnowledgeConsistencySync],
+            30,
+            after_expiry
+        )
+        .await
+        .expect("expire scan")
+        .is_none());
+    let dead_page = repo
+        .list_admin(triage_engine::DurableJobFilter {
+            status: Some(DurableJobStatus::DeadLetter),
+            job_kind: Some(DurableJobKind::KnowledgeConsistencySync),
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("list dead");
+    let expired_rec = dead_page
+        .items
+        .iter()
+        .find(|r| r.job_id == backoff_job.job_id)
+        .expect("expired dead_letter");
+    assert_eq!(
+        expired_rec.last_error_code.as_deref(),
+        Some("LEASE_EXPIRED")
+    );
+    assert!(expired_rec.finished_at.is_some());
 }
 
 #[tokio::test]

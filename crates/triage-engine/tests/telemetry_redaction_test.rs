@@ -160,6 +160,15 @@ fn telemetry_redaction_allows_numeric_genai_usage_while_dropping_secret_prompt_a
         .any(|(k, v)| k == "error.duration_ms" && v == "77"));
     assert!(err_attrs.iter().all(|(_, v)| !v.contains("hunter2")));
 
+    let ver_attrs =
+        triage_engine::telemetry::verifier_span_attributes(true, false, false, false, 0, 140);
+    assert!(ver_attrs
+        .iter()
+        .any(|(k, v)| k == "verifier.grounded" && v == "true"));
+    assert!(ver_attrs
+        .iter()
+        .any(|(k, v)| k == "verifier.duration_ms" && v == "140"));
+
     // Parent-child trace context propagation from clean Context::new() produces matching trace_id.
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
     let tracer = provider.tracer("triage-engine-test");

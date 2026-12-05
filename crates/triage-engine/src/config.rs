@@ -29,6 +29,9 @@ pub const DEFAULT_SAMPLE_RATIO: f32 = 1.0;
 pub const DEFAULT_ROUTER_TIMEOUT_MS: u64 = 8_000;
 pub const MIN_ROUTER_TIMEOUT_MS: u64 = 1_000;
 pub const MAX_ROUTER_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_VERIFIER_TIMEOUT_MS: u64 = 8_000;
+pub const MIN_VERIFIER_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_VERIFIER_TIMEOUT_MS: u64 = 30_000;
 
 fn invalid_config(message: impl Into<String>) -> TriageError {
     TriageError::new(TriageErrorCode::ConfigInvalid, message)
@@ -281,6 +284,8 @@ pub struct TriageConfig {
     pub tokenizer_path: Option<PathBuf>,
     pub llm_router_enabled: bool,
     pub router_timeout_ms: u64,
+    pub self_rag_verifier_enabled: bool,
+    pub verifier_timeout_ms: u64,
     pub sample_ratio: f32,
     pub otlp_endpoint: Option<String>,
     pub langfuse_host: Option<String>,
@@ -311,6 +316,8 @@ impl fmt::Debug for TriageConfig {
             .field("tokenizer_path", &self.tokenizer_path)
             .field("llm_router_enabled", &self.llm_router_enabled)
             .field("router_timeout_ms", &self.router_timeout_ms)
+            .field("self_rag_verifier_enabled", &self.self_rag_verifier_enabled)
+            .field("verifier_timeout_ms", &self.verifier_timeout_ms)
             .field("sample_ratio", &self.sample_ratio)
             .field(
                 "otlp_endpoint",
@@ -557,6 +564,12 @@ impl TriageConfig {
                 "TRIAGE_ROUTER_TIMEOUT_MS",
                 DEFAULT_ROUTER_TIMEOUT_MS,
             )?,
+            self_rag_verifier_enabled: bool_value(lk, "TRIAGE_SELF_RAG_VERIFIER_ENABLED", true)?,
+            verifier_timeout_ms: u64_value(
+                lk,
+                "TRIAGE_VERIFIER_TIMEOUT_MS",
+                DEFAULT_VERIFIER_TIMEOUT_MS,
+            )?,
             sample_ratio: f32_value(lk, "TRIAGE_SAMPLE_RATIO", DEFAULT_SAMPLE_RATIO)?,
             otlp_endpoint: raw_value(lk, "TRIAGE_OTLP_ENDPOINT"),
             langfuse_host: raw_value(lk, "TRIAGE_LANGFUSE_HOST"),
@@ -660,6 +673,12 @@ impl TriageConfig {
         if !(MIN_ROUTER_TIMEOUT_MS..=MAX_ROUTER_TIMEOUT_MS).contains(&self.router_timeout_ms) {
             return Err(invalid_config(
                 "TRIAGE_ROUTER_TIMEOUT_MS must be within 1000..=30000",
+            ));
+        }
+        if !(MIN_VERIFIER_TIMEOUT_MS..=MAX_VERIFIER_TIMEOUT_MS).contains(&self.verifier_timeout_ms)
+        {
+            return Err(invalid_config(
+                "TRIAGE_VERIFIER_TIMEOUT_MS must be within 1000..=30000",
             ));
         }
         if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {

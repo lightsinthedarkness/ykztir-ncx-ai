@@ -64,7 +64,12 @@ fn defaults_are_applied_when_only_required_vars_are_present() {
     assert!(cfg.assets_root.is_absolute());
     assert!(cfg.llm_router_enabled);
     assert_eq!(cfg.router_timeout_ms, 8_000);
+    assert!(cfg.self_rag_verifier_enabled);
+    assert_eq!(cfg.verifier_timeout_ms, 8_000);
     assert_eq!(cfg.tokenizer_path, None);
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("self_rag_verifier_enabled"));
+    assert!(dbg.contains("verifier_timeout_ms"));
 }
 
 #[test]

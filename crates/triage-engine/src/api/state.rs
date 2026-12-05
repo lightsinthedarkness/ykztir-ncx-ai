@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::agent::provider::TriageModelClient;
 use crate::agent::skills::SkillLoader;
 use crate::agent::tokenizer::{HeuristicTokenCounter, TokenCounter};
+use crate::agent::verifier::GroundingVerifier;
 use crate::audit::chain::AuditStore;
 use crate::audit::AuditSink;
 use crate::auth::jwt::JwtSigner;
@@ -64,6 +65,8 @@ pub struct ApiState {
     pub skill_loader: Option<Arc<SkillLoader>>,
     /// Local token counter for compaction & session accounting (defaults to heuristic).
     pub token_counter: Arc<dyn TokenCounter>,
+    /// Optional Self-RAG grounding verifier critic (F10-u2-self-rag-feedback-memory).
+    pub grounding_verifier: Option<Arc<dyn GroundingVerifier>>,
     /// True when an OTLP provider is installed, so turns can emit a real trace id.
     pub telemetry_active: bool,
     /// Agent-loop caps from `TriageConfig.agent`; the HTTP turn must honour them.
@@ -102,6 +105,7 @@ impl ApiState {
             router: Arc::new(HeuristicRouter::new()),
             skill_loader: None,
             token_counter: Arc::new(HeuristicTokenCounter),
+            grounding_verifier: None,
             telemetry_active: false,
             agent: AgentLoopConfig::default(),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -225,6 +229,15 @@ impl ApiState {
 
     pub fn token_counter(&self) -> Arc<dyn TokenCounter> {
         Arc::clone(&self.token_counter)
+    }
+
+    pub fn with_grounding_verifier(mut self, verifier: Arc<dyn GroundingVerifier>) -> Self {
+        self.grounding_verifier = Some(verifier);
+        self
+    }
+
+    pub fn grounding_verifier(&self) -> Option<Arc<dyn GroundingVerifier>> {
+        self.grounding_verifier.clone()
     }
 
     pub fn with_telemetry_active(mut self, active: bool) -> Self {

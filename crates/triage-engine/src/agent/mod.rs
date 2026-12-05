@@ -15,6 +15,7 @@ pub mod skills;
 pub mod stream_scrubber;
 pub mod think_filter;
 pub mod tokenizer;
+pub mod verifier;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,10 @@ pub use stream_scrubber::{SecretStreamScrubber, FLUSH_TAIL_GUARD_CHARS, MAX_PEND
 pub use think_filter::{strip_think_blocks, ThinkStripper, MAX_THINK_BYTES};
 pub use tokenizer::{
     HeuristicTokenCounter, HfTokenizerCounter, TokenCounter, MAX_TOKENIZER_JSON_BYTES,
+};
+pub use verifier::{
+    claims_direct_execution, GroundingVerifier, LlmGroundingVerifier, VerificationOutcome,
+    VerificationRequest, VerifierJudgment, GROUNDING_UNVERIFIED_CODE,
 };
 
 /// A tool observation is always short, scrubbed and actionable (spec §6.4).

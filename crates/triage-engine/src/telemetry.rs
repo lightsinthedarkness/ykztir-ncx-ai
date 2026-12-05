@@ -309,3 +309,31 @@ pub fn span_error_attributes(error_code: &str, duration_ms: u64) -> Vec<(String,
         ("error.duration_ms".to_string(), duration_ms.to_string()),
     ])
 }
+
+/// Typed attributes for one `triage.verifier` child span (never accepts raw prompt/draft text).
+pub fn verifier_span_attributes(
+    grounded: bool,
+    repaired: bool,
+    zero_db_blocked: bool,
+    unverified_fallback: bool,
+    unsupported_count: usize,
+    duration_ms: u64,
+) -> Vec<(String, String)> {
+    sanitized_attributes(vec![
+        ("verifier.grounded".to_string(), grounded.to_string()),
+        ("verifier.repaired".to_string(), repaired.to_string()),
+        (
+            "verifier.zero_db_blocked".to_string(),
+            zero_db_blocked.to_string(),
+        ),
+        (
+            "verifier.unverified_fallback".to_string(),
+            unverified_fallback.to_string(),
+        ),
+        (
+            "verifier.unsupported_count".to_string(),
+            unsupported_count.to_string(),
+        ),
+        ("verifier.duration_ms".to_string(), duration_ms.to_string()),
+    ])
+}

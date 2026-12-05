@@ -150,6 +150,13 @@ pub async fn run_api() -> Result<(), TriageError> {
             );
             state = state.with_router(Arc::new(hybrid));
         }
+        if config.self_rag_verifier_enabled {
+            let verifier = crate::agent::verifier::LlmGroundingVerifier::new(
+                Arc::clone(&model),
+                std::time::Duration::from_millis(config.verifier_timeout_ms),
+            );
+            state = state.with_grounding_verifier(Arc::new(verifier));
+        }
         state = state.with_model(model);
     }
     if let Some(soul_path) = config.soul_path.clone() {

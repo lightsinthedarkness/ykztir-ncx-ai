@@ -48,6 +48,7 @@ pub enum AuditEventKind {
     TemporalEpisodeRecorded,
     AutomationRunTriggered,
     AutomationApprovalReviewed,
+    GroundingVerified,
 }
 
 impl AuditEventKind {
@@ -81,6 +82,7 @@ impl AuditEventKind {
             AuditEventKind::TemporalEpisodeRecorded => "TEMPORAL_EPISODE_RECORDED",
             AuditEventKind::AutomationRunTriggered => "AUTOMATION_RUN_TRIGGERED",
             AuditEventKind::AutomationApprovalReviewed => "AUTOMATION_APPROVAL_REVIEWED",
+            AuditEventKind::GroundingVerified => "GROUNDING_VERIFIED",
         }
     }
 }

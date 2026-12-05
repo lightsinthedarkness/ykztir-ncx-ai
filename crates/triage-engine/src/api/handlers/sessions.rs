@@ -306,6 +306,7 @@ struct StoredAnalysis {
     citations: Vec<Citation>,
     gap: Option<RecordedGap>,
     status: String,
+    content: String,
 }
 
 fn segment_from_label(raw: &str) -> Option<SopSegment> {
@@ -399,6 +400,7 @@ async fn stored_analysis(
             citations,
             gap,
             status,
+            content: message.content.clone(),
         }));
     }
     Ok(None)
@@ -640,8 +642,11 @@ fn sse_stream_response(turn: StreamingTurn) -> Response {
         ReceiverStream::new(receiver).map(|event| Ok::<String, Infallible>(event.encode()));
     let body = Body::from_stream(stream);
     tokio::spawn(async move {
-        let _guard = guard;
+        // Declare emitter before _guard so Rust drops _guard (releasing the in-flight lock)
+        // before dropping emitter (closing the SSE EOF), preventing a fast client from racing
+        // into 409 TURN_IN_FLIGHT immediately after receiving `event: done`.
         let mut emitter = TurnEmitter::streaming(sender);
+        let _guard = guard;
         let started = tokio::time::timeout(
             timeout,
             run_turn(
@@ -768,6 +773,7 @@ async fn run_turn(
 
         let mut citations: Vec<crate::state::Citation> = Vec::new();
         let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
+        let mut confirmed_analysis_excerpt: Option<String> = None;
         let mut retrieval_status: Option<String> = None;
         let mut reply;
         if let Some(refusal) = decision.refusal {
@@ -888,6 +894,7 @@ async fn run_turn(
                         },
                     )?;
                     citations = triage.citations.clone();
+                    confirmed_analysis_excerpt = Some(analysis_snapshot.content.clone());
                     retrieval_status = Some(analysis_snapshot.status.clone());
                     let analysis = if matched {
                         ConfirmedAnalysis::grounded(citations.clone(), turn_index)?
@@ -946,7 +953,22 @@ async fn run_turn(
         // A refusal is a deterministic answer: the hostile/execution prompt must never reach
         // the provider, which would otherwise overwrite it with model text.
         let mut tokens_streamed = false;
+        let mut verification_outcome: Option<crate::agent::VerificationOutcome> = None;
         if decision.refusal.is_none() && state.model().is_some() {
+            let verifier = state.grounding_verifier();
+            let should_verify = verifier.is_some()
+                && ((previous_stage == TriageStage::Analyze
+                    && triage.stage == TriageStage::Confirm
+                    && !prompt_chunks.is_empty())
+                    || (previous_stage == TriageStage::Confirm
+                        && triage.stage == TriageStage::Verdict
+                        && triage.verdict_kind == Some(VerdictKind::Grounded)
+                        && !citations.is_empty()));
+            let verifier_chunks = if should_verify {
+                prompt_chunks.clone()
+            } else {
+                Vec::new()
+            };
             let temporal_provenance =
                 if matches!(previous_stage, TriageStage::Analyze | TriageStage::Verdict)
                     || triage.stage == TriageStage::Verdict
@@ -978,13 +1000,20 @@ async fn run_turn(
                 opentelemetry::global::tracer("triage-engine")
                     .start_with_context("llm.completion", cx)
             });
+            // When Self-RAG verification applies, buffer the model reply (sink = None) so
+            // unverified or ungrounded text never reaches SSE before critic verification + DB save.
+            let stream_sink = if should_verify {
+                None
+            } else {
+                sink.as_deref_mut()
+            };
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
                 session,
                 &triage,
                 input,
-                sink.as_deref_mut(),
+                stream_sink,
             )
             .await
             {
@@ -1011,6 +1040,41 @@ async fn run_turn(
             }
             tokens_streamed = streamed;
             reply = outcome.reply;
+
+            if should_verify {
+                if let Some(verifier) = verifier {
+                    let mut verifier_span = parent_cx.as_ref().map(|cx| {
+                        opentelemetry::global::tracer("triage-engine")
+                            .start_with_context("triage.verifier", cx)
+                    });
+                    let remaining_budget =
+                        state.turn_timeout().saturating_sub(turn_started.elapsed());
+                    let v_req = crate::agent::VerificationRequest {
+                        draft_reply: scrub_secrets(&reply),
+                        chunks: verifier_chunks,
+                        confirmed_analysis_excerpt: confirmed_analysis_excerpt.clone(),
+                        citations: citations.clone(),
+                        stage: triage.stage,
+                    };
+                    let v_out = verifier.verify(&v_req, remaining_budget).await;
+                    if let Some(mut span) = verifier_span.take() {
+                        attach_span_attributes(
+                            &mut span,
+                            crate::telemetry::verifier_span_attributes(
+                                v_out.grounded,
+                                v_out.repaired,
+                                v_out.zero_db_blocked,
+                                v_out.unverified_fallback,
+                                v_out.unsupported_count,
+                                v_out.duration_ms,
+                            ),
+                        );
+                        span.end();
+                    }
+                    reply = scrub_secrets(&v_out.final_reply);
+                    verification_outcome = Some(v_out);
+                }
+            }
         }
         reply = scrub_secrets(&reply);
         triage.turn_count = triage.turn_count.saturating_add(1);
@@ -1105,6 +1169,30 @@ async fn run_turn(
                 )
                 .await?;
         }
+        if let Some(v_out) = &verification_outcome {
+            state
+                .auth
+                .audit
+                .append(
+                    AuditEvent::new(
+                        AuditEventKind::GroundingVerified,
+                        Some(principal.user_id),
+                        json!({
+                            "session_id": session.session_id,
+                            "stage": stage.as_str(),
+                            "grounded": v_out.grounded,
+                            "repaired": v_out.repaired,
+                            "zero_db_blocked": v_out.zero_db_blocked,
+                            "unverified_fallback": v_out.unverified_fallback,
+                            "unsupported_count": v_out.unsupported_count,
+                            "duration_ms": v_out.duration_ms,
+                            "trace_id": trace_id.clone(),
+                        }),
+                    )
+                    .with_request_id(request_id),
+                )
+                .await?;
+        }
         if let Some(refusal) = decision.refusal {
             state
                 .auth
@@ -1142,6 +1230,21 @@ async fn run_turn(
                         hits: hits.clone(),
                     }))
                     .await;
+            }
+            if let Some(v_out) = &verification_outcome {
+                if v_out.unverified_fallback || v_out.zero_db_blocked {
+                    let notice_msg = if v_out.zero_db_blocked {
+                        "Draft melanggar kebijakan Zero Direct DB dan diganti panduan advisory-only."
+                    } else {
+                        "Verifikasi grounding otomatis tidak selesai; mohon tinjau sitasi SOP secara manual."
+                    };
+                    emitter
+                        .emit(SseEvent::Notice(NoticeEvent {
+                            code: crate::agent::GROUNDING_UNVERIFIED_CODE.to_string(),
+                            message: notice_msg.to_string(),
+                        }))
+                        .await;
+                }
             }
             if let Some(refusal) = decision.refusal {
                 let code = match refusal {

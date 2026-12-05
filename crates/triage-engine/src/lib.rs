@@ -25,21 +25,22 @@ pub mod state;
 pub mod telemetry;
 
 pub use agent::{
-    estimate_tokens, format_system_prompt_prefix, frame_sop_chunk, frame_untrusted_log_paste,
-    is_valid_sha256_hex, parse_skill_frontmatter, skill_filename_for_segment,
-    skill_target_path_for_segment, strip_think_blocks, validate_skill_target_path, AgentLoop,
-    ChatMessage, ChatRole, CompactionInput, CompactionOutcome, CompletionRequest,
-    CompletionResponse, CompletionStream, ContextCompactor, ConversationTurn,
-    HeuristicTokenCounter, HfTokenizerCounter, LoadedPromptContext, LocalModelClient, LoopClock,
-    LoopOutcome, LoopToolExecutor, LoopToolResult, MonotonicClock, OpenAiCompatConfig,
-    OpenAiFunctionDef, OpenAiToolDef, ParseOutcome, ParsedToolCall, PromptChunk, ProviderChain,
-    ProviderFallback, ReceiptChain, ResponseFormat, SecretStreamScrubber, SessionDigest,
-    SkillFrontmatter, SkillLoader, StreamSideChannel, ThinkStripper, TokenCounter, TokenSink,
-    TokenUsage, ToolCall, ToolCallParser, ToolObservation, ToolParseError, ToolReceipt, ToolSpec,
-    TriageModelClient, TurnInput, TurnRole, ALLOWED_SKILL_TARGETS, MAX_ARGUMENTS_BYTES,
-    MAX_DIGEST_BULLETS, MAX_JSON_DEPTH, MAX_JSON_KEYS, MAX_PENDING_CHARS, MAX_SKILL_BYTES,
-    MAX_SOUL_BYTES, MAX_THINK_BYTES, MAX_TOKENIZER_JSON_BYTES, PROVIDER_CHAIN,
-    STREAM_CHANNEL_CAPACITY,
+    claims_direct_execution, estimate_tokens, format_system_prompt_prefix, frame_sop_chunk,
+    frame_untrusted_log_paste, is_valid_sha256_hex, parse_skill_frontmatter,
+    skill_filename_for_segment, skill_target_path_for_segment, strip_think_blocks,
+    validate_skill_target_path, AgentLoop, ChatMessage, ChatRole, CompactionInput,
+    CompactionOutcome, CompletionRequest, CompletionResponse, CompletionStream, ContextCompactor,
+    ConversationTurn, GroundingVerifier, HeuristicTokenCounter, HfTokenizerCounter,
+    LlmGroundingVerifier, LoadedPromptContext, LocalModelClient, LoopClock, LoopOutcome,
+    LoopToolExecutor, LoopToolResult, MonotonicClock, OpenAiCompatConfig, OpenAiFunctionDef,
+    OpenAiToolDef, ParseOutcome, ParsedToolCall, PromptChunk, ProviderChain, ProviderFallback,
+    ReceiptChain, ResponseFormat, SecretStreamScrubber, SessionDigest, SkillFrontmatter,
+    SkillLoader, StreamSideChannel, ThinkStripper, TokenCounter, TokenSink, TokenUsage, ToolCall,
+    ToolCallParser, ToolObservation, ToolParseError, ToolReceipt, ToolSpec, TriageModelClient,
+    TurnInput, TurnRole, VerificationOutcome, VerificationRequest, VerifierJudgment,
+    ALLOWED_SKILL_TARGETS, GROUNDING_UNVERIFIED_CODE, MAX_ARGUMENTS_BYTES, MAX_DIGEST_BULLETS,
+    MAX_JSON_DEPTH, MAX_JSON_KEYS, MAX_PENDING_CHARS, MAX_SKILL_BYTES, MAX_SOUL_BYTES,
+    MAX_THINK_BYTES, MAX_TOKENIZER_JSON_BYTES, PROVIDER_CHAIN, STREAM_CHANNEL_CAPACITY,
 };
 pub use api::{run_api, ApiState};
 pub use assets::{

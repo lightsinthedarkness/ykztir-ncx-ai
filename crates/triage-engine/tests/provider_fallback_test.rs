@@ -452,11 +452,19 @@ async fn build_model_from_validates_partial_env_and_wires_two_hop_local_provider
     let env = ModelEnv {
         primary_base_url: Some(primary_srv.uri()),
         primary_model: Some("qwen3-14b".to_string()),
-        primary_api_key: None,
+        primary_api_key: Some("secret-primary-key".to_string()),
         fallback_base_url: Some(fallback_srv.uri()),
         fallback_model: Some("qwen3-fallback".to_string()),
-        fallback_api_key: None,
+        fallback_api_key: Some("secret-fallback-key".to_string()),
     };
+    let debug = format!("{env:?}");
+    assert!(
+        !debug.contains(&primary_srv.uri())
+            && !debug.contains(&fallback_srv.uri())
+            && !debug.contains("secret-primary-key")
+            && !debug.contains("secret-fallback-key"),
+        "ModelEnv Debug must redact base URLs and API keys: {debug}"
+    );
     let model = build_model_from(&env, &config, audit.clone())
         .expect("build chain")
         .expect("some model");

@@ -390,21 +390,22 @@ async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_a
         "200 KiB raw message must be bounded before LLM router"
     );
 
-    // 3. Confirmation::No non-override + existing slot immutability.
+    // 3. Confirmation::No non-override + existing slot immutability + existing component escaping.
+    let seen3 = Arc::new(Mutex::new(Vec::new()));
     let model3 = Arc::new(ScriptedRouterModel {
         reply: Mutex::new(Ok(
             r#"{"patch":{"segment":"WIBS","environment":"sit"},"confirmation":"yes"}"#.to_string(),
         )),
         delay: Duration::ZERO,
         calls: Arc::new(AtomicUsize::new(0)),
-        seen: Arc::new(Mutex::new(Vec::new())),
+        seen: seen3.clone(),
     });
     let hybrid3 = HybridStructuredRouter::new(model3, Duration::from_secs(2));
     let existing = TriageSlots {
         segment: Some(SopSegment::Ebis),
         environment: Some(Environment::Prod),
         symptom: Some("gagal login OHS".to_string()),
-        component: Some("ohs".to_string()),
+        component: Some("<ohs> password=compsecret".to_string()),
         has_log_paste: false,
     };
     let confirm_no = hybrid3
@@ -416,6 +417,11 @@ async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_a
         })
         .await
         .expect("classify confirm");
+    let sent_prompt3 = &seen3.lock().await[0].messages[0].content;
+    assert!(
+        !sent_prompt3.contains("compsecret") && !sent_prompt3.contains("<ohs>"),
+        "existing component must be scrubbed and angle-escaped: {sent_prompt3}"
+    );
     assert_eq!(
         confirm_no.confirmation,
         Some(Confirmation::No),

@@ -575,28 +575,15 @@ fn attach_span_attributes(span: &mut impl Span, attrs: Vec<(String, String)>) {
     }
 }
 
-fn finish_span_error(
-    span: &mut Option<impl Span>,
-    turn_span: &mut Option<impl Span>,
-    err: &TriageError,
-    duration_ms: u64,
-) {
-    let code = err.code.as_str();
+fn finish_child_span_error(span: &mut Option<impl Span>, err: &TriageError, duration_ms: u64) {
     if let Some(mut child) = span.take() {
+        let code = err.code.as_str();
         attach_span_attributes(
             &mut child,
             crate::telemetry::span_error_attributes(code, duration_ms),
         );
         child.set_status(Status::error(code.to_string()));
         child.end();
-    }
-    if let Some(mut parent) = turn_span.take() {
-        attach_span_attributes(
-            &mut parent,
-            crate::telemetry::span_error_attributes(code, duration_ms),
-        );
-        parent.set_status(Status::error(code.to_string()));
-        parent.end();
     }
 }
 
@@ -704,14 +691,8 @@ async fn run_turn(
     request_id: &str,
     mut sink: Option<&mut TurnEmitter>,
 ) -> Result<TurnResponse, TriageError> {
-    let machine = StateMachine::default();
-    let router = state.router();
-    let retrieval = state.retrieval_service();
-    let mut triage = triage_state(session)?;
-    let previous_stage = triage.stage;
-    let turn_index = triage.turn_count;
-    let now = Utc::now();
-    // Hold the span open for the whole turn. Ending it here would report a near-zero
+    let turn_started = std::time::Instant::now();
+    // Hold the span open for the whole turn. Ending it early would report a near-zero
     // duration and hide router/retrieval/model latency from the trace.
     let mut turn_span = if state.telemetry_active {
         let tracer = opentelemetry::global::tracer("triage-engine");
@@ -732,461 +713,486 @@ async fn run_turn(
             None
         }
     });
-    let scrubbed_request = scrub_secrets(&request.content);
-    let mut content = scrubbed_request.clone();
-    if let Some(paste) = log_paste {
-        content.push('\n');
-        content.push_str(paste);
-        triage.slots.has_log_paste = true;
-    }
-    let router_started = std::time::Instant::now();
-    let mut router_span = parent_cx.as_ref().map(|cx| {
-        opentelemetry::global::tracer("triage-engine").start_with_context("triage.router", cx)
-    });
-    let decision = match router
-        .classify(&RouterRequest {
-            stage: triage.stage,
-            turn_index,
-            message: &content,
-            slots: &triage.slots,
-        })
-        .await
-    {
-        Ok(decision) => decision,
-        Err(err) => {
-            let elapsed = u64::try_from(router_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            finish_span_error(&mut router_span, &mut turn_span, &err, elapsed);
-            return Err(err);
-        }
-    };
-    if let Some(mut span) = router_span.take() {
-        let refusal_label = decision.refusal.map(|r| match r {
-            crate::state::RefusalKind::Injection => "injection",
-            crate::state::RefusalKind::ExecutionRequest => "execution_request",
-        });
-        attach_span_attributes(
-            &mut span,
-            crate::telemetry::router_span_attributes(
-                triage.stage.as_str(),
-                refusal_label,
-                u64::try_from(router_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            ),
-        );
-        span.end();
-    }
 
-    let mut citations: Vec<crate::state::Citation> = Vec::new();
-    let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
-    let mut retrieval_status: Option<String> = None;
-    let mut reply;
-    if let Some(refusal) = decision.refusal {
-        let signal = match refusal {
-            crate::state::RefusalKind::Injection => StageSignal::InjectionRefused,
-            crate::state::RefusalKind::ExecutionRequest => StageSignal::ZeroDbRefusal,
-        };
-        machine.apply(&mut triage, signal)?;
-        reply = refusal_reply(refusal);
-    } else {
-        match triage.stage {
-            TriageStage::Interview => {
-                let mut slots = triage.slots.clone();
-                slots.apply(&decision.patch);
-                machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
-                reply = if triage.stage == TriageStage::Analyze {
-                    "Slot lengkap. Saya mulai menganalisis SOP yang relevan.".to_string()
-                } else {
-                    missing_prompt(&triage)
-                };
-            }
-            TriageStage::Analyze => {
-                let mut slots = triage.slots.clone();
-                slots.apply(&decision.patch);
-                machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
-                // Slot sudah diperbarui: gabungkan symptom/component yang terkumpul
-                // dengan pesan turn ini sebelum retrieval.
-                let retrieval_query = build_retrieval_query(&triage.slots, &content);
-                let retrieval_started = std::time::Instant::now();
-                let mut retrieval_span = parent_cx.as_ref().map(|cx| {
-                    opentelemetry::global::tracer("triage-engine")
-                        .start_with_context("retrieval.hybrid", cx)
-                });
-                let outcome = match retrieval
-                    .for_turn(TurnQuery {
-                        principal,
-                        query: &retrieval_query,
-                        segment: triage.slots.segment,
-                        source_type: None,
-                        include_inactive: false,
-                        top_k: DEFAULT_TURN_TOP_K,
-                        session_id: Some(session.session_id),
-                        now,
-                    })
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
-                        let elapsed = u64::try_from(retrieval_started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX);
-                        finish_span_error(&mut retrieval_span, &mut turn_span, &err, elapsed);
-                        return Err(err);
-                    }
-                };
-                if let Some(mut span) = retrieval_span.take() {
-                    let status = if outcome.is_match() {
-                        "matched"
-                    } else {
-                        "no_sop_match"
-                    };
-                    attach_span_attributes(
-                        &mut span,
-                        crate::telemetry::retrieval_span_attributes(
-                            status,
-                            outcome.citations.len(),
-                            u64::try_from(retrieval_started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                        ),
-                    );
-                    span.end();
-                }
-                machine.apply(
-                    &mut triage,
-                    StageSignal::RetrievalDone {
-                        matched: outcome.is_match(),
-                        citations: outcome.citations.clone(),
-                        gap: outcome.recorded_gap.clone(),
-                    },
-                )?;
-                citations = triage.citations.clone();
-                prompt_chunks = outcome.prompt_chunks.clone();
-                retrieval_status = Some(
-                    if outcome.is_match() {
-                        "matched"
-                    } else {
-                        "no_sop_match"
-                    }
-                    .to_string(),
-                );
-                reply = if outcome.is_match() {
-                    format!(
-                        "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
-                        citations.len()
-                    )
-                } else {
-                    "Tidak ada SOP yang cocok; saya siapkan handover note.".to_string()
-                };
-            }
-            TriageStage::Confirm => {
-                // Read the analysis stored on the last ANALYZE turn instead of querying
-                // again: a second for_turn() would upsert sop_gaps and double-count.
-                let analysis_snapshot = stored_analysis(state, session.session_id)
-                    .await?
-                    .ok_or_else(|| {
-                        TriageError::new(
-                            TriageErrorCode::StageConflict,
-                            "there is no stored analysis to confirm",
-                        )
-                        .with_details(json!({ "reason": "NO_PENDING_ANALYSIS" }))
-                    })?;
-                let matched = analysis_snapshot.gap.is_none();
-                machine.apply(
-                    &mut triage,
-                    StageSignal::RetrievalDone {
-                        matched,
-                        citations: analysis_snapshot.citations.clone(),
-                        gap: analysis_snapshot.gap.clone(),
-                    },
-                )?;
-                citations = triage.citations.clone();
-                retrieval_status = Some(analysis_snapshot.status.clone());
-                let analysis = if matched {
-                    ConfirmedAnalysis::grounded(citations.clone(), turn_index)?
-                } else {
-                    let gap = analysis_snapshot.gap.clone().ok_or_else(|| {
-                        TriageError::new(
-                            TriageErrorCode::Internal,
-                            "a no-SOP-match turn must carry the recorded gap",
-                        )
-                    })?;
-                    ConfirmedAnalysis::no_sop_match(gap, turn_index)
-                };
-                machine.confirm_analysis(&mut triage, analysis)?;
-                let decision_value = decision.confirmation.unwrap_or(Confirmation::Ambiguous);
-                machine.apply(
-                    &mut triage,
-                    StageSignal::Confirmation {
-                        decision: decision_value,
-                    },
-                )?;
-                reply = if triage.stage == TriageStage::Verdict {
-                    verdict_reply(&triage)
-                } else {
-                    "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
-                };
-            }
-            TriageStage::Verdict => {
-                machine.apply(&mut triage, StageSignal::FollowUp)?;
-                reply = verdict_reply(&triage);
-            }
+    let result: Result<TurnResponse, TriageError> = async {
+        let machine = StateMachine::default();
+        let router = state.router();
+        let retrieval = state.retrieval_service();
+        let mut triage = triage_state(session)?;
+        let previous_stage = triage.stage;
+        let turn_index = triage.turn_count;
+        let now = Utc::now();
+        let scrubbed_request = scrub_secrets(&request.content);
+        let mut content = scrubbed_request.clone();
+        if let Some(paste) = log_paste {
+            content.push('\n');
+            content.push_str(paste);
+            triage.slots.has_log_paste = true;
         }
-    }
-    // Stage and slots are known before the model runs, so a streaming client receives them
-    // immediately; the refusal path below still never calls the model or the loop.
-    if let Some(emitter) = sink.as_deref_mut() {
-        let missing = triage
-            .missing_slots()
-            .into_iter()
-            .map(|slot| slot.as_str().to_string())
-            .collect::<Vec<_>>();
-        emitter
-            .emit(SseEvent::Stage(StageEvent {
-                stage: triage.stage,
-                previous_stage,
-                fast_path: triage.fast_path,
-                turn_index,
-            }))
-            .await;
-        emitter
-            .emit(SseEvent::Slots(SlotsEvent {
-                slots: serde_json::to_value(&triage.slots).unwrap_or(json!({})),
-                missing,
-            }))
-            .await;
-    }
-    // A refusal is a deterministic answer: the hostile/execution prompt must never reach
-    // the provider, which would otherwise overwrite it with model text.
-    let mut tokens_streamed = false;
-    if decision.refusal.is_none() && state.model().is_some() {
-        let temporal_provenance =
-            if matches!(previous_stage, TriageStage::Analyze | TriageStage::Verdict)
-                || triage.stage == TriageStage::Verdict
-            {
-                let seg = triage
-                    .slots
-                    .segment
-                    .unwrap_or(sop_core::SopSegment::General);
-                state
-                    .temporal_memory
-                    .prompt_provenance_lines(seg, triage.slots.component.as_deref(), now)
-                    .await
-            } else {
-                Vec::new()
-            };
-        let input = TurnInput {
-            // The paste is framed separately by the loop; repeating it inside the free-text
-            // message would send the same untrusted data twice.
-            user_message: scrubbed_request.clone(),
-            log_paste: log_paste.map(|paste| paste.to_string()),
-            chunks: prompt_chunks,
-            temporal_provenance,
-            slots: triage.slots.clone(),
-            stage: triage.stage,
-            citations: citations.clone(),
-        };
-        let llm_started = std::time::Instant::now();
-        let mut llm_span = parent_cx.as_ref().map(|cx| {
-            opentelemetry::global::tracer("triage-engine").start_with_context("llm.completion", cx)
+        let router_started = std::time::Instant::now();
+        let mut router_span = parent_cx.as_ref().map(|cx| {
+            opentelemetry::global::tracer("triage-engine").start_with_context("triage.router", cx)
         });
-        let (outcome, streamed) = match run_agent_turn(
-            state,
-            principal,
-            session,
-            &triage,
-            input,
-            sink.as_deref_mut(),
-        )
-        .await
+        let decision = match router
+            .classify(&RouterRequest {
+                stage: triage.stage,
+                turn_index,
+                message: &content,
+                slots: &triage.slots,
+            })
+            .await
         {
-            Ok(result) => result,
+            Ok(decision) => decision,
             Err(err) => {
-                let elapsed = u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                finish_span_error(&mut llm_span, &mut turn_span, &err, elapsed);
+                let elapsed =
+                    u64::try_from(router_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                finish_child_span_error(&mut router_span, &err, elapsed);
                 return Err(err);
             }
         };
-        if let Some(mut span) = llm_span.take() {
+        if let Some(mut span) = router_span.take() {
+            let refusal_label = decision.refusal.map(|r| match r {
+                crate::state::RefusalKind::Injection => "injection",
+                crate::state::RefusalKind::ExecutionRequest => "execution_request",
+            });
             attach_span_attributes(
                 &mut span,
-                crate::telemetry::llm_completion_attributes(
-                    &outcome.provider_id,
-                    outcome.usage,
-                    outcome.ttft_ms,
-                    u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    outcome.steps,
+                crate::telemetry::router_span_attributes(
+                    triage.stage.as_str(),
+                    refusal_label,
+                    u64::try_from(router_started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 ),
             );
             span.end();
         }
-        tokens_streamed = streamed;
-        reply = outcome.reply;
-    }
-    reply = scrub_secrets(&reply);
-    triage.turn_count = triage.turn_count.saturating_add(1);
 
-    let stage = triage.stage;
-    let verdict_kind = triage.verdict_kind.map(|kind| kind.as_str().to_string());
-    let hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
-    let gap_payload = triage.pending_gap.as_ref().map(|gap| {
-        json!({
-            "gap_id": gap.gap_id,
-            "segment": gap.segment,
-            "occurrence_count": gap.occurrence_count,
-        })
-    });
-    let analysis_payload = json!({
-        "status": retrieval_status.clone().unwrap_or_else(|| "none".to_string()),
-        "hits": hits.clone(),
-        "gap": gap_payload,
-    });
-    let advance = StageAdvance {
-        stage: stage.as_str().to_string(),
-        fast_path: triage.fast_path,
-        verdict_kind: verdict_kind.clone(),
-        slots: serde_json::to_value(&triage.slots).unwrap_or(json!({})),
-        turn_count: i32::try_from(triage.turn_count).unwrap_or(i32::MAX),
-        hops: i32::try_from(triage.hops).unwrap_or(i32::MAX),
-        ambiguous_confirmations: i32::from(triage.ambiguous_confirmations),
-        updated_at: now,
-    };
-    let messages = [
-        NewMessage {
-            message_id: Uuid::new_v4(),
-            session_id: session.session_id,
-            turn_index: i32::try_from(turn_index).unwrap_or(i32::MAX),
-            role: "user".to_string(),
-            content: content.clone(),
-            tool_name: None,
-            is_error: None,
-            citations: None,
-            created_at: now,
-        },
-        NewMessage {
-            message_id: Uuid::new_v4(),
-            session_id: session.session_id,
-            turn_index: i32::try_from(turn_index).unwrap_or(i32::MAX),
-            role: "assistant".to_string(),
-            content: reply.clone(),
-            tool_name: None,
-            is_error: None,
-            citations: Some(analysis_payload.clone()),
-            created_at: now,
-        },
-    ];
-    state
-        .sessions
-        .apply_turn(session.session_id, &advance, &messages)
-        .await?;
-    state
-        .auth
-        .audit
-        .append(
-            AuditEvent::new(
-                AuditEventKind::StageTransition,
-                Some(principal.user_id),
-                json!({
-                    "session_id": session.session_id,
-                    "from": previous_stage.as_str(),
-                    "to": stage.as_str(),
-                    "turn_index": turn_index,
-                    "trace_id": trace_id.clone(),
-                }),
+        let mut citations: Vec<crate::state::Citation> = Vec::new();
+        let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
+        let mut retrieval_status: Option<String> = None;
+        let mut reply;
+        if let Some(refusal) = decision.refusal {
+            let signal = match refusal {
+                crate::state::RefusalKind::Injection => StageSignal::InjectionRefused,
+                crate::state::RefusalKind::ExecutionRequest => StageSignal::ZeroDbRefusal,
+            };
+            machine.apply(&mut triage, signal)?;
+            reply = refusal_reply(refusal);
+        } else {
+            match triage.stage {
+                TriageStage::Interview => {
+                    let mut slots = triage.slots.clone();
+                    slots.apply(&decision.patch);
+                    machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
+                    reply = if triage.stage == TriageStage::Analyze {
+                        "Slot lengkap. Saya mulai menganalisis SOP yang relevan.".to_string()
+                    } else {
+                        missing_prompt(&triage)
+                    };
+                }
+                TriageStage::Analyze => {
+                    let mut slots = triage.slots.clone();
+                    slots.apply(&decision.patch);
+                    machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
+                    // Slot sudah diperbarui: gabungkan symptom/component yang terkumpul
+                    // dengan pesan turn ini sebelum retrieval.
+                    let retrieval_query = build_retrieval_query(&triage.slots, &content);
+                    let retrieval_started = std::time::Instant::now();
+                    let mut retrieval_span = parent_cx.as_ref().map(|cx| {
+                        opentelemetry::global::tracer("triage-engine")
+                            .start_with_context("retrieval.hybrid", cx)
+                    });
+                    let outcome = match retrieval
+                        .for_turn(TurnQuery {
+                            principal,
+                            query: &retrieval_query,
+                            segment: triage.slots.segment,
+                            source_type: None,
+                            include_inactive: false,
+                            top_k: DEFAULT_TURN_TOP_K,
+                            session_id: Some(session.session_id),
+                            now,
+                        })
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            let elapsed = u64::try_from(retrieval_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX);
+                            finish_child_span_error(&mut retrieval_span, &err, elapsed);
+                            return Err(err);
+                        }
+                    };
+                    if let Some(mut span) = retrieval_span.take() {
+                        let status = if outcome.is_match() {
+                            "matched"
+                        } else {
+                            "no_sop_match"
+                        };
+                        attach_span_attributes(
+                            &mut span,
+                            crate::telemetry::retrieval_span_attributes(
+                                status,
+                                outcome.citations.len(),
+                                u64::try_from(retrieval_started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX),
+                            ),
+                        );
+                        span.end();
+                    }
+                    machine.apply(
+                        &mut triage,
+                        StageSignal::RetrievalDone {
+                            matched: outcome.is_match(),
+                            citations: outcome.citations.clone(),
+                            gap: outcome.recorded_gap.clone(),
+                        },
+                    )?;
+                    citations = triage.citations.clone();
+                    prompt_chunks = outcome.prompt_chunks.clone();
+                    retrieval_status = Some(
+                        if outcome.is_match() {
+                            "matched"
+                        } else {
+                            "no_sop_match"
+                        }
+                        .to_string(),
+                    );
+                    reply = if outcome.is_match() {
+                        format!(
+                            "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
+                            citations.len()
+                        )
+                    } else {
+                        "Tidak ada SOP yang cocok; saya siapkan handover note.".to_string()
+                    };
+                }
+                TriageStage::Confirm => {
+                    // Read the analysis stored on the last ANALYZE turn instead of querying
+                    // again: a second for_turn() would upsert sop_gaps and double-count.
+                    let analysis_snapshot = stored_analysis(state, session.session_id)
+                        .await?
+                        .ok_or_else(|| {
+                            TriageError::new(
+                                TriageErrorCode::StageConflict,
+                                "there is no stored analysis to confirm",
+                            )
+                            .with_details(json!({ "reason": "NO_PENDING_ANALYSIS" }))
+                        })?;
+                    let matched = analysis_snapshot.gap.is_none();
+                    machine.apply(
+                        &mut triage,
+                        StageSignal::RetrievalDone {
+                            matched,
+                            citations: analysis_snapshot.citations.clone(),
+                            gap: analysis_snapshot.gap.clone(),
+                        },
+                    )?;
+                    citations = triage.citations.clone();
+                    retrieval_status = Some(analysis_snapshot.status.clone());
+                    let analysis = if matched {
+                        ConfirmedAnalysis::grounded(citations.clone(), turn_index)?
+                    } else {
+                        let gap = analysis_snapshot.gap.clone().ok_or_else(|| {
+                            TriageError::new(
+                                TriageErrorCode::Internal,
+                                "a no-SOP-match turn must carry the recorded gap",
+                            )
+                        })?;
+                        ConfirmedAnalysis::no_sop_match(gap, turn_index)
+                    };
+                    machine.confirm_analysis(&mut triage, analysis)?;
+                    let decision_value = decision.confirmation.unwrap_or(Confirmation::Ambiguous);
+                    machine.apply(
+                        &mut triage,
+                        StageSignal::Confirmation {
+                            decision: decision_value,
+                        },
+                    )?;
+                    reply = if triage.stage == TriageStage::Verdict {
+                        verdict_reply(&triage)
+                    } else {
+                        "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
+                    };
+                }
+                TriageStage::Verdict => {
+                    machine.apply(&mut triage, StageSignal::FollowUp)?;
+                    reply = verdict_reply(&triage);
+                }
+            }
+        }
+        // Stage and slots are known before the model runs, so a streaming client receives them
+        // immediately; the refusal path below still never calls the model or the loop.
+        if let Some(emitter) = sink.as_deref_mut() {
+            let missing = triage
+                .missing_slots()
+                .into_iter()
+                .map(|slot| slot.as_str().to_string())
+                .collect::<Vec<_>>();
+            emitter
+                .emit(SseEvent::Stage(StageEvent {
+                    stage: triage.stage,
+                    previous_stage,
+                    fast_path: triage.fast_path,
+                    turn_index,
+                }))
+                .await;
+            emitter
+                .emit(SseEvent::Slots(SlotsEvent {
+                    slots: serde_json::to_value(&triage.slots).unwrap_or(json!({})),
+                    missing,
+                }))
+                .await;
+        }
+        // A refusal is a deterministic answer: the hostile/execution prompt must never reach
+        // the provider, which would otherwise overwrite it with model text.
+        let mut tokens_streamed = false;
+        if decision.refusal.is_none() && state.model().is_some() {
+            let temporal_provenance =
+                if matches!(previous_stage, TriageStage::Analyze | TriageStage::Verdict)
+                    || triage.stage == TriageStage::Verdict
+                {
+                    let seg = triage
+                        .slots
+                        .segment
+                        .unwrap_or(sop_core::SopSegment::General);
+                    state
+                        .temporal_memory
+                        .prompt_provenance_lines(seg, triage.slots.component.as_deref(), now)
+                        .await
+                } else {
+                    Vec::new()
+                };
+            let input = TurnInput {
+                // The paste is framed separately by the loop; repeating it inside the free-text
+                // message would send the same untrusted data twice.
+                user_message: scrubbed_request.clone(),
+                log_paste: log_paste.map(|paste| paste.to_string()),
+                chunks: prompt_chunks,
+                temporal_provenance,
+                slots: triage.slots.clone(),
+                stage: triage.stage,
+                citations: citations.clone(),
+            };
+            let llm_started = std::time::Instant::now();
+            let mut llm_span = parent_cx.as_ref().map(|cx| {
+                opentelemetry::global::tracer("triage-engine")
+                    .start_with_context("llm.completion", cx)
+            });
+            let (outcome, streamed) = match run_agent_turn(
+                state,
+                principal,
+                session,
+                &triage,
+                input,
+                sink.as_deref_mut(),
             )
-            .with_request_id(request_id),
-        )
-        .await?;
-    if stage == TriageStage::Verdict {
+            .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    let elapsed =
+                        u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    finish_child_span_error(&mut llm_span, &err, elapsed);
+                    return Err(err);
+                }
+            };
+            if let Some(mut span) = llm_span.take() {
+                attach_span_attributes(
+                    &mut span,
+                    crate::telemetry::llm_completion_attributes(
+                        &outcome.provider_id,
+                        outcome.usage,
+                        outcome.ttft_ms,
+                        u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        outcome.steps,
+                    ),
+                );
+                span.end();
+            }
+            tokens_streamed = streamed;
+            reply = outcome.reply;
+        }
+        reply = scrub_secrets(&reply);
+        triage.turn_count = triage.turn_count.saturating_add(1);
+
+        let stage = triage.stage;
+        let verdict_kind = triage.verdict_kind.map(|kind| kind.as_str().to_string());
+        let hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
+        let gap_payload = triage.pending_gap.as_ref().map(|gap| {
+            json!({
+                "gap_id": gap.gap_id,
+                "segment": gap.segment,
+                "occurrence_count": gap.occurrence_count,
+            })
+        });
+        let analysis_payload = json!({
+            "status": retrieval_status.clone().unwrap_or_else(|| "none".to_string()),
+            "hits": hits.clone(),
+            "gap": gap_payload,
+        });
+        let advance = StageAdvance {
+            stage: stage.as_str().to_string(),
+            fast_path: triage.fast_path,
+            verdict_kind: verdict_kind.clone(),
+            slots: serde_json::to_value(&triage.slots).unwrap_or(json!({})),
+            turn_count: i32::try_from(triage.turn_count).unwrap_or(i32::MAX),
+            hops: i32::try_from(triage.hops).unwrap_or(i32::MAX),
+            ambiguous_confirmations: i32::from(triage.ambiguous_confirmations),
+            updated_at: now,
+        };
+        let messages = [
+            NewMessage {
+                message_id: Uuid::new_v4(),
+                session_id: session.session_id,
+                turn_index: i32::try_from(turn_index).unwrap_or(i32::MAX),
+                role: "user".to_string(),
+                content: content.clone(),
+                tool_name: None,
+                is_error: None,
+                citations: None,
+                created_at: now,
+            },
+            NewMessage {
+                message_id: Uuid::new_v4(),
+                session_id: session.session_id,
+                turn_index: i32::try_from(turn_index).unwrap_or(i32::MAX),
+                role: "assistant".to_string(),
+                content: reply.clone(),
+                tool_name: None,
+                is_error: None,
+                citations: Some(analysis_payload.clone()),
+                created_at: now,
+            },
+        ];
+        state
+            .sessions
+            .apply_turn(session.session_id, &advance, &messages)
+            .await?;
         state
             .auth
             .audit
             .append(
                 AuditEvent::new(
-                    AuditEventKind::VerdictIssued,
+                    AuditEventKind::StageTransition,
                     Some(principal.user_id),
                     json!({
                         "session_id": session.session_id,
-                        "verdict_kind": verdict_kind.clone(),
-                        "citations": hits.len(),
+                        "from": previous_stage.as_str(),
+                        "to": stage.as_str(),
+                        "turn_index": turn_index,
                         "trace_id": trace_id.clone(),
                     }),
                 )
                 .with_request_id(request_id),
             )
             .await?;
-    }
-    if let Some(refusal) = decision.refusal {
-        state
-            .auth
-            .audit
-            .append(
-                AuditEvent::new(
-                    AuditEventKind::AuthzDenied,
-                    Some(principal.user_id),
-                    json!({
-                        "session_id": session.session_id,
-                        "reason": match refusal {
-                            crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
-                            crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
-                        },
-                    }),
+        if stage == TriageStage::Verdict {
+            state
+                .auth
+                .audit
+                .append(
+                    AuditEvent::new(
+                        AuditEventKind::VerdictIssued,
+                        Some(principal.user_id),
+                        json!({
+                            "session_id": session.session_id,
+                            "verdict_kind": verdict_kind.clone(),
+                            "citations": hits.len(),
+                            "trace_id": trace_id.clone(),
+                        }),
+                    )
+                    .with_request_id(request_id),
                 )
-                .with_request_id(request_id),
-            )
-            .await?;
-    }
-    if let Some(emitter) = sink {
-        // A deterministic reply (no model, or an empty stream) still needs one token event,
-        // but a streamed answer must never be repeated here.
-        if !tokens_streamed && !reply.is_empty() {
-            emitter
-                .emit(SseEvent::Token(TokenEvent {
-                    delta: reply.clone(),
-                }))
-                .await;
-        }
-        if let Some(status) = &retrieval_status {
-            emitter
-                .emit(SseEvent::Citations(CitationsEvent {
-                    status: status.clone(),
-                    hits: hits.clone(),
-                }))
-                .await;
+                .await?;
         }
         if let Some(refusal) = decision.refusal {
-            let code = match refusal {
-                crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
-                crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
-            };
+            state
+                .auth
+                .audit
+                .append(
+                    AuditEvent::new(
+                        AuditEventKind::AuthzDenied,
+                        Some(principal.user_id),
+                        json!({
+                            "session_id": session.session_id,
+                            "reason": match refusal {
+                                crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
+                                crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
+                            },
+                        }),
+                    )
+                    .with_request_id(request_id),
+                )
+                .await?;
+        }
+        if let Some(emitter) = sink {
+            // A deterministic reply (no model, or an empty stream) still needs one token event,
+            // but a streamed answer must never be repeated here.
+            if !tokens_streamed && !reply.is_empty() {
+                emitter
+                    .emit(SseEvent::Token(TokenEvent {
+                        delta: reply.clone(),
+                    }))
+                    .await;
+            }
+            if let Some(status) = &retrieval_status {
+                emitter
+                    .emit(SseEvent::Citations(CitationsEvent {
+                        status: status.clone(),
+                        hits: hits.clone(),
+                    }))
+                    .await;
+            }
+            if let Some(refusal) = decision.refusal {
+                let code = match refusal {
+                    crate::state::RefusalKind::Injection => "INJECTION_REFUSED",
+                    crate::state::RefusalKind::ExecutionRequest => "ZERO_DB_REFUSAL",
+                };
+                emitter
+                    .emit(SseEvent::Notice(NoticeEvent {
+                        code: code.to_string(),
+                        message: reply.clone(),
+                    }))
+                    .await;
+            }
             emitter
-                .emit(SseEvent::Notice(NoticeEvent {
-                    code: code.to_string(),
-                    message: reply.clone(),
+                .emit(SseEvent::Done(DoneEvent {
+                    request_id: request_id.to_string(),
+                    trace_id: trace_id.clone(),
+                    stage,
+                    verdict_kind: verdict_kind.clone(),
+                    audit_seq: None,
+                    partial: false,
                 }))
                 .await;
         }
-        emitter
-            .emit(SseEvent::Done(DoneEvent {
-                request_id: request_id.to_string(),
-                trace_id: trace_id.clone(),
-                stage,
-                verdict_kind: verdict_kind.clone(),
-                audit_seq: None,
-                partial: false,
-            }))
-            .await;
-    }
 
-    let response = TurnResponse {
-        stage,
-        previous_stage,
-        fast_path: triage.fast_path,
-        reply,
-        citations: hits,
-        verdict_kind,
-        done: true,
-    };
-    if let Some(span) = turn_span.as_mut() {
+        let response = TurnResponse {
+            stage,
+            previous_stage,
+            fast_path: triage.fast_path,
+            reply,
+            citations: hits,
+            verdict_kind,
+            done: true,
+        };
+        Ok(response)
+    }
+    .await;
+
+    if let Some(mut span) = turn_span.take() {
+        if let Err(err) = &result {
+            let elapsed = u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let code = err.code.as_str();
+            attach_span_attributes(
+                &mut span,
+                crate::telemetry::span_error_attributes(code, elapsed),
+            );
+            span.set_status(Status::error(code.to_string()));
+        }
         span.end();
     }
-    Ok(response)
+    result
 }
 
 pub async fn post_message(

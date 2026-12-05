@@ -29,11 +29,13 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 lopdf = "0.42"
 moka = { version = "0.12", default-features = false, features = ["future", "sync"] }
+ocrs = "0.14"
 pdf-extract = "0.12"
 qdrant-client = "1.20.0"
 quick-xml = "0.37"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rten = { version = "0.28", default-features = false, features = ["rten_format"] }
 # Spike S5: provider-agnostic request contract only; rig's reqwest transport stays off so
 # every outbound call still goes through build_outbound_client (no_proxy, no redirects).
 rig-core = { version = "0.47.1", default-features = false }

@@ -1,13 +1,19 @@
+use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
 use sop_core::{SopSegment, SourceType};
 use sop_ingestion::assets::LocalFsAssetStore;
 use sop_ingestion::chunker::ChunkerConfig;
+use sop_ingestion::ocr::{OcrConfig, OcrFallbackCaptioner, OcrsLocalEngine, DEFAULT_MAX_OCR_CHARS};
 use sop_ingestion::parser::ResourceLimits;
 use sop_ingestion::pipeline::{IngestRequest, SopIngestionPipeline};
-use sop_ingestion::vision::{NoopVisionCaptioner, OpenAiCompatibleVisionCaptioner, VisionConfig};
+use sop_ingestion::vision::{
+    CaptionResult, NoopVisionCaptioner, OpenAiCompatibleVisionCaptioner, VisionCaptioner,
+    VisionConfig,
+};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,7 +45,46 @@ enum Commands {
         vision_endpoint: Option<String>,
         #[arg(long, default_value = "Qwen/Qwen2.5-VL-7B-Instruct")]
         vision_model: String,
+        /// Optional path to local ocrs text-detection .rten model (must pair with --ocr-recognition-model)
+        #[arg(long)]
+        ocr_detection_model: Option<PathBuf>,
+        /// Optional path to local ocrs text-recognition .rten model (must pair with --ocr-detection-model)
+        #[arg(long)]
+        ocr_recognition_model: Option<PathBuf>,
     },
+}
+
+enum CliCaptioner {
+    Noop(NoopVisionCaptioner),
+    Vlm(OpenAiCompatibleVisionCaptioner),
+    NoopWithOcr(OcrFallbackCaptioner<NoopVisionCaptioner, OcrsLocalEngine>),
+    VlmWithOcr(OcrFallbackCaptioner<OpenAiCompatibleVisionCaptioner, OcrsLocalEngine>),
+}
+
+#[async_trait]
+impl VisionCaptioner for CliCaptioner {
+    async fn caption_image(
+        &self,
+        image_bytes: &[u8],
+        mime_type: &str,
+        context_hint: &str,
+    ) -> CaptionResult {
+        match self {
+            Self::Noop(c) => c.caption_image(image_bytes, mime_type, context_hint).await,
+            Self::Vlm(c) => c.caption_image(image_bytes, mime_type, context_hint).await,
+            Self::NoopWithOcr(c) => c.caption_image(image_bytes, mime_type, context_hint).await,
+            Self::VlmWithOcr(c) => c.caption_image(image_bytes, mime_type, context_hint).await,
+        }
+    }
+
+    fn reset_circuit_breaker(&self) {
+        match self {
+            Self::Noop(c) => c.reset_circuit_breaker(),
+            Self::Vlm(c) => c.reset_circuit_breaker(),
+            Self::NoopWithOcr(c) => c.reset_circuit_breaker(),
+            Self::VlmWithOcr(c) => c.reset_circuit_breaker(),
+        }
+    }
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -89,7 +134,25 @@ async fn main() -> ExitCode {
             output_dir,
             vision_endpoint,
             vision_model,
+            ocr_detection_model,
+            ocr_recognition_model,
         } => {
+            let ocr_engine = match (ocr_detection_model, ocr_recognition_model) {
+                (None, None) => None,
+                (Some(_), None) | (None, Some(_)) => {
+                    eprintln!("--ocr-detection-model and --ocr-recognition-model must be provided together");
+                    return ExitCode::FAILURE;
+                }
+                (Some(det), Some(rec)) => {
+                    match OcrsLocalEngine::from_config(OcrConfig::new(det, rec)) {
+                        Ok(engine) => Some(Arc::new(engine)),
+                        Err(e) => {
+                            eprintln!("failed to initialize local OCR engine: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            };
             if let Err(e) = tokio::fs::create_dir_all(&output_dir).await {
                 eprintln!("failed to create output_dir: {e}");
                 return ExitCode::FAILURE;
@@ -104,28 +167,39 @@ async fn main() -> ExitCode {
                 doc_id_override: doc_id,
             };
 
-            let res = if let Some(endpoint) = vision_endpoint {
-                let cfg = VisionConfig::local_default(endpoint, vision_model);
-                match OpenAiCompatibleVisionCaptioner::try_new(cfg).await {
-                    Ok(v) => {
-                        let pipe = SopIngestionPipeline::new(
-                            store,
-                            v,
-                            ResourceLimits::default(),
-                            ChunkerConfig::default(),
-                        );
-                        pipe.ingest_document(req).await
+            let captioner_res: Result<CliCaptioner, sop_core::SopIngestionError> =
+                if let Some(endpoint) = vision_endpoint {
+                    let cfg = VisionConfig::local_default(endpoint, vision_model);
+                    OpenAiCompatibleVisionCaptioner::try_new(cfg)
+                        .await
+                        .and_then(|v| match ocr_engine {
+                            Some(ocr) => OcrFallbackCaptioner::new(v, ocr, DEFAULT_MAX_OCR_CHARS)
+                                .map(CliCaptioner::VlmWithOcr),
+                            None => Ok(CliCaptioner::Vlm(v)),
+                        })
+                } else {
+                    match ocr_engine {
+                        Some(ocr) => OcrFallbackCaptioner::new(
+                            NoopVisionCaptioner,
+                            ocr,
+                            DEFAULT_MAX_OCR_CHARS,
+                        )
+                        .map(CliCaptioner::NoopWithOcr),
+                        None => Ok(CliCaptioner::Noop(NoopVisionCaptioner)),
                     }
-                    Err(e) => Err(e),
+                };
+
+            let res = match captioner_res {
+                Ok(captioner) => {
+                    let pipe = SopIngestionPipeline::new(
+                        store,
+                        captioner,
+                        ResourceLimits::default(),
+                        ChunkerConfig::default(),
+                    );
+                    pipe.ingest_document(req).await
                 }
-            } else {
-                let pipe = SopIngestionPipeline::new(
-                    store,
-                    NoopVisionCaptioner,
-                    ResourceLimits::default(),
-                    ChunkerConfig::default(),
-                );
-                pipe.ingest_document(req).await
+                Err(e) => Err(e),
             };
 
             match res {

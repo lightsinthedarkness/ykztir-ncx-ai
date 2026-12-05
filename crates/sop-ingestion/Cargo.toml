@@ -14,9 +14,11 @@ encoding_rs.workspace = true
 flate2.workspace = true
 image.workspace = true
 lopdf.workspace = true
+ocrs.workspace = true
 pdf-extract.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
+rten.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sop-core = { path = "../sop-core" }

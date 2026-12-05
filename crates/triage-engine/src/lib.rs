@@ -74,6 +74,11 @@ pub use db::repositories::documents::{
     DocumentFilter, DocumentPromotion, DocumentRecord, DocumentRepository, DocumentSummary,
     InMemoryDocumentRepository, SqlxDocumentRepository, VersionDecision,
 };
+pub use db::repositories::feedback::{
+    FeedbackAdminFilter, FeedbackPage, FeedbackRating, FeedbackReasonCode, FeedbackRecord,
+    FeedbackRepository, InMemoryFeedbackRepository, SqlxFeedbackRepository, UpsertFeedback,
+    MAX_FEEDBACK_NOTE_CHARS,
+};
 pub use db::repositories::gaps::{
     GapFilter, GapRecord, GapRepository, GapStatus, InMemoryGapRepository, SqlxGapRepository,
 };

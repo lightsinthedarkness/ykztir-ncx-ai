@@ -23,6 +23,7 @@ use crate::config::{AgentLoopConfig, RateLimitConfig};
 use crate::db::pool::Database;
 use crate::db::repositories::assets::AssetRepository;
 use crate::db::repositories::documents::DocumentRepository;
+use crate::db::repositories::feedback::{FeedbackRepository, InMemoryFeedbackRepository};
 use crate::db::repositories::gaps::GapRepository;
 use crate::db::repositories::hermes::HermesRepository;
 use crate::db::repositories::sessions::SessionRepository;
@@ -46,6 +47,7 @@ pub struct ApiState {
     pub hermes: Arc<dyn HermesRepository>,
     pub automation: Arc<dyn AutomationRepository>,
     pub temporal_memory: Arc<TemporalMemoryService>,
+    pub feedback: Arc<dyn FeedbackRepository>,
     pub sessions: Arc<dyn SessionRepository>,
     pub retriever: Arc<dyn SopRetriever>,
     pub vector_store: Arc<dyn SopVectorStore>,
@@ -93,6 +95,7 @@ impl ApiState {
             hermes: Arc::new(crate::db::repositories::hermes::InMemoryHermesRepository::new()),
             automation: Arc::new(InMemoryAutomationRepository::new()),
             temporal_memory,
+            feedback: Arc::new(InMemoryFeedbackRepository::new()),
             sessions: Arc::new(crate::db::repositories::sessions::InMemorySessionRepository::new()),
             retriever: Arc::new(crate::retrieval::StaticRetriever::default()),
             vector_store: Arc::new(crate::api::state::NoopVectorStore),
@@ -149,6 +152,11 @@ impl ApiState {
 
     pub fn with_temporal_memory(mut self, temporal_memory: Arc<TemporalMemoryService>) -> Self {
         self.temporal_memory = temporal_memory;
+        self
+    }
+
+    pub fn with_feedback(mut self, feedback: Arc<dyn FeedbackRepository>) -> Self {
+        self.feedback = feedback;
         self
     }
 

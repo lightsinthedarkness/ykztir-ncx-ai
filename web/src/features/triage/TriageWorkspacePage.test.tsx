@@ -72,6 +72,18 @@ describe("TriageWorkspacePage", () => {
     streamMock.mockReset();
     vi.spyOn(api, "listSessions").mockResolvedValue({ items: [], next_cursor: null });
     vi.spyOn(api, "getSession").mockResolvedValue(detail());
+    vi.spyOn(api, "listSessionFeedback").mockResolvedValue({ items: [] });
+    vi.spyOn(api, "submitSessionFeedback").mockResolvedValue({
+      feedback_id: "fb-1",
+      session_id: SESSION_ID,
+      turn_index: 0,
+      user_id: "u-1",
+      rating: "helpful",
+      reason_code: null,
+      note: null,
+      created_at: "2026-12-06T00:00:00Z",
+      updated_at: "2026-12-06T00:00:00Z",
+    });
     vi.spyOn(api, "closeSession").mockResolvedValue({
       session_id: SESSION_ID,
       closed_at: "2026-12-01T01:00:00Z",
@@ -529,5 +541,46 @@ describe("TriageWorkspacePage", () => {
     await waitFor(() => {
       expect(create).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("reconciles backend turn_index on streamed replies for immediate feedback and hides controls on partial turns", async () => {
+    vi.mocked(api.getSession).mockResolvedValue(detail({ messages: [] }));
+    streamMock.mockImplementationOnce(async (_sid, _body, handlers) => {
+      handlers.onStage?.({ stage: "ANALYZE", previous_stage: "INTERVIEW", fast_path: false, turn_index: 0 });
+      handlers.onToken?.({ delta: "Langkah " });
+      handlers.onToken?.({ delta: "verifikasi OHS." });
+      handlers.onDone?.({
+        request_id: "req-1",
+        trace_id: null,
+        stage: "ANALYZE",
+        verdict_kind: null,
+        audit_seq: null,
+        partial: false,
+      });
+      return { sawDone: true };
+    });
+
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByLabelText("Pesan triage");
+    await sendMessage("EBIS prod gagal login OHS");
+
+    expect(await screen.findByText("Langkah verifikasi OHS.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Membantu" }));
+    await waitFor(() => {
+      expect(api.submitSessionFeedback).toHaveBeenCalledWith(SESSION_ID, {
+        turn_index: 0,
+        rating: "helpful",
+      });
+    });
+
+    // Partial/aborted second turn must NOT render feedback controls for that unpersisted turn.
+    streamMock.mockImplementationOnce(async (_sid, _body, handlers) => {
+      handlers.onStage?.({ stage: "CONFIRM", previous_stage: "ANALYZE", fast_path: false, turn_index: 1 });
+      handlers.onToken?.({ delta: "Jawaban terpotong" });
+      return { sawDone: false };
+    });
+    await sendMessage("lanjut");
+    expect(await screen.findByText("Jawaban terpotong")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Membantu" })).toHaveLength(1);
   });
 });

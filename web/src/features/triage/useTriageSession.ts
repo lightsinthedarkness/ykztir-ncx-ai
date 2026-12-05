@@ -3,10 +3,12 @@ import { api } from "../../lib/api/client";
 import { ApiError } from "../../lib/api/types";
 import type {
   CitationsEvent,
+  FeedbackDto,
   JsonValue,
   MessageDto,
   SessionDetailResponse,
   SopSegment,
+  SubmitFeedbackRequest,
   TriageStage,
   VerdictKind,
 } from "../../lib/api/types";
@@ -29,16 +31,20 @@ interface TriageState {
   notices: Notice[];
   streaming: boolean;
   partial: boolean;
+  activeTurnIndex: number | null;
   draftTurn: number | null;
+  feedbackByTurn: Record<number, FeedbackDto>;
 }
 
 type Action =
   | { type: "reset" }
   | { type: "loading" }
   | { type: "loaded"; detail: SessionDetailResponse }
+  | { type: "feedbackLoaded"; items: FeedbackDto[] }
+  | { type: "feedbackSaved"; item: FeedbackDto }
   | { type: "failed"; failure: StreamFailure }
   | { type: "sendStart"; content: string }
-  | { type: "stage"; stage: TriageStage; fastPath: boolean }
+  | { type: "stage"; stage: TriageStage; fastPath: boolean; turnIndex: number }
   | { type: "slots"; slots: JsonValue; missing: string[] }
   | { type: "token"; delta: string }
   | { type: "citations"; citations: CitationsEvent }
@@ -64,7 +70,9 @@ const initialState = (): TriageState => ({
   notices: [],
   streaming: false,
   partial: false,
+  activeTurnIndex: null,
   draftTurn: null,
+  feedbackByTurn: {},
 });
 
 function nextTurn(messages: MessageDto[]): number {
@@ -94,16 +102,32 @@ function reducer(state: TriageState, action: Action): TriageState {
       return {
         ...initialState(),
         loadedSessionId: action.detail.session_id,
-        messages: action.detail.messages,
+        messages: action.detail.messages.map((message) => ({ ...message, persisted: true })),
         stage: action.detail.stage,
         slots: slotsWithSegment(action.detail.slots, action.detail.segment),
         fastPath: action.detail.fast_path,
         verdictKind: action.detail.verdict_kind,
         closedAt: action.detail.closed_at,
       };
+    case "feedbackLoaded": {
+      const next: Record<number, FeedbackDto> = {};
+      for (const item of action.items) {
+        next[item.turn_index] = item;
+      }
+      return { ...state, feedbackByTurn: next };
+    }
+    case "feedbackSaved":
+      return {
+        ...state,
+        feedbackByTurn: {
+          ...state.feedbackByTurn,
+          [action.item.turn_index]: action.item,
+        },
+      };
     case "failed":
       return { ...initialState(), failure: action.failure };
-    case "sendStart":
+    case "sendStart": {
+      const optimisticTurn = nextTurn(state.messages);
       return {
         ...state,
         streaming: true,
@@ -111,25 +135,44 @@ function reducer(state: TriageState, action: Action): TriageState {
         notices: [],
         partial: false,
         citations: null,
+        activeTurnIndex: null,
         draftTurn: null,
         messages: [
           ...state.messages,
           {
-            turn_index: nextTurn(state.messages),
+            turn_index: optimisticTurn,
             role: "user",
             content: action.content,
             citations: null,
             created_at: new Date().toISOString(),
+            persisted: false,
           },
         ],
       };
-    case "stage":
-      return { ...state, stage: action.stage, fastPath: action.fastPath };
+    }
+    case "stage": {
+      const lastIdx = state.messages.length - 1;
+      const reconciled =
+        lastIdx >= 0 &&
+        state.messages[lastIdx]?.role === "user" &&
+        state.messages[lastIdx]?.persisted === false
+          ? state.messages.map((message, idx) =>
+              idx === lastIdx ? { ...message, turn_index: action.turnIndex } : message,
+            )
+          : state.messages;
+      return {
+        ...state,
+        stage: action.stage,
+        fastPath: action.fastPath,
+        activeTurnIndex: action.turnIndex,
+        messages: reconciled,
+      };
+    }
     case "slots":
       return { ...state, slots: action.slots, missing: action.missing };
     case "token": {
       if (state.draftTurn === null) {
-        const turn = nextTurn(state.messages);
+        const turn = state.activeTurnIndex ?? nextTurn(state.messages);
         return {
           ...state,
           draftTurn: turn,
@@ -141,6 +184,7 @@ function reducer(state: TriageState, action: Action): TriageState {
               content: action.delta,
               citations: null,
               created_at: new Date().toISOString(),
+              persisted: false,
             },
           ],
         };
@@ -148,7 +192,7 @@ function reducer(state: TriageState, action: Action): TriageState {
       return {
         ...state,
         messages: state.messages.map((message) =>
-          message.turn_index === state.draftTurn
+          message.turn_index === state.draftTurn && message.role === "assistant"
             ? { ...message, content: message.content + action.delta }
             : message,
         ),
@@ -160,13 +204,23 @@ function reducer(state: TriageState, action: Action): TriageState {
       return { ...state, notices: [...state.notices, action.notice] };
     case "error":
       return { ...state, failure: action.failure };
-    case "done":
+    case "done": {
+      const messages =
+        !action.partial && state.draftTurn !== null
+          ? state.messages.map((message) =>
+              message.turn_index === state.draftTurn
+                ? { ...message, persisted: true }
+                : message,
+            )
+          : state.messages;
       return {
         ...state,
         stage: action.stage,
         verdictKind: action.verdictKind,
         partial: action.partial,
+        messages,
       };
+    }
     case "partial":
       return { ...state, partial: true };
     case "closed":
@@ -218,7 +272,9 @@ export interface TriageSession {
   notices: Notice[];
   streaming: boolean;
   partial: boolean;
+  feedbackByTurn: Record<number, FeedbackDto>;
   sendTurn: (content: string, logPaste?: string) => Promise<void>;
+  submitFeedback: (payload: SubmitFeedbackRequest) => Promise<FeedbackDto>;
   stop: () => void;
   reload: () => void;
 }
@@ -254,6 +310,14 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
           const detail = await api.getSession(sessionId);
           if (!cancelled && generationRef.current === generation) {
             dispatch({ type: "loaded", detail });
+          }
+          try {
+            const fb = await api.listSessionFeedback(sessionId);
+            if (!cancelled && generationRef.current === generation) {
+              dispatch({ type: "feedbackLoaded", items: fb.items });
+            }
+          } catch {
+            // Non-fatal: admin inspecting another user's session receives 404 on owner feedback.
           }
         } catch (caught) {
           if (!cancelled && generationRef.current === generation) {
@@ -300,7 +364,12 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
           body,
           {
             onStage: (event) => {
-              guarded({ type: "stage", stage: event.stage, fastPath: event.fast_path });
+              guarded({
+                type: "stage",
+                stage: event.stage,
+                fastPath: event.fast_path,
+                turnIndex: event.turn_index,
+              });
             },
             onSlots: (event) => {
               guarded({ type: "slots", slots: event.slots, missing: event.missing });
@@ -356,9 +425,24 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
     [sessionId],
   );
 
+  const submitFeedback = useCallback(
+    async (payload: SubmitFeedbackRequest): Promise<FeedbackDto> => {
+      if (sessionId === undefined) {
+        throw new Error("no active session");
+      }
+      const generation = generationRef.current;
+      const saved = await api.submitSessionFeedback(sessionId, payload);
+      if (generationRef.current === generation) {
+        dispatch({ type: "feedbackSaved", item: saved });
+      }
+      return saved;
+    },
+    [sessionId],
+  );
+
   const stop = useCallback(() => {
     abortRef.current?.abort();
   }, []);
 
-  return { ...state, sendTurn, stop, reload };
+  return { ...state, sendTurn, submitFeedback, stop, reload };
 }

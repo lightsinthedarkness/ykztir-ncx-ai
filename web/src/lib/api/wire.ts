@@ -25,6 +25,14 @@ export const SKILL_PROPOSAL_STATUSES = [
   "rejected",
 ] as const;
 export const ROLES = ["user_kantor", "admin_sop"] as const;
+export const FEEDBACK_RATINGS = ["helpful", "unhelpful"] as const;
+export const FEEDBACK_REASON_CODES = [
+  "inaccurate",
+  "incomplete",
+  "wrong_sop",
+  "unsafe_or_off_topic",
+  "other",
+] as const;
 
 /** All 39 error codes from the backend taxonomy (error.rs). */
 export const ERROR_CODES = [
@@ -81,6 +89,8 @@ export type AutomationWorkflowKind = (typeof AUTOMATION_WORKFLOWS)[number];
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
 export type SkillProposalStatus = (typeof SKILL_PROPOSAL_STATUSES)[number];
 export type Role = (typeof ROLES)[number];
+export type FeedbackRating = (typeof FEEDBACK_RATINGS)[number];
+export type FeedbackReasonCode = (typeof FEEDBACK_REASON_CODES)[number];
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
 /** Narrows an arbitrary backend string to a known code without widening the union. */

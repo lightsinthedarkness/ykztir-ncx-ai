@@ -34,6 +34,7 @@ use crate::config::TriageConfig;
 use crate::db::pool::{Database, DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
 use crate::db::repositories::assets::SqlxAssetRepository;
 use crate::db::repositories::documents::SqlxDocumentRepository;
+use crate::db::repositories::feedback::SqlxFeedbackRepository;
 use crate::db::repositories::gaps::SqlxGapRepository;
 use crate::db::repositories::hermes::SqlxHermesRepository;
 use crate::db::repositories::refresh_tokens::SqlxRefreshTokenRepository;
@@ -94,6 +95,7 @@ pub async fn run_api() -> Result<(), TriageError> {
     let temporal_repo = Arc::new(crate::memory::SqlxTemporalMemoryRepository::new(
         pool.clone(),
     ));
+    let feedback = Arc::new(SqlxFeedbackRepository::new(pool.clone()));
     let audit_store = Arc::new(PostgresAuditStore::new(pool));
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(audit_store.clone()));
     let sidecar = match config.graphiti.to_sidecar_config() {
@@ -129,6 +131,7 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_hermes(hermes)
         .with_automation(automation)
         .with_temporal_memory(temporal_memory)
+        .with_feedback(feedback)
         .with_sessions(sessions)
         .with_retrieval(retriever, vector_store)
         .with_auth_service(auth_service)

@@ -5,6 +5,8 @@ import type {
   AutomationWorkflowKind,
   CitationStatus,
   ErrorCode,
+  FeedbackRating,
+  FeedbackReasonCode,
   GapStatus,
   Role,
   SkillProposalStatus,
@@ -21,6 +23,8 @@ export type {
   AutomationWorkflowKind,
   CitationStatus,
   ErrorCode,
+  FeedbackRating,
+  FeedbackReasonCode,
   GapStatus,
   Role,
   SkillProposalStatus,
@@ -116,6 +120,8 @@ export interface MessageDto {
   content: string;
   citations: MessageCitationsEnvelope | null;
   created_at: string;
+  /** Client-only persistence marker: false while streaming or on aborted/partial turns. */
+  persisted?: boolean;
 }
 
 export interface SessionDetailResponse {
@@ -451,5 +457,33 @@ export interface TemporalEpisodeDto {
 
 export interface TemporalEpisodeListResponse {
   items: TemporalEpisodeDto[];
+  next_cursor: string | null;
+}
+
+export interface FeedbackDto {
+  feedback_id: string;
+  session_id: string;
+  turn_index: number;
+  user_id: string;
+  rating: FeedbackRating;
+  reason_code: FeedbackReasonCode | null;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SubmitFeedbackRequest {
+  turn_index: number;
+  rating: FeedbackRating;
+  reason_code?: FeedbackReasonCode;
+  note?: string;
+}
+
+export interface SessionFeedbackResponse {
+  items: FeedbackDto[];
+}
+
+export interface AdminFeedbackResponse {
+  items: FeedbackDto[];
   next_cursor: string | null;
 }

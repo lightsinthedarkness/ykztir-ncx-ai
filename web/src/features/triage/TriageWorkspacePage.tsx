@@ -249,6 +249,8 @@ export function TriageWorkspacePage() {
               streaming={triage.streaming}
               citations={triage.citations}
               verdictKind={triage.verdictKind}
+              feedbackByTurn={triage.feedbackByTurn}
+              onSubmitFeedback={triage.submitFeedback}
               onReload={triage.reload}
             />
             <PasteLogDrawer

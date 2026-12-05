@@ -9,7 +9,7 @@ use axum::Router;
 use uuid::Uuid;
 
 use crate::api::handlers::{
-    admin, assets, audit, auth, automation, gaps, health, hermes, memory, sessions,
+    admin, assets, audit, auth, automation, feedback, gaps, health, hermes, memory, sessions,
 };
 use crate::api::state::ApiState;
 use crate::api::static_portal;
@@ -43,6 +43,10 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/sessions/{session_id}/handover",
             post(sessions::handover),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/feedback",
+            get(feedback::list_session_feedback).post(feedback::submit_session_feedback),
         )
         // Task 5/6 admin surface.
         .route("/api/v1/admin/ingest-results", post(admin::register_ingest))
@@ -102,7 +106,9 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/automation/approvals/{approval_id}/review",
             post(automation::review_approval),
-        );
+        )
+        // Slice U2 (F10) user feedback admin feed.
+        .route("/api/v1/admin/feedback", get(feedback::list_admin_feedback));
     // Module #4 portal: mounted only when the operator points `TRIAGE_PORTAL_STATIC_DIR`
     // at an absolute `web/dist` (spec S1–S5). API routes above are untouched.
     if state.portal_static_dir.is_some() {

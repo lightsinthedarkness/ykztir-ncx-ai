@@ -310,6 +310,21 @@ describe("api client hardening", () => {
     expect(epCalls[0]?.url).toBe(
       "/api/v1/admin/memory/episodes?episode_kind=sop_revision&segment=EBIS&limit=10",
     );
+
+    const fbPostCalls = stubFetch(jsonOk({ feedback_id: "fb-1", turn_index: 0, rating: "helpful" }));
+    await api.submitSessionFeedback("s/1", { turn_index: 0, rating: "helpful" });
+    expect(fbPostCalls[0]?.url).toBe("/api/v1/sessions/s%2F1/feedback");
+    expect(bodyOf(fbPostCalls[0]!)).toEqual({ turn_index: 0, rating: "helpful" });
+
+    const fbListCalls = stubFetch(jsonOk({ items: [] }));
+    await api.listSessionFeedback("s/1");
+    expect(fbListCalls[0]?.url).toBe("/api/v1/sessions/s%2F1/feedback");
+
+    const fbAdminCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listAdminFeedback({ rating: "unhelpful", limit: 20, cursor: "c1" });
+    expect(fbAdminCalls[0]?.url).toBe(
+      "/api/v1/admin/feedback?rating=unhelpful&limit=20&cursor=c1",
+    );
   });
 });
 

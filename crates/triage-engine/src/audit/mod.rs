@@ -49,6 +49,7 @@ pub enum AuditEventKind {
     AutomationRunTriggered,
     AutomationApprovalReviewed,
     GroundingVerified,
+    FeedbackSubmitted,
 }
 
 impl AuditEventKind {
@@ -83,6 +84,7 @@ impl AuditEventKind {
             AuditEventKind::AutomationRunTriggered => "AUTOMATION_RUN_TRIGGERED",
             AuditEventKind::AutomationApprovalReviewed => "AUTOMATION_APPROVAL_REVIEWED",
             AuditEventKind::GroundingVerified => "GROUNDING_VERIFIED",
+            AuditEventKind::FeedbackSubmitted => "FEEDBACK_SUBMITTED",
         }
     }
 }

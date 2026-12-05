@@ -1,6 +1,13 @@
 import { SafeMarkdown } from "../../components/SafeMarkdown";
-import type { CitationsEvent, MessageDto, VerdictKind } from "../../lib/api/types";
+import type {
+  CitationsEvent,
+  FeedbackDto,
+  MessageDto,
+  SubmitFeedbackRequest,
+  VerdictKind,
+} from "../../lib/api/types";
 import { CitationCardList } from "./CitationCardList";
+import { FeedbackControls } from "./FeedbackControls";
 import { GapBanner } from "./GapBanner";
 import type { Notice, StreamFailure } from "./types";
 import styles from "./triage.module.css";
@@ -24,6 +31,7 @@ const NOTICE_LABEL: Record<string, string> = {
   INJECTION_REFUSED: "Permintaan injection ditolak",
   PROVIDER_FALLBACK: "Model fallback dipakai",
   CONTEXT_COMPACTED: "Konteks diringkas",
+  GROUNDING_UNVERIFIED: "Verifikasi grounding tidak selesai",
 };
 
 function withRequestId(label: string, failure: StreamFailure): string {
@@ -56,6 +64,8 @@ interface MessageListProps {
   streaming: boolean;
   citations: CitationsEvent | null;
   verdictKind?: VerdictKind | null;
+  feedbackByTurn?: Record<number, FeedbackDto>;
+  onSubmitFeedback?: (payload: SubmitFeedbackRequest) => Promise<FeedbackDto>;
   onReload?: () => void;
 }
 
@@ -68,6 +78,8 @@ export function MessageList({
   streaming,
   citations,
   verdictKind = null,
+  feedbackByTurn,
+  onSubmitFeedback,
   onReload,
 }: MessageListProps) {
   const hasGapBanner =
@@ -122,6 +134,16 @@ export function MessageList({
               {message.citations === null ? null : (
                 <CitationCardList citations={message.citations} />
               )}
+              {message.role === "assistant" &&
+              message.persisted !== false &&
+              !streaming &&
+              onSubmitFeedback !== undefined ? (
+                <FeedbackControls
+                  turnIndex={message.turn_index}
+                  existing={feedbackByTurn?.[message.turn_index]}
+                  onSubmit={onSubmitFeedback}
+                />
+              ) : null}
             </li>
           );
         })}

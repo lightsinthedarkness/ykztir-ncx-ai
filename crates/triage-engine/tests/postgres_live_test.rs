@@ -1334,3 +1334,112 @@ async fn automation_repository_enforces_db_checks_and_review_locks() {
         .expect("list apps");
     assert!(apps.items.iter().any(|a| a.approval_id == approval_id));
 }
+
+#[tokio::test]
+async fn live_feedback_repository_upsert_check_constraint_and_admin_cursor() {
+    use triage_engine::{
+        FeedbackAdminFilter, FeedbackRating, FeedbackReasonCode, FeedbackRepository,
+        SqlxFeedbackRepository, UpsertFeedback,
+    };
+
+    let Some(db) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let user_id = seeded_user(&db).await;
+    let sessions = SqlxSessionRepository::new(db.pool().clone());
+    let session_id = Uuid::new_v4();
+    sessions
+        .create(&NewSession {
+            session_id,
+            user_id,
+            segment: Some(SopSegment::Ebis),
+            created_at: Utc::now(),
+        })
+        .await
+        .expect("create session");
+    let repo = SqlxFeedbackRepository::new(db.pool().clone());
+
+    let t0 = Utc::now();
+    let first = repo
+        .upsert(UpsertFeedback {
+            session_id,
+            turn_index: 0,
+            user_id,
+            rating: FeedbackRating::Unhelpful,
+            reason_code: Some(FeedbackReasonCode::Inaccurate),
+            note: Some("kurang lengkap".to_string()),
+            now: t0,
+        })
+        .await
+        .expect("first upsert");
+
+    // Second upsert on same (session_id, turn_index, user_id) preserves feedback_id & created_at.
+    let t1 = t0 + Duration::seconds(2);
+    let updated = repo
+        .upsert(UpsertFeedback {
+            session_id,
+            turn_index: 0,
+            user_id,
+            rating: FeedbackRating::Helpful,
+            reason_code: None,
+            note: None,
+            now: t1,
+        })
+        .await
+        .expect("second upsert");
+    assert_eq!(updated.feedback_id, first.feedback_id);
+    assert_eq!(updated.created_at, first.created_at);
+    assert_eq!(updated.rating, FeedbackRating::Helpful);
+
+    // Direct SQL CHECK enforcement: rating='helpful' with non-null reason_code must fail at DB layer!
+    let check_err = sqlx::query(
+        "INSERT INTO triage_feedback \
+         (feedback_id, session_id, turn_index, user_id, rating, reason_code) \
+         VALUES ($1, $2, 5, $3, 'helpful', 'inaccurate')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(session_id)
+    .bind(user_id)
+    .execute(db.pool())
+    .await
+    .expect_err("DB CHECK must reject helpful + reason_code");
+    assert!(check_err
+        .to_string()
+        .contains("triage_feedback_reason_requires_unhelpful"));
+
+    // Insert a second turn feedback for cursor pagination.
+    let second = repo
+        .upsert(UpsertFeedback {
+            session_id,
+            turn_index: 1,
+            user_id,
+            rating: FeedbackRating::Unhelpful,
+            reason_code: Some(FeedbackReasonCode::WrongSop),
+            note: Some("salah dokumen".to_string()),
+            now: t0 + Duration::seconds(4),
+        })
+        .await
+        .expect("turn 1 upsert");
+
+    let per_session = repo
+        .list_for_session(session_id, user_id)
+        .await
+        .expect("list_for_session");
+    assert_eq!(per_session.len(), 2);
+    assert_eq!(per_session[0].turn_index, 0);
+    assert_eq!(per_session[1].turn_index, 1);
+
+    let page = repo
+        .list_admin(FeedbackAdminFilter {
+            rating: Some(FeedbackRating::Unhelpful),
+            limit: 50,
+            cursor: None,
+        })
+        .await
+        .expect("list_admin");
+    assert!(page
+        .items
+        .iter()
+        .any(|r| r.feedback_id == second.feedback_id));
+}

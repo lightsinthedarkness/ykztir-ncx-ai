@@ -10,6 +10,7 @@ use crate::error::{TriageError, TriageErrorCode};
 
 pub mod assets;
 pub mod documents;
+pub mod feedback;
 pub mod gaps;
 pub mod hermes;
 pub mod refresh_tokens;

@@ -1,5 +1,6 @@
 import { authFetch, parseErrorEnvelope } from "./auth-fetch";
 import type {
+  AdminFeedbackResponse,
   ApprovalStatus,
   ArchiveDocumentResponse,
   AssetListResponse,
@@ -14,6 +15,8 @@ import type {
   CloseSessionResponse,
   ConsistencyResponse,
   DocumentListResponse,
+  FeedbackDto,
+  FeedbackRating,
   GapListResponse,
   GapPatchResponse,
   GapStatus,
@@ -24,6 +27,7 @@ import type {
   ReviewAssetResponse,
   SessionCreatedResponse,
   SessionDetailResponse,
+  SessionFeedbackResponse,
   SessionListResponse,
   SimilarDocumentResponse,
   SkillProposalDto,
@@ -31,6 +35,7 @@ import type {
   SkillProposalStatus,
   SopSegment,
   SourceType,
+  SubmitFeedbackRequest,
   TemporalEpisodeListResponse,
   TokenResponse,
   TriggerAutomationRunResponse,
@@ -385,6 +390,38 @@ export const api = {
       withQuery("/api/v1/admin/memory/episodes", {
         episode_kind: params.episodeKind,
         segment: params.segment,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  submitSessionFeedback(
+    sessionId: string,
+    payload: SubmitFeedbackRequest,
+  ): Promise<FeedbackDto> {
+    return requestJson<FeedbackDto>(
+      "/api/v1/sessions/" + encodeURIComponent(sessionId) + "/feedback",
+      jsonInit("POST", payload),
+    );
+  },
+
+  listSessionFeedback(sessionId: string): Promise<SessionFeedbackResponse> {
+    return requestJson<SessionFeedbackResponse>(
+      "/api/v1/sessions/" + encodeURIComponent(sessionId) + "/feedback",
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  listAdminFeedback(params: {
+    rating?: FeedbackRating;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<AdminFeedbackResponse> {
+    return requestJson<AdminFeedbackResponse>(
+      withQuery("/api/v1/admin/feedback", {
+        rating: params.rating,
         limit: params.limit,
         cursor: params.cursor,
       }),

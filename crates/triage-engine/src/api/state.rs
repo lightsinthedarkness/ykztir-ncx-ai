@@ -29,6 +29,7 @@ use crate::db::repositories::hermes::HermesRepository;
 use crate::db::repositories::sessions::SessionRepository;
 use crate::db::UserRepository;
 use crate::error::{TriageError, TriageErrorCode};
+use crate::jobs::{DurableJobRepository, InMemoryDurableJobRepository};
 use crate::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
 use crate::retrieval::RetrievalService;
 use crate::state::{HeuristicRouter, StructuredRouter};
@@ -48,6 +49,7 @@ pub struct ApiState {
     pub automation: Arc<dyn AutomationRepository>,
     pub temporal_memory: Arc<TemporalMemoryService>,
     pub feedback: Arc<dyn FeedbackRepository>,
+    pub jobs: Arc<dyn DurableJobRepository>,
     pub sessions: Arc<dyn SessionRepository>,
     pub retriever: Arc<dyn SopRetriever>,
     pub vector_store: Arc<dyn SopVectorStore>,
@@ -96,6 +98,7 @@ impl ApiState {
             automation: Arc::new(InMemoryAutomationRepository::new()),
             temporal_memory,
             feedback: Arc::new(InMemoryFeedbackRepository::new()),
+            jobs: Arc::new(InMemoryDurableJobRepository::new()),
             sessions: Arc::new(crate::db::repositories::sessions::InMemorySessionRepository::new()),
             retriever: Arc::new(crate::retrieval::StaticRetriever::default()),
             vector_store: Arc::new(crate::api::state::NoopVectorStore),
@@ -157,6 +160,11 @@ impl ApiState {
 
     pub fn with_feedback(mut self, feedback: Arc<dyn FeedbackRepository>) -> Self {
         self.feedback = feedback;
+        self
+    }
+
+    pub fn with_jobs(mut self, jobs: Arc<dyn DurableJobRepository>) -> Self {
+        self.jobs = jobs;
         self
     }
 

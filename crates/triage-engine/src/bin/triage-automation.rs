@@ -19,8 +19,10 @@ use triage_engine::memory::{
     GraphitiSidecarClient, SqlxTemporalMemoryRepository, TemporalMemoryService,
 };
 use triage_engine::{
-    AuditSink, ChainedAuditSink, Database, PostgresAuditStore, SqlxDocumentRepository,
-    SqlxGapRepository, SqlxHermesRepository, TriageConfig, TriageError, TriageErrorCode,
+    AuditSink, ChainedAuditSink, Database, DurableJobKind, DurableJobRepository, EnqueueJobInput,
+    PostgresAuditStore, SqlxDocumentRepository, SqlxDurableJobRepository, SqlxGapRepository,
+    SqlxHermesRepository, TriageConfig, TriageError, TriageErrorCode, DEFAULT_JOB_LEASE_SECS,
+    DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
 };
 
 #[derive(Debug, Parser)]
@@ -55,6 +57,40 @@ fn resolve_workflows(raw: &str) -> Result<Vec<AutomationWorkflowKind>, TriageErr
     }
 }
 
+fn workflow_to_job_kind(kind: AutomationWorkflowKind) -> DurableJobKind {
+    match kind {
+        AutomationWorkflowKind::SopFreshnessAudit => DurableJobKind::SopFreshnessAudit,
+        AutomationWorkflowKind::KnowledgeConsistencySync => {
+            DurableJobKind::KnowledgeConsistencySync
+        }
+        AutomationWorkflowKind::PeriodicTriageReportDraft => {
+            DurableJobKind::PeriodicTriageReportDraft
+        }
+    }
+}
+
+fn job_kind_to_workflow(kind: DurableJobKind) -> Option<AutomationWorkflowKind> {
+    match kind {
+        DurableJobKind::SopFreshnessAudit => Some(AutomationWorkflowKind::SopFreshnessAudit),
+        DurableJobKind::KnowledgeConsistencySync => {
+            Some(AutomationWorkflowKind::KnowledgeConsistencySync)
+        }
+        DurableJobKind::PeriodicTriageReportDraft => {
+            Some(AutomationWorkflowKind::PeriodicTriageReportDraft)
+        }
+        DurableJobKind::HermesEvalCycle => None,
+    }
+}
+
+fn validated_stale_days_from_payload(payload: &serde_json::Value, fallback: u32) -> u32 {
+    payload
+        .get("stale_days")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| (MIN_STALE_DAYS..=MAX_STALE_DAYS).contains(v))
+        .unwrap_or(fallback)
+}
+
 async fn run(cli: Cli) -> Result<(), TriageError> {
     if !cli.once && cli.interval_secs < 300 {
         return Err(TriageError::new(
@@ -84,6 +120,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
     let hermes = Arc::new(SqlxHermesRepository::new(pool.clone()));
     let automation_repo = Arc::new(SqlxAutomationRepository::new(pool.clone()));
     let temporal_repo = Arc::new(SqlxTemporalMemoryRepository::new(pool.clone()));
+    let job_repo = SqlxDurableJobRepository::new(pool.clone());
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(Arc::new(
         PostgresAuditStore::new(pool),
     )));
@@ -108,26 +145,104 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         audit,
     );
 
+    let worker_id = format!("triage-automation:{}", std::process::id());
+    let allowed_kinds: Vec<DurableJobKind> = workflows
+        .iter()
+        .copied()
+        .map(workflow_to_job_kind)
+        .collect();
+    let bucket_secs = i64::try_from(cli.interval_secs.max(1)).unwrap_or(3600);
+
     loop {
+        let cycle_now = Utc::now();
+        let bucket = cycle_now.timestamp() / bucket_secs;
         for &kind in &workflows {
-            let outcome = service
+            let job_kind = workflow_to_job_kind(kind);
+            let idempotency_key = format!("{}:{bucket}", job_kind.as_str());
+            let _ = job_repo
+                .enqueue(EnqueueJobInput {
+                    job_kind,
+                    idempotency_key,
+                    payload: serde_json::json!({ "stale_days": cli.stale_days }),
+                    priority: 0,
+                    max_attempts: DEFAULT_JOB_MAX_ATTEMPTS,
+                    run_after: cycle_now,
+                    now: cycle_now,
+                })
+                .await?;
+        }
+
+        for _ in 0..MAX_JOBS_PER_CYCLE {
+            let Some(claimed) = job_repo
+                .claim_next(
+                    &worker_id,
+                    &allowed_kinds,
+                    DEFAULT_JOB_LEASE_SECS,
+                    Utc::now(),
+                )
+                .await?
+            else {
+                break;
+            };
+            let Some(wf_kind) = job_kind_to_workflow(claimed.job_kind) else {
+                let _ = job_repo
+                    .fail(
+                        claimed.job_id,
+                        &worker_id,
+                        claimed.attempts,
+                        "INVALID_JOB_KIND",
+                        Utc::now(),
+                    )
+                    .await;
+                continue;
+            };
+            let stale_days = validated_stale_days_from_payload(&claimed.payload, cli.stale_days);
+            match service
                 .run_workflow(TriggerWorkflowInput {
-                    workflow_kind: kind,
+                    workflow_kind: wf_kind,
                     trigger_source: TriggerSource::ScheduledDaemon,
                     triggered_by: None,
-                    stale_days: Some(cli.stale_days),
+                    stale_days: Some(stale_days),
                     request_id: None,
                     now: Utc::now(),
                 })
-                .await?;
-            tracing::info!(
-                run_id = %outcome.run.run_id,
-                workflow = kind.as_str(),
-                scanned = outcome.run.items_scanned,
-                findings = outcome.run.findings_count,
-                queued_approval = outcome.approval.is_some(),
-                "triage-automation workflow completed"
-            );
+                .await
+            {
+                Ok(outcome) => {
+                    let _ = job_repo
+                        .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
+                        .await?;
+                    tracing::info!(
+                        job_id = %claimed.job_id,
+                        run_id = %outcome.run.run_id,
+                        workflow = wf_kind.as_str(),
+                        scanned = outcome.run.items_scanned,
+                        findings = outcome.run.findings_count,
+                        queued_approval = outcome.approval.is_some(),
+                        "triage-automation durable job completed"
+                    );
+                }
+                Err(err) => {
+                    let _ = job_repo
+                        .fail(
+                            claimed.job_id,
+                            &worker_id,
+                            claimed.attempts,
+                            err.code.as_str(),
+                            Utc::now(),
+                        )
+                        .await;
+                    if cli.once {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        job_id = %claimed.job_id,
+                        workflow = wf_kind.as_str(),
+                        code = err.code.as_str(),
+                        "triage-automation durable job failed; scheduled for retry or dead-letter"
+                    );
+                }
+            }
         }
         if cli.once {
             return Ok(());

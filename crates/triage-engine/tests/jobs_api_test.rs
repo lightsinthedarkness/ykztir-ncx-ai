@@ -1,0 +1,393 @@
+//! Integration tests for Durable PostgreSQL Job Queue semantics & Admin REST API (`F11` / SPEC-u3 §3).
+
+use std::sync::Arc;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use chrono::{Duration as ChronoDuration, Utc};
+use tower::ServiceExt;
+use triage_engine::api::router::router;
+use triage_engine::api::state::ApiState;
+use triage_engine::db::InMemoryUserRepository;
+use triage_engine::{
+    AppState, Argon2Config, AuditEventKind, DurableJobKind, DurableJobPage, DurableJobRecord,
+    DurableJobRepository, DurableJobStatus, EnqueueJobInput, ErrorEnvelope, InMemoryAuditSink,
+    InMemoryDurableJobRepository, JwtConfig, JwtSigner, RateLimitConfig, RateLimiter, Role,
+    TriageErrorCode, UserRecord,
+};
+use uuid::Uuid;
+
+fn build_app() -> (
+    axum::Router,
+    Arc<InMemoryDurableJobRepository>,
+    Arc<InMemoryAuditSink>,
+    String,
+    String,
+) {
+    let pw = Argon2Config::fast();
+    let office = UserRecord::new(
+        Uuid::new_v4(),
+        "office.jobs",
+        pw.hash_password("Pass123456!").expect("hash"),
+        Role::UserKantor,
+    );
+    let admin = UserRecord::new(
+        Uuid::new_v4(),
+        "admin.jobs",
+        pw.hash_password("Pass123456!").expect("hash"),
+        Role::AdminSop,
+    );
+    let users = Arc::new(InMemoryUserRepository::new(vec![
+        office.clone(),
+        admin.clone(),
+    ]));
+    let jwt = Arc::new(
+        JwtSigner::new(JwtConfig {
+            secret: "j".repeat(32),
+            issuer: "ykztir-ncx-ai".to_string(),
+            audience: "triage-api".to_string(),
+            access_token_ttl_secs: 900,
+        })
+        .expect("jwt"),
+    );
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let limiter = Arc::new(RateLimiter::new());
+    let app_state = AppState::new(
+        jwt.clone(),
+        users,
+        limiter,
+        RateLimitConfig::default(),
+        audit.clone(),
+    );
+    let jobs = Arc::new(InMemoryDurableJobRepository::new());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = ApiState::new(app_state, tmp.path().to_path_buf()).with_jobs(jobs.clone());
+    let (office_tok, _) = jwt
+        .issue_access_token(&office, Uuid::new_v4(), Utc::now())
+        .expect("office jwt");
+    let (admin_tok, _) = jwt
+        .issue_access_token(&admin, Uuid::new_v4(), Utc::now())
+        .expect("admin jwt");
+    (router(state), jobs, audit, office_tok, admin_tok)
+}
+
+async fn json_body<T: serde::de::DeserializeOwned>(resp: axum::response::Response) -> T {
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    serde_json::from_slice(&bytes).expect("parse json")
+}
+
+#[tokio::test]
+async fn durable_job_idempotency_fencing_same_worker_backoff_and_lease_reclaim() {
+    let repo = InMemoryDurableJobRepository::new();
+    let t0 = Utc::now();
+
+    // Oversized payload rejected with 413
+    let too_big = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: "big".to_string(),
+            payload: serde_json::json!({ "blob": "a".repeat(20_000) }),
+            priority: 0,
+            max_attempts: 2,
+            run_after: t0,
+            now: t0,
+        })
+        .await
+        .expect_err("oversized");
+    assert_eq!(too_big.code, TriageErrorCode::PayloadTooLarge);
+
+    // Enqueue + duplicate active idempotency + payload secret scrubbing
+    let first = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::SopFreshnessAudit,
+            idempotency_key: "bucket:1".to_string(),
+            payload: serde_json::json!({ "stale_days": 90, "note": "password=topsecret" }),
+            priority: 10,
+            max_attempts: 2,
+            run_after: t0,
+            now: t0,
+        })
+        .await
+        .expect("enqueue 1");
+    assert!(first.inserted);
+    assert!(!first.job.payload.to_string().contains("topsecret"));
+
+    let dup = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::SopFreshnessAudit,
+            idempotency_key: "bucket:1".to_string(),
+            payload: serde_json::json!({ "stale_days": 30 }),
+            priority: 10,
+            max_attempts: 2,
+            run_after: t0,
+            now: t0,
+        })
+        .await
+        .expect("enqueue dup");
+    assert!(!dup.inserted);
+    assert_eq!(dup.job.job_id, first.job.job_id);
+
+    // Claim attempt 1 with worker-a (lease 60s)
+    let c1 = repo
+        .claim_next("worker-a", &[DurableJobKind::SopFreshnessAudit], 60, t0)
+        .await
+        .expect("claim 1")
+        .expect("job");
+    assert_eq!(c1.attempts, 1);
+    assert_eq!(c1.status, DurableJobStatus::Running);
+
+    // Lease expires at t0 + 61s -> SAME worker-a reclaims attempt 2!
+    let t1 = t0 + ChronoDuration::seconds(61);
+    let c2 = repo
+        .claim_next("worker-a", &[DurableJobKind::SopFreshnessAudit], 60, t1)
+        .await
+        .expect("claim 2")
+        .expect("reclaimed");
+    assert_eq!(c2.job_id, c1.job_id);
+    assert_eq!(c2.attempts, 2);
+
+    // Stale attempt 1 from the SAME worker-a must be fenced!
+    assert!(!repo
+        .complete(c1.job_id, "worker-a", c1.attempts, t1)
+        .await
+        .expect("stale complete"));
+    assert!(repo
+        .fail(c1.job_id, "worker-a", c1.attempts, "STALE_ERR", t1)
+        .await
+        .expect("stale fail")
+        .is_none());
+
+    // Attempt 2 fails -> hits max_attempts (2) -> dead_letter
+    let failed = repo
+        .fail(
+            c2.job_id,
+            "worker-a",
+            c2.attempts,
+            "DEPENDENCY_UNAVAILABLE",
+            t1,
+        )
+        .await
+        .expect("fail 2")
+        .expect("dead_letter");
+    assert_eq!(failed.status, DurableJobStatus::DeadLetter);
+    assert_eq!(
+        failed.last_error_code.as_deref(),
+        Some("DEPENDENCY_UNAVAILABLE")
+    );
+    assert!(failed.finished_at.is_some());
+}
+
+#[tokio::test]
+async fn admin_jobs_api_enforces_rbac_pagination_conflict_and_audited_requeue() {
+    let (app, jobs, audit, office_tok, admin_tok) = build_app();
+    let t0 = Utc::now();
+
+    // Seed 2 jobs (one dead_letter, one queued)
+    let j1 = jobs
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: "k1".to_string(),
+            payload: serde_json::json!({"lookback_hours": 24}),
+            priority: 5,
+            max_attempts: 1,
+            run_after: t0,
+            now: t0,
+        })
+        .await
+        .expect("j1")
+        .job;
+    let c1 = jobs
+        .claim_next("w1", &[DurableJobKind::HermesEvalCycle], 60, t0)
+        .await
+        .expect("claim")
+        .expect("c1");
+    let _ = jobs
+        .fail(c1.job_id, "w1", c1.attempts, "MODEL_UNAVAILABLE", t0)
+        .await
+        .expect("fail");
+
+    let j2 = jobs
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::PeriodicTriageReportDraft,
+            idempotency_key: "k2".to_string(),
+            payload: serde_json::json!({}),
+            priority: 1,
+            max_attempts: 3,
+            run_after: t0,
+            now: t0 + ChronoDuration::seconds(1),
+        })
+        .await
+        .expect("j2")
+        .job;
+
+    // 1. Non-admin gets 403 FORBIDDEN
+    let forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/jobs")
+                .header(header::AUTHORIZATION, format!("Bearer {office_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 2. Admin list pagination (limit=1 -> cursor -> page 2)
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/jobs?limit=1")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let page1: DurableJobPage = json_body(resp1).await;
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items[0].job_id, j2.job_id);
+    let cursor = page1.next_cursor.expect("cursor");
+
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/admin/jobs?limit=1&cursor={cursor}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let page2: DurableJobPage = json_body(resp2).await;
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].job_id, j1.job_id);
+
+    // 3. Malformed UUID -> 400 INVALID_ARGUMENT JSON
+    let bad_uuid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/jobs/not-a-uuid/requeue")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(bad_uuid.status(), StatusCode::BAD_REQUEST);
+    let bad_env: ErrorEnvelope = json_body(bad_uuid).await;
+    assert_eq!(bad_env.error.code, TriageErrorCode::InvalidArgument);
+
+    // 4. Unknown UUID -> 404 JOB_NOT_FOUND
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/jobs/{}/requeue", Uuid::new_v4()))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let miss_env: ErrorEnvelope = json_body(missing).await;
+    assert_eq!(miss_env.error.code, TriageErrorCode::JobNotFound);
+
+    // 5. Non-dead_letter job -> 409 REVIEW_CONFLICT
+    let conflict_non_dl = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/jobs/{}/requeue", j2.job_id))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(conflict_non_dl.status(), StatusCode::CONFLICT);
+    let conf_env: ErrorEnvelope = json_body(conflict_non_dl).await;
+    assert_eq!(conf_env.error.code, TriageErrorCode::ReviewConflict);
+
+    // 6. Active-key collision on dead_letter requeue -> 409 REVIEW_CONFLICT
+    let active_same_key = jobs
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: "k1".to_string(),
+            payload: serde_json::json!({}),
+            priority: 0,
+            max_attempts: 2,
+            run_after: t0,
+            now: t0,
+        })
+        .await
+        .expect("active dup");
+    assert!(active_same_key.inserted);
+    let active_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/jobs/{}/requeue", j1.job_id))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(active_conflict.status(), StatusCode::CONFLICT);
+
+    // Complete active_same_key so j1 can be requeued cleanly
+    let c_active = jobs
+        .claim_next("w2", &[DurableJobKind::HermesEvalCycle], 60, t0)
+        .await
+        .expect("claim active")
+        .expect("job");
+    assert!(jobs
+        .complete(c_active.job_id, "w2", c_active.attempts, t0)
+        .await
+        .expect("complete active"));
+
+    // 7. Requeue dead_letter resets all run fields and emits audited DURABLE_JOB_REQUEUED
+    let req_ok = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/jobs/{}/requeue", j1.job_id))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header("x-request-id", "req-job-requeue-1")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(req_ok.status(), StatusCode::OK);
+    let requeued: DurableJobRecord = json_body(req_ok).await;
+    assert_eq!(requeued.status, DurableJobStatus::Queued);
+    assert_eq!(requeued.attempts, 0);
+    assert_eq!(requeued.leased_by, None);
+    assert_eq!(requeued.lease_expires_at, None);
+    assert_eq!(requeued.last_error_code, None);
+    assert_eq!(requeued.finished_at, None);
+
+    let events = audit.events().await;
+    let ev = events
+        .iter()
+        .find(|e| e.kind == AuditEventKind::DurableJobRequeued)
+        .expect("audit event");
+    assert_eq!(ev.request_id.as_deref(), Some("req-job-requeue-1"));
+    assert_eq!(ev.detail["job_id"], j1.job_id.to_string());
+    assert_eq!(ev.detail["previous_status"], "dead_letter");
+}

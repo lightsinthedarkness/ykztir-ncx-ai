@@ -1469,3 +1469,220 @@ async fn live_feedback_repository_upsert_check_constraint_and_admin_cursor() {
     assert_eq!(page2.items.len(), 1);
     assert_ne!(page1.items[0].feedback_id, page2.items[0].feedback_id);
 }
+
+#[tokio::test]
+async fn durable_jobs_skip_locked_fencing_backoff_requeue_conflict_and_cursor_work() {
+    use triage_engine::{
+        DurableJobFilter, DurableJobKind, DurableJobRepository, DurableJobStatus, EnqueueJobInput,
+        SqlxDurableJobRepository,
+    };
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let repo = SqlxDurableJobRepository::new(database.pool().clone());
+    let run_tag = Uuid::new_v4().simple().to_string();
+    let t0 = Utc::now();
+
+    // 1. Idempotent enqueue
+    let key1 = format!("live-job-{run_tag}-1");
+    let key2 = format!("live-job-{run_tag}-2");
+    let e1 = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: key1.clone(),
+            payload: serde_json::json!({ "lookback_hours": 12 }),
+            priority: 50,
+            max_attempts: 2,
+            run_after: t0,
+            now: t0,
+        })
+        .await
+        .expect("enqueue 1");
+    assert!(e1.inserted);
+
+    let e1_dup = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: key1.clone(),
+            payload: serde_json::json!({ "lookback_hours": 24 }),
+            priority: 50,
+            max_attempts: 2,
+            run_after: t0,
+            now: t0,
+        })
+        .await
+        .expect("enqueue 1 dup");
+    assert!(!e1_dup.inserted);
+    assert_eq!(e1_dup.job.job_id, e1.job.job_id);
+
+    let e2 = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: key2.clone(),
+            payload: serde_json::json!({ "lookback_hours": 6 }),
+            priority: 40,
+            max_attempts: 2,
+            run_after: t0,
+            now: t0 + chrono::Duration::milliseconds(5),
+        })
+        .await
+        .expect("enqueue 2");
+    assert!(e2.inserted);
+
+    // 2. Claim both jobs cleanly (higher priority first)
+    let c1 = repo
+        .claim_next("pg-worker-a", &[DurableJobKind::HermesEvalCycle], 30, t0)
+        .await
+        .expect("claim 1")
+        .expect("job 1");
+    assert_eq!(c1.attempts, 1);
+
+    let c2 = repo
+        .claim_next("pg-worker-b", &[DurableJobKind::HermesEvalCycle], 30, t0)
+        .await
+        .expect("claim 2")
+        .expect("job 2");
+    assert_ne!(c1.job_id, c2.job_id);
+
+    // 3. Lease expiry reclaim by same worker -> attempt 2; stale attempt 1 fenced!
+    let t1 = t0 + chrono::Duration::seconds(35);
+    let reclaimed = repo
+        .claim_next("pg-worker-a", &[DurableJobKind::HermesEvalCycle], 30, t1)
+        .await
+        .expect("reclaim")
+        .expect("reclaimed job");
+    assert_eq!(reclaimed.job_id, c1.job_id);
+    assert_eq!(reclaimed.attempts, 2);
+
+    assert!(!repo
+        .complete(c1.job_id, "pg-worker-a", c1.attempts, t1)
+        .await
+        .expect("stale complete fenced"));
+
+    // 4. Failing attempt 2/2 transitions to dead_letter
+    let dl = repo
+        .fail(
+            reclaimed.job_id,
+            "pg-worker-a",
+            reclaimed.attempts,
+            "MODEL_UNAVAILABLE",
+            t1,
+        )
+        .await
+        .expect("fail to dead_letter")
+        .expect("dl row");
+    assert_eq!(dl.status, DurableJobStatus::DeadLetter);
+    assert!(dl.finished_at.is_some());
+
+    // 5. Active-key collision on requeue returns 409 REVIEW_CONFLICT (never 500)
+    let active_collision = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: dl.idempotency_key.clone(),
+            payload: serde_json::json!({}),
+            priority: 10,
+            max_attempts: 1,
+            run_after: t1 + chrono::Duration::hours(1),
+            now: t1,
+        })
+        .await
+        .expect("active collision seed");
+    assert!(active_collision.inserted);
+
+    let conflict = repo
+        .requeue_dead_letter(dl.job_id, t1)
+        .await
+        .expect_err("must conflict on active key");
+    assert_eq!(conflict.code, TriageErrorCode::ReviewConflict);
+
+    // Complete c2 and remove active collision by completing it via claim at t1+2h
+    let c2_re = repo
+        .claim_next(
+            "pg-worker-b",
+            &[DurableJobKind::HermesEvalCycle],
+            30,
+            t1 + chrono::Duration::hours(2),
+        )
+        .await
+        .expect("reclaim c2")
+        .expect("c2");
+    assert!(repo
+        .complete(
+            c2_re.job_id,
+            "pg-worker-b",
+            c2_re.attempts,
+            t1 + chrono::Duration::hours(2)
+        )
+        .await
+        .expect("complete c2"));
+    let c_col = repo
+        .claim_next(
+            "pg-worker-b",
+            &[DurableJobKind::HermesEvalCycle],
+            30,
+            t1 + chrono::Duration::hours(2),
+        )
+        .await
+        .expect("claim collision")
+        .expect("col");
+    assert!(repo
+        .complete(
+            c_col.job_id,
+            "pg-worker-b",
+            c_col.attempts,
+            t1 + chrono::Duration::hours(2)
+        )
+        .await
+        .expect("complete col"));
+
+    // 6. Clean requeue resets attempts=0, finished_at=None, last_error_code=None
+    let t2 = t1 + chrono::Duration::hours(3);
+    let requeued = repo
+        .requeue_dead_letter(dl.job_id, t2)
+        .await
+        .expect("requeue");
+    assert_eq!(requeued.status, DurableJobStatus::Queued);
+    assert_eq!(requeued.attempts, 0);
+    assert_eq!(requeued.finished_at, None);
+    assert_eq!(requeued.last_error_code, None);
+
+    // Requeued job is genuinely claimable again with attempts=1 and leaves DB clean for future runs
+    let re_claimed = repo
+        .claim_next("pg-worker-a", &[DurableJobKind::HermesEvalCycle], 30, t2)
+        .await
+        .expect("re-claim requeued")
+        .expect("requeued job");
+    assert_eq!(re_claimed.job_id, dl.job_id);
+    assert_eq!(re_claimed.attempts, 1);
+    assert!(repo
+        .complete(re_claimed.job_id, "pg-worker-a", re_claimed.attempts, t2)
+        .await
+        .expect("complete requeued"));
+
+    // 7. 2-tuple cursor pagination
+    let p1 = repo
+        .list_admin(DurableJobFilter {
+            status: None,
+            job_kind: Some(DurableJobKind::HermesEvalCycle),
+            limit: 1,
+            cursor: None,
+        })
+        .await
+        .expect("list page 1");
+    assert_eq!(p1.items.len(), 1);
+    let next = p1.next_cursor.as_deref().expect("next_cursor");
+    let decoded = triage_engine::PageCursor::decode(next).expect("decode");
+    let p2 = repo
+        .list_admin(DurableJobFilter {
+            status: None,
+            job_kind: Some(DurableJobKind::HermesEvalCycle),
+            limit: 1,
+            cursor: Some(decoded),
+        })
+        .await
+        .expect("list page 2");
+    assert_eq!(p2.items.len(), 1);
+    assert_ne!(p1.items[0].job_id, p2.items[0].job_id);
+}

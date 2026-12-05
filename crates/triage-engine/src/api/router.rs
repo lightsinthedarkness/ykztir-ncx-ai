@@ -9,7 +9,7 @@ use axum::Router;
 use uuid::Uuid;
 
 use crate::api::handlers::{
-    admin, assets, audit, auth, automation, feedback, gaps, health, hermes, memory, sessions,
+    admin, assets, audit, auth, automation, feedback, gaps, health, hermes, jobs, memory, sessions,
 };
 use crate::api::state::ApiState;
 use crate::api::static_portal;
@@ -108,7 +108,13 @@ pub fn router(state: ApiState) -> Router {
             post(automation::review_approval),
         )
         // Slice U2 (F10) user feedback admin feed.
-        .route("/api/v1/admin/feedback", get(feedback::list_admin_feedback));
+        .route("/api/v1/admin/feedback", get(feedback::list_admin_feedback))
+        // Slice U3 (F11) durable PostgreSQL job queue admin controls.
+        .route("/api/v1/admin/jobs", get(jobs::list_admin_jobs))
+        .route(
+            "/api/v1/admin/jobs/{job_id}/requeue",
+            post(jobs::requeue_dead_letter_job),
+        );
     // Module #4 portal: mounted only when the operator points `TRIAGE_PORTAL_STATIC_DIR`
     // at an absolute `web/dist` (spec S1–S5). API routes above are untouched.
     if state.portal_static_dir.is_some() {

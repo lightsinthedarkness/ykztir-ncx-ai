@@ -42,13 +42,14 @@ describe("wire literals", () => {
     expect([...ROLES]).toEqual(["user_kantor", "admin_sop"]);
   });
 
-  it("carries exactly the 39 backend error codes in SCREAMING_SNAKE_CASE", () => {
-    expect(ERROR_CODES).toHaveLength(39);
+  it("carries exactly the 40 backend error codes in SCREAMING_SNAKE_CASE", () => {
+    expect(ERROR_CODES).toHaveLength(40);
     for (const code of ERROR_CODES) {
       expect(code).toMatch(/^[A-Z][A-Z0-9_]*$/);
     }
     expect(ERROR_CODES).toContain("AUDIT_CHAIN_BROKEN");
     expect(ERROR_CODES).toContain("REFRESH_REUSE_DETECTED");
+    expect(ERROR_CODES).toContain("JOB_NOT_FOUND");
   });
 
   it("narrows known codes and rejects unknown ones", () => {

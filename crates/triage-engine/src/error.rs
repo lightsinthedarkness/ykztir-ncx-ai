@@ -54,12 +54,13 @@ pub enum TriageErrorCode {
     ProposalBenchmarkRequired,
     ProposalTargetForbidden,
     ApprovalNotFound,
+    JobNotFound,
     Internal,
 }
 
 impl TriageErrorCode {
     /// Every code, in declaration order, for exhaustive mapping tests.
-    pub const ALL: [TriageErrorCode; 39] = [
+    pub const ALL: [TriageErrorCode; 40] = [
         TriageErrorCode::InvalidArgument,
         TriageErrorCode::InvalidCredentials,
         TriageErrorCode::Unauthorized,
@@ -98,6 +99,7 @@ impl TriageErrorCode {
         TriageErrorCode::ProposalBenchmarkRequired,
         TriageErrorCode::ProposalTargetForbidden,
         TriageErrorCode::ApprovalNotFound,
+        TriageErrorCode::JobNotFound,
         TriageErrorCode::Internal,
     ];
 
@@ -141,6 +143,7 @@ impl TriageErrorCode {
             TriageErrorCode::ProposalBenchmarkRequired => "PROPOSAL_BENCHMARK_REQUIRED",
             TriageErrorCode::ProposalTargetForbidden => "PROPOSAL_TARGET_FORBIDDEN",
             TriageErrorCode::ApprovalNotFound => "APPROVAL_NOT_FOUND",
+            TriageErrorCode::JobNotFound => "JOB_NOT_FOUND",
             TriageErrorCode::Internal => "INTERNAL",
         }
     }
@@ -162,6 +165,7 @@ impl TriageErrorCode {
             | TriageErrorCode::GapNotFound
             | TriageErrorCode::ProposalNotFound
             | TriageErrorCode::ApprovalNotFound
+            | TriageErrorCode::JobNotFound
             | TriageErrorCode::AssetStorageUnsupported => StatusCode::NOT_FOUND,
             TriageErrorCode::StageConflict
             | TriageErrorCode::StaleVersionRejected

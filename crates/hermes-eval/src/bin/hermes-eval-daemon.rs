@@ -14,7 +14,11 @@ use hermes_eval::{
     TraceSampler, TraceSource, MIN_INTERVAL_SECS,
 };
 use triage_engine::db::pool::{Database, DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
-use triage_engine::{JevClient, SqlxHermesRepository, TriageError, TriageErrorCode};
+use triage_engine::{
+    DurableJobKind, DurableJobRepository, EnqueueJobInput, JevClient, SqlxDurableJobRepository,
+    SqlxHermesRepository, TriageError, TriageErrorCode, DEFAULT_JOB_LEASE_SECS,
+    DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "hermes-eval-daemon", version)]
@@ -99,8 +103,9 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
     let audit: Arc<dyn triage_engine::AuditSink> =
         Arc::new(triage_engine::ChainedAuditSink::new(audit_store));
     let temporal_repo = Arc::new(triage_engine::memory::SqlxTemporalMemoryRepository::new(
-        pool,
+        pool.clone(),
     ));
+    let job_repo = SqlxDurableJobRepository::new(pool);
     let temporal_memory = Some(Arc::new(triage_engine::memory::TemporalMemoryService::new(
         temporal_repo,
         audit,
@@ -121,18 +126,81 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         batch_limit: cfg.batch_limit,
     };
 
-    let lookback = ChronoDuration::hours(cli.lookback_hours.clamp(1, 720));
+    let default_lookback_hours = cli.lookback_hours.clamp(1, 720);
+    let worker_id = format!("hermes-eval-daemon:{}", std::process::id());
+    let allowed_kinds = [DurableJobKind::HermesEvalCycle];
+    let bucket_secs = i64::try_from(cli.interval_secs.max(1)).unwrap_or(300);
+
     loop {
-        let until = Utc::now();
-        let since = until - lookback;
-        let run = pipeline.run_once(since, until).await?;
-        tracing::info!(
-            run_id = %run.run_id,
-            evaluated = run.evaluated_count,
-            unmeasured = run.unmeasured_count,
-            proposals = run.proposals_created,
-            "hermes-eval cycle completed"
-        );
+        let cycle_now = Utc::now();
+        let bucket = cycle_now.timestamp() / bucket_secs;
+        let _ = job_repo
+            .enqueue(EnqueueJobInput {
+                job_kind: DurableJobKind::HermesEvalCycle,
+                idempotency_key: format!("hermes_eval_cycle:{bucket}"),
+                payload: serde_json::json!({ "lookback_hours": default_lookback_hours }),
+                priority: 0,
+                max_attempts: DEFAULT_JOB_MAX_ATTEMPTS,
+                run_after: cycle_now,
+                now: cycle_now,
+            })
+            .await?;
+
+        for _ in 0..MAX_JOBS_PER_CYCLE {
+            let Some(claimed) = job_repo
+                .claim_next(
+                    &worker_id,
+                    &allowed_kinds,
+                    DEFAULT_JOB_LEASE_SECS,
+                    Utc::now(),
+                )
+                .await?
+            else {
+                break;
+            };
+            let lookback_hours = claimed
+                .payload
+                .get("lookback_hours")
+                .and_then(|v| v.as_i64())
+                .filter(|v| (1..=720).contains(v))
+                .unwrap_or(default_lookback_hours);
+            let until = Utc::now();
+            let since = until - ChronoDuration::hours(lookback_hours);
+            match pipeline.run_once(since, until).await {
+                Ok(run) => {
+                    let _ = job_repo
+                        .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
+                        .await?;
+                    tracing::info!(
+                        job_id = %claimed.job_id,
+                        run_id = %run.run_id,
+                        evaluated = run.evaluated_count,
+                        unmeasured = run.unmeasured_count,
+                        proposals = run.proposals_created,
+                        "hermes-eval durable job completed"
+                    );
+                }
+                Err(err) => {
+                    let _ = job_repo
+                        .fail(
+                            claimed.job_id,
+                            &worker_id,
+                            claimed.attempts,
+                            err.code.as_str(),
+                            Utc::now(),
+                        )
+                        .await;
+                    if cli.once {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        job_id = %claimed.job_id,
+                        code = err.code.as_str(),
+                        "hermes-eval durable job failed; scheduled for retry or dead-letter"
+                    );
+                }
+            }
+        }
         if cli.once {
             return Ok(());
         }

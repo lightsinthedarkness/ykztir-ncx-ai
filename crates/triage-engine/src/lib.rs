@@ -17,6 +17,7 @@ pub mod db;
 pub mod error;
 pub mod http_client;
 pub mod jev;
+pub mod jobs;
 pub mod mcp;
 pub mod memory;
 pub mod models;
@@ -105,6 +106,12 @@ pub use http_client::{
 pub use jev::{
     JevAnswer, JevClient, JevConfig, JevPayload, JevScoreVerdict, QuestionType,
     RedactedEvalSummary, SlotPresenceFlags,
+};
+pub use jobs::{
+    retry_backoff_secs, scrub_json_value, DurableJobFilter, DurableJobKind, DurableJobPage,
+    DurableJobRecord, DurableJobRepository, DurableJobStatus, EnqueueJobInput, EnqueueJobOutcome,
+    InMemoryDurableJobRepository, SqlxDurableJobRepository, DEFAULT_JOB_LEASE_SECS,
+    DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE, MAX_JOB_PAYLOAD_BYTES,
 };
 pub use mcp::{
     run_mcp, tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry, TriageMcpServer,

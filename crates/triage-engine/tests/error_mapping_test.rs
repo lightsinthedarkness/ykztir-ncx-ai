@@ -9,7 +9,7 @@ use triage_engine::{
 
 const DSN: &str = "postgres://triage:sup3rsecret@10.0.0.5:5432/triage";
 
-const EXPECTED_STATUS: [(TriageErrorCode, u16); 39] = [
+const EXPECTED_STATUS: [(TriageErrorCode, u16); 40] = [
     (TriageErrorCode::InvalidArgument, 400),
     (TriageErrorCode::ProposalTargetForbidden, 400),
     (TriageErrorCode::InvalidCredentials, 401),
@@ -23,6 +23,7 @@ const EXPECTED_STATUS: [(TriageErrorCode, u16); 39] = [
     (TriageErrorCode::GapNotFound, 404),
     (TriageErrorCode::ProposalNotFound, 404),
     (TriageErrorCode::ApprovalNotFound, 404),
+    (TriageErrorCode::JobNotFound, 404),
     (TriageErrorCode::AssetStorageUnsupported, 404),
     (TriageErrorCode::StageConflict, 409),
     (TriageErrorCode::StaleVersionRejected, 409),

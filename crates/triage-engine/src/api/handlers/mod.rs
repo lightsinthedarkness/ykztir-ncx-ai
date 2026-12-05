@@ -9,6 +9,7 @@ pub mod feedback;
 pub mod gaps;
 pub mod health;
 pub mod hermes;
+pub mod jobs;
 pub mod memory;
 pub mod sessions;
 

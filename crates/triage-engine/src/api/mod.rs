@@ -96,6 +96,7 @@ pub async fn run_api() -> Result<(), TriageError> {
         pool.clone(),
     ));
     let feedback = Arc::new(SqlxFeedbackRepository::new(pool.clone()));
+    let jobs = Arc::new(crate::jobs::SqlxDurableJobRepository::new(pool.clone()));
     let audit_store = Arc::new(PostgresAuditStore::new(pool));
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(audit_store.clone()));
     let sidecar = match config.graphiti.to_sidecar_config() {
@@ -132,6 +133,7 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_automation(automation)
         .with_temporal_memory(temporal_memory)
         .with_feedback(feedback)
+        .with_jobs(jobs)
         .with_sessions(sessions)
         .with_retrieval(retriever, vector_store)
         .with_auth_service(auth_service)

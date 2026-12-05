@@ -34,7 +34,7 @@ export const FEEDBACK_REASON_CODES = [
   "other",
 ] as const;
 
-/** All 39 error codes from the backend taxonomy (error.rs). */
+/** All 40 error codes from the backend taxonomy (error.rs). */
 export const ERROR_CODES = [
   "INVALID_ARGUMENT",
   "INVALID_CREDENTIALS",
@@ -74,6 +74,7 @@ export const ERROR_CODES = [
   "PROPOSAL_BENCHMARK_REQUIRED",
   "PROPOSAL_TARGET_FORBIDDEN",
   "APPROVAL_NOT_FOUND",
+  "JOB_NOT_FOUND",
   "INTERNAL",
 ] as const;
 

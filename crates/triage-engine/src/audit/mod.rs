@@ -50,6 +50,7 @@ pub enum AuditEventKind {
     AutomationApprovalReviewed,
     GroundingVerified,
     FeedbackSubmitted,
+    DurableJobRequeued,
 }
 
 impl AuditEventKind {
@@ -85,6 +86,7 @@ impl AuditEventKind {
             AuditEventKind::AutomationApprovalReviewed => "AUTOMATION_APPROVAL_REVIEWED",
             AuditEventKind::GroundingVerified => "GROUNDING_VERIFIED",
             AuditEventKind::FeedbackSubmitted => "FEEDBACK_SUBMITTED",
+            AuditEventKind::DurableJobRequeued => "DURABLE_JOB_REQUEUED",
         }
     }
 }

@@ -390,3 +390,66 @@ fn cosine_similarity_handles_normal_zero_and_mismatched_slices() {
     assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), 0.0);
     assert_eq!(cosine_similarity(&[], &[]), 0.0);
 }
+
+#[test]
+fn domain_pack_threshold_config_defaults_legacy_serde_and_validation() {
+    let cfg = SopMemoryConfig::default();
+    assert!((cfg.min_domain_pack_dense_cosine - 0.68).abs() < 1e-6);
+    assert!((cfg.min_domain_pack_lexical_floor_cosine - 0.60).abs() < 1e-6);
+    assert!(cfg.validate().is_ok());
+
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("min_domain_pack_dense_cosine"));
+    assert!(dbg.contains("min_domain_pack_lexical_floor_cosine"));
+
+    // Legacy JSON without the two new fields deserializes cleanly to defaults.
+    let legacy_json = r#"{
+        "qdrant_url": "http://127.0.0.1:6334",
+        "api_key": null,
+        "collection": "sop_chunks_v1",
+        "min_dense_cosine": 0.52,
+        "min_lexical_floor_cosine": 0.45,
+        "min_bm25_solo_score": 3.0,
+        "rrf_k": 60.0,
+        "min_rerank_score": null,
+        "rerank_candidates": 10,
+        "query_timeout_ms": 5000,
+        "ingest_batch_timeout_ms": 60000
+    }"#;
+    let parsed: SopMemoryConfig = serde_json::from_str(legacy_json).expect("legacy json");
+    assert!((parsed.min_domain_pack_dense_cosine - 0.68).abs() < 1e-6);
+    assert!((parsed.min_domain_pack_lexical_floor_cosine - 0.60).abs() < 1e-6);
+    assert!(parsed.validate().is_ok());
+
+    // Invalid bounds & inequalities fail validation cleanly.
+    for mut bad in [
+        SopMemoryConfig {
+            min_domain_pack_dense_cosine: f32::NAN,
+            ..SopMemoryConfig::default()
+        },
+        SopMemoryConfig {
+            min_domain_pack_dense_cosine: 1.5,
+            ..SopMemoryConfig::default()
+        },
+        SopMemoryConfig {
+            min_domain_pack_dense_cosine: 0.40,
+            ..SopMemoryConfig::default()
+        },
+        SopMemoryConfig {
+            min_domain_pack_lexical_floor_cosine: f32::INFINITY,
+            ..SopMemoryConfig::default()
+        },
+        SopMemoryConfig {
+            min_domain_pack_lexical_floor_cosine: 0.30,
+            ..SopMemoryConfig::default()
+        },
+    ] {
+        let err = bad
+            .validate()
+            .expect_err("must reject invalid domain_pack threshold");
+        assert_eq!(err.code, SopMemoryErrorCode::InvalidArgument);
+        bad.min_domain_pack_dense_cosine = 0.68;
+        bad.min_domain_pack_lexical_floor_cosine = 0.60;
+        assert!(bad.validate().is_ok());
+    }
+}

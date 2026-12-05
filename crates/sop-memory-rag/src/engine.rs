@@ -228,15 +228,25 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
             }
         }
 
-        // Admission gate §4.3 (ALWAYS runs before optional reranker!)
+        // Admission gate §4.3 + U2 OOS DomainPack guard (ALWAYS runs before optional reranker!)
         let mut admitted: Vec<FusedCandidate> = acc
             .into_values()
             .filter(|c| {
                 let dense_cos = c.dense_cosine.unwrap_or(f32::NEG_INFINITY);
-                dense_cos >= self.config.min_dense_cosine
-                    || c.strict_domain_id_hit
-                    || (c.bm25_score >= self.config.min_bm25_solo_score
-                        && dense_cos >= self.config.min_lexical_floor_cosine)
+                match c.payload.source_type {
+                    SourceType::Sop => {
+                        dense_cos >= self.config.min_dense_cosine
+                            || c.strict_domain_id_hit
+                            || (c.bm25_score >= self.config.min_bm25_solo_score
+                                && dense_cos >= self.config.min_lexical_floor_cosine)
+                    }
+                    SourceType::DomainPack => {
+                        dense_cos >= self.config.min_domain_pack_dense_cosine
+                            || c.strict_domain_id_hit
+                            || (c.bm25_score >= self.config.min_bm25_solo_score
+                                && dense_cos >= self.config.min_domain_pack_lexical_floor_cosine)
+                    }
+                }
             })
             .collect();
 

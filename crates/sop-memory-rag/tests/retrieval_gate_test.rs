@@ -1156,3 +1156,131 @@ async fn isolated_bm25_floor_clause_and_deterministic_tie_breaking_work() {
         ]
     );
 }
+
+#[tokio::test]
+async fn domain_pack_oos_admission_guard_blocks_weak_glossary_hits_without_hurting_sop_or_strict_ids(
+) {
+    let emb = Arc::new(ControlledConstEmbedder {
+        vec: vec![1.0, 0.0],
+    });
+
+    let make_hit = |doc_id: &str,
+                    source_type: SourceType,
+                    bm25: f32,
+                    cos: f32,
+                    strict_tokens: Vec<&str>|
+     -> ScoredChunkHit {
+        let mut hit = controlled_point(doc_id, 1, "c0", bm25, cos);
+        hit.payload.source_type = source_type;
+        hit.payload.segment = match source_type {
+            SourceType::DomainPack => SopSegment::General,
+            SourceType::Sop => SopSegment::Ebis,
+        };
+        hit.payload.strict_tokens = strict_tokens.into_iter().map(String::from).collect();
+        hit
+    };
+
+    // 1. OOS query against DomainPack: cosine 0.58 (< 0.68) & BM25 3.5 with cosine 0.58 (< 0.60) -> NoSopMatch!
+    let dp_oos = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport {
+            hits: vec![make_hit(
+                "dp_glossary",
+                SourceType::DomainPack,
+                3.5,
+                0.58,
+                vec![],
+            )],
+        }),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("dp_oos");
+    let oos_res = dp_oos
+        .search(SearchRequest::new(
+            "EBIS di sit permintaan prosedur migrasi lisensi pihak ketiga",
+            "user_kantor",
+        ))
+        .await
+        .expect("oos search");
+    assert_eq!(oos_res.status, MatchStatus::NoSopMatch);
+    assert!(oos_res.hits.is_empty());
+
+    // 2. Identical score (0.55) on a real SourceType::Sop chunk stays admitted (Recall@5 preserved!).
+    let sop_ok = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport {
+            hits: vec![make_hit(
+                "ebis_sop_real",
+                SourceType::Sop,
+                0.0,
+                0.55,
+                vec![],
+            )],
+        }),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("sop_ok");
+    let sop_res = sop_ok
+        .search(SearchRequest::new(
+            "prosedur restart komponen",
+            "user_kantor",
+        ))
+        .await
+        .expect("sop search");
+    assert_eq!(sop_res.status, MatchStatus::Matched);
+    assert_eq!(sop_res.hits[0].doc_id, "ebis_sop_real");
+
+    // 3. High-confidence DomainPack hit (cosine 0.72 >= 0.68) IS admitted.
+    let dp_strong = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport {
+            hits: vec![make_hit(
+                "dp_glossary",
+                SourceType::DomainPack,
+                0.0,
+                0.72,
+                vec![],
+            )],
+        }),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("dp_strong");
+    let strong_res = dp_strong
+        .search(SearchRequest::new(
+            "apa definisi segmen EBIS dan WIBS",
+            "user_kantor",
+        ))
+        .await
+        .expect("dp strong search");
+    assert_eq!(strong_res.status, MatchStatus::Matched);
+    assert_eq!(strong_res.hits[0].doc_id, "dp_glossary");
+
+    // 4. DomainPack hit with strict domain ID match (S_ORDER) IS admitted even below 0.68.
+    let dp_strict = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport {
+            hits: vec![make_hit(
+                "dp_schema",
+                SourceType::DomainPack,
+                0.0,
+                0.40,
+                vec!["s_order"],
+            )],
+        }),
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("dp_strict");
+    let strict_res = dp_strict
+        .search(SearchRequest::new(
+            "jelaskan relasi tabel S_ORDER",
+            "user_kantor",
+        ))
+        .await
+        .expect("dp strict search");
+    assert_eq!(strict_res.status, MatchStatus::Matched);
+    assert_eq!(strict_res.hits[0].doc_id, "dp_schema");
+}

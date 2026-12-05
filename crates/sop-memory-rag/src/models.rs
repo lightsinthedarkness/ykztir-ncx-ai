@@ -9,6 +9,16 @@ use std::path::PathBuf;
 
 pub const DEFAULT_BGE_M3_DIM: usize = 1024;
 pub const MAX_MODEL_CONTEXT_LENGTH: usize = 8192;
+pub const DEFAULT_MIN_DOMAIN_PACK_DENSE_COSINE: f32 = 0.68;
+pub const DEFAULT_MIN_DOMAIN_PACK_LEXICAL_FLOOR_COSINE: f32 = 0.60;
+
+fn default_min_domain_pack_dense_cosine() -> f32 {
+    DEFAULT_MIN_DOMAIN_PACK_DENSE_COSINE
+}
+
+fn default_min_domain_pack_lexical_floor_cosine() -> f32 {
+    DEFAULT_MIN_DOMAIN_PACK_LEXICAL_FLOOR_COSINE
+}
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SopMemoryConfig {
@@ -18,6 +28,10 @@ pub struct SopMemoryConfig {
     pub min_dense_cosine: f32,
     pub min_lexical_floor_cosine: f32,
     pub min_bm25_solo_score: f32,
+    #[serde(default = "default_min_domain_pack_dense_cosine")]
+    pub min_domain_pack_dense_cosine: f32,
+    #[serde(default = "default_min_domain_pack_lexical_floor_cosine")]
+    pub min_domain_pack_lexical_floor_cosine: f32,
     pub rrf_k: f32,
     pub min_rerank_score: Option<f32>,
     pub rerank_candidates: usize,
@@ -34,6 +48,8 @@ impl Default for SopMemoryConfig {
             min_dense_cosine: 0.52,
             min_lexical_floor_cosine: 0.45,
             min_bm25_solo_score: 3.0,
+            min_domain_pack_dense_cosine: DEFAULT_MIN_DOMAIN_PACK_DENSE_COSINE,
+            min_domain_pack_lexical_floor_cosine: DEFAULT_MIN_DOMAIN_PACK_LEXICAL_FLOOR_COSINE,
             rrf_k: 60.0,
             min_rerank_score: None,
             rerank_candidates: 10,
@@ -53,6 +69,14 @@ impl fmt::Debug for SopMemoryConfig {
             .field("min_dense_cosine", &self.min_dense_cosine)
             .field("min_lexical_floor_cosine", &self.min_lexical_floor_cosine)
             .field("min_bm25_solo_score", &self.min_bm25_solo_score)
+            .field(
+                "min_domain_pack_dense_cosine",
+                &self.min_domain_pack_dense_cosine,
+            )
+            .field(
+                "min_domain_pack_lexical_floor_cosine",
+                &self.min_domain_pack_lexical_floor_cosine,
+            )
             .field("rrf_k", &self.rrf_k)
             .field("min_rerank_score", &self.min_rerank_score)
             .field("rerank_candidates", &self.rerank_candidates)
@@ -98,6 +122,34 @@ impl SopMemoryConfig {
             return Err(SopMemoryError::new(
                 SopMemoryErrorCode::InvalidArgument,
                 "min_bm25_solo_score must be finite and >= 0.0",
+            ));
+        }
+        if !self.min_domain_pack_dense_cosine.is_finite()
+            || !(-1.0..=1.0).contains(&self.min_domain_pack_dense_cosine)
+        {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "min_domain_pack_dense_cosine must be finite and within [-1.0, 1.0]",
+            ));
+        }
+        if self.min_domain_pack_dense_cosine < self.min_dense_cosine {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "min_domain_pack_dense_cosine must be >= min_dense_cosine",
+            ));
+        }
+        if !self.min_domain_pack_lexical_floor_cosine.is_finite()
+            || !(-1.0..=1.0).contains(&self.min_domain_pack_lexical_floor_cosine)
+        {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "min_domain_pack_lexical_floor_cosine must be finite and within [-1.0, 1.0]",
+            ));
+        }
+        if self.min_domain_pack_lexical_floor_cosine < self.min_lexical_floor_cosine {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "min_domain_pack_lexical_floor_cosine must be >= min_lexical_floor_cosine",
             ));
         }
         if !self.rrf_k.is_finite() || self.rrf_k <= 0.0 {

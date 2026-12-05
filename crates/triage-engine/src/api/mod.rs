@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use sop_memory_rag::{
-    HybridRetriever, LocalBgem3Config, LocalBgem3Embedder, LocalOnnxReranker, LocalRerankerConfig,
-    NoopReranker, QdrantGrpcTransport, QdrantSopStore, Reranker, SopMemoryConfig, SopRetriever,
-    SopVectorStore,
+    CachedDenseEmbedder, DenseEmbedder, EmbeddingCacheConfig, HybridRetriever, LocalBgem3Config,
+    LocalBgem3Embedder, LocalOnnxReranker, LocalRerankerConfig, NoopReranker, QdrantGrpcTransport,
+    QdrantSopStore, Reranker, SopMemoryConfig, SopRetriever, SopVectorStore,
 };
 use tokio::net::TcpListener;
 
@@ -377,12 +377,12 @@ pub(crate) fn configure_reranker(
     }
 }
 
-fn hybrid_retriever<R: Reranker + 'static>(
+fn hybrid_retriever<E: DenseEmbedder + 'static, R: Reranker + 'static>(
     memory_config: SopMemoryConfig,
     transport: Arc<QdrantGrpcTransport>,
-    embedder: Arc<LocalBgem3Embedder>,
+    embedder: Arc<E>,
     reranker: Arc<R>,
-) -> Result<HybridRetriever<QdrantGrpcTransport, LocalBgem3Embedder, R>, TriageError> {
+) -> Result<HybridRetriever<QdrantGrpcTransport, E, R>, TriageError> {
     HybridRetriever::new(memory_config, transport, embedder, reranker)
         .map_err(|_| config_invalid("failed to build the hybrid retriever"))
 }
@@ -445,15 +445,21 @@ pub(crate) fn build_retrieval_stack_from(
             "failed to configure the Qdrant gRPC transport",
         )
     })?);
+    let raw_embedder = LocalBgem3Embedder::try_new(LocalBgem3Config::new(
+        std::path::PathBuf::from(model),
+        std::path::PathBuf::from(tokenizer),
+    ))
+    .map_err(|_| {
+        TriageError::new(
+            TriageErrorCode::ConfigInvalid,
+            "failed to load the local BGE-M3 model",
+        )
+    })?;
     let embedder = Arc::new(
-        LocalBgem3Embedder::try_new(LocalBgem3Config::new(
-            std::path::PathBuf::from(model),
-            std::path::PathBuf::from(tokenizer),
-        ))
-        .map_err(|_| {
+        CachedDenseEmbedder::new(raw_embedder, EmbeddingCacheConfig::default()).map_err(|_| {
             TriageError::new(
                 TriageErrorCode::ConfigInvalid,
-                "failed to load the local BGE-M3 model",
+                "failed to initialize embedding query cache",
             )
         })?,
     );

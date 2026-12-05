@@ -12,6 +12,7 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 jsonwebtoken.workspace = true
+moka.workspace = true
 opentelemetry.workspace = true
 opentelemetry-http.workspace = true
 opentelemetry-otlp.workspace = true

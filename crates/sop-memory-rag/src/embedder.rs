@@ -1,9 +1,18 @@
 use crate::error::{SopMemoryError, SopMemoryErrorCode};
 use crate::models::{LocalBgem3Config, DEFAULT_BGE_M3_DIM};
 use fastembed::{Bgem3Embedding, InitOptionsUserDefined, TokenizerFiles};
+use moka::future::Cache;
+use sop_core::sha256_text;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
+
+pub const DEFAULT_EMBEDDING_CACHE_CAPACITY: u64 = 1_024;
+pub const MAX_EMBEDDING_CACHE_CAPACITY: u64 = 100_000;
+pub const DEFAULT_EMBEDDING_CACHE_TTL_SECS: u64 = 900;
+pub const MAX_EMBEDDING_CACHE_TTL_SECS: u64 = 86_400;
 
 #[async_trait::async_trait]
 pub trait DenseEmbedder: Send + Sync {
@@ -99,10 +108,207 @@ impl DenseEmbedder for LocalBgem3Embedder {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingCacheConfig {
+    pub max_capacity: u64,
+    pub ttl_secs: u64,
+}
+
+impl Default for EmbeddingCacheConfig {
+    fn default() -> Self {
+        Self {
+            max_capacity: DEFAULT_EMBEDDING_CACHE_CAPACITY,
+            ttl_secs: DEFAULT_EMBEDDING_CACHE_TTL_SECS,
+        }
+    }
+}
+
+impl EmbeddingCacheConfig {
+    pub fn validate(&self) -> Result<(), SopMemoryError> {
+        if !(1..=MAX_EMBEDDING_CACHE_CAPACITY).contains(&self.max_capacity) {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                format!("embedding cache max_capacity must be 1..={MAX_EMBEDDING_CACHE_CAPACITY}"),
+            ));
+        }
+        if !(1..=MAX_EMBEDDING_CACHE_TTL_SECS).contains(&self.ttl_secs) {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                format!("embedding cache ttl_secs must be 1..={MAX_EMBEDDING_CACHE_TTL_SECS}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entry_count: u64,
+}
+
+/// Bounded async `moka` cache for hot single-query embeddings (`F11` / SPEC-u3 §4.2).
+/// Keys are `sop_core::sha256_text` digests (zero raw query text retained in keys);
+/// multi-text ingestion batches (`texts.len() != 1`) bypass the cache directly.
+pub struct CachedDenseEmbedder<E: DenseEmbedder> {
+    inner: E,
+    cache: Cache<String, Arc<Vec<f32>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl<E: DenseEmbedder> CachedDenseEmbedder<E> {
+    pub fn new(inner: E, config: EmbeddingCacheConfig) -> Result<Self, SopMemoryError> {
+        config.validate()?;
+        if inner.dimension() == 0 || inner.max_length() == 0 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidArgument,
+                "inner embedder dimension and max_length must be > 0",
+            ));
+        }
+        let cache = Cache::builder()
+            .max_capacity(config.max_capacity)
+            .time_to_live(Duration::from_secs(config.ttl_secs))
+            .build();
+        Ok(Self {
+            inner,
+            cache,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        })
+    }
+
+    pub fn stats(&self) -> EmbeddingCacheStats {
+        EmbeddingCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            entry_count: self.cache.entry_count(),
+        }
+    }
+
+    /// Flushes pending `moka` maintenance tasks before reading `entry_count` for deterministic stats.
+    pub async fn sync_stats(&self) -> EmbeddingCacheStats {
+        self.cache.run_pending_tasks().await;
+        self.stats()
+    }
+}
+
+#[async_trait::async_trait]
+impl<E: DenseEmbedder> DenseEmbedder for CachedDenseEmbedder<E> {
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn max_length(&self) -> usize {
+        self.inner.max_length()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+        if texts.len() != 1 {
+            return self.inner.embed(texts).await;
+        }
+        let dim = self.inner.dimension();
+        let max_len = self.inner.max_length();
+        let key = sha256_text(&format!("{dim}|{max_len}|{}", texts[0]));
+        if let Some(hit) = self.cache.get(&key).await {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(vec![(*hit).clone()]);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let mut out = self.inner.embed(texts).await?;
+        if out.len() != 1 || out[0].len() != dim || !out[0].iter().all(|v| v.is_finite()) {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::EmbeddingFailed,
+                "inner embedder returned malformed vector for single query",
+            ));
+        }
+        let vec = out.remove(0);
+        self.cache.insert(key, Arc::new(vec.clone())).await;
+        Ok(vec![vec])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingEmbedder {
+        dim: usize,
+        max_len: usize,
+        calls: AtomicUsize,
+        fail_next: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DenseEmbedder for CountingEmbedder {
+        fn dimension(&self) -> usize {
+            self.dim
+        }
+        fn max_length(&self) -> usize {
+            self.max_len
+        }
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(SopMemoryError::new(
+                    SopMemoryErrorCode::EmbeddingFailed,
+                    "transient error",
+                ));
+            }
+            Ok(texts.iter().map(|_| vec![0.25; self.dim]).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_dense_embedder_caches_single_queries_bypasses_batches_and_skips_errors() {
+        assert!(CachedDenseEmbedder::new(
+            CountingEmbedder {
+                dim: 4,
+                max_len: 128,
+                calls: AtomicUsize::new(0),
+                fail_next: std::sync::atomic::AtomicBool::new(false),
+            },
+            EmbeddingCacheConfig {
+                max_capacity: 0,
+                ttl_secs: 60,
+            }
+        )
+        .is_err());
+
+        let cached = CachedDenseEmbedder::new(
+            CountingEmbedder {
+                dim: 4,
+                max_len: 128,
+                calls: AtomicUsize::new(0),
+                fail_next: std::sync::atomic::AtomicBool::new(true),
+            },
+            EmbeddingCacheConfig::default(),
+        )
+        .expect("cached");
+
+        // Error is never cached
+        let q = vec!["error https keystore".to_string()];
+        assert!(cached.embed(&q).await.is_err());
+        assert_eq!(cached.sync_stats().await.entry_count, 0);
+
+        // Miss then hit for identical single query
+        let v1 = cached.embed(&q).await.expect("first ok");
+        let v2 = cached.embed(&q).await.expect("cached hit");
+        assert_eq!(v1, v2);
+        let st = cached.sync_stats().await;
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.misses, 2); // 1 failed miss + 1 successful miss
+        assert_eq!(st.entry_count, 1);
+
+        // Multi-text batch bypasses query cache
+        let batch = vec!["chunk a".to_string(), "chunk b".to_string()];
+        let bv = cached.embed(&batch).await.expect("batch");
+        assert_eq!(bv.len(), 2);
+        assert_eq!(cached.sync_stats().await.entry_count, 1);
+    }
 
     #[test]
     fn local_bgem3_rejects_invalid_max_length_and_missing_files() {

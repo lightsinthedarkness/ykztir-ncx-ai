@@ -15,7 +15,11 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
+use moka::sync::Cache;
 use sop_core::{scrub_secrets, sha256_bytes, SopSegment};
 
 use crate::error::{TriageError, TriageErrorCode};
@@ -335,12 +339,23 @@ fn read_regular_file_bounded(
     Ok((text, digest))
 }
 
+const SKILL_CACHE_MAX_CAPACITY: u64 = 16;
+const SKILL_CACHE_TTL_SECS: u64 = 300;
+
+type SkillCacheKey = (SopSegment, String, Option<String>);
+
 /// Read-only loader for immutable `soul.md` and per-segment `skills/*.md`.
+/// Uses a tamper-proof `(segment, soul_sha256, skill_sha256)`-keyed `moka::sync::Cache`
+/// so real-time file hashing & `soul.md` integrity checks ALWAYS run while hot turns skip
+/// repeated regex secret scrubbing and YAML frontmatter parsing.
 #[derive(Debug, Clone)]
 pub struct SkillLoader {
     soul_path: PathBuf,
     skills_dir: Option<PathBuf>,
     expected_soul_sha256: Option<String>,
+    cache: Cache<SkillCacheKey, LoadedPromptContext>,
+    cache_hits: Arc<AtomicU64>,
+    cache_misses: Arc<AtomicU64>,
 }
 
 impl SkillLoader {
@@ -377,11 +392,26 @@ impl SkillLoader {
                 "TRIAGE_SOUL_PATH configured without TRIAGE_SOUL_SHA256 checksum lock"
             );
         }
+        let cache = Cache::builder()
+            .max_capacity(SKILL_CACHE_MAX_CAPACITY)
+            .time_to_live(Duration::from_secs(SKILL_CACHE_TTL_SECS))
+            .build();
         Ok(Self {
             soul_path,
             skills_dir,
             expected_soul_sha256,
+            cache,
+            cache_hits: Arc::new(AtomicU64::new(0)),
+            cache_misses: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Returns `(hits, misses)` observed by the tamper-proof `moka` cache.
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (
+            self.cache_hits.load(Ordering::Relaxed),
+            self.cache_misses.load(Ordering::Relaxed),
+        )
     }
 
     /// Loads `soul.md` (verifying its SHA-256 lock if configured) and optionally loads
@@ -402,10 +432,9 @@ impl SkillLoader {
                 ));
             }
         }
-        let soul = scrub_secrets(&raw_soul);
 
-        let (skill, skill_frontmatter, skill_sha256) = match &self.skills_dir {
-            None => (None, None, None),
+        let raw_skill_with_digest: Option<(String, String)> = match &self.skills_dir {
+            None => None,
             Some(dir) => {
                 let canon_dir = fs::canonicalize(dir).map_err(|err| {
                     TriageError::new(
@@ -418,7 +447,7 @@ impl SkillLoader {
                 })?;
                 let candidate = canon_dir.join(skill_filename_for_segment(segment));
                 if !candidate.exists() {
-                    (None, None, None)
+                    None
                 } else {
                     let sym_meta = fs::symlink_metadata(&candidate).map_err(|err| {
                         TriageError::new(
@@ -447,31 +476,46 @@ impl SkillLoader {
                             "skill file escapes skills_dir root",
                         ));
                     }
-                    let (raw_skill, digest) =
-                        read_regular_file_bounded(&canon_file, MAX_SKILL_BYTES)?;
-                    let (fm, body) = parse_skill_frontmatter(&raw_skill)?;
-                    if fm.segment != segment {
-                        return Err(TriageError::new(
-                            TriageErrorCode::ConfigInvalid,
-                            format!(
-                                "skill frontmatter segment {:?} does not match requested {:?}",
-                                fm.segment, segment
-                            ),
-                        ));
-                    }
-                    let scrubbed_body = scrub_secrets(&body);
-                    (Some(scrubbed_body), Some(fm), Some(digest))
+                    Some(read_regular_file_bounded(&canon_file, MAX_SKILL_BYTES)?)
                 }
             }
         };
 
-        Ok(LoadedPromptContext {
+        let skill_sha256 = raw_skill_with_digest.as_ref().map(|(_, d)| d.clone());
+        let cache_key: SkillCacheKey = (segment, soul_sha256.clone(), skill_sha256.clone());
+        if let Some(cached) = self.cache.get(&cache_key) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(cached);
+        }
+
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        let soul = scrub_secrets(&raw_soul);
+        let (skill, skill_frontmatter) = match raw_skill_with_digest {
+            None => (None, None),
+            Some((raw_skill, _)) => {
+                let (fm, body) = parse_skill_frontmatter(&raw_skill)?;
+                if fm.segment != segment {
+                    return Err(TriageError::new(
+                        TriageErrorCode::ConfigInvalid,
+                        format!(
+                            "skill frontmatter segment {:?} does not match requested {:?}",
+                            fm.segment, segment
+                        ),
+                    ));
+                }
+                (Some(scrub_secrets(&body)), Some(fm))
+            }
+        };
+
+        let loaded = LoadedPromptContext {
             soul,
             soul_sha256,
             skill,
             skill_frontmatter,
             skill_sha256,
-        })
+        };
+        self.cache.insert(cache_key, loaded.clone());
+        Ok(loaded)
     }
 }
 
@@ -696,5 +740,40 @@ mod tests {
             skill_target_path_for_segment(SopSegment::General),
             "skills/general.md"
         );
+    }
+
+    #[test]
+    fn skill_loader_moka_cache_hits_on_identical_bytes_and_rejects_same_length_tamper() {
+        let tmp = TempDir::new().expect("tmp");
+        let soul_path = tmp.path().join("soul.md");
+        let skills_dir = tmp.path().join("skills");
+        fs::create_dir_all(&skills_dir).expect("mkdir");
+        let original_soul = "# Soul Rule A\n";
+        fs::write(&soul_path, original_soul).expect("write soul");
+        fs::write(
+            skills_dir.join("ebis.md"),
+            "---\nsegment: EBIS\nversion: 1\nupdated_at: 2026-12-06\n---\n\nPanduan EBIS.\n",
+        )
+        .expect("write skill");
+
+        let expected_sha = sop_core::sha256_bytes(original_soul.as_bytes());
+        let loader = SkillLoader::new(soul_path.clone(), Some(skills_dir), Some(expected_sha))
+            .expect("loader");
+        let cloned = loader.clone();
+
+        let first = loader.load_for_segment(SopSegment::Ebis).expect("load 1");
+        assert_eq!(loader.cache_stats(), (0, 1));
+        let second = cloned.load_for_segment(SopSegment::Ebis).expect("load 2");
+        assert_eq!(first, second);
+        assert_eq!(loader.cache_stats(), (1, 1));
+
+        // Same-millisecond, same-byte-length tamper MUST fail closed immediately
+        let tampered_soul = "# Soul Rule B\n";
+        assert_eq!(tampered_soul.len(), original_soul.len());
+        fs::write(&soul_path, tampered_soul).expect("tamper");
+        let err = loader
+            .load_for_segment(SopSegment::Ebis)
+            .expect_err("tamper must fail");
+        assert_eq!(err.code, TriageErrorCode::SoulIntegrityMismatch);
     }
 }

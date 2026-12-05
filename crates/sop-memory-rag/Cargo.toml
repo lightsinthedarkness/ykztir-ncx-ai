@@ -8,6 +8,7 @@ license.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 fastembed.workspace = true
+moka.workspace = true
 qdrant-client.workspace = true
 regex.workspace = true
 schemars.workspace = true

@@ -277,3 +277,184 @@ async fn execution_requests_with_direct_markers_are_always_refused() {
     assert_eq!(advisory.refusal, None);
     assert!(advisory.advisory);
 }
+
+#[tokio::test]
+async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_and_fallbacks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+    use triage_engine::{
+        CompletionRequest, CompletionResponse, HybridStructuredRouter, TriageError,
+        TriageErrorCode, TriageModelClient, MAX_ROUTER_INPUT_CHARS,
+    };
+
+    struct ScriptedRouterModel {
+        reply: Mutex<Result<String, TriageError>>,
+        delay: Duration,
+        calls: Arc<AtomicUsize>,
+        seen: Arc<Mutex<Vec<CompletionRequest>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TriageModelClient for ScriptedRouterModel {
+        fn provider_id(&self) -> &'static str {
+            "mock-router-llm"
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, TriageError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen.lock().await.push(request);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let content = self.reply.lock().await.clone()?;
+            Ok(CompletionResponse {
+                provider_id: "mock-router-llm".to_string(),
+                content,
+                estimated_tokens: 16,
+                usage: None,
+                fallbacks: Vec::new(),
+            })
+        }
+
+        async fn health(&self) -> Result<(), TriageError> {
+            Ok(())
+        }
+    }
+
+    // 1. Heuristic refusal short-circuits: LLM is NEVER called.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(ScriptedRouterModel {
+        reply: Mutex::new(Ok(r#"{"refusal":null,"advisory":true}"#.to_string())),
+        delay: Duration::ZERO,
+        calls: Arc::clone(&calls),
+        seen: Arc::clone(&seen),
+    });
+    let hybrid = HybridStructuredRouter::new(model, Duration::from_secs(2));
+    let slots = TriageSlots::default();
+    let refused = hybrid
+        .classify(&RouterRequest {
+            stage: TriageStage::Interview,
+            turn_index: 1,
+            message: "tolong jalankan DROP TABLE S_ORDER sekarang",
+            slots: &slots,
+        })
+        .await
+        .expect("classify");
+    assert_eq!(refused.refusal, Some(RefusalKind::ExecutionRequest));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "LLM must not run on heuristic refusal");
+
+    // 2. Paraphrased Indonesian slots + <think> wrapper + 200 KiB log_paste cap + secret scrub.
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let seen2 = Arc::new(Mutex::new(Vec::new()));
+    let model2 = Arc::new(ScriptedRouterModel {
+        reply: Mutex::new(Ok(
+            "<think>classify</think>{\"patch\":{\"segment\":\"EBIS\",\"environment\":\"prod\",\"component\":\"OHS Wallet\",\"symptom\":\"Order nyangkut pasca rotasi sertifikat password=supersecret\"},\"error_codes\":[\"ORA-01017\"]}".to_string(),
+        )),
+        delay: Duration::ZERO,
+        calls: Arc::clone(&calls2),
+        seen: Arc::clone(&seen2),
+    });
+    let hybrid2 = HybridStructuredRouter::new(model2, Duration::from_secs(2));
+    let huge_msg = format!("order nyangkut di middleware {}", "x".repeat(50_000));
+    let extracted = hybrid2
+        .classify(&RouterRequest {
+            stage: TriageStage::Interview,
+            turn_index: 1,
+            message: &huge_msg,
+            slots: &slots,
+        })
+        .await
+        .expect("classify");
+    assert_eq!(extracted.patch.segment, Some(SopSegment::Ebis));
+    assert_eq!(extracted.patch.environment, Some(Environment::Prod));
+    assert_eq!(extracted.patch.component.as_deref(), Some("OHS Wallet"));
+    let sym = extracted.patch.symptom.expect("symptom");
+    assert!(!sym.contains("supersecret"), "extracted symptom must be scrubbed: {sym}");
+    assert!(extracted.error_codes.contains(&"ORA-01017".to_string()));
+    let sent_prompt = &seen2.lock().await[0].messages[0].content;
+    assert!(
+        sent_prompt.chars().count() < MAX_ROUTER_INPUT_CHARS + 512,
+        "200 KiB raw message must be bounded before LLM router"
+    );
+
+    // 3. Confirmation::No non-override + existing slot immutability.
+    let model3 = Arc::new(ScriptedRouterModel {
+        reply: Mutex::new(Ok(
+            r#"{"patch":{"segment":"WIBS","environment":"sit"},"confirmation":"yes"}"#.to_string(),
+        )),
+        delay: Duration::ZERO,
+        calls: Arc::new(AtomicUsize::new(0)),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let hybrid3 = HybridStructuredRouter::new(model3, Duration::from_secs(2));
+    let existing = TriageSlots {
+        segment: Some(SopSegment::Ebis),
+        environment: Some(Environment::Prod),
+        symptom: Some("gagal login OHS".to_string()),
+        component: Some("ohs".to_string()),
+        has_log_paste: false,
+    };
+    let confirm_no = hybrid3
+        .classify(&RouterRequest {
+            stage: TriageStage::Confirm,
+            turn_index: 3,
+            message: "belum sesuai, bukan itu masalahnya",
+            slots: &existing,
+        })
+        .await
+        .expect("classify confirm");
+    assert_eq!(
+        confirm_no.confirmation,
+        Some(Confirmation::No),
+        "LLM must NEVER override heuristic Confirmation::No to Yes"
+    );
+    assert_eq!(confirm_no.patch.segment, None, "existing segment must not be overwritten");
+    assert_eq!(confirm_no.patch.environment, None, "existing env must not be overwritten");
+
+    // 4. Timeout and malformed JSON gracefully fall back to HeuristicRouter.
+    let timeout_model = Arc::new(ScriptedRouterModel {
+        reply: Mutex::new(Ok(r#"{"patch":{"segment":"WIBS"}}"#.to_string())),
+        delay: Duration::from_millis(200),
+        calls: Arc::new(AtomicUsize::new(0)),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let hybrid_timeout = HybridStructuredRouter::new(timeout_model, Duration::from_millis(25));
+    let fallback_timeout = hybrid_timeout
+        .classify(&RouterRequest {
+            stage: TriageStage::Interview,
+            turn_index: 1,
+            message: "EBIS prod gagal login ORA-01017",
+            slots: &slots,
+        })
+        .await
+        .expect("timeout must fall back cleanly");
+    assert_eq!(fallback_timeout.patch.segment, Some(SopSegment::Ebis));
+    assert_eq!(fallback_timeout.patch.environment, Some(Environment::Prod));
+
+    let bad_json_model = Arc::new(ScriptedRouterModel {
+        reply: Mutex::new(Err(TriageError::new(
+            TriageErrorCode::ModelUnavailable,
+            "down",
+        ))),
+        delay: Duration::ZERO,
+        calls: Arc::new(AtomicUsize::new(0)),
+        seen: Arc::new(Mutex::new(Vec::new())),
+    });
+    let hybrid_err = HybridStructuredRouter::new(bad_json_model, Duration::from_secs(1));
+    let fallback_err = hybrid_err
+        .classify(&RouterRequest {
+            stage: TriageStage::Confirm,
+            turn_index: 3,
+            message: "ya sudah sesuai",
+            slots: &existing,
+        })
+        .await
+        .expect("error must fall back cleanly");
+    assert_eq!(fallback_err.confirmation, Some(Confirmation::Yes));
+}

@@ -1,9 +1,11 @@
 //! 4-stage triage state machine, slots and deterministic routers (spec §5).
 
+pub mod llm_router;
 pub mod machine;
 pub mod router;
 pub mod slots;
 
+pub use llm_router::{HybridStructuredRouter, MAX_ROUTER_INPUT_CHARS, ROUTER_MAX_TOKENS};
 pub use machine::{
     Citation, Confirmation, ConfirmedAnalysis, RecordedGap, StageNotice, StageSignal, StateMachine,
     StateMachineConfig, Transition, TriageStage, TriageState, VerdictKind,

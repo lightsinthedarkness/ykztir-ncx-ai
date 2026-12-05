@@ -62,7 +62,7 @@ impl SlotName {
 
 /// Partial slot update produced by a router or by the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct SlotPatch {
     pub segment: Option<SopSegment>,
     pub environment: Option<Environment>,

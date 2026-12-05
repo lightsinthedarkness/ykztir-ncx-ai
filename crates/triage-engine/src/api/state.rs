@@ -29,6 +29,7 @@ use crate::db::UserRepository;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
 use crate::retrieval::RetrievalService;
+use crate::state::{HeuristicRouter, StructuredRouter};
 
 /// Default per-turn wall clock; the agent loop has the same budget.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -57,6 +58,8 @@ pub struct ApiState {
     pub audit_store: Option<Arc<dyn AuditStore>>,
     /// Optional triage model; tests may leave it unset for deterministic replies.
     pub model: Option<Arc<dyn TriageModelClient>>,
+    /// Structured slot/confirmation router (defaults to deterministic HeuristicRouter).
+    pub router: Arc<dyn StructuredRouter>,
     /// Optional immutable soul.md + skills/*.md loader (F6-hermes-eval-loop).
     pub skill_loader: Option<Arc<SkillLoader>>,
     /// Local token counter for compaction & session accounting (defaults to heuristic).
@@ -96,6 +99,7 @@ impl ApiState {
             database: None,
             audit_store: None,
             model: None,
+            router: Arc::new(HeuristicRouter::new()),
             skill_loader: None,
             token_counter: Arc::new(HeuristicTokenCounter),
             telemetry_active: false,
@@ -203,6 +207,15 @@ impl ApiState {
     pub fn with_model(mut self, model: Arc<dyn TriageModelClient>) -> Self {
         self.model = Some(model);
         self
+    }
+
+    pub fn with_router(mut self, router: Arc<dyn StructuredRouter>) -> Self {
+        self.router = router;
+        self
+    }
+
+    pub fn router(&self) -> Arc<dyn StructuredRouter> {
+        Arc::clone(&self.router)
     }
 
     pub fn with_token_counter(mut self, token_counter: Arc<dyn TokenCounter>) -> Self {

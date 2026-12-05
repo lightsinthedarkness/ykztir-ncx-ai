@@ -122,7 +122,7 @@ pub enum RefusalKind {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct RouterDecision {
     /// Slots this message contributes. Nothing here is ever written before scrubbing.
     pub patch: SlotPatch,

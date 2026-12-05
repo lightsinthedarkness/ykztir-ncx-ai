@@ -109,10 +109,10 @@ pub use retrieval::{
     gap_query_hash, map_memory_error, RetrievalService, StaticRetriever, TurnRetrieval,
 };
 pub use state::{
-    Citation, Confirmation, ConfirmedAnalysis, Environment, HeuristicRouter, RecordedGap,
-    RefusalKind, RouterDecision, RouterRequest, SlotName, SlotPatch, StageNotice, StageSignal,
-    StateMachine, StateMachineConfig, StructuredRouter, Transition, TriageSlots, TriageStage,
-    TriageState, VerdictKind,
+    Citation, Confirmation, ConfirmedAnalysis, Environment, HeuristicRouter,
+    HybridStructuredRouter, RecordedGap, RefusalKind, RouterDecision, RouterRequest, SlotName,
+    SlotPatch, StageNotice, StageSignal, StateMachine, StateMachineConfig, StructuredRouter,
+    Transition, TriageSlots, TriageStage, TriageState, VerdictKind, MAX_ROUTER_INPUT_CHARS,
 };
 
 /// Crate/binary identity used in logs, traces and the health payload.

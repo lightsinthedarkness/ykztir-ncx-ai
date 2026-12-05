@@ -48,8 +48,8 @@ use crate::error::{TriageError, TriageErrorCode};
 use crate::mcp::{tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry};
 use crate::retrieval::TurnQuery;
 use crate::state::{
-    Citation, Confirmation, ConfirmedAnalysis, HeuristicRouter, RecordedGap, RouterRequest,
-    StageSignal, StateMachine, StructuredRouter, TriageSlots, TriageStage, VerdictKind,
+    Citation, Confirmation, ConfirmedAnalysis, RecordedGap, RouterRequest, StageSignal,
+    StateMachine, TriageSlots, TriageStage, VerdictKind,
 };
 
 pub const MAX_CONTENT_BYTES: usize = 16 * 1024;
@@ -673,7 +673,7 @@ async fn run_turn(
     mut sink: Option<&mut TurnEmitter>,
 ) -> Result<TurnResponse, TriageError> {
     let machine = StateMachine::default();
-    let router = HeuristicRouter::new();
+    let router = state.router();
     let retrieval = state.retrieval_service();
     let mut triage = triage_state(session)?;
     let previous_stage = triage.stage;

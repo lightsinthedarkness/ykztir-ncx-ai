@@ -14,6 +14,6 @@
 - [x] **Task 3:** Testable `ModelEnv` + local-only `ProviderChain` wiring + eager `HfTokenizerCounter` load in `api/mod.rs` + OTel parent `Context` & child spans (`triage.router`, `retrieval.hybrid`, `llm.completion` w/ exact-match numeric `gen_ai.usage.*` allowlist & visible `llm.ttft_ms`) + tests GREEN (all 6 workspace crates PASS)
 
 ## Final Review & Ship Gates
-- [ ] Whole-branch fresh-context adversarial review (`code-reviewer`) → fix any Required/Important via TDD → fresh-context re-audit `APPROVED`
-- [ ] Full `lightvela-vm` `bash ./init.sh` PASS (`fmt`, `clippy -D warnings`, workspace tests incl. live PG, `zero_db_policy`, `llvm-cov >= 80%`, `gitleaks 0 leaks`, `0 openssl-sys`, `CONSTRAINTS.md 0 diff`)
-- [ ] Update `feature_list.json`, `progress.md`, `session-handoff.md`; merge `feat/u1-runtime-intelligence` → `main`; push & verify GitHub Actions CI 4/4 `success`; sync `lightvela-vm`
+- [x] Whole-branch fresh-context adversarial review (`code-reviewer` `0adcf6be` → `3af2696` → `195f9609` → `abe40e8` → fresh-context re-audit `0e816610` `APPROVED`)
+- [x] Full `lightvela-vm` `bash ./init.sh` PASS (`fmt`, `clippy -D warnings`, workspace tests incl. live PG & `sse_test` 34/34, `zero_db_policy`, `cargo llvm-cov` **81.11% lines** [`21,277` total / `4,019` missed], `gitleaks` 0 leaks / 143 commits, `0 openssl-sys`, `CONSTRAINTS.md 0 diff`)
+- [x] Update `feature_list.json`, `progress.md`, `session-handoff.md`; merge `feat/u1-runtime-intelligence` → `main`; push & verify GitHub Actions CI 4/4 `success`; sync `lightvela-vm`

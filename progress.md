@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-06T00:41:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (clean; `F0`–`F8` + **`F9-u1-runtime-intelligence` DONE & VERIFIED**; proceeding to `F10-u2-self-rag-feedback-memory`)
-- **Current State:** Completed **Upgrade Slice U1 (`F9-u1-runtime-intelligence`)** on top of `F0`–`F8` with 100% Pure Rust, zero removals, Gate G1 v2 audit (`7295c1ee`), TDD Tasks 0–3 (`bed5366`..`d215b59`), whole-branch review + R2 span lifecycle closure (`3af2696`, `abe40e8`) re-audited **`APPROVED`** (`0e816610`), and full `lightvela-vm` `bash ./init.sh` PASS (`81.11%` `llvm-cov`, `0 openssl-sys`, `gitleaks` 0 leaks / 143 commits, `CONSTRAINTS.md` 0 diff).
+- **Last Updated:** `2026-12-06T01:54:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (clean; `F0`–`F8` + `F9-u1` + **`F10-u2-self-rag-feedback-memory` DONE & VERIFIED**; proceeding to `F11-u3-hermes-synthesis-durable-cache-ocr`)
+- **Current State:** Completed **Upgrade Slice U2 (`F10-u2-self-rag-feedback-memory`)** on top of `F0`–`F9` (`F9-u1` GitHub Actions CI Run `47549337334` **4/4 `success`**) with 100% Pure Rust + OpenDesign `web/`, Gate G1 v2 audit (`38cd4417`), TDD Tasks 0–3 (`6d703db`..`9cec3bb`), whole-branch review + fix (`ebeef0e`) re-audited **`APPROVED`** (`5e1b5a62`), `web/` 6/6 gates PASS (`278/278`, `97.18%` lines), and full `lightvela-vm` `bash ./init.sh` PASS (`81.43%` `llvm-cov`, `0 openssl-sys`, `gitleaks` 0 leaks / 151 commits, `CONSTRAINTS.md` 0 diff).
 
 ---
 
@@ -160,6 +160,19 @@
   - `lightvela-vm` `bash ./init.sh` (`rustc 1.100.1`, PG 18.6, `CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR`): **PASS — `=== Verification Complete ===`** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, full workspace tests incl. live PG & `sse_test` 34/34 & `streaming_test` 26/26 & `hermes-eval` `pipeline_e2e_test` 3/3, `zero_db_policy` PASS, `cargo llvm-cov` **81.11% lines** [`21,277` total / `4,019` missed], `gitleaks` 0 leaks / 143 commits).
   - `cargo tree -i openssl-sys`: **PASS — absent**; `cargo tree -i tokenizers --depth 1`: single shared **`v0.23.2`**.
   - `git diff main -- CONSTRAINTS.md`: **0 diff**.
+  - **GitHub Actions CI Run `47549337334`** (`a389f92`): **4/4 PASS** (`secrets`, `evals-schema`, `web`, `rust`).
+
+### `F10-u2-self-rag-feedback-memory` (2026-12-06, Branch `feat/u2-self-rag-feedback-memory`) — DONE & APPROVED
+- **Gate G1 (`e9d1f26`):** `spec/SPEC-u2-self-rag-feedback-memory.md` (v2), `tasks/plan-u2-self-rag-feedback-memory.md` (v2), `tasks/todo-u2-self-rag-feedback-memory.md` (v2) — all `C1`–`C2`, `R1`–`R4`, `M1`–`M4` from `bbac0c7b` closed & re-audited **`APPROVED_WITH_MINOR_NOTES`** (`38cd4417`).
+- **Task 0 (`6d703db`):** Added backwards-compatible `min_domain_pack_dense_cosine = 0.68` & `min_domain_pack_lexical_floor_cosine = 0.60` (`#[serde(default)]`, inequality-validated) in `crates/sop-memory-rag/src/models.rs` and exhaustive `match c.payload.source_type` in `engine.rs` blocking weak OOS `DomainPack` hits without affecting `SourceType::Sop` `Recall@5` (`35/35` PASS).
+- **Task 1 (`c8de7e8`):** Added `crates/triage-engine/src/agent/verifier.rs` (`GroundingVerifier`, `LlmGroundingVerifier` w/ required `grounded: bool` + `deny_unknown_fields`, bounded 1-pass verify + max 1 repair, turn-budget clamping, deterministic monotonic `claims_direct_execution` guard, fail-closed advisory fallback), `AuditEventKind::GroundingVerified`, `verifier_span_attributes`, and buffered `ANALYZE -> CONFIRM` + `CONFIRM -> VERDICT` verification in `sessions.rs` (`61/61` PASS incl. `sse_test` 34/34).
+- **Task 2 (`10b2ae3`):** Added migration `0010_triage_feedback.sql` (w/ `CHECK (rating = 'unhelpful' OR reason_code IS NULL)`), `FeedbackRepository` (`InMemory` + `Sqlx` preserving `feedback_id`/`created_at` on upsert + 2-tuple admin cursor pagination), owner-scoped & admin REST endpoints (`/api/v1/sessions/{id}/feedback`, `/api/v1/admin/feedback`), `AuditEventKind::FeedbackSubmitted`, exact 0-based `event.turn_index` SSE reconciliation in `web/src/features/triage/useTriageSession.ts`, and WCAG 2.2 AA `FeedbackControls.tsx` (`postgres_live_test` 13/13 PASS, `web/` 6/6 gates PASS).
+- **Task 3 (`9cec3bb`):** Added `IncidentSummarySyncInput` & `TemporalMemoryService::sync_incident_summary` (`EpisodeKind::IncidentSummary`, `MemoryRoleAcl::AllOffice`, scrubbed `summary`, strictly templated injection-free `TemporalEdge.fact`, versioned `sop:{doc_id}:v{ver}` entities, `<= 32` edge cap, `invalidate_active_doc_id: None`, non-fatal post-commit wiring strictly on `CONFIRM -> VERDICT` in `sessions.rs`).
+- **Whole-Branch Adversarial Review & Re-Audit (`f4412778` → `ebeef0e` → `5e1b5a62` `APPROVED`):** Closed `C1` (`var(--accent)` + `:disabled` in `triage.module.css`), `R1` (prune stale unpersisted turns on retry + regression test), `R2` (concurrent `Promise.all` session+feedback load), `R3` (per-occurrence immediate-negation check in `claims_direct_execution` eliminating mixed-sentence disclaimer bypass), `R4` (live PG keyset `cursor: Some(...)` pagination test), plus minor cleanups.
+- **Observed Verification Evidence (`ebeef0e`):**
+  - `web/`: `typecheck` PASS, `lint` 0 warnings, `test:cov` **23/23 suites / 278/278 tests / 97.18% lines** (`>= 80%` per-file), `build` 2.10s, `check:bundle` `OK largest=364522B files=8`, `check:offline` `OK (12 files)`.
+  - `lightvela-vm` `bash ./init.sh` (`rustc 1.100.1`, PG 18.6, `CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR`): **PASS — `=== Verification Complete ===`** (`fmt`, `clippy -D warnings` 0 warnings, full workspace tests incl. live PG `postgres_live_test` 13/13 & `portal_dist_e2e_test` & `verifier_test` 5/5 & `feedback_api_test` & `memory_api_test` 2/2 & `sop-memory-rag` 35/35, `zero_db_policy` PASS, `cargo llvm-cov` **81.43% lines** [`22,275` total / `4,136` missed], `gitleaks` 0 leaks / 151 commits).
+  - `cargo tree -i openssl-sys`: **PASS — absent**; `git diff main -- CONSTRAINTS.md`: **0 diff**.
 
 ---
 

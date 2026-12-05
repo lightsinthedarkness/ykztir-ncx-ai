@@ -14,6 +14,6 @@
 - [x] **Task 3:** Automatic scrubbed episodic distillation on `CONFIRM -> VERDICT` into F7 `temporal_episodes` (`IncidentSummarySyncInput`, `sync_incident_summary` w/ templated edge facts & `<= 32` cap & `invalidate_active_doc_id: None`, non-fatal post-commit wiring in `sessions.rs` + 42/42 PASS)
 
 ## Final Review & Ship Gates
-- [ ] Whole-branch fresh-context adversarial review (`code-reviewer`, Rust + `web/`) → fix findings via TDD → re-audit `APPROVED`
-- [ ] All 6 `web/` gates PASS + full `lightvela-vm` `bash ./init.sh` PASS (`fmt`, `clippy -D warnings`, workspace tests incl. live PG & `portal_dist_e2e_test`, `zero_db_policy`, `llvm-cov >= 80%`, `gitleaks 0 leaks`, `0 openssl-sys`, `CONSTRAINTS.md 0 diff`)
-- [ ] Update `feature_list.json`, `progress.md`, `session-handoff.md`; merge `feat/u2-self-rag-feedback-memory` → `main`; push & verify GitHub Actions CI 4/4 `success`; sync `lightvela-vm`
+- [x] Whole-branch fresh-context adversarial review (`code-reviewer` `f4412778` → fix `ebeef0e` → fresh-context re-audit `5e1b5a62` `APPROVED`)
+- [x] All 6 `web/` gates PASS (`278/278`, `97.18%` lines, `largest=364522B`, `check:offline` OK) + full `lightvela-vm` `bash ./init.sh` PASS (`fmt`, `clippy -D warnings`, workspace tests incl. live PG `postgres_live_test` 13/13 & `portal_dist_e2e_test`, `zero_db_policy`, `cargo llvm-cov` **81.43% lines** [`22,275` total / `4,136` missed], `gitleaks` 0 leaks / 151 commits, `0 openssl-sys`, `CONSTRAINTS.md 0 diff`)
+- [x] Update `feature_list.json`, `progress.md`, `session-handoff.md`; merge `feat/u2-self-rag-feedback-memory` → `main`; push & verify GitHub Actions CI 4/4 `success`; sync `lightvela-vm`

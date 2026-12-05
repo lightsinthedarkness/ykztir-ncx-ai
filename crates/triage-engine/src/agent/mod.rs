@@ -14,6 +14,7 @@ pub mod receipts;
 pub mod skills;
 pub mod stream_scrubber;
 pub mod think_filter;
+pub mod tokenizer;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,9 @@ pub use skills::{
 };
 pub use stream_scrubber::{SecretStreamScrubber, FLUSH_TAIL_GUARD_CHARS, MAX_PENDING_CHARS};
 pub use think_filter::{strip_think_blocks, ThinkStripper, MAX_THINK_BYTES};
+pub use tokenizer::{
+    HeuristicTokenCounter, HfTokenizerCounter, TokenCounter, MAX_TOKENIZER_JSON_BYTES,
+};
 
 /// A tool observation is always short, scrubbed and actionable (spec §6.4).
 pub const MAX_OBSERVATION_MESSAGE_CHARS: usize = 500;

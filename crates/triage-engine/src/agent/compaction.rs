@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sop_core::scrub_secrets;
 
+use crate::agent::tokenizer::{HeuristicTokenCounter, TokenCounter};
 use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::config::AgentLoopConfig;
 use crate::error::TriageError;
@@ -85,15 +86,15 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
-fn turn_tokens(turn: &ConversationTurn) -> usize {
-    estimate_tokens(&turn.content) + TURN_TOKEN_OVERHEAD
+fn turn_tokens(turn: &ConversationTurn, counter: &dyn TokenCounter) -> usize {
+    counter.count_tokens(&turn.content) + TURN_TOKEN_OVERHEAD
 }
 
-fn digest_tokens(digest: &SessionDigest) -> usize {
+fn digest_tokens(digest: &SessionDigest, counter: &dyn TokenCounter) -> usize {
     digest
         .bullets
         .iter()
-        .map(|bullet| estimate_tokens(bullet) + TURN_TOKEN_OVERHEAD)
+        .map(|bullet| counter.count_tokens(bullet) + TURN_TOKEN_OVERHEAD)
         .sum()
 }
 
@@ -121,11 +122,21 @@ fn stub_for(turn: &ConversationTurn) -> String {
 pub struct ContextCompactor {
     config: AgentLoopConfig,
     audit: Arc<dyn AuditSink>,
+    token_counter: Arc<dyn TokenCounter>,
 }
 
 impl ContextCompactor {
     pub fn new(config: AgentLoopConfig, audit: Arc<dyn AuditSink>) -> Self {
-        Self { config, audit }
+        Self {
+            config,
+            audit,
+            token_counter: Arc::new(HeuristicTokenCounter),
+        }
+    }
+
+    pub fn with_token_counter(mut self, token_counter: Arc<dyn TokenCounter>) -> Self {
+        self.token_counter = token_counter;
+        self
     }
 
     /// Compacts only when the estimated prompt reaches the configured ratio.
@@ -133,7 +144,8 @@ impl ContextCompactor {
         &self,
         input: CompactionInput<'_>,
     ) -> Result<CompactionOutcome, TriageError> {
-        let before: usize = input.turns.iter().map(turn_tokens).sum();
+        let counter = self.token_counter.as_ref();
+        let before: usize = input.turns.iter().map(|t| turn_tokens(t, counter)).sum();
         let threshold = (self.config.compaction_ratio * self.config.context_window_tokens as f32)
             .ceil() as usize;
         if before < threshold {
@@ -207,7 +219,8 @@ impl ContextCompactor {
         }
         let digest = SessionDigest { bullets };
         turns.extend_from_slice(recent);
-        let after = turns.iter().map(turn_tokens).sum::<usize>() + digest_tokens(&digest);
+        let after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
+            + digest_tokens(&digest, counter);
 
         self.audit
             .append(

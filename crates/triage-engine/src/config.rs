@@ -26,6 +26,9 @@ pub const DEFAULT_JWT_AUDIENCE: &str = "triage-api";
 pub const DEFAULT_ACCESS_TOKEN_TTL_SECS: u64 = 900;
 pub const DEFAULT_REFRESH_TOKEN_TTL_SECS: u64 = 28_800;
 pub const DEFAULT_SAMPLE_RATIO: f32 = 1.0;
+pub const DEFAULT_ROUTER_TIMEOUT_MS: u64 = 8_000;
+pub const MIN_ROUTER_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_ROUTER_TIMEOUT_MS: u64 = 30_000;
 
 fn invalid_config(message: impl Into<String>) -> TriageError {
     TriageError::new(TriageErrorCode::ConfigInvalid, message)
@@ -275,6 +278,9 @@ pub struct TriageConfig {
     pub soul_path: Option<PathBuf>,
     pub skills_dir: Option<PathBuf>,
     pub soul_sha256: Option<String>,
+    pub tokenizer_path: Option<PathBuf>,
+    pub llm_router_enabled: bool,
+    pub router_timeout_ms: u64,
     pub sample_ratio: f32,
     pub otlp_endpoint: Option<String>,
     pub langfuse_host: Option<String>,
@@ -302,6 +308,9 @@ impl fmt::Debug for TriageConfig {
             .field("soul_path", &self.soul_path)
             .field("skills_dir", &self.skills_dir)
             .field("soul_sha256", &self.soul_sha256)
+            .field("tokenizer_path", &self.tokenizer_path)
+            .field("llm_router_enabled", &self.llm_router_enabled)
+            .field("router_timeout_ms", &self.router_timeout_ms)
             .field("sample_ratio", &self.sample_ratio)
             .field(
                 "otlp_endpoint",
@@ -541,6 +550,13 @@ impl TriageConfig {
             soul_path: raw_value(lk, "TRIAGE_SOUL_PATH").map(PathBuf::from),
             skills_dir: raw_value(lk, "TRIAGE_SKILLS_DIR").map(PathBuf::from),
             soul_sha256: raw_value(lk, "TRIAGE_SOUL_SHA256"),
+            tokenizer_path: raw_value(lk, "TRIAGE_TOKENIZER_PATH").map(PathBuf::from),
+            llm_router_enabled: bool_value(lk, "TRIAGE_LLM_ROUTER_ENABLED", true)?,
+            router_timeout_ms: u64_value(
+                lk,
+                "TRIAGE_ROUTER_TIMEOUT_MS",
+                DEFAULT_ROUTER_TIMEOUT_MS,
+            )?,
             sample_ratio: f32_value(lk, "TRIAGE_SAMPLE_RATIO", DEFAULT_SAMPLE_RATIO)?,
             otlp_endpoint: raw_value(lk, "TRIAGE_OTLP_ENDPOINT"),
             langfuse_host: raw_value(lk, "TRIAGE_LANGFUSE_HOST"),
@@ -635,6 +651,16 @@ impl TriageConfig {
                     "TRIAGE_SOUL_SHA256 must be 64 lowercase hex characters",
                 ));
             }
+        }
+        if let Some(tokenizer) = &self.tokenizer_path {
+            if !tokenizer.is_absolute() {
+                return Err(invalid_config("tokenizer_path must be an absolute path"));
+            }
+        }
+        if !(MIN_ROUTER_TIMEOUT_MS..=MAX_ROUTER_TIMEOUT_MS).contains(&self.router_timeout_ms) {
+            return Err(invalid_config(
+                "TRIAGE_ROUTER_TIMEOUT_MS must be within 1000..=30000",
+            ));
         }
         if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {
             return Err(invalid_config(

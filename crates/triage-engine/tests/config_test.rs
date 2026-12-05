@@ -184,6 +184,10 @@ fn remaining_agent_and_rate_limit_ranges_are_enforced() {
         ("TRIAGE_SAMPLE_RATIO", "not-a-number"),
         ("TRIAGE_REDACT_CONTENT", "maybe"),
         ("TRIAGE_E1_ENABLED", "perhaps"),
+        ("TRIAGE_LLM_ROUTER_ENABLED", "invalid-bool"),
+        ("TRIAGE_ROUTER_TIMEOUT_MS", "500"),
+        ("TRIAGE_ROUTER_TIMEOUT_MS", "45000"),
+        ("TRIAGE_TOKENIZER_PATH", "relative/tokenizer.json"),
     ] {
         let err = build_with(&[(key, value)])
             .err()

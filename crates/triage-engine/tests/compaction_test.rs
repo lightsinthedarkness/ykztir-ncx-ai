@@ -194,3 +194,56 @@ async fn recompaction_does_not_duplicate_cleared_stub_bullets() {
         .iter()
         .any(|turn| turn.content.contains("cleared/>")));
 }
+
+#[test]
+fn hf_tokenizer_counter_loads_local_file_counts_tokens_and_rejects_invalid_paths() {
+    use std::io::Write;
+    use triage_engine::{HfTokenizerCounter, TokenCounter, TriageErrorCode};
+
+    // Minimal valid Hugging Face WordLevel tokenizer JSON (zero network).
+    let tokenizer_json = r#"{
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": { "type": "Whitespace" },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": { "[UNK]": 0, "ORA": 1, "01017": 2, "gagal": 3, "login": 4, "OHS": 5 },
+            "unk_token": "[UNK]"
+        }
+    }"#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tok_path = dir.path().join("tokenizer.json");
+    let mut f = std::fs::File::create(&tok_path).expect("create");
+    f.write_all(tokenizer_json.as_bytes()).expect("write");
+
+    let counter = HfTokenizerCounter::from_file(&tok_path).expect("load local tokenizer");
+    assert_eq!(counter.count_tokens(""), 0);
+    assert_eq!(counter.count_tokens("ORA 01017 gagal login OHS"), 5);
+
+    // Relative path, directory path, and corrupt JSON all fail closed with ConfigInvalid.
+    assert_eq!(
+        HfTokenizerCounter::from_file(std::path::Path::new("relative/tokenizer.json"))
+            .expect_err("relative path must fail")
+            .code,
+        TriageErrorCode::ConfigInvalid
+    );
+    assert_eq!(
+        HfTokenizerCounter::from_file(dir.path())
+            .expect_err("dir path must fail")
+            .code,
+        TriageErrorCode::ConfigInvalid
+    );
+    let bad_path = dir.path().join("bad.json");
+    std::fs::write(&bad_path, b"not-json").expect("write bad");
+    assert_eq!(
+        HfTokenizerCounter::from_file(&bad_path)
+            .expect_err("corrupt json must fail")
+            .code,
+        TriageErrorCode::ConfigInvalid
+    );
+}

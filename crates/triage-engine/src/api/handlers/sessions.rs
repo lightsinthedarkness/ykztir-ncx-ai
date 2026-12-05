@@ -539,7 +539,8 @@ async fn run_agent_turn(
         state.auth.audit.clone(),
         Arc::new(crate::agent::MonotonicClock::new()),
     )?
-    .with_actor(principal.user_id);
+    .with_actor(principal.user_id)
+    .with_token_counter(state.token_counter());
     if let Some(loader) = &state.skill_loader {
         let seg = triage
             .slots

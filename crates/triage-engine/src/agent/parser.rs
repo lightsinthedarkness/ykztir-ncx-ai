@@ -24,6 +24,7 @@ pub const MAX_TOOL_CALLS_PER_STEP: usize = 1;
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
     pub name: String,
+    pub description: String,
     pub arguments_schema: Value,
 }
 
@@ -31,8 +32,14 @@ impl ToolSpec {
     pub fn new(name: impl Into<String>, arguments_schema: Value) -> Self {
         Self {
             name: name.into(),
+            description: String::new(),
             arguments_schema,
         }
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
     }
 }
 

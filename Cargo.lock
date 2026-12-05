@@ -4481,6 +4481,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror",
+ "tokenizers",
  "tokio",
  "tokio-stream",
  "tower",

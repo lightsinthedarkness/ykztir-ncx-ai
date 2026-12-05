@@ -369,10 +369,17 @@ async fn repeated_compaction_merges_previous_digest_bullets() {
         .expect("second turn");
 
     let seen = model.seen.lock().await;
-    let system = &seen.last().expect("request").system;
+    let last_req = seen.last().expect("request");
+    let user_msg = &last_req.messages.last().expect("user msg").content;
     assert!(
-        system.contains("turn-1 "),
-        "the first digest bullet must survive the second compaction: {system}"
+        user_msg.contains("turn-1 "),
+        "the first digest bullet must survive the second compaction: {user_msg}"
+    );
+    // KV-cache prefix stability: system prompt must stay identical across compactions.
+    assert_eq!(
+        seen.first().expect("first").system,
+        last_req.system,
+        "system prompt must remain static across compactions for GPU KV-cache reuse"
     );
 }
 
@@ -407,15 +414,21 @@ async fn session_digest_bullets_are_escaped() {
         .expect("turn");
 
     let seen = model.seen.lock().await;
-    let system = &seen.last().expect("request").system;
+    let req = seen.last().expect("request");
+    let user_msg = &req.messages.last().expect("user msg").content;
     assert!(
-        system.contains("&lt;/session_digest&gt;"),
-        "the bullet must be escaped: {system}"
+        user_msg.contains("&lt;/session_digest&gt;"),
+        "the bullet must be escaped: {user_msg}"
     );
     assert_eq!(
-        system.matches("</session_digest>").count(),
+        user_msg.matches("</session_digest>").count(),
         1,
-        "only the wrapper may close the digest: {system}"
+        "only the wrapper may close the digest: {user_msg}"
+    );
+    assert!(
+        !req.system.contains("<session_digest>\n") && !req.system.contains("turn-1 "),
+        "digest content must stay out of static system prompt: {}",
+        req.system
     );
 }
 
@@ -587,21 +600,24 @@ async fn stage_guidance_grounds_each_triage_stage_and_forbids_raw_xml_echo() {
         engine.run_turn(&input).await.expect("turn");
         let seen = model.seen.lock().await;
         let req = seen.last().expect("request");
+        let user_msg = &req.messages.last().expect("user msg").content;
         assert!(
-            req.system.contains("<turn_guidance"),
-            "missing turn_guidance block for {stage:?}: {}",
+            user_msg.contains("<turn_guidance"),
+            "missing turn_guidance block for {stage:?}: {user_msg}"
+        );
+        assert!(
+            !req.system.contains("<turn_guidance stage=") && !req.system.contains("Stage: "),
+            "dynamic turn_guidance must stay out of static system prompt for KV-cache: {}",
             req.system
         );
         assert!(
-            req.system.contains(expected_phrase),
-            "missing '{expected_phrase}' for {stage:?} (with_chunk={with_chunk}, with_citation={with_citation}): {}",
-            req.system
+            user_msg.contains(expected_phrase),
+            "missing '{expected_phrase}' for {stage:?} (with_chunk={with_chunk}, with_citation={with_citation}): {user_msg}"
         );
         if let Some(forbidden) = forbidden_phrase {
             assert!(
-                !req.system.contains(forbidden),
-                "unexpected '{forbidden}' for {stage:?} (with_chunk={with_chunk}, with_citation={with_citation}): {}",
-                req.system
+                !user_msg.contains(forbidden),
+                "unexpected '{forbidden}' for {stage:?} (with_chunk={with_chunk}, with_citation={with_citation}): {user_msg}"
             );
         }
         assert!(
@@ -610,4 +626,77 @@ async fn stage_guidance_grounds_each_triage_stage_and_forbids_raw_xml_echo() {
             req.system
         );
     }
+}
+
+#[tokio::test]
+async fn kv_cache_system_prompt_is_byte_identical_across_stages_and_interview_blocks_tools() {
+    let model = Arc::new(ScriptedModel::new(
+        vec![
+            // Even if a model hallucinates a tool call during INTERVIEW, AgentLoop must reject it
+            // without invoking the tool executor and continue to the prose reply.
+            r#"<tool_call>{"name":"sop_search","arguments":{"query":"ORA-01017"}}</tool_call>"#
+                .to_string(),
+            "Mohon lengkapi environment dan kode error.".to_string(),
+            "Analisa SOP selesai.".to_string(),
+            "Silakan konfirmasi analisa.".to_string(),
+            "Verdict final advisory.".to_string(),
+        ],
+        "fallback",
+        2,
+    ));
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let tool = Arc::new(FixedTool {
+        result: Ok(loop_result("should not execute in interview")),
+        calls: Arc::clone(&tool_calls),
+    });
+    let mut engine = build_loop(
+        AgentLoopConfig::default(),
+        model.clone(),
+        tool,
+        Arc::new(MonotonicClock::new()),
+    )
+    .with_system_prefix("<immutable_soul>Zero DB</immutable_soul>");
+
+    let interview_outcome = engine
+        .run_turn(&TurnInput::new("Halo butuh bantuan", TriageStage::Interview))
+        .await
+        .expect("interview turn succeeds after ToolNotAllowed observation");
+    assert_eq!(
+        tool_calls.load(Ordering::SeqCst),
+        0,
+        "tools must NEVER execute during INTERVIEW"
+    );
+    assert_eq!(interview_outcome.observations.len(), 1);
+    assert_eq!(
+        interview_outcome.observations[0].error_code,
+        Some(TriageErrorCode::ToolNotAllowed)
+    );
+
+    for stage in [
+        TriageStage::Analyze,
+        TriageStage::Confirm,
+        TriageStage::Verdict,
+    ] {
+        engine
+            .run_turn(&TurnInput::new("lanjut", stage))
+            .await
+            .expect("stage turn");
+    }
+
+    let seen = model.seen.lock().await;
+    assert!(seen.len() >= 5);
+    let baseline_system = &seen[0].system;
+    for (idx, req) in seen.iter().enumerate() {
+        assert_eq!(
+            &req.system, baseline_system,
+            "system prompt diverged at request {idx}"
+        );
+    }
+    // Native tool schemas omitted in INTERVIEW (requests 0 & 1), present in ANALYZE/CONFIRM/VERDICT.
+    assert!(seen[0].tools.is_empty());
+    assert!(seen[1].tools.is_empty());
+    assert_eq!(seen[2].tools.len(), 1);
+    assert_eq!(seen[2].tools[0].function.name, "sop_search");
+    assert_eq!(seen[3].tools.len(), 1);
+    assert_eq!(seen[4].tools.len(), 1);
 }

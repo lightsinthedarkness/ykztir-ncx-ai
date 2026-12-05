@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::agent::provider::TriageModelClient;
 use crate::agent::skills::SkillLoader;
+use crate::agent::tokenizer::{HeuristicTokenCounter, TokenCounter};
 use crate::audit::chain::AuditStore;
 use crate::audit::AuditSink;
 use crate::auth::jwt::JwtSigner;
@@ -58,6 +59,8 @@ pub struct ApiState {
     pub model: Option<Arc<dyn TriageModelClient>>,
     /// Optional immutable soul.md + skills/*.md loader (F6-hermes-eval-loop).
     pub skill_loader: Option<Arc<SkillLoader>>,
+    /// Local token counter for compaction & session accounting (defaults to heuristic).
+    pub token_counter: Arc<dyn TokenCounter>,
     /// True when an OTLP provider is installed, so turns can emit a real trace id.
     pub telemetry_active: bool,
     /// Agent-loop caps from `TriageConfig.agent`; the HTTP turn must honour them.
@@ -94,6 +97,7 @@ impl ApiState {
             audit_store: None,
             model: None,
             skill_loader: None,
+            token_counter: Arc::new(HeuristicTokenCounter),
             telemetry_active: false,
             agent: AgentLoopConfig::default(),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -199,6 +203,15 @@ impl ApiState {
     pub fn with_model(mut self, model: Arc<dyn TriageModelClient>) -> Self {
         self.model = Some(model);
         self
+    }
+
+    pub fn with_token_counter(mut self, token_counter: Arc<dyn TokenCounter>) -> Self {
+        self.token_counter = token_counter;
+        self
+    }
+
+    pub fn token_counter(&self) -> Arc<dyn TokenCounter> {
+        Arc::clone(&self.token_counter)
     }
 
     pub fn with_telemetry_active(mut self, active: bool) -> Self {

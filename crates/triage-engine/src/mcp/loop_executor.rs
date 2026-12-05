@@ -63,7 +63,7 @@ impl LoopToolExecutor for RegistryToolExecutor {
     }
 }
 
-/// Parser specs derived from the registry's five tool definitions.
+/// Parser specs derived from the registry's whitelisted tool definitions.
 pub fn tool_specs(registry: &ToolRegistry) -> Vec<ToolSpec> {
     registry
         .tool_definitions()
@@ -73,6 +73,7 @@ pub fn tool_specs(registry: &ToolRegistry) -> Vec<ToolSpec> {
                 tool.name.to_string(),
                 Value::Object((*tool.input_schema).clone()),
             )
+            .with_description(tool.description.as_deref().unwrap_or(""))
         })
         .collect()
 }

@@ -859,10 +859,10 @@ async fn kanban_manual_crud_archive_and_reject_workflow_flow() {
 
 #[test]
 fn dag_validation_conditions_allowlist_and_secret_key_scrubbing_comprehensive() {
-    use triage_engine::{
-        evaluate_condition, is_url_origin_allowed, parse_webhook_allowlist, ConditionOperator,
-        EdgeBranch,
+    use triage_engine::workflows::{
+        evaluate_condition, is_url_origin_allowed, parse_webhook_allowlist,
     };
+    use triage_engine::{ConditionOperator, EdgeBranch};
 
     let trig = |id: &str| WorkflowNode {
         id: id.into(),

@@ -1969,7 +1969,7 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
 
     // Update run state & list_node_runs + list_runs with status filter & cursor
     let updated_run = wf_repo
-        .update_run(triage_engine::UpdateRunState {
+        .update_run(triage_engine::workflows::UpdateRunState {
             run_id,
             status: WorkflowRunStatus::Completed,
             paused_node_id: None,
@@ -2170,7 +2170,7 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
     let patched = kb_repo
         .update_fields(
             card1.card_id,
-            triage_engine::KanbanCardPatch {
+            triage_engine::kanban::KanbanCardPatch {
                 title: Some("Approval Card Edited".into()),
                 description: Some("new desc".into()),
                 priority: Some(KanbanPriority::Urgent),

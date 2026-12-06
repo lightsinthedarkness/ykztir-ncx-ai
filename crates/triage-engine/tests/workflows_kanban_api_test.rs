@@ -1802,3 +1802,132 @@ async fn c1_arc_drop_zero_leak_and_full_api_crud_pagination_and_edge_cases() {
         .expect("resp");
     assert_eq!(del_404.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn f15_domain_parsers_clamps_and_inmemory_repo_pagination_coverage() {
+    use triage_engine::kanban::{clamp_limit, validate_position};
+    use triage_engine::workflows::{clamp_workflow_limit, WorkflowRepository};
+    use triage_engine::{WorkflowFilter, WorkflowResumeDecision, WorkflowTriggerSource};
+
+    for col in [
+        "backlog",
+        "in_progress",
+        "awaiting_approval",
+        "blocked_failed",
+        "done",
+    ] {
+        assert_eq!(KanbanColumn::parse_str(col).expect("col").as_str(), col);
+    }
+    assert!(KanbanColumn::parse_str("nope").is_err());
+    for prio in ["low", "medium", "high", "urgent"] {
+        assert_eq!(KanbanPriority::parse_str(prio).expect("p").as_str(), prio);
+    }
+    assert!(KanbanPriority::parse_str("nope").is_err());
+    for kind in [
+        "workflow_task",
+        "sop_gap",
+        "approval",
+        "dead_letter",
+        "manual",
+    ] {
+        assert_eq!(KanbanCardKind::parse_str(kind).expect("k").as_str(), kind);
+    }
+    assert!(KanbanCardKind::parse_str("nope").is_err());
+    assert_eq!(WorkflowResumeDecision::Approve.as_str(), "approve");
+    assert_eq!(WorkflowResumeDecision::Reject.as_str(), "reject");
+    assert!(validate_position(-1).is_err());
+    assert!(validate_position(0).is_ok());
+    assert_eq!(clamp_limit(0), 100);
+    assert_eq!(clamp_limit(9999), 200);
+    assert_eq!(clamp_workflow_limit(0), 50);
+    assert_eq!(clamp_workflow_limit(9999), 100);
+
+    for src in ["manual_admin", "scheduled_daemon", "kanban_resume"] {
+        assert_eq!(
+            WorkflowTriggerSource::parse_str(src).expect("src").as_str(),
+            src
+        );
+    }
+    assert!(WorkflowTriggerSource::parse_str("nope").is_err());
+    for st in [
+        "queued",
+        "running",
+        "waiting_approval",
+        "completed",
+        "failed",
+        "rejected",
+    ] {
+        assert_eq!(WorkflowRunStatus::parse_str(st).expect("st").as_str(), st);
+    }
+    assert!(WorkflowRunStatus::parse_str("nope").is_err());
+    for ns in [
+        "pending",
+        "running",
+        "waiting_approval",
+        "completed",
+        "skipped",
+        "failed",
+    ] {
+        assert_eq!(WorkflowNodeStatus::parse_str(ns).expect("ns").as_str(), ns);
+    }
+    assert!(WorkflowNodeStatus::parse_str("nope").is_err());
+
+    // InMemoryWorkflowRepository scheduled + cursor pagination + missing-run/workflow paths
+    let repo = InMemoryWorkflowRepository::new();
+    let now = Utc::now();
+    let g = WorkflowGraph {
+        nodes: vec![WorkflowNode {
+            id: "t1".into(),
+            kind: WorkflowNodeKind::ScheduleTrigger,
+            label: "Cron".into(),
+            position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+            config: json!({ "interval_secs": 3600 }),
+        }],
+        edges: vec![],
+    };
+    for i in 0..2 {
+        repo.create_workflow(WorkflowRecord {
+            workflow_id: Uuid::new_v4(),
+            name: format!("Sched {i}"),
+            description: String::new(),
+            is_active: true,
+            trigger_kind: WorkflowNodeKind::ScheduleTrigger,
+            schedule_interval_secs: Some(3600),
+            graph: g.clone(),
+            version: 1,
+            created_by: None,
+            updated_by: None,
+            created_at: now + chrono::Duration::seconds(i),
+            updated_at: now + chrono::Duration::seconds(i),
+            archived_at: None,
+        })
+        .await
+        .expect("create");
+    }
+    let sched = repo.list_active_scheduled_workflows().await.expect("sched");
+    assert_eq!(sched.len(), 2);
+    let p1 = repo
+        .list_workflows(WorkflowFilter {
+            include_archived: false,
+            limit: 1,
+            cursor: None,
+        })
+        .await
+        .expect("p1");
+    assert_eq!(p1.items.len(), 1);
+    let cur =
+        triage_engine::PageCursor::decode(p1.next_cursor.as_deref().expect("cur")).expect("decode");
+    let p2 = repo
+        .list_workflows(WorkflowFilter {
+            include_archived: false,
+            limit: 5,
+            cursor: Some(cur),
+        })
+        .await
+        .expect("p2");
+    assert_eq!(p2.items.len(), 1);
+    assert!(repo
+        .claim_waiting_run_for_resume(Uuid::new_v4(), None, WorkflowResumeDecision::Approve, now)
+        .await
+        .is_err());
+}

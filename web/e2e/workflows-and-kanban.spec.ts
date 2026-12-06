@@ -35,7 +35,12 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     );
     await expect(page.getByRole("heading", { name: "Akses ditolak" })).toBeVisible();
 
-    await page.goto("/app/admin/workflows");
+    await loginViaUi(
+      page,
+      USER_CREDS,
+      "/app/login?next=/app/admin/workflows",
+      /\/app\/admin\/workflows$/,
+    );
     await expect(page.getByRole("heading", { name: "Akses ditolak" })).toBeVisible();
 
     guard.assertClean();

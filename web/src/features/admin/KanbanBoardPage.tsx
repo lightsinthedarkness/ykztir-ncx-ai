@@ -384,7 +384,9 @@ export function KanbanBoardPage() {
               value={newKind}
               onChange={(e) => setNewKind(e.target.value as KanbanCardKind)}
             >
-              {KANBAN_CARD_KINDS.map((kind) => (
+              {KANBAN_CARD_KINDS.filter(
+                (kind) => kind !== "approval" && kind !== "dead_letter",
+              ).map((kind) => (
                 <option key={kind} value={kind}>
                   {KIND_LABEL[kind]}
                 </option>
@@ -507,7 +509,7 @@ export function KanbanBoardPage() {
                                 type="button"
                                 className={adminStyles.buttonPrimary}
                                 disabled={mutatingId !== null}
-                                aria-label={"Setujui dan lanjutkan " + card.title}
+                                aria-label={"Setujui & Lanjutkan: " + card.title}
                                 onClick={() => void moveCard(card, "done")}
                               >
                                 Setujui &amp; Lanjutkan
@@ -603,7 +605,7 @@ export function KanbanBoardPage() {
                               type="button"
                               className={adminStyles.buttonPrimary}
                               disabled={mutatingId !== null}
-                              aria-label={"Setujui dan lanjutkan " + card.title}
+                              aria-label={"Setujui & Lanjutkan: " + card.title}
                               onClick={() => void moveCard(card, "done")}
                             >
                               Setujui &amp; Lanjutkan

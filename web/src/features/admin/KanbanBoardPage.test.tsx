@@ -116,7 +116,7 @@ describe("KanbanBoardPage", () => {
       target: { value: "Disetujui admin" },
     });
     fireEvent.click(
-      screen.getByRole("button", { name: "Setujui dan lanjutkan Approval Audit SOP" }),
+      screen.getByRole("button", { name: "Setujui & Lanjutkan: Approval Audit SOP" }),
     );
     await waitFor(() => {
       expect(mockedApi.moveKanbanCard).toHaveBeenCalledWith("card-2", {

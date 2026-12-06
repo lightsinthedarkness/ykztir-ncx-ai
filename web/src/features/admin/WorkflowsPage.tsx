@@ -141,11 +141,12 @@ export function WorkflowsPage() {
     [graph.nodes, selectedNodeId],
   );
 
+  const selectedNodeConfig = selectedNode?.config ?? null;
   useEffect(() => {
-    if (selectedNode !== null) {
-      setConfigDraft(JSON.stringify(selectedNode.config, null, 2));
+    if (selectedNodeId !== null && selectedNodeConfig !== null) {
+      setConfigDraft(JSON.stringify(selectedNodeConfig, null, 2));
     }
-  }, [selectedNode]);
+  }, [selectedNodeId, selectedNodeConfig]);
 
   const nodeStatuses = useMemo(() => {
     const map: Record<string, WorkflowNodeStatus> = {};

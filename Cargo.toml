@@ -32,7 +32,7 @@ moka = { version = "0.12", default-features = false, features = ["future", "sync
 ocrs = "0.14"
 pdf-extract = "0.12"
 qdrant-client = "1.20.0"
-quick-xml = "0.41"
+quick-xml = "0.42"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rten = { version = "0.28", default-features = false, features = ["rten_format"] }

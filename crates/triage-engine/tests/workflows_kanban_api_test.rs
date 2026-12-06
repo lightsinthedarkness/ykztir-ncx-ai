@@ -1578,13 +1578,16 @@ async fn c1_arc_drop_zero_leak_and_full_api_crud_pagination_and_edge_cases() {
     .await;
     assert_eq!(rp2.items.len(), 1);
 
-    // DELETE archive workflow + verify running archived workflow returns 409
+    // POST archive workflow + verify running archived workflow returns 409
     let arch_resp = app
         .clone()
         .oneshot(
             Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/admin/workflows/{}", created.workflow_id))
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/workflows/{}/archive",
+                    created.workflow_id
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .expect("req"),
@@ -1755,8 +1758,11 @@ async fn c1_arc_drop_zero_leak_and_full_api_crud_pagination_and_edge_cases() {
         .clone()
         .oneshot(
             Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/admin/kanban/cards/{}", card_ids[0]))
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/archive",
+                    card_ids[0]
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .expect("req"),
@@ -1783,8 +1789,11 @@ async fn c1_arc_drop_zero_leak_and_full_api_crud_pagination_and_edge_cases() {
     let del_404 = app
         .oneshot(
             Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/admin/kanban/cards/{}", Uuid::new_v4()))
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/archive",
+                    Uuid::new_v4()
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .expect("req"),

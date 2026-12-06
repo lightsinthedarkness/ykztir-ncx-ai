@@ -10,7 +10,7 @@ import { LoginPage } from "../features/auth/LoginPage";
 import { TriageWorkspacePage } from "../features/triage/TriageWorkspacePage";
 
 /**
- * Admin routes are code-split (spec 7.2): the four admin page modules leave the landing
+ * Admin routes are code-split (spec 7.2): all admin page modules leave the landing
  * chunk so every built chunk stays <= 500,000 bytes. Login and Triage stay eager on
  * purpose - both are landing routes, so lazy there would only add a waterfall without
  * cutting a large chunk. The boundary renders RouteFallback (role="status").

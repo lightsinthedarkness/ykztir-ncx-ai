@@ -77,7 +77,7 @@ describe("routes", () => {
     expect(screen.queryByText(/Memuat halaman/)).toBeNull();
   });
 
-  it("loads all four admin pages across the lazy boundary", async () => {
+  it("loads the lazy admin pages across the Suspense boundary", async () => {
     setSession(admin, 0);
     const router = renderAt("/admin/documents");
     expect(await screen.findByRole("heading", { name: "Dokumen SOP" })).toBeTruthy();
@@ -126,6 +126,8 @@ describe("routes", () => {
     expect(screen.getByRole("link", { name: "Triage SOP" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Dokumen SOP" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Audit Log" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Feedback User" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Antrean Job" })).toBeNull();
     expect(screen.getByText("user_kantor")).toBeTruthy();
     expect(screen.getByText("engineer")).toBeTruthy();
   });
@@ -139,7 +141,21 @@ describe("routes", () => {
     expect(screen.queryByText(/Registry dokumen SOP/)).toBeNull();
   });
 
-  it("renders all four admin links and the documents page for admin_sop", async () => {
+  it("blocks user_kantor on /admin/feedback and /admin/jobs without calling admin APIs", async () => {
+    setSession(engineer, 0);
+    const router = renderAt("/admin/feedback");
+
+    await screen.findByRole("heading", { name: "403 Akses Ditolak" });
+    expect(api.listAdminFeedback).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await router.navigate("/admin/jobs");
+    });
+    await screen.findByRole("heading", { name: "403 Akses Ditolak" });
+    expect(api.listAdminJobs).not.toHaveBeenCalled();
+  });
+
+  it("renders all admin links and the documents page for admin_sop", async () => {
     setSession(admin, 0);
     renderAt("/admin/documents");
 

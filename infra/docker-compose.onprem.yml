@@ -8,7 +8,7 @@
 # - Strictly advisory / Zero Direct DB to Oracle 12c or Siebel 16 (ADR-002).
 # - All ports bound exclusively to 127.0.0.1 (reverse-proxy TLS terminates intranet traffic).
 # - Explicit pinned image tags / SHA-256 digests (zero `:latest`).
-# - Zero hardcoded secrets â€” inject via environment variables.
+# - Zero hardcoded secrets -- inject via environment variables.
 # - Host-side Qdrant readiness check: `curl --fail --noproxy '*' http://127.0.0.1:6333/readyz`.
 
 services:

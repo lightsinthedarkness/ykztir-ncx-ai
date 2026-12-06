@@ -11,7 +11,7 @@ WorkingDirectory=/opt/ykztir-ncx-ai
 EnvironmentFile=/etc/ykztir-ncx-ai/triage.env
 ExecStart=/opt/ykztir-ncx-ai/bin/triage-automation --workflow all --interval-secs 3600
 Restart=on-failure
-RestartSec=10s
+RestartSec=5s
 TimeoutStopSec=30s
 
 # Least-privilege hardening (MemoryDenyWriteExecute omitted for ONNX Runtime compatibility)

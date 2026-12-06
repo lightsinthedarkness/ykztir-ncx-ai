@@ -27,15 +27,6 @@ case "${BASE_URL}" in
     ;;
 esac
 
-if command -v python3 >/dev/null 2>&1; then
-  JSON_TOOL="python3"
-elif command -v node >/dev/null 2>&1; then
-  JSON_TOOL="node"
-else
-  echo "[ERROR] Either python3 or node is required for safe JSON encoding/parsing." >&2
-  exit 2
-fi
-
 CURL_COMMON=(curl --fail --silent --show-error --max-time 15 --noproxy '*')
 
 echo "[1/4] Checking /healthz and /readyz on ${BASE_URL}..."
@@ -52,6 +43,13 @@ fi
 echo "  OK: /app served with Content-Security-Policy header"
 
 if [ "${CHECK_QDRANT}" = "1" ]; then
+  case "${QDRANT_HTTP_URL}" in
+    http://* | https://*) ;;
+    *)
+      echo "[ERROR] QDRANT_HTTP_URL must start with http:// or https://" >&2
+      exit 2
+      ;;
+  esac
   echo "[3/4] Checking host-side Qdrant readiness on ${QDRANT_HTTP_URL}/readyz..."
   "${CURL_COMMON[@]}" "${QDRANT_HTTP_URL}/readyz" >/dev/null
   echo "  OK: Qdrant /readyz returned 200"
@@ -67,6 +65,15 @@ fi
 
 if [ -z "${UAT_ADMIN_USERNAME:-}" ] || [ -z "${UAT_ADMIN_PASSWORD:-}" ]; then
   echo "[ERROR] Both UAT_ADMIN_USERNAME and UAT_ADMIN_PASSWORD must be set together." >&2
+  exit 2
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+  JSON_TOOL="python3"
+elif command -v node >/dev/null 2>&1; then
+  JSON_TOOL="node"
+else
+  echo "[ERROR] Either python3 or node is required for authenticated JSON encoding/parsing." >&2
   exit 2
 fi
 

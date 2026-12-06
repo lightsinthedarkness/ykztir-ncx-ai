@@ -117,29 +117,34 @@ export function JobsPage() {
     if (requeuingRef.current !== null) {
       return;
     }
+    const actionGeneration = generation.current;
     requeuingRef.current = job.job_id;
     setRequeuingId(job.job_id);
     setFailure(null);
     setNotice(null);
     try {
       const updated = await api.requeueDurableJob(job.job_id);
-      if (status === "dead_letter") {
-        setItems((previous) => previous.filter((item) => item.job_id !== updated.job_id));
-      } else {
-        setItems((previous) =>
-          previous.map((item) => (item.job_id === updated.job_id ? updated : item)),
-        );
+      if (generation.current === actionGeneration) {
+        if (status === "dead_letter") {
+          setItems((previous) => previous.filter((item) => item.job_id !== updated.job_id));
+        } else {
+          setItems((previous) =>
+            previous.map((item) => (item.job_id === updated.job_id ? updated : item)),
+          );
+        }
+        setNotice("Job " + updated.job_id + " dikembalikan ke antrean.");
       }
-      setNotice("Job " + updated.job_id + " dikembalikan ke antrean.");
     } catch (caught) {
-      if (
-        caught instanceof ApiError &&
-        (caught.code === "REVIEW_CONFLICT" || caught.code === "JOB_NOT_FOUND")
-      ) {
-        await load(null);
-        setFailure(toFailure(caught));
-      } else {
-        setFailure(toFailure(caught));
+      if (generation.current === actionGeneration) {
+        if (
+          caught instanceof ApiError &&
+          (caught.code === "REVIEW_CONFLICT" || caught.code === "JOB_NOT_FOUND")
+        ) {
+          await load(null);
+          setFailure(toFailure(caught));
+        } else {
+          setFailure(toFailure(caught));
+        }
       }
     } finally {
       requeuingRef.current = null;

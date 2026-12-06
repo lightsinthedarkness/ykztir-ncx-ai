@@ -11,7 +11,7 @@ WorkingDirectory=/opt/ykztir-ncx-ai
 EnvironmentFile=/etc/ykztir-ncx-ai/hermes.env
 ExecStart=/opt/ykztir-ncx-ai/bin/hermes-eval-daemon --interval-secs 3600 --lookback-hours 24
 Restart=on-failure
-RestartSec=15s
+RestartSec=5s
 TimeoutStopSec=60s
 
 # Least-privilege hardening: write access scoped strictly to isolated proposal repo worktrees

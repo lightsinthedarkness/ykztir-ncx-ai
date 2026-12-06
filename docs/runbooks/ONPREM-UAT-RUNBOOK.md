@@ -50,14 +50,15 @@ sudo mkdir -p /opt/ykztir-ncx-ai/bin /opt/ykztir-ncx-ai/web /opt/ykztir-ncx-ai/m
 
 sudo install -m 0755 target/release/{triage-api,triage-automation,sop-ingestion,hermes-eval-daemon} \
   /opt/ykztir-ncx-ai/bin/
-sudo cp -r web/dist /opt/ykztir-ncx-ai/web/dist
+sudo rm -rf /opt/ykztir-ncx-ai/web/dist && sudo cp -r web/dist /opt/ykztir-ncx-ai/web/dist
 sudo cp soul.md /opt/ykztir-ncx-ai/soul.md
-sudo cp -r skills /opt/ykztir-ncx-ai/skills
+sudo rm -rf /opt/ykztir-ncx-ai/skills && sudo cp -r skills /opt/ykztir-ncx-ai/skills
 
-# Inisialisasi repo lokal terisolasi untuk branch usulan Hermes Loop 2 (wajib dimiliki ykztir:ykztir)
+# Inisialisasi repo lokal terisolasi untuk branch usulan Hermes Loop 2 (wajib dimiliki ykztir:ykztir sebelum git init)
+sudo chown ykztir:ykztir /var/lib/ykztir-ncx-ai/repo
 sudo -u ykztir git init -b main /var/lib/ykztir-ncx-ai/repo
 sudo cp soul.md /var/lib/ykztir-ncx-ai/repo/soul.md
-sudo cp -r skills /var/lib/ykztir-ncx-ai/repo/skills
+sudo rm -rf /var/lib/ykztir-ncx-ai/repo/skills && sudo cp -r skills /var/lib/ykztir-ncx-ai/repo/skills
 sudo chown -R ykztir:ykztir /var/lib/ykztir-ncx-ai/repo
 sudo -u ykztir git -C /var/lib/ykztir-ncx-ai/repo config user.name "hermes-bot"
 sudo -u ykztir git -C /var/lib/ykztir-ncx-ai/repo config user.email "hermes-bot@localhost.invalid"
@@ -210,10 +211,14 @@ mkdir -p "${BACKUP_DIR}"
 docker exec ykztir-postgres pg_dump -U "${POSTGRES_USER:-triage}" -d "${POSTGRES_DB:-ykztir_triage}" \
   --format=custom > "${BACKUP_DIR}/postgres.dump"
 
-# 2. Qdrant snapshot (via HTTP API port 6333)
+# 2. Qdrant snapshot (buat lalu unduh berkas .snapshot off-volume via HTTP API port 6333)
 curl --fail --silent --noproxy '*' -X POST \
   "http://127.0.0.1:6333/collections/sop_chunks_v1/snapshots" \
   > "${BACKUP_DIR}/qdrant_snapshot_meta.json"
+QDRANT_SNAP_NAME="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["result"]["name"])' "${BACKUP_DIR}/qdrant_snapshot_meta.json")"
+curl --fail --silent --noproxy '*' \
+  "http://127.0.0.1:6333/collections/sop_chunks_v1/snapshots/${QDRANT_SNAP_NAME}" \
+  -o "${BACKUP_DIR}/${QDRANT_SNAP_NAME}"
 
 # 3. Arsip aset SOP lokal
 tar -czf "${BACKUP_DIR}/assets.tar.gz" -C /var/lib/ykztir-ncx-ai assets
@@ -230,6 +235,10 @@ docker exec -i ykztir-postgres pg_restore -U "${POSTGRES_USER:-triage}" \
 
 # Restore aset SOP
 sudo tar -xzf "${BACKUP_DIR}/assets.tar.gz" -C /var/lib/ykztir-ncx-ai
+
+# Restore Qdrant (pilih salah satu: unggah kembali .snapshot via
+# POST http://127.0.0.1:6333/collections/sop_chunks_v1/snapshots/upload,
+# atau re-ingest seluruh dokumen SOP aktif dari sumber arsip)
 
 # Nyalakan kembali API & WAJIB verifikasi integritas hash-chain audit (infra/HARDWARE-SIZING.md)
 sudo systemctl start ykztir-triage-api

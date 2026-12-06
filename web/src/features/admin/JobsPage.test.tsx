@@ -182,4 +182,51 @@ describe("JobsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Muat Ulang" }));
     expect((await screen.findByRole("alert")).textContent).toContain("INTERNAL");
   });
+
+  it("refreshes and shows 404 JOB_NOT_FOUND alert when requeuing a vanished job", async () => {
+    vi.mocked(api.listAdminJobs)
+      .mockResolvedValueOnce({ items: [deadJob], next_cursor: null })
+      .mockResolvedValueOnce({ items: [], next_cursor: null });
+    vi.mocked(api.requeueDurableJob).mockRejectedValueOnce(
+      new ApiError({
+        status: 404,
+        code: "JOB_NOT_FOUND",
+        message: "durable job not found",
+        requestId: "req-404-job",
+      }),
+    );
+
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Antrekan ulang job job-dead-1" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("JOB_NOT_FOUND");
+    expect(alert.textContent).toContain("req-404-job");
+    expect(api.listAdminJobs).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores stale requeue settlement after the active filter changes", async () => {
+    let resolveRequeue: (value: DurableJobDto) => void = () => undefined;
+    vi.mocked(api.listAdminJobs)
+      .mockResolvedValueOnce({ items: [deadJob], next_cursor: null })
+      .mockResolvedValueOnce({ items: [runningJob], next_cursor: null });
+    vi.mocked(api.requeueDurableJob).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRequeue = resolve;
+      }),
+    );
+
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Antrekan ulang job job-dead-1" }));
+
+    // Change filter while requeue is still in flight
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "running" } });
+    expect(await screen.findByText("sop_freshness_audit:100")).toBeTruthy();
+
+    resolveRequeue({ ...deadJob, status: "queued", attempts: 0 });
+    await waitFor(() => {
+      expect(screen.queryByRole("status")).toBeNull();
+    });
+    expect(screen.getByText("sop_freshness_audit:100")).toBeTruthy();
+  });
 });

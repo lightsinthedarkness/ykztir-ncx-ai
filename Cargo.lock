@@ -1536,7 +1536,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "sop-core",
  "sqlx",
  "tempfile",
@@ -4004,7 +4004,7 @@ dependencies = [
  "regex",
  "schemars 0.8.22",
  "serde",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "thiserror",
 ]
 
@@ -4722,7 +4722,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "sop-core",
  "sop-memory-rag",
  "sqlx",

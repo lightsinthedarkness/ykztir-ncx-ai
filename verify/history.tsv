@@ -26,3 +26,5 @@ ts	id	event	commit	hash	note	result
 2026-12-06T14:20:31Z	sop-doc-id-bounds-and-collision	run	81ef57d	f92922ec9e1ed091	exit 0, 0.2 s	holds
 2026-12-06T14:20:50Z	zero-db-and-ssh-policy	sync	81ef57d	6434d2f8023a919d	F14: upgraded calamine 0.39, quick-xml 0.41, zip 9.9, added publish=false; cargo deny check ok with 0 ADR-002/OpenSSL crates	holds
 2026-12-06T14:20:50Z	sop-doc-id-bounds-and-collision	sync	81ef57d	f92922ec9e1ed091	F14: expanded scrubber xml_attr & kv_plain for equals-delimited secret/api_key/token/private_key/passphrase; scrubber_test 9/9 passed	holds
+2026-12-06T14:41:14Z	zero-db-and-ssh-policy	run	202f253	95bfbe0f9db0c025	exit 0, 0.1 s	holds
+2026-12-06T14:41:14Z	zero-db-and-ssh-policy	sync	202f253	95bfbe0f9db0c025	Added publish=false to workspace manifests and upgraded calamine/quick-xml/zip/sha2/pin-project-lite in Cargo.lock; re-verified 0 banned Oracle/SSH crates.	holds

@@ -175,7 +175,9 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         webhook_allowlist,
         audit,
     ));
-    kanban_service.set_workflow_resumer(Arc::downgrade(&workflow_service));
+    let weak_resumer: std::sync::Weak<dyn triage_engine::WorkflowResumer> =
+        Arc::downgrade(&workflow_service);
+    kanban_service.set_workflow_resumer(weak_resumer);
 
     let worker_id = format!(
         "triage-automation:{}:{}",

@@ -194,7 +194,9 @@ impl ApiState {
             self.workflow_webhook_allowlist.clone(),
             self.auth.audit.clone(),
         ));
-        kanban.set_workflow_resumer(Arc::downgrade(&workflow));
+        let weak_resumer: std::sync::Weak<dyn crate::kanban::WorkflowResumer> =
+            Arc::downgrade(&workflow);
+        kanban.set_workflow_resumer(weak_resumer);
         (workflow, kanban)
     }
 

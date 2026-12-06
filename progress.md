@@ -198,9 +198,34 @@
   - `infra/`: `LF_OK`, `BASH_SYNTAX_OK`, `COMPOSE_YAML_OK ['postgres', 'qdrant']`, `MOJIBAKE_ZERO_HITS`.
   - `lightvela-vm` `bash ./init.sh` (`rustc 1.100.1`, PG 18.6, `CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR=~/ykztir-ncx-ai/web/dist`): **PASS — `=== Verification Complete ===`** (`fmt`, `clippy -D warnings`, full workspace tests incl. `portal_dist_e2e_test` 1/1 on rebuilt `web/dist` & live PG 18.6 `postgres_live_test` 14/14, `zero_db_policy` PASS, `cargo llvm-cov` **80.67% lines** [`23,898` total / `4,619` missed], `OPENSSL_SYS_COUNT=0`, `gitleaks` 0 leaks / 166 commits, `CONSTRAINTS.md` 0 diff).
 
+### `F13-pre-uat-rc2-hardening` (2026-12-06, `cf689e2` / `v1.0.0-uat-rc2`) — DONE & APPROVED
+- Closed all **7 `P0` + 14 `P1` + `P2-1`** findings from prior Pre-UAT Expert Audit across Waves 1–3, passed adversarial review & fresh-context re-audit (`APPROVED`, 0 Critical / 0 Required), verified `lightvela-vm` `bash ./init.sh` (`cargo llvm-cov` **80.34% lines**), GitHub Actions `ci` Run `47632606460` **4/4 success**, and executed 7/7 live non-production UAT gladi bersih on `lightvela-vm`. Installed curated ECC (`affaan-m/ECC` `v2.2.3`) and official Cloudflare `security-audit-skill` (`81ef57d`, CI Run `47651633607` 4/4 success).
+
+### `F14-pre-uat-rc3-closure` (2026-12-06, Branch `feat/F14-pre-uat-rc3-closure`, `f5e0782` / `v1.0.0-uat-rc3`) — DONE & VERIFIED
+- **Closed 2 `P0` Blockers + 9 `P1` + `P2` Findings from Final 3-Axis Pre-UAT Audit:**
+  - `P0-1` (`rig_adapter.rs`): Preserved `CompletionRequest.enable_thinking` through `RigAdapter::normalize()` (+ wiremock assertion in `provider_fallback_test.rs`).
+  - `P0-2` & `P1-8` (`ONPREM-UAT-RUNBOOK.md`, `docker-compose.onprem.yml`): Fixed Backup/Restore (`sudo -i` root shell + `set -euo pipefail` + clean assets before restore), `jq`-escaped all `curl --config -` headers, added air-gapped tarball install (§2.1b), domain-pack ingestion, and synced Qdrant healthcheck & UI labels.
+  - `P1-1` & `P2-1` (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `sop-ingestion`): Upgraded `calamine 0.39.0`, `quick-xml 0.41.0` (`XmlVersion::Implicit1_0` + `Event::GeneralRef`), `zip 9.9.0`, `pin-project-lite 0.2.19`, `sha2 0.11.3` (closing 9 RustSec advisories + 0 yanked crates + 0 duplicate `zip`); added `publish = false` to all 6 internal crates; fixed `deny.toml` (`allow-wildcard-paths`, `thrussh`, `libssh-rs`, scoped `RUSTSEC-2026-0462` stdio-only note).
+  - `P1-2`–`P1-5` (`scrubber.rs`, `agent_loop.rs`, `api/state.rs`, `sessions.rs`, `useTriageSession.ts`): Expanded `xml_attr`/`kv_plain` scrubbing for `=`-delimited secrets; prevented pre-tool scrubber flush & buffered tool-enabled streams; added dynamic `InFlightTurnGuard` TTL + `guard_id` Drop nonce + instant SSE disconnect cancellation (`wire_tx.closed()` + `cancel_tx.closed()`); attached live SSE citations to assistant messages & marked mid-stream abort `partial`.
+  - `P1-6`, `P1-7`, `P1-9`, `P2-2`, `P2-4`, `P2-6`–`P2-9`: Added `infra/nginx/ykztir-triage.conf.example` (TLS/HSTS/16 MiB ingest/unbuffered SSE), `SECURITY.md`, migration `0013_hot_query_indexes.sql`, `triage-api --migrate-only` + `TRIAGE_SKIP_MIGRATIONS` fail-closed schema check + `triage_app` least-privilege DB role provisioning, `TRIAGE_DB_MAX_CONNECTIONS` + 30s `statement_timeout`, atomic SQL `increment_failed_login` + protected `user:`/`audit:` rate-limit buckets, Hermes failed-run finalization + `parse_judge_json` brace fix + strict `HERMES_E1_ENABLED`, `--hash-password` >= 8 chars, orphan `SOUL`/`QDRANT` fail-closed guards, and env/systemd sync.
+
 ---
 
-## 2. Observed Verification Evidence (Latest — `70af944`, 2026-12-01)
+## 2. Observed Verification Evidence (Latest — `f5e0782` / `v1.0.0-uat-rc3`, 2026-12-06)
+- **Rust Workspace, Coverage, CVE & Secrets (`lightvela-vm` `rustc 1.100.1`, PostgreSQL 18.6 `triage_test`):**
+  - `bash ./init.sh` (`CARGO_PROFILE_DEV_DEBUG=0`, `TRIAGE_TEST_DATABASE_URL`, `TRIAGE_PORTAL_DIST_DIR`): **PASS — `=== Verification Complete ===`** (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, **68 suites / 489 passed / 0 failed** incl. live PG 18.6 & `portal_dist_e2e_test`, `zero_db_policy` PASS, `cargo llvm-cov` **80.10% lines** [`25,027` total / `4,980` missed], `gitleaks` **0 leaks**).
+  - `cargo audit --ignore RUSTSEC-2026-0462`: **PASS** (`0` vulnerabilities, `0` yanked crates; `RUSTSEC-2026-0462` unreachable on stdio-only `rmcp`).
+  - `cargo deny check`: **PASS** (`advisories ok, bans ok, licenses ok, sources ok`).
+  - `cargo tree -i openssl-sys`: **PASS — absent (`OPENSSL_SYS_COUNT=0`)**; `ldd` on 4 release binaries: **`LDD_OK=0_FORBIDDEN_LIBS`**.
+  - CLI checks: `triage-api --hash-password` rejects `<8` chars & emits Argon2id PHC (`HASH_PASSWORD_CLI_OK`); `triage-api --migrate-only` applies `0001..0013` (`migrations applied`).
+  - Release Tarball: `/home/agentuser/ykztir-releases/ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz` (`43M`, `70` entries, `sha256sum -c OK`, `SOUL_SHA256=873f75bb0c71e84ad036dd91997df0051535ddbeb23511ccd3c6437524903fe7`).
+- **Web Portal (`Windows` `Node v24.22.1` / `pnpm 10.6.2`):**
+  - `pnpm --dir web run typecheck`, `lint` (`0` warnings), `test:cov` (**25/25 suites, 289/289 tests**, `>= 80%` per-file), `build` (`3.35s`), `check:bundle` (`OK largest=365808B files=10`), `check:offline` (`OK - scanned 14 file(s)`), `pnpm --dir web audit --prod` (**0 vulnerabilities**): **ALL PASS**.
+- **Invariants & CI:**
+  - `100x verify status`: **2/2 `holds`** (`zero-db-and-ssh-policy`, `sop-doc-id-bounds-and-collision`); `node evals/scripts/validate_ci.mjs`: **OK**.
+  - **GitHub Actions `ci` Run `47660302210`** (`f5e0782`): **4/4 `success` (`7m44s`)**.
+
+### Previous Milestone Evidence (`70af944`, `F4-opendesign-web-portal`)
 - **Web Unit/Lint/Types (`Windows` `Node v24.22.1` / `pnpm 10.6.2`):**
   - `pnpm run typecheck`: **PASS** (0 errors)
   - `pnpm run lint`: **PASS** (0 errors, 0 warnings)

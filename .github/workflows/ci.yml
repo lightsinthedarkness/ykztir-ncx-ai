@@ -148,7 +148,7 @@ jobs:
       - name: Cache artefak cargo
         uses: Swatinem/rust-cache@aa7c1c80a07a27a84c0aa76d0cef0aad3830e330 # Swatinem/rust-cache v2.7.8
       - name: Pin cargo-llvm-cov 0.9.2
-        uses: taiki-e/install-action@0e09747a63ae497bf945b3dcaf38fef0050d0109 # taiki-e/install-action v2.62.0
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # taiki-e/install-action v2.90.12
         with:
           tool: cargo-llvm-cov@0.9.2
       - name: Versi toolchain dan instrumen (bukti pin)

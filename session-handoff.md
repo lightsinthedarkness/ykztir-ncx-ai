@@ -1,7 +1,7 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-06T15:52:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **`F0`–`F13` ALL 100% DONE, REVIEWED (`APPROVED`), AND VERIFIED — Pre-UAT Expert Audit Remediation (`7 P0 + 14 P1 + P2-1`) complete for offline release candidate `v1.0.0-uat-rc2` (100% Pure Rust backend + OpenDesign Web Portal, Zero Direct DB / Zero Prod Execution, `0 openssl-sys`).**
+- **Last Updated:** `2026-12-06T19:24:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **`F0`–`F13` ALL 100% DONE, REVIEWED (`APPROVED`), AND VERIFIED — Pre-UAT RC2 (`v1.0.0-uat-rc2`) + Curated ECC (`affaan-m/ECC` `v2.2.3`) Harness Alignment complete (100% Pure Rust backend + OpenDesign Web Portal, Zero Direct DB / Zero Prod Execution, `0 openssl-sys`).**
 - **Active Branch:** `main` (clean after `F13` fast-forward merge, push, CI verification, `v1.0.0-uat-rc2` release build, & non-production live gladi bersih on `lightvela-vm`)
 - **Verified Gates (`F13-pre-uat-rc2-hardening`, 2026-12-06):**
   - **Waves 1–3 Delivered:** Gate G1 (`e3cdce0`), Wave 1 (`ce38a72`), Wave 2 (`9be49ce`), Wave 3 (`c4ded3b`).

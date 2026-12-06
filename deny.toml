@@ -1,0 +1,55 @@
+# cargo-deny policy aligned with ECC rules/rust/security.md, CONSTRAINTS.md, and ADR-002.
+# Run: `cargo deny check`
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "MPL-2.0",
+  "Zlib",
+  "Unicode-3.0",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+  "CC0-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+  # Zero OpenSSL (CONSTRAINTS.md / pure rustls-tls)
+  { name = "openssl-sys", reason = "CONSTRAINTS.md mandates 100% pure-Rust TLS (rustls), zero OpenSSL" },
+  { name = "openssl", reason = "CONSTRAINTS.md mandates 100% pure-Rust TLS (rustls), zero OpenSSL" },
+  # Zero Direct Oracle 12c DB / Zero Siebel 16 SSH Execution (ADR-002)
+  { name = "oracle", reason = "ADR-002 forbids direct Oracle 12c database drivers" },
+  { name = "sibyl", reason = "ADR-002 forbids direct Oracle 12c database drivers" },
+  { name = "oci", reason = "ADR-002 forbids direct Oracle 12c database drivers" },
+  { name = "oci-sys", reason = "ADR-002 forbids direct Oracle 12c database drivers" },
+  { name = "odpic-sys", reason = "ADR-002 forbids direct Oracle 12c database drivers" },
+  { name = "ssh2", reason = "ADR-002 forbids SSH execution crates" },
+  { name = "russh", reason = "ADR-002 forbids SSH execution crates" },
+  { name = "openssh", reason = "ADR-002 forbids SSH execution crates" },
+  { name = "thrush", reason = "ADR-002 forbids SSH execution crates" },
+  { name = "async-ssh2-tokio", reason = "ADR-002 forbids SSH execution crates" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

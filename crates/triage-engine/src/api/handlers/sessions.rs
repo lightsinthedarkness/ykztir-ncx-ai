@@ -980,29 +980,7 @@ async fn run_turn(
                     {
                         // P0-6: Preserve any inline correction clause sent with `Confirmation::No`
                         // (e.g. "Belum sesuai, errornya SBL-EAI-04117 di EAIObjMgr_enu").
-                        let mut remainder = scrubbed_request.trim().to_string();
-                        for prefix in [
-                            "belum sesuai",
-                            "tidak sesuai",
-                            "tidak cocok",
-                            "belum cocok",
-                            "kurang tepat",
-                            "bukan itu",
-                            "salah",
-                            "tidak",
-                            "belum",
-                            "no",
-                        ] {
-                            let lower_rem = remainder.to_ascii_lowercase();
-                            if lower_rem.starts_with(prefix) {
-                                remainder = remainder[prefix.len()..]
-                                    .trim_start_matches(|c: char| {
-                                        c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '-' | '!')
-                                    })
-                                    .to_string();
-                                break;
-                            }
-                        }
+                        let remainder = strip_refusal_prefix(&scrubbed_request);
                         if !remainder.is_empty() {
                             let correction = crate::state::StructuredRouter::classify(
                                 &crate::state::HeuristicRouter,
@@ -1652,4 +1630,61 @@ pub async fn handover(
             citations: handover.citations,
         }),
     ))
+}
+
+fn strip_refusal_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "belum sesuai",
+        "tidak sesuai",
+        "tidak cocok",
+        "belum cocok",
+        "kurang tepat",
+        "bukan itu",
+        "salah",
+        "tidak",
+        "belum",
+        "no",
+    ] {
+        let boundary_ok = lower
+            .as_bytes()
+            .get(prefix.len())
+            .is_none_or(|b| !b.is_ascii_alphanumeric());
+        if lower.starts_with(prefix) && boundary_ok {
+            return trimmed[prefix.len()..]
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '-' | '!')
+                })
+                .to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod refusal_prefix_tests {
+    use super::strip_refusal_prefix;
+
+    #[test]
+    fn strip_refusal_prefix_preserves_word_boundaries_and_extracts_correction() {
+        assert_eq!(
+            strip_refusal_prefix("Belum sesuai, errornya SBL-EAI-04117 di EAIObjMgr_enu"),
+            "errornya SBL-EAI-04117 di EAIObjMgr_enu"
+        );
+        assert_eq!(strip_refusal_prefix("belum sesuai"), "");
+        assert_eq!(
+            strip_refusal_prefix("No, errornya ORA-01017"),
+            "errornya ORA-01017"
+        );
+        // Word boundary guard: Indonesian words starting with "no" must NOT be corrupted.
+        assert_eq!(
+            strip_refusal_prefix("Nomor order 12345 salah, bukan itu"),
+            "Nomor order 12345 salah, bukan itu"
+        );
+        assert_eq!(
+            strip_refusal_prefix("Normal tapi belum sesuai"),
+            "Normal tapi belum sesuai"
+        );
+    }
 }

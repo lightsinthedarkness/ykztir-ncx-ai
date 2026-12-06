@@ -291,4 +291,28 @@ async fn f13_wave1_compactor_accounts_for_overhead_and_trims_oversized_single_tu
         "oversized turn under keep_recent_turns must still trim to fit context budget"
     );
     assert!(outcome.estimated_tokens_after < outcome.estimated_tokens_before);
+
+    // P0-5: When `split > 0` and real overhead pushes recent turns over context_window_tokens,
+    // oversized recent turns are trimmed proportionally so prompt + completion fits inside window.
+    let many_huge: Vec<ConversationTurn> = (1..=8)
+        .map(|i| turn(i, TurnRole::User, "y".repeat(2_000)))
+        .collect();
+    let multi_out = compactor
+        .compact_with_overhead(
+            CompactionInput {
+                turns: &many_huge,
+                slots: &slots,
+                stage: TriageStage::Analyze,
+                citations: &citations,
+            },
+            1_024,
+        )
+        .await
+        .expect("compact multi huge with overhead");
+    assert!(multi_out.compacted);
+    assert!(
+        multi_out.estimated_tokens_after < 2_048,
+        "recent turns + overhead must fit inside context window, got {}",
+        multi_out.estimated_tokens_after
+    );
 }

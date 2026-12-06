@@ -745,9 +745,12 @@ impl AutomationConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let database_url = match get("TRIAGE_DATABASE_URL").or_else(|| get("DATABASE_URL")) {
-            Some(v) if !v.trim().is_empty() => v.trim().to_string(),
-            _ => {
+        let database_url = match get("TRIAGE_DATABASE_URL")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| get("DATABASE_URL").filter(|v| !v.trim().is_empty()))
+        {
+            Some(v) => v.trim().to_string(),
+            None => {
                 return Err(invalid_config(
                     "TRIAGE_DATABASE_URL or DATABASE_URL is required",
                 ));

@@ -486,7 +486,7 @@ async fn admin_jobs_api_enforces_rbac_pagination_conflict_and_audited_requeue() 
 }
 
 #[tokio::test]
-async fn f13_has_completed_key_automation_config_and_16mib_ingest_body_limit() {
+async fn f13_has_terminal_key_automation_config_and_16mib_ingest_body_limit() {
     // 1. AutomationConfig boots without TRIAGE_JWT_SECRET and redacts Debug.
     let cfg = triage_engine::AutomationConfig::from_env(|k| match k {
         "TRIAGE_DATABASE_URL" => Some("postgres://u:secret@127.0.0.1:5432/db".to_string()),

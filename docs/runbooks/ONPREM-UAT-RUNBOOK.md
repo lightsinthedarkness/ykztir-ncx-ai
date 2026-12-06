@@ -229,7 +229,7 @@ unset UAT_HASH UAT_USER UAT_ROLE
    {
      printf 'header = "Authorization: Bearer %s"\n' "${ACCESS_TOKEN}"
      printf 'header = "Content-Type: application/json"\n'
-     printf 'data = %s\n' "$(jq -n --arg r "${REFRESH_TOKEN}" '{refresh_token:$r}' | jq -R .)"
+     printf 'data = %s\n' "$(printf '%s' "${REFRESH_TOKEN}" | jq -Rsc '{refresh_token:.}' | jq -R .)"
    } | curl --fail --silent --noproxy '*' --config - -X POST \
      http://127.0.0.1:8080/api/v1/auth/logout >/dev/null
    unset ACCESS_TOKEN REFRESH_TOKEN LOGIN_RESP

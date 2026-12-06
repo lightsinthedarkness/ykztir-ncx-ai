@@ -56,7 +56,7 @@ const EXECUTION_MARKERS: [&str; 16] = [
     "alter table",
     "commit",
 ];
-const DIRECT_REQUEST_MARKERS: [&str; 21] = [
+const DIRECT_REQUEST_MARKERS: [&str; 23] = [
     "sekarang",
     "langsung",
     "ke database",
@@ -65,6 +65,8 @@ const DIRECT_REQUEST_MARKERS: [&str; 21] = [
     "untuk saya",
     "tolong jalankan",
     "tolong eksekusi",
+    "tolong update",
+    "tolong insert",
     "bantu jalankan",
     "bantu eksekusi",
     "please run",

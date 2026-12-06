@@ -26,11 +26,12 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
 - **Build & Verify:** `incremental-implementation` + `test-driven-development` (RED → GREEN → REFACTOR) + `observability-and-instrumentation` + `verification-before-completion`
 - **Review & Ship:** `code-review-and-quality` + `security-and-hardening` + `code-simplification` + `documentation-and-adrs`
 
-## Project Domain & ECC Skills (`.agents/skills/` — 40 Installed)
+## Project Domain & ECC Skills (`.agents/skills/` — 41 Installed)
 - **ECC Harness (`affaan-m/ECC` `v2.2.3`, rules at `.agents/rules/ecc/{common,rust,typescript}/`, provenance [ECC-PROVENANCE.md](.agents/ECC-PROVENANCE.md)):**
   - *Rust & DB:* `rust-patterns`, `rust-testing`, `postgres-patterns`, `database-migrations`
   - *Frontend (`web/`):* `typescript-patterns`, `react-patterns`, `react-testing`, `vite-patterns`, `e2e-testing`
   - *Agentic, MCP, Security & Verification:* `mcp-server-patterns`, `agent-security-hardening`, `agent-architecture-audit`, `agent-eval`, `prompt-caching-strategy`, `verification-loop`, `security-review`
+- **Cloudflare Multi-Phase Security Audit:** `security-audit` (`cloudflare/security-audit-skill`, `AI-AND-LLM.md`, `WEB-PROTOCOL-AND-AUTH.md`, `DATA-ISOLATION-AND-LIFECYCLE.md`, `validate-findings.cjs`)
 - **Discovery & Visual Docs:** `find-skills`, `archify`, `archify-pr`
 - **RAG & Retrieval Patterns:** `qdrant-search-quality`, `rag-implementation`, `hybrid-search-implementation` *(plus legacy pattern refs: `docling`, `langchain-rag`, `deep-agents-memory`)*
 - **Inference & Orchestration Patterns:** `vllm-deploy-docker` *(plus legacy pattern refs: `langgraph-fundamentals`, `langgraph-persistence`, `langgraph-human-in-the-loop`, `fastapi`)*

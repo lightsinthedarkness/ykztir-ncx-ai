@@ -107,6 +107,7 @@ impl RigAdapter {
             temperature,
             tools: Vec::new(),
             response_format: None,
+            enable_thinking: None,
         })
     }
 

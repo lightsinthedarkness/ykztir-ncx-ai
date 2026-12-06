@@ -132,6 +132,14 @@ pub async fn register_ingest(
         upserts.push(local_asset_upsert(&state.assets_root, asset).await?);
     }
 
+    // Ensure the Qdrant collection exists before upserting so recovery after a storage
+    // wipe/restore never fails with 503 on the first ingest.
+    state
+        .vector_store
+        .ensure_collection()
+        .await
+        .map_err(|err| crate::retrieval::map_memory_error(&err))?;
+
     // Vector upsert with a bounded retry on PartialUpsert.
     let options = UpsertOptions {
         batch_size: DEFAULT_UPSERT_BATCH,

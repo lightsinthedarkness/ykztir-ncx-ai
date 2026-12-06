@@ -232,6 +232,7 @@ async fn rig_adapter_normalises_the_prompt_and_delegates() {
         temperature: 0.0,
         tools: Vec::new(),
         response_format: None,
+        enable_thinking: None,
     };
     let rig = RigAdapter::build_rig_request(&empty);
     assert!(RigAdapter::from_rig_request(&rig, 8, 0.0).is_err());
@@ -478,4 +479,40 @@ async fn build_model_from_validates_partial_env_and_wires_two_hop_local_provider
     let events = audit.events().await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, AuditEventKind::ProviderFallback);
+}
+
+#[tokio::test]
+async fn f13_wave1_local_client_emits_enable_thinking_false_and_avoids_length_retry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": { "content": "<think>cut off before closing" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = LocalModelClient::new(
+        OpenAiCompatConfig::new(server.uri(), "Qwen3-14B"),
+        &OutboundClientConfig::default(),
+    )
+    .expect("client");
+
+    let err = client
+        .complete(CompletionRequest::new("sys", "usr").with_enable_thinking(false))
+        .await
+        .expect_err("length-truncated empty content must fail without retry");
+    assert_eq!(err.code, TriageErrorCode::ModelUnavailable);
+
+    let reqs = server.received_requests().await.expect("reqs");
+    assert_eq!(reqs.len(), 1, "must not retry when finish_reason == length");
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).expect("json body");
+    assert_eq!(
+        body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
 }

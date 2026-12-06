@@ -215,7 +215,8 @@ struct ChatChoice {
 
 #[derive(Debug, Deserialize)]
 struct ChatMessageBody {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 /// Parses a raw or fenced JSON object (after stripping `<think>` blocks) into a validated draft.
@@ -289,7 +290,8 @@ impl SkillProposalSynthesizer for LlmSkillSynthesizer {
         let body = json!({
             "model": self.model,
             "temperature": 0.1,
-            "max_tokens": 512,
+            "max_tokens": 1024,
+            "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
                 {
                     "role": "system",
@@ -334,7 +336,7 @@ impl SkillProposalSynthesizer for LlmSkillSynthesizer {
         let content = env
             .choices
             .first()
-            .map(|c| c.message.content.as_str())
+            .and_then(|c| c.message.content.as_deref())
             .unwrap_or("");
         parse_synthesized_draft_json(content)
     }

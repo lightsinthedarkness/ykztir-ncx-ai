@@ -592,8 +592,66 @@ fn tool_call_hash(call: &ToolCall) -> String {
     sha256_bytes(canonical_json(&material).as_bytes())
 }
 
+/// Maximum characters of a pasted log injected into one model prompt (full paste up to
+/// 200 KiB remains persisted in PostgreSQL).
+pub const MAX_PROMPT_LOG_PASTE_CHARS: usize = 4_000;
+
+/// Deterministically bounds a scrubbed log paste for prompt injection while prioritizing
+/// diagnostic lines (`ORA-`, `SBL-`, `ERROR`, `FATAL`, `EXCEPTION`) plus head & tail context.
+pub fn bound_log_paste_for_prompt(raw: &str, max_chars: usize) -> String {
+    let scrubbed = scrub_secrets(raw);
+    let total_chars = scrubbed.chars().count();
+    if total_chars <= max_chars || max_chars < 128 {
+        return scrubbed.chars().take(max_chars).collect();
+    }
+    let marker = "\n... [log truncated for context budget] ...\n";
+    let mut error_lines = String::new();
+    let error_budget = max_chars / 2;
+    for line in scrubbed.lines() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("ORA-")
+            || upper.contains("SBL-")
+            || upper.contains("ERROR")
+            || upper.contains("FATAL")
+            || upper.contains("EXCEPTION")
+        {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                let candidate_len = error_lines.chars().count() + trimmed.chars().count() + 1;
+                if candidate_len <= error_budget {
+                    error_lines.push_str(trimmed);
+                    error_lines.push('\n');
+                }
+            }
+        }
+    }
+    let error_header = "[extracted_error_lines]\n";
+    let header_overhead = if error_lines.is_empty() {
+        marker.len()
+    } else {
+        marker.len() * 2 + error_header.len()
+    };
+    let remaining = max_chars
+        .saturating_sub(error_lines.chars().count())
+        .saturating_sub(header_overhead);
+    let head_len = remaining / 2;
+    let tail_len = remaining.saturating_sub(head_len);
+    let head: String = scrubbed.chars().take(head_len).collect();
+    let tail: String = scrubbed
+        .chars()
+        .skip(total_chars.saturating_sub(tail_len))
+        .collect();
+    let assembled = if error_lines.is_empty() {
+        format!("{head}{marker}{tail}")
+    } else {
+        format!("{head}{marker}{error_header}{error_lines}{marker}{tail}")
+    };
+    assembled.chars().take(max_chars).collect()
+}
+
 pub struct AgentLoop {
     config: AgentLoopConfig,
+    max_completion_tokens: u32,
     model: Arc<dyn TriageModelClient>,
     tools: Arc<dyn LoopToolExecutor>,
     parser: ToolCallParser,
@@ -628,6 +686,7 @@ impl AgentLoop {
                 .with_token_counter(Arc::clone(&token_counter)),
             token_counter,
             config,
+            max_completion_tokens: super::provider::DEFAULT_MAX_TOKENS,
             model,
             tools,
             parser,
@@ -644,6 +703,12 @@ impl AgentLoop {
     /// Attributes every TOOL_RECEIPT written by this loop to the authenticated caller.
     pub fn with_actor(mut self, actor_user_id: Uuid) -> Self {
         self.actor = Some(actor_user_id);
+        self
+    }
+
+    /// Overrides the per-completion `max_tokens` sent to the provider (default 2048).
+    pub fn with_max_completion_tokens(mut self, max_completion_tokens: u32) -> Self {
+        self.max_completion_tokens = max_completion_tokens;
         self
     }
 
@@ -779,7 +844,8 @@ impl AgentLoop {
         let mut framed = String::new();
         if let Some(paste) = &input.log_paste {
             if !paste.trim().is_empty() {
-                framed.push_str(&frame_untrusted_log_paste(paste, "user_paste"));
+                let bounded = bound_log_paste_for_prompt(paste, MAX_PROMPT_LOG_PASTE_CHARS);
+                framed.push_str(&frame_untrusted_log_paste(&bounded, "user_paste"));
                 framed.push('\n');
             }
         }
@@ -805,14 +871,30 @@ impl AgentLoop {
     }
 
     async fn compact_history(&mut self, input: &TurnInput) -> Result<bool, TriageError> {
+        let system = self.system_prompt();
+        let meta = self.render_turn_metadata(input);
+        let tools_tokens: usize = self
+            .openai_tools_for_stage(input.stage)
+            .iter()
+            .map(|t| {
+                let serialized = serde_json::to_string(t).unwrap_or_default();
+                self.token_counter.count_tokens(&serialized)
+            })
+            .sum();
+        let overhead_tokens = self.token_counter.count_tokens(&system)
+            + self.token_counter.count_tokens(&meta)
+            + tools_tokens;
         let outcome = self
             .compactor
-            .compact(CompactionInput {
-                turns: &self.history,
-                slots: &input.slots,
-                stage: input.stage,
-                citations: &input.citations,
-            })
+            .compact_with_overhead(
+                CompactionInput {
+                    turns: &self.history,
+                    slots: &input.slots,
+                    stage: input.stage,
+                    citations: &input.citations,
+                },
+                overhead_tokens,
+            )
             .await?;
         if !outcome.compacted {
             return Ok(false);
@@ -907,10 +989,11 @@ impl AgentLoop {
             let request = CompletionRequest {
                 system,
                 messages,
-                max_tokens: super::provider::DEFAULT_MAX_TOKENS,
+                max_tokens: self.max_completion_tokens,
                 temperature: 0.0,
                 tools: self.openai_tools_for_stage(input.stage),
                 response_format: None,
+                enable_thinking: None,
             };
             let (reply, estimated_tokens, provider_id, parsed) = match sink.as_deref_mut() {
                 Some(sink) => {

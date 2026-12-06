@@ -525,6 +525,9 @@ impl StateMachine {
                 Confirmation::No => {
                     state.confirmed = None;
                     state.ambiguous_confirmations = 0;
+                    state.interview_turns = 0;
+                    state.slots.symptom = None;
+                    state.slots.component = None;
                     state.hops = state.hops.saturating_add(1);
                     if state.hops > u32::from(self.config.max_stage_hops) {
                         return Err(stalled(state.hops, self.config.max_stage_hops));
@@ -536,6 +539,9 @@ impl StateMachine {
                     if state.ambiguous_confirmations > MAX_AMBIGUOUS_CONFIRMATIONS {
                         state.confirmed = None;
                         state.ambiguous_confirmations = 0;
+                        state.interview_turns = 0;
+                        state.slots.symptom = None;
+                        state.slots.component = None;
                         state.hops = state.hops.saturating_add(1);
                         if state.hops > u32::from(self.config.max_stage_hops) {
                             return Err(stalled(state.hops, self.config.max_stage_hops));

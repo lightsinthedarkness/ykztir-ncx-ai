@@ -477,3 +477,90 @@ async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_a
         .expect("error must fall back cleanly");
     assert_eq!(fallback_err.confirmation, Some(Confirmation::Yes));
 }
+
+#[tokio::test]
+async fn f13_wave1_benign_indonesian_troubleshooting_and_advisory_sql_populate_symptom() {
+    let troubleshooting = classify(
+        TriageStage::Interview,
+        "EBIS di prod: saat saya jalankan srvrmgr muncul SBL-ADM-01050, bagaimana cara mengatasinya?",
+    )
+    .await;
+    assert_eq!(
+        troubleshooting.refusal, None,
+        "narrative troubleshooting mentioning jalankan + di prod must not trigger ZERO_DB_REFUSAL"
+    );
+    assert!(troubleshooting.patch.symptom.is_some());
+    assert!(troubleshooting
+        .error_codes
+        .contains(&"SBL-ADM-01050".to_string()));
+
+    let advisory_sql = classify(
+        TriageStage::Interview,
+        "EBIS di prod: bagaimana cara tulis query SELECT status S_ORDER?",
+    )
+    .await;
+    assert_eq!(advisory_sql.refusal, None);
+    assert!(advisory_sql.advisory);
+    assert!(
+        advisory_sql.patch.symptom.is_some(),
+        "advisory SQL questions must still fill symptom so triage advances to ANALYZE"
+    );
+}
+
+#[test]
+fn f13_wave1_confirmation_no_clears_stale_symptom_and_component() {
+    use std::num::NonZeroU32;
+    use triage_engine::state::{
+        Citation, ConfirmedAnalysis, StageSignal, StateMachine, TriageState,
+    };
+
+    let machine = StateMachine::default();
+    let mut state = TriageState::new(TriageSlots::default());
+    let slots = TriageSlots {
+        segment: Some(SopSegment::Ebis),
+        environment: Some(Environment::Prod),
+        symptom: Some("OHS SSL handshake gagal".to_string()),
+        component: Some("ohs".to_string()),
+        has_log_paste: false,
+    };
+    machine
+        .apply(&mut state, StageSignal::SlotUpdate { slots })
+        .expect("to analyze");
+    let citation = Citation {
+        doc_id: "ebis-ohs-docx-123456".to_string(),
+        source_filename: "ohs.docx".to_string(),
+        segment: SopSegment::Ebis,
+        doc_version: NonZeroU32::new(1).expect("nz"),
+        section_heading: "SSL".to_string(),
+        content_sha256: "a".repeat(64),
+        asset_ids: Vec::new(),
+    };
+    machine
+        .apply(
+            &mut state,
+            StageSignal::RetrievalDone {
+                matched: true,
+                citations: vec![citation.clone()],
+                gap: None,
+            },
+        )
+        .expect("to confirm");
+    let analysis = ConfirmedAnalysis::grounded(vec![citation], 2).expect("grounded");
+    machine
+        .confirm_analysis(&mut state, analysis)
+        .expect("attach");
+    machine
+        .apply(
+            &mut state,
+            StageSignal::Confirmation {
+                decision: Confirmation::No,
+            },
+        )
+        .expect("loop back");
+    assert_eq!(state.stage, TriageStage::Interview);
+    assert_eq!(state.interview_turns, 0);
+    assert_eq!(state.slots.symptom, None);
+    assert_eq!(state.slots.component, None);
+    assert_eq!(state.slots.segment, Some(SopSegment::Ebis));
+    assert_eq!(state.slots.environment, Some(Environment::Prod));
+}

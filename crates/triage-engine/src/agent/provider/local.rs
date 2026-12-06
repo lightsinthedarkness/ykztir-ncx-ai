@@ -117,6 +117,8 @@ struct ChatResponse {
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: ChatReplyMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -290,6 +292,9 @@ impl LocalModelClient {
                 }
             }
         }
+        if let Some(enable_thinking) = request.enable_thinking {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": enable_thinking });
+        }
         if stream {
             body["stream"] = json!(true);
             body["stream_options"] = json!({ "include_usage": true });
@@ -365,7 +370,9 @@ impl LocalModelClient {
             })?;
         let parsed: ChatResponse = serde_json::from_slice(&bytes)
             .map_err(|_| AttemptError::retryable("local model reply was not valid JSON"))?;
-        let message = parsed.choices.first().map(|choice| &choice.message);
+        let first_choice = parsed.choices.first();
+        let finish_reason = first_choice.and_then(|c| c.finish_reason.as_deref());
+        let message = first_choice.map(|choice| &choice.message);
         let content = if let Some(tool_calls) = message
             .and_then(|msg| msg.tool_calls.as_ref())
             .filter(|calls| !calls.is_empty())
@@ -377,6 +384,11 @@ impl LocalModelClient {
             stripped.trim().to_string()
         };
         if content.is_empty() {
+            if finish_reason == Some("length") {
+                return Err(AttemptError::fatal(
+                    "local model exhausted max_tokens before emitting visible content",
+                ));
+            }
             return Err(AttemptError::retryable(
                 "local model reply carried no assistant content",
             ));

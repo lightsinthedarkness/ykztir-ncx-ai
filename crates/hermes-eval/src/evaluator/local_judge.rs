@@ -69,7 +69,8 @@ struct ChatChoice {
 
 #[derive(Debug, Deserialize)]
 struct ChatMessageBody {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,7 +164,8 @@ impl TraceEvaluator for LocalJudgeEvaluator {
         let body = json!({
             "model": self.model,
             "temperature": 0.0,
-            "max_tokens": 512,
+            "max_tokens": 1024,
+            "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
                 {"role": "system", "content": "You are a strict MO NCX SOP triage evaluator. Respond with JSON only."},
                 {"role": "user", "content": prompt}
@@ -199,7 +201,7 @@ impl TraceEvaluator for LocalJudgeEvaluator {
         let content = env
             .choices
             .first()
-            .map(|c| c.message.content.as_str())
+            .and_then(|c| c.message.content.as_deref())
             .unwrap_or("");
         Ok(parse_judge_json(content, "local"))
     }
@@ -269,5 +271,36 @@ mod tests {
         let reqs = server.received_requests().await.expect("reqs");
         let body_text = String::from_utf8_lossy(&reqs[0].body);
         assert!(!body_text.contains("secret123"), "secret must be scrubbed");
+        assert!(
+            body_text.contains("\"enable_thinking\":false"),
+            "judge must disable Qwen3 thinking mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_judge_handles_null_content_gracefully_without_envelope_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": { "content": null, "reasoning_content": "cut off" }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let eval = LocalJudgeEvaluator::new(LocalJudgeConfig {
+            base_url: server.uri(),
+            model: "Qwen3-14B".to_string(),
+            http: OutboundClientConfig::default(),
+        })
+        .expect("eval");
+        let verdict = eval
+            .evaluate(&sample_candidate())
+            .await
+            .expect("null content yields unmeasured");
+        assert_eq!(verdict.faithfulness_score, None);
     }
 }

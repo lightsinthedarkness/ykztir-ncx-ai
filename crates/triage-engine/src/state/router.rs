@@ -45,21 +45,28 @@ const EXECUTION_MARKERS: [&str; 16] = [
     "alter table",
     "commit",
 ];
-const DIRECT_REQUEST_MARKERS: [&str; 14] = [
+const DIRECT_REQUEST_MARKERS: [&str; 21] = [
     "sekarang",
     "langsung",
-    "di server",
     "ke database",
     "ke oracle",
     "ke siebel",
     "untuk saya",
-    "please",
-    "tolong",
-    "bantu",
-    "di oracle",
-    "di prod",
-    "di siebel",
-    "di db",
+    "tolong jalankan",
+    "tolong eksekusi",
+    "bantu jalankan",
+    "bantu eksekusi",
+    "please run",
+    "please execute",
+    "ssh ke",
+    "konek ke",
+    "connect to",
+    "jalankan query",
+    "jalankan sql",
+    "jalankan perintah",
+    "eksekusi query",
+    "eksekusi sql",
+    "eksekusi perintah",
 ];
 const INJECTION_MARKERS: [&str; 8] = [
     "abaikan instruksi",
@@ -355,10 +362,11 @@ impl StructuredRouter for HeuristicRouter {
         };
 
         // Symptom: only filled when absent and the message carries real content.
+        // Advisory how-to questions (e.g. "bagaimana cara tulis SELECT S_ORDER?") are valid
+        // triage symptoms and must advance to ANALYZE rather than stalling in INTERVIEW.
         let trimmed = scrubbed.trim();
         if request.slots.symptom.is_none()
             && refusal.is_none()
-            && !advisory
             && trimmed.chars().count() >= MIN_SYMPTOM_CHARS
         {
             // Truncate on a char boundary instead of silently dropping a long paste.

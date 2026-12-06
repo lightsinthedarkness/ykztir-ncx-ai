@@ -247,3 +247,48 @@ fn hf_tokenizer_counter_loads_local_file_counts_tokens_and_rejects_invalid_paths
         TriageErrorCode::ConfigInvalid
     );
 }
+
+#[tokio::test]
+async fn f13_wave1_compactor_accounts_for_overhead_and_trims_oversized_single_turn() {
+    use triage_engine::agent::agent_loop::{
+        bound_log_paste_for_prompt, MAX_PROMPT_LOG_PASTE_CHARS,
+    };
+
+    let mut big_log = "INFO normal startup line\n".repeat(4_000);
+    big_log.push_str("2026-12-06 ERROR ORA-01017 invalid username/password\n");
+    big_log.push_str(&"INFO trailing status line\n".repeat(1_000));
+    let bounded = bound_log_paste_for_prompt(&big_log, MAX_PROMPT_LOG_PASTE_CHARS);
+    assert!(bounded.chars().count() <= MAX_PROMPT_LOG_PASTE_CHARS);
+    assert!(bounded.contains("ORA-01017"));
+
+    let audit = Arc::new(InMemoryAuditSink::default());
+    let compactor = ContextCompactor::new(config(), audit.clone());
+    let oversized = vec![ConversationTurn {
+        turn_index: 1,
+        stage: TriageStage::Interview,
+        role: TurnRole::User,
+        content: "A".repeat(12_000),
+        tool_name: None,
+        tool_result_sha256: None,
+        slot_delta: Vec::new(),
+    }];
+    let slots = slots();
+    let citations = vec![citation()];
+    let outcome = compactor
+        .compact_with_overhead(
+            CompactionInput {
+                turns: &oversized,
+                slots: &slots,
+                stage: TriageStage::Interview,
+                citations: &citations,
+            },
+            1_000,
+        )
+        .await
+        .expect("compact with overhead");
+    assert!(
+        outcome.compacted,
+        "oversized turn under keep_recent_turns must still trim to fit context budget"
+    );
+    assert!(outcome.estimated_tokens_after < outcome.estimated_tokens_before);
+}

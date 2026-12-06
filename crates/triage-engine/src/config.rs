@@ -32,6 +32,9 @@ pub const MAX_ROUTER_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_VERIFIER_TIMEOUT_MS: u64 = 8_000;
 pub const MIN_VERIFIER_TIMEOUT_MS: u64 = 1_000;
 pub const MAX_VERIFIER_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_MAX_COMPLETION_TOKENS: u32 = 2_048;
+pub const MIN_MAX_COMPLETION_TOKENS: u32 = 256;
+pub const MAX_MAX_COMPLETION_TOKENS: u32 = 8_192;
 
 fn invalid_config(message: impl Into<String>) -> TriageError {
     TriageError::new(TriageErrorCode::ConfigInvalid, message)
@@ -286,6 +289,7 @@ pub struct TriageConfig {
     pub router_timeout_ms: u64,
     pub self_rag_verifier_enabled: bool,
     pub verifier_timeout_ms: u64,
+    pub max_completion_tokens: u32,
     pub sample_ratio: f32,
     pub otlp_endpoint: Option<String>,
     pub langfuse_host: Option<String>,
@@ -318,6 +322,7 @@ impl fmt::Debug for TriageConfig {
             .field("router_timeout_ms", &self.router_timeout_ms)
             .field("self_rag_verifier_enabled", &self.self_rag_verifier_enabled)
             .field("verifier_timeout_ms", &self.verifier_timeout_ms)
+            .field("max_completion_tokens", &self.max_completion_tokens)
             .field("sample_ratio", &self.sample_ratio)
             .field(
                 "otlp_endpoint",
@@ -570,6 +575,11 @@ impl TriageConfig {
                 "TRIAGE_VERIFIER_TIMEOUT_MS",
                 DEFAULT_VERIFIER_TIMEOUT_MS,
             )?,
+            max_completion_tokens: u32_value(
+                lk,
+                "TRIAGE_MAX_COMPLETION_TOKENS",
+                DEFAULT_MAX_COMPLETION_TOKENS,
+            )?,
             sample_ratio: f32_value(lk, "TRIAGE_SAMPLE_RATIO", DEFAULT_SAMPLE_RATIO)?,
             otlp_endpoint: raw_value(lk, "TRIAGE_OTLP_ENDPOINT"),
             langfuse_host: raw_value(lk, "TRIAGE_LANGFUSE_HOST"),
@@ -679,6 +689,13 @@ impl TriageConfig {
         {
             return Err(invalid_config(
                 "TRIAGE_VERIFIER_TIMEOUT_MS must be within 1000..=30000",
+            ));
+        }
+        if !(MIN_MAX_COMPLETION_TOKENS..=MAX_MAX_COMPLETION_TOKENS)
+            .contains(&self.max_completion_tokens)
+        {
+            return Err(invalid_config(
+                "TRIAGE_MAX_COMPLETION_TOKENS must be within 256..=8192",
             ));
         }
         if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {

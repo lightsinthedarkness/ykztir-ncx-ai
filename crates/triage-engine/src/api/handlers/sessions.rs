@@ -24,7 +24,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-use crate::agent::agent_loop::{AgentLoop, LoopOutcome, PromptChunk, TokenSink, TurnInput};
+use crate::agent::agent_loop::{
+    bound_log_paste_for_prompt, AgentLoop, LoopOutcome, PromptChunk, TokenSink, TurnInput,
+};
 use crate::agent::compaction::{ConversationTurn, TurnRole};
 use crate::agent::parser::ToolCallParser;
 use crate::api::handlers::request_id_from;
@@ -35,7 +37,7 @@ use crate::api::models::{
 };
 use crate::api::sse::{
     CitationHit, CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent, SseEvent,
-    StageEvent, TokenEvent,
+    StageEvent, TokenEvent, SSE_KEEPALIVE_SECS,
 };
 use crate::api::state::{ApiState, InFlightTurnGuard};
 use crate::audit::{AuditEvent, AuditEventKind};
@@ -218,7 +220,7 @@ fn triage_state(session: &SessionRecord) -> Result<crate::state::TriageState, Tr
         fast_path: session.fast_path,
         turn_count,
         hops,
-        interview_turns: if stage == TriageStage::Interview {
+        interview_turns: if stage == TriageStage::Interview && hops == 0 {
             turn_count
         } else {
             0
@@ -469,11 +471,11 @@ async fn conversation_history(
                 "tool" => TurnRole::Tool,
                 _ => TurnRole::User,
             },
-            // A prior user turn may contain a pasted log, so it is replayed inside the
-            // same untrusted-data frame as the current one instead of as raw instructions.
+            // A prior user turn may contain a large pasted log, so bound it to a 1,000-char
+            // diagnostic excerpt inside the same untrusted-data frame to prevent context overflow.
             content: match message.role.as_str() {
                 "user" => crate::agent::frame_untrusted_log_paste(
-                    &scrub_secrets(&message.content),
+                    &bound_log_paste_for_prompt(&message.content, 1_000),
                     "prior_turn",
                 ),
                 _ => scrub_secrets(&message.content),
@@ -491,13 +493,19 @@ async fn conversation_history(
 /// caller never repeats the answer as a second token.
 /// The API turn deadline is the outer bound; the loop must never time out earlier than the
 /// deadline the operator configured (60 s by default, at most 120 s per the config range).
-fn agent_loop_config(state: &ApiState) -> AgentLoopConfig {
+fn agent_loop_config(state: &ApiState, elapsed: std::time::Duration) -> AgentLoopConfig {
     let mut config = state.agent_config().clone();
     let deadline_ms =
         u64::try_from(state.turn_timeout().as_millis()).unwrap_or(config.wall_clock_ms);
-    // The API turn deadline is the outer bound; the loop must never stop earlier than the
-    // deadline the operator configured, and never later than the supported maximum.
-    config.wall_clock_ms = config.wall_clock_ms.max(deadline_ms).clamp(1_000, 120_000);
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(0);
+    // Reserve 2s for DB commit + audit persistence so the inner loop finishes cleanly before
+    // the outer turn_timeout fires.
+    let remaining_ms = config
+        .wall_clock_ms
+        .max(deadline_ms)
+        .saturating_sub(elapsed_ms)
+        .saturating_sub(2_000);
+    config.wall_clock_ms = remaining_ms.clamp(1_000, 120_000);
     config
 }
 
@@ -507,12 +515,13 @@ async fn run_agent_turn(
     session: &SessionRecord,
     triage: &crate::state::TriageState,
     input: TurnInput,
+    elapsed: std::time::Duration,
     sink: Option<&mut TurnEmitter>,
 ) -> Result<(LoopOutcome, bool), TriageError> {
     let model = state.model().ok_or_else(|| {
         TriageError::new(TriageErrorCode::Internal, "the turn has no model to call")
     })?;
-    let config = agent_loop_config(state);
+    let config = agent_loop_config(state, elapsed);
     let registry = Arc::new(
         ToolRegistry::new(
             state.retrieval_service(),
@@ -543,6 +552,7 @@ async fn run_agent_turn(
         Arc::new(crate::agent::MonotonicClock::new()),
     )?
     .with_actor(principal.user_id)
+    .with_max_completion_tokens(state.max_completion_tokens())
     .with_token_counter(state.token_counter());
     if let Some(loader) = &state.skill_loader {
         let seg = triage
@@ -637,9 +647,32 @@ fn sse_stream_response(turn: StreamingTurn) -> Response {
         guard,
         timeout,
     } = turn;
-    let (sender, receiver) = mpsc::channel::<SseEvent>(SSE_EVENT_BUFFER);
-    let stream =
-        ReceiverStream::new(receiver).map(|event| Ok::<String, Infallible>(event.encode()));
+    let (sender, mut event_rx) = mpsc::channel::<SseEvent>(SSE_EVENT_BUFFER);
+    let (wire_tx, wire_rx) = mpsc::channel::<String>(SSE_EVENT_BUFFER);
+    tokio::spawn(async move {
+        let mut keepalive =
+            tokio::time::interval(std::time::Duration::from_secs(SSE_KEEPALIVE_SECS));
+        // Consume the immediate 0ms tick so fast turns do not emit spurious keepalives.
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                maybe = event_rx.recv() => match maybe {
+                    Some(event) => {
+                        if wire_tx.send(event.encode()).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                _ = keepalive.tick() => {
+                    if wire_tx.send(": keepalive\n\n".to_string()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let stream = ReceiverStream::new(wire_rx).map(Ok::<String, Infallible>);
     let body = Body::from_stream(stream);
     tokio::spawn(async move {
         // Declare emitter before _guard so Rust drops _guard (releasing the in-flight lock)
@@ -720,6 +753,7 @@ async fn run_turn(
     });
 
     let result: Result<TurnResponse, TriageError> = async {
+        let turn_started = std::time::Instant::now();
         let machine = StateMachine::default();
         let router = state.router();
         let retrieval = state.retrieval_service();
@@ -729,20 +763,26 @@ async fn run_turn(
         let now = Utc::now();
         let scrubbed_request = scrub_secrets(&request.content);
         let mut content = scrubbed_request.clone();
-        if let Some(paste) = log_paste {
+        let paste_error_codes = if let Some(paste) = log_paste {
             content.push('\n');
             content.push_str(paste);
             triage.slots.has_log_paste = true;
-        }
+            crate::state::router::extract_error_codes(&scrub_secrets(paste))
+        } else {
+            Vec::new()
+        };
         let router_started = std::time::Instant::now();
         let mut router_span = parent_cx.as_ref().map(|cx| {
             opentelemetry::global::tracer("triage-engine").start_with_context("triage.router", cx)
         });
-        let decision = match router
+        // P0-7: Classify only the user's message text (never raw `log_paste` which routinely
+        // contains `UPDATE S_ORDER`, `commit`, or `ssh` trace lines) so benign logs do not
+        // trigger false-positive `ZERO_DB_REFUSAL`.
+        let mut decision = match router
             .classify(&RouterRequest {
                 stage: triage.stage,
                 turn_index,
-                message: &content,
+                message: &scrubbed_request,
                 slots: &triage.slots,
             })
             .await
@@ -755,6 +795,16 @@ async fn run_turn(
                 return Err(err);
             }
         };
+        for code in paste_error_codes {
+            if decision.error_codes.len() < crate::state::router::MAX_ERROR_CODES
+                && !decision.error_codes.contains(&code)
+            {
+                decision.error_codes.push(code);
+            }
+        }
+        if log_paste.is_some() {
+            decision.patch.has_log_paste = true;
+        }
         if let Some(mut span) = router_span.take() {
             let refusal_label = decision.refusal.map(|r| match r {
                 crate::state::RefusalKind::Injection => "injection",
@@ -917,6 +967,10 @@ async fn run_turn(
                     )?;
                     reply = if triage.stage == TriageStage::Verdict {
                         verdict_reply(&triage)
+                    } else if triage.stage == TriageStage::Interview
+                        && decision_value == Confirmation::No
+                    {
+                        "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
                     } else {
                         "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
                     };
@@ -1013,6 +1067,7 @@ async fn run_turn(
                 session,
                 &triage,
                 input,
+                turn_started.elapsed(),
                 stream_sink,
             )
             .await

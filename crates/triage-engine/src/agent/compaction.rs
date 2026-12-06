@@ -144,8 +144,20 @@ impl ContextCompactor {
         &self,
         input: CompactionInput<'_>,
     ) -> Result<CompactionOutcome, TriageError> {
+        self.compact_with_overhead(input, 0).await
+    }
+
+    /// Compacts when `turns_tokens + overhead_tokens` reaches the configured context ratio.
+    /// When `turns.len() <= keep_recent_turns`, still trims oversized turn content so a single
+    /// large paste cannot overflow the model context window.
+    pub async fn compact_with_overhead(
+        &self,
+        input: CompactionInput<'_>,
+        overhead_tokens: usize,
+    ) -> Result<CompactionOutcome, TriageError> {
         let counter = self.token_counter.as_ref();
-        let before: usize = input.turns.iter().map(|t| turn_tokens(t, counter)).sum();
+        let turns_before: usize = input.turns.iter().map(|t| turn_tokens(t, counter)).sum();
+        let before = turns_before.saturating_add(overhead_tokens);
         let threshold = (self.config.compaction_ratio * self.config.context_window_tokens as f32)
             .ceil() as usize;
         if before < threshold {
@@ -163,15 +175,82 @@ impl ContextCompactor {
         let keep = self.config.keep_recent_turns as usize;
         let split = input.turns.len().saturating_sub(keep);
         if split == 0 {
+            // Even with <= keep_recent_turns, trim oversized turn bodies if the prompt would
+            // exceed the compaction budget (e.g. large log paste on Turn 1 or Turn 2).
+            let target_turns_budget = threshold.saturating_sub(overhead_tokens).max(256);
+            let turn_count = input.turns.len().max(1);
+            let per_turn_tokens = (target_turns_budget / turn_count).max(64);
+            let max_chars = per_turn_tokens.saturating_mul(3);
+            let mut trimmed_any = false;
+            let mut turns: Vec<ConversationTurn> = Vec::with_capacity(input.turns.len());
+            for turn in input.turns {
+                let char_len = turn.content.chars().count();
+                if char_len > max_chars && max_chars > 64 {
+                    trimmed_any = true;
+                    let head_len = max_chars / 2;
+                    let tail_len = max_chars.saturating_sub(head_len).saturating_sub(32);
+                    let head: String = turn.content.chars().take(head_len).collect();
+                    let tail: String = turn
+                        .content
+                        .chars()
+                        .skip(char_len.saturating_sub(tail_len))
+                        .collect();
+                    turns.push(ConversationTurn {
+                        content: format!("{head}\n... [truncated for context budget] ...\n{tail}"),
+                        ..turn.clone()
+                    });
+                } else {
+                    turns.push(turn.clone());
+                }
+            }
+            if !trimmed_any {
+                return Ok(CompactionOutcome {
+                    compacted: false,
+                    digest: None,
+                    turns: input.turns.to_vec(),
+                    slots: input.slots.clone(),
+                    stage: input.stage,
+                    citations: input.citations.to_vec(),
+                    estimated_tokens_before: before,
+                    estimated_tokens_after: before,
+                });
+            }
+            let after = turns
+                .iter()
+                .map(|t| turn_tokens(t, counter))
+                .sum::<usize>()
+                .saturating_add(overhead_tokens);
+            let digest = SessionDigest {
+                bullets: vec![format!(
+                    "oversized turn content trimmed to fit context window ({before} -> {after} est. tokens)"
+                )],
+            };
+            self.audit
+                .append(
+                    AuditEvent::new(
+                        AuditEventKind::ContextCompacted,
+                        None,
+                        serde_json::json!({
+                            "turns_before": input.turns.len(),
+                            "turns_after": turns.len(),
+                            "kept_turns": turns.len(),
+                            "digest_bullets": digest.bullets.len(),
+                            "estimated_tokens_before": before,
+                            "estimated_tokens_after": after,
+                        }),
+                    )
+                    .with_request_id("context-compacted"),
+                )
+                .await?;
             return Ok(CompactionOutcome {
-                compacted: false,
-                digest: None,
-                turns: input.turns.to_vec(),
+                compacted: true,
+                digest: Some(digest),
+                turns,
                 slots: input.slots.clone(),
                 stage: input.stage,
                 citations: input.citations.to_vec(),
                 estimated_tokens_before: before,
-                estimated_tokens_after: before,
+                estimated_tokens_after: after,
             });
         }
         let (older, recent) = input.turns.split_at(split);
@@ -220,7 +299,8 @@ impl ContextCompactor {
         let digest = SessionDigest { bullets };
         turns.extend_from_slice(recent);
         let after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
-            + digest_tokens(&digest, counter);
+            + digest_tokens(&digest, counter)
+            + overhead_tokens;
 
         self.audit
             .append(

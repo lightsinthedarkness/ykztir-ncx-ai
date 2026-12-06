@@ -75,6 +75,8 @@ pub struct ApiState {
     pub telemetry_active: bool,
     /// Agent-loop caps from `TriageConfig.agent`; the HTTP turn must honour them.
     pub agent: AgentLoopConfig,
+    /// Per-completion output token budget (`TRIAGE_MAX_COMPLETION_TOKENS`, default 2048).
+    pub max_completion_tokens: u32,
     in_flight: Arc<Mutex<HashMap<Uuid, Instant>>>,
     turn_timeout: Duration,
 }
@@ -114,6 +116,7 @@ impl ApiState {
             grounding_verifier: None,
             telemetry_active: false,
             agent: AgentLoopConfig::default(),
+            max_completion_tokens: crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
         }
@@ -206,6 +209,15 @@ impl ApiState {
 
     pub fn agent_config(&self) -> &AgentLoopConfig {
         &self.agent
+    }
+
+    pub fn with_max_completion_tokens(mut self, max_completion_tokens: u32) -> Self {
+        self.max_completion_tokens = max_completion_tokens;
+        self
+    }
+
+    pub fn max_completion_tokens(&self) -> u32 {
+        self.max_completion_tokens
     }
 
     /// Enables the same-origin portal mount; `None` (the default) leaves `/app` absent.

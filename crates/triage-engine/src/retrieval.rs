@@ -31,7 +31,7 @@ pub const MIN_TOP_K: usize = 1;
 pub const MAX_TOP_K: usize = 10;
 pub const MAX_SIMILAR_LIMIT: usize = 20;
 /// Longest SOP chunk text injected into one prompt; the rest of the chunk is clipped.
-pub const MAX_PROMPT_CHUNK_CHARS: usize = 4_000;
+pub const MAX_PROMPT_CHUNK_CHARS: usize = 4_800;
 
 /// One turn's retrieval request (a struct keeps the guard rails without a lint suppression).
 pub struct TurnQuery<'a> {
@@ -225,7 +225,24 @@ impl RetrievalService {
                 }
             };
             let chunk_id = hit.chunk_id.clone();
-            let chunk_text = prompt_content(&hit.content);
+            let mut approved_captions = Vec::new();
+            for (idx, asset_id) in hit.asset_ids.iter().enumerate() {
+                if approved.contains(asset_id) {
+                    if let Some(caption) = hit.asset_captions.get(idx) {
+                        let clean = scrub_secrets(caption).trim().to_string();
+                        if !clean.is_empty() {
+                            approved_captions
+                                .push(format!("[Approved Screenshot/OCR {asset_id}]: {clean}"));
+                        }
+                    }
+                }
+            }
+            let combined_content = if approved_captions.is_empty() {
+                hit.content
+            } else {
+                format!("{}\n{}", hit.content, approved_captions.join("\n"))
+            };
+            let chunk_text = prompt_content(&combined_content);
             let asset_ids = hit
                 .asset_ids
                 .into_iter()

@@ -41,7 +41,7 @@ pub const PROVIDER_LOCAL_RIG: &str = "mistral-rs-local";
 pub const PROVIDER_LOCAL_OPENAI: &str = "openai-compat-local";
 pub const PROVIDER_JEV: &str = "jev-e1";
 pub const PROVIDER_CHAIN: &str = "provider-chain";
-pub const DEFAULT_MAX_TOKENS: u32 = 1_024;
+pub const DEFAULT_MAX_TOKENS: u32 = 2_048;
 
 /// OpenAI-compatible function definition sent in `tools`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -150,6 +150,9 @@ pub struct CompletionRequest {
     pub tools: Vec<OpenAiToolDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormat>,
+    /// Optional thinking-mode toggle for Qwen3/vLLM (`chat_template_kwargs.enable_thinking`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
 }
 
 impl CompletionRequest {
@@ -161,6 +164,7 @@ impl CompletionRequest {
             temperature: 0.0,
             tools: Vec::new(),
             response_format: None,
+            enable_thinking: None,
         }
     }
 
@@ -179,6 +183,11 @@ impl CompletionRequest {
 
     pub fn with_response_format(mut self, response_format: ResponseFormat) -> Self {
         self.response_format = Some(response_format);
+        self
+    }
+
+    pub fn with_enable_thinking(mut self, enabled: bool) -> Self {
+        self.enable_thinking = Some(enabled);
         self
     }
 }

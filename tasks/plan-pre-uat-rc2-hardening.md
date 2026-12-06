@@ -1,0 +1,32 @@
+# Plan — Pre-UAT Hardening & Release Candidate 2 (`F13-pre-uat-rc2-hardening`)
+
+- **Spec:** [spec/SPEC-pre-uat-rc2-hardening.md](../spec/SPEC-pre-uat-rc2-hardening.md)
+- **Branch:** `feat/pre-uat-rc2-hardening`
+
+## Execution Waves (Strict Sequential TDD)
+
+### Wave 1 — UAT Startup & Core AI Agentic / RAG Blockers (`P0-1`, `P0-4`, `P0-5`, `P0-6`, `P0-7`, `P1-8`, `P1-9`, `P1-13a`)
+1. **Qdrant Bootstrap (`P0-1`):** Add startup `vector_store.ensure_collection().await` in `crates/triage-engine/src/api/mod.rs` and pre-upsert idempotent `ensure_collection()` in `crates/triage-engine/src/api/handlers/admin.rs` + regression tests.
+2. **Qwen3 `<think>` & Completion Budget (`P0-4`):** Add `enable_thinking: Option<bool>` on `CompletionRequest` (`provider/mod.rs`, `provider/local.rs`), `TRIAGE_MAX_COMPLETION_TOKENS` (`config.rs`, `agent_loop.rs`, `.env.onprem.example`), `finish_reason == "length"` no-retry guard (`local.rs`), and `Option<String>` `content` + `enable_thinking: false` in `hermes-eval` (`local_judge.rs`, `synthesizer.rs`) + unit/wiremock tests.
+3. **Log Paste Prompt Cap & Full-Budget Compactor (`P0-5`):** Add bounded error-preserving log excerpt helper (`<= 4000` active, `<= 1000` prior) in `sessions.rs`/`agent_loop.rs`, add `overhead_tokens` + single-turn compaction fallback in `compaction.rs` + unit tests.
+4. **Loop-Back Slot Reset & Router Refusal Fix (`P0-6`, `P0-7`):** Reset `slots.symptom`/`component` on `Confirmation::No` & 3rd `Ambiguous` in `machine.rs`, handle inline correction & `interview_turns` reset in `sessions.rs`; separate `log_paste` from `ExecutionRequest` refusal check, refine `DIRECT_REQUEST_MARKERS`/`EXECUTION_MARKERS`, remove `&& !advisory` symptom block in `router.rs` + comprehensive RED→GREEN regression tests.
+5. **Verifier Alignment, Approved Captions & SSE Keepalive (`P1-8`, `P1-9`, `P1-13a`):** Raise `MAX_PROMPT_CHUNK_CHARS` & `MAX_VERIFIER_CHUNK_CHARS` to `4_800`, strengthen repair verbatim-CLI prompt, append approved-only `asset_captions` in `retrieval.rs`, emit `SSE_KEEPALIVE_SECS` (`15s`) keepalives & turn-budget subtraction in `sessions.rs`, and short-circuit unambiguous `CONFIRM`/`ANALYZE` in `llm_router.rs` + tests.
+6. **Wave 1 Gate:** Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` on `lightvela-vm` → commit Wave 1.
+
+### Wave 2 — Security, Auth, SSRF, Qdrant Auth, Scrubber, PDF/Image & Hermes Hardening (`P1-1`, `P1-2`, `P1-4`, `P1-5`, `P1-6`, `P1-7`, `P1-11`)
+1. **Auth DoS & RateLimiter Split (`P1-1`, `P1-2`):** Remove `"refresh:global"` bucket, move Argon2id `verify_password` to `spawn_blocking` behind a `Semaphore`, split `public_limiter` vs `auth_limiter`, replace serialized `unknown_user` DB audit write with `tracing::warn!` + unit/concurrency tests.
+2. **SSRF Pinning & Qdrant API Key (`P1-4`, `P1-5`):** Wire `build_pinned_local_client` (`local.rs`, `telemetry.rs`), `build_pinned_https_client` (`jev/client.rs`), and private-IP validation + `TRIAGE_QDRANT_API_KEY` (`api/mod.rs`); pin `qdrant/qdrant:v1.20.2@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac` + `QDRANT__SERVICE__API_KEY` in `infra/docker-compose.onprem.yml` + `onprem-uat-smoke.sh` + `.env.onprem.example` + tests.
+3. **Secret Scrubber & PDF/Image Guard (`P1-6`, `P1-7`):** Extend `crates/sop-core/src/scrubber.rs` (`srvrmgr /p`, `srcstorepass`/`deststorepass`, URI creds, `Basic`/`X-Api-Key`, `curl -u`, JSON/YAML `:`) + sync `100x verify` `sop-doc-id-bounds-and-collision`; remove unbounded `stream.decompressed_content()` fallback & check `lopdf` encryption/page cap before `pdf-extract` (`pdf.rs`), and enforce bounded `ImageReader::with_limits` decode for PNG/JPEG (`parser/mod.rs`) + regression tests.
+4. **Hermes Judge & Pipeline Hardening (`P1-11`):** Frame `<transcript_excerpt>` with XML escaping & JSON Schema (`local_judge.rs`), add `HERMES_JUDGE_API_KEY` & `HERMES_OUTBOUND_TIMEOUT_MS` (`hermes-eval/src/config.rs`, `.env.hermes.example`), join `triage_feedback` (`unhelpful`) + `hops > 0` + deterministic message ordering (`source/postgres.rs`), and enforce `faithfulness >= 0.95 && recall_at_5 >= 0.90` on `passed: true` (`api/handlers/hermes.rs`) + tests.
+5. **Wave 2 Gate:** Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (incl. live PG), `100x verify status` (`2/2 holds`) → commit Wave 2.
+
+### Wave 3 — Operability, Logging, Daemons, Runbook, `AutomationPage` CSS & `v1.0.0-uat-rc2` (`P0-2`, `P0-3`, `P1-3`, `P1-10`, `P1-12`, `P1-13b`, `P1-14`, `P2-1`)
+1. **Logging & Audit Session Indexing (`P1-12`):** Add `tracing-subscriber` (`0 openssl-sys`) + `init_logging()` across `triage-api`, `triage-automation`, `hermes-eval-daemon`; populate `audit_log.session_id` in `ChainedAuditSink`; add migration `0012_audit_and_cursor_indexes.sql`.
+2. **Reranker Threshold & AgentLoop Tool Hygiene (`P1-10`):** Wire `TRIAGE_MIN_RERANK_SCORE` (`api/mod.rs`, `.env.onprem.example`), push assistant tool-call turn before `TurnRole::Tool` & stage/role-filter tools (`agent_loop.rs`), include scrubbed approved chunk excerpts in `sop_search` (`mcp/tools/search.rs`) + tests.
+3. **Daemon Poll/Lease, Slim `triage-automation` & 16 MiB Ingest Cap (`P1-13b`, `P1-14`):** Add `--poll-secs` (`15s`), `has_completed_key` dedup, `1800s` Hermes lease + `extend_lease`, Qdrant-only `QdrantVersionReader` + `AutomationConfig` (no `TRIAGE_JWT_SECRET`, no ONNX load) + `infra/.env.automation.example` + `ykztir-triage-automation.service`, and `16 MiB` route-scoped body limit on `/api/v1/admin/ingest-results`.
+4. **Password Hash CLI, Hardened Runbook & `AutomationPage.tsx` (`P0-2`, `P0-3`, `P1-3`, `P2-1`):** Add `triage-api --hash-password`, harden `docs/runbooks/ONPREM-UAT-RUNBOOK.md`, fix `AutomationPage.tsx` banner CSS & `useRef` mutex/pending filter + tests.
+5. **Final Review, CVE Audit, Full Gates, Merge, `v1.0.0-uat-rc2` & Gladi Bersih:**
+   - Run `pnpm audit` (`web/`, `evals/`) & `cargo audit` (on `lightvela-vm`).
+   - Whole-branch fresh-context adversarial review (`code-reviewer` + `security-auditor`) → fix → re-audit `APPROVED`.
+   - 6/6 `web/` gates + full `lightvela-vm` `bash ./init.sh` (`llvm-cov >= 80%`, `postgres_live_test`, `portal_dist_e2e_test`, `0 openssl-sys`, `gitleaks 0 leaks`, `CONSTRAINTS.md 0 diff`, `100x verify 2/2 holds`).
+   - Merge → push → GitHub Actions CI **4/4 `success`** → build **`v1.0.0-uat-rc2`** offline tarball + `SHA256SUMS` + git tag → run live non-production gladi bersih on `lightvela-vm`.

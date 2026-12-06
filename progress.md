@@ -1,8 +1,8 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-06T11:49:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F8` + **Upgrade Slices U1 `F9`, U2 `F10`, U3 `F11` + On-Prem UAT & Admin Portal U2/U3 `F12` ALL 100% DONE & VERIFIED**)
-- **Current State:** Completed `F12-onprem-uat-and-admin-portal-u2-u3` on top of `F0`–`F11`: added OpenDesign Admin Portal tabs `/admin/feedback` (`FeedbackPage.tsx`) and `/admin/jobs` (`JobsPage.tsx` w/ `dead_letter` requeue & cross-filter generation guard) plus complete on-prem UAT deployment package (`infra/docker-compose.onprem.yml`, least-privilege `infra/.env.{onprem,hermes}.example`, 3 hardened `infra/systemd/*.service` units, stdin-only `infra/scripts/onprem-uat-smoke.sh`, and `docs/runbooks/ONPREM-UAT-RUNBOOK.md`). Passed Gate G1 v2 (`c6c13a27`), whole-branch review (`f1662dce`) → fix (`184fafb`) → fresh-context re-audit **`APPROVED`** (`50eabbe5`), 6/6 `web/` gates (`25/25` suites / `288/288` tests, `check:bundle` `365,593 B`, `check:offline` `14 files`), and full `lightvela-vm` `bash ./init.sh` (`portal_dist_e2e_test` 1/1 on rebuilt `web/dist`, `postgres_live_test` 14/14, `llvm-cov` `80.67%`, `OPENSSL_SYS_COUNT=0`, `gitleaks` 0 leaks / 166 commits, `CONSTRAINTS.md` 0 diff). **Zero production deployment performed (requires explicit Owner approval).**
+- **Last Updated:** `2026-12-06T15:52:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F13` ALL 100% DONE, REVIEWED `APPROVED`, & VERIFIED — Pre-UAT RC2 Hardening `v1.0.0-uat-rc2`)
+- **Current State:** Completed `F13-pre-uat-rc2-hardening` closing all **7 P0 UAT-blockers + 14 P1 high-risk items + P2-1** from the 3-axis Pre-UAT Expert Audit across Waves 1–3 (`e3cdce0`, `ce38a72`, `9be49ce`, `c4ded3b`), whole-branch adversarial review (`6c956627`) → fix (`c31fb46`) → re-audit (`62ace283`) → R2 closure (`2eab828`) → final **`APPROVED`** (`62ace283`). Verified 6/6 `web/` gates (`25/25` suites / `288/288` tests, `pnpm --dir web audit --prod` 0 vulns), `evals` `255/255`, `100x verify status` `2/2 holds`, and full `lightvela-vm` `bash ./init.sh` (`llvm-cov 80.34% >= 80%`, `OPENSSL_SYS_COUNT=0`, `gitleaks 0 leaks / 173 commits`, `CONSTRAINTS.md 0 diff`). **Zero production deployment performed (requires explicit Owner approval).**
 
 ---
 

@@ -279,18 +279,21 @@ pub trait KanbanRepository: Send + Sync {
     ) -> Result<Option<KanbanCardRecord>, TriageError>;
 }
 
+/// Request payload passed from `KanbanService` to `WorkflowResumer`.
+#[derive(Debug, Clone)]
+pub struct KanbanResumeRequest {
+    pub run_id: Uuid,
+    pub expected_node_id: Option<String>,
+    pub decision: WorkflowResumeDecision,
+    pub actor_user_id: Uuid,
+    pub review_note: Option<String>,
+    pub request_id: Option<String>,
+    pub now: DateTime<Utc>,
+}
+
 /// Breaks circular dependency between `KanbanService` and `WorkflowService` while enforcing
 /// strict global lock order (`workflow_runs` FIRST, `kanban_cards` SECOND).
 #[async_trait]
 pub trait WorkflowResumer: Send + Sync {
-    async fn resume_from_kanban(
-        &self,
-        run_id: Uuid,
-        expected_node_id: Option<&str>,
-        decision: WorkflowResumeDecision,
-        actor_user_id: Uuid,
-        review_note: Option<String>,
-        request_id: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<(), TriageError>;
+    async fn resume_from_kanban(&self, req: KanbanResumeRequest) -> Result<(), TriageError>;
 }

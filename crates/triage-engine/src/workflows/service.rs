@@ -14,7 +14,8 @@ use crate::automation::AutomationService;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::{
     scrub_and_bound_text, CreateKanbanCardInput, KanbanCardKind, KanbanColumn, KanbanPriority,
-    KanbanService, WorkflowResumeDecision, WorkflowResumer, MAX_KANBAN_REVIEW_NOTE_CHARS,
+    KanbanResumeRequest, KanbanService, WorkflowResumeDecision, WorkflowResumer,
+    MAX_KANBAN_REVIEW_NOTE_CHARS,
 };
 use crate::workflows::executor::{execute_run, DagExecutorDeps, RunExecutionContext};
 use crate::workflows::graph::{
@@ -556,25 +557,16 @@ impl WorkflowService {
 
 #[async_trait]
 impl WorkflowResumer for WorkflowService {
-    async fn resume_from_kanban(
-        &self,
-        run_id: Uuid,
-        expected_node_id: Option<&str>,
-        decision: WorkflowResumeDecision,
-        actor_user_id: Uuid,
-        review_note: Option<String>,
-        request_id: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<(), TriageError> {
+    async fn resume_from_kanban(&self, req: KanbanResumeRequest) -> Result<(), TriageError> {
         let _ = self
             .resume_run(ResumeWorkflowRunInput {
-                run_id,
-                expected_node_id: expected_node_id.map(str::to_string),
-                decision,
-                review_note,
-                actor_user_id,
-                request_id,
-                now,
+                run_id: req.run_id,
+                expected_node_id: req.expected_node_id,
+                decision: req.decision,
+                review_note: req.review_note,
+                actor_user_id: req.actor_user_id,
+                request_id: req.request_id,
+                now: req.now,
             })
             .await?;
         Ok(())

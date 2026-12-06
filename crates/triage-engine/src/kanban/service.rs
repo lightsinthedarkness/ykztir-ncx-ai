@@ -11,8 +11,9 @@ use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::{
     scrub_and_bound_text, validate_position, KanbanCardFilter, KanbanCardKind, KanbanCardPage,
     KanbanCardPatch, KanbanCardRecord, KanbanColumn, KanbanPriority, KanbanRepository,
-    NewKanbanCard, WorkflowResumeDecision, WorkflowResumer, MAX_KANBAN_DESC_CHARS,
-    MAX_KANBAN_NODE_ID_CHARS, MAX_KANBAN_REVIEW_NOTE_CHARS, MAX_KANBAN_TITLE_CHARS,
+    KanbanResumeRequest, NewKanbanCard, WorkflowResumeDecision, WorkflowResumer,
+    MAX_KANBAN_DESC_CHARS, MAX_KANBAN_NODE_ID_CHARS, MAX_KANBAN_REVIEW_NOTE_CHARS,
+    MAX_KANBAN_TITLE_CHARS,
 };
 
 #[derive(Debug, Clone)]
@@ -273,15 +274,15 @@ impl KanbanService {
                     )
                 })?;
                 resumer
-                    .resume_from_kanban(
+                    .resume_from_kanban(KanbanResumeRequest {
                         run_id,
-                        existing.workflow_node_id.as_deref(),
+                        expected_node_id: existing.workflow_node_id.clone(),
                         decision,
-                        input.actor_user_id,
-                        scrubbed_note.clone(),
-                        input.request_id.clone(),
-                        input.now,
-                    )
+                        actor_user_id: input.actor_user_id,
+                        review_note: scrubbed_note.clone(),
+                        request_id: input.request_id.clone(),
+                        now: input.now,
+                    })
                     .await?;
                 let mut refreshed = self.get_card(input.card_id).await?;
                 if let Some(pos_val) = pos {

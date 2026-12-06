@@ -135,8 +135,8 @@ pub use telemetry::init_logging;
 pub use kanban::{
     CreateKanbanCardInput, InMemoryKanbanRepository, KanbanCardFilter, KanbanCardKind,
     KanbanCardPage, KanbanCardRecord, KanbanColumn, KanbanPriority, KanbanRepository,
-    KanbanService, MoveCardInput, SqlxKanbanRepository, UpdateCardInput, WorkflowResumeDecision,
-    WorkflowResumer,
+    KanbanResumeRequest, KanbanService, MoveCardInput, SqlxKanbanRepository, UpdateCardInput,
+    WorkflowResumeDecision, WorkflowResumer,
 };
 pub use workflows::{
     validate_and_scrub_graph, AllowedOrigin, ConditionOperator, CreateWorkflowInput, EdgeBranch,

@@ -27,7 +27,7 @@ fastembed = { version = "7.8.0", default-features = false, features = ["onnx", "
 flate2 = "1"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
-lopdf = "0.42"
+lopdf = "0.47"
 moka = { version = "0.12", default-features = false, features = ["future", "sync"] }
 ocrs = "0.14"
 pdf-extract = "0.12"

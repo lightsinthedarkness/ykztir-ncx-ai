@@ -7,7 +7,7 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
 - Intent: [docs/intent/sop-triage-ai.md](docs/intent/sop-triage-ai.md)
 - Architecture (Design 2.5 — 100% Pure Rust): [DESIGN.md](DESIGN.md), [ADR-001](docs/adr/ADR-001-hybrid-python-rust-and-jev-orchestrator.md), [ADR-002](docs/adr/ADR-002-internal-siebel16-oracle12c-zero-db-advisory-and-knowledge-automation.md), & [ADR-003](docs/adr/ADR-003-pure-rust-backend-workspace.md)
 - Product Requirements (PRD 2.5): [PRD.md](PRD.md)
-- Infra & Evals: [infra/HARDWARE-SIZING.md](infra/HARDWARE-SIZING.md), [knowledge/domain-pack/README.md](knowledge/domain-pack/README.md), [evals/README.md](evals/README.md)
+- Infra & Evals: [infra/HARDWARE-SIZING.md](infra/HARDWARE-SIZING.md), [docs/runbooks/ONPREM-UAT-RUNBOOK.md](docs/runbooks/ONPREM-UAT-RUNBOOK.md), [knowledge/domain-pack/README.md](knowledge/domain-pack/README.md), [evals/README.md](evals/README.md)
 - Quality Contract: [CONSTRAINTS.md](CONSTRAINTS.md)
 - Module Map: [spec/capability-map.md](spec/capability-map.md)
 - State & Progress: [feature_list.json](feature_list.json), [progress.md](progress.md)
@@ -35,9 +35,10 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
 
 ## Rust Workspace Crates (`ADR-003`)
 - **Shared Core & Fixtures:** `crates/sop-core` (`serde`, `schemars`, `chrono`, `sha2`, `thiserror`) + `crates/sop-test-support`
-- **Module 1 (`crates/sop-ingestion`):** `zip`, `quick-xml`, `calamine`, `oxidize-pdf`/`lopdf`, `image`, `encoding_rs`, `reqwest`, `clap`
-- **Module 2 (`crates/sop-memory-rag`):** `qdrant-client` (`1.20.0`), `fastembed` (`7.8.0` `rustls-tls`, offline local-disk), `uuid`, `tracing` *(tanpa `rig-qdrant`; `SopRetriever` dibungkus langsung oleh `rig-core` di Modul #3)*
-- **Module 3 (`crates/triage-engine`):** `axum`, `tokio`, `rig-core` (`0.47.1`), `rmcp` (`1.4.0`), `sqlx`, `jsonwebtoken`, `argon2`, `opentelemetry-otlp`
+- **Module 1 (`crates/sop-ingestion`):** `zip`, `quick-xml`, `calamine`, `pdf-extract`/`lopdf`, `image`, `encoding_rs`, `ocrs`/`rten` (pure-Rust OCR), `reqwest`, `clap`
+- **Module 2 (`crates/sop-memory-rag`):** `qdrant-client` (`1.20.0`), `fastembed` (`7.8.0` `rustls-tls`, offline local-disk), `moka` (`0.12`), `uuid`, `tracing` *(tanpa `rig-qdrant`; `SopRetriever` dibungkus langsung oleh `rig-core` di Modul #3)*
+- **Module 3 (`crates/triage-engine`):** `axum`, `tokio`, `rig-core` (`0.47.1`), `rmcp` (`1.4.0`), `sqlx`, `tokenizers` (`0.23`), `moka` (`0.12`), `jsonwebtoken`, `argon2`, `opentelemetry-otlp` *(termasuk binary `triage-api` & `triage-automation`)*
+- **Loop 2 Eval (`crates/hermes-eval`):** `hermes-eval-daemon` — continuous evaluation, LLM skill synthesizer, anonymized golden regression case drafter, & isolated `git worktree` proposal branches (tanpa `TRIAGE_JWT_SECRET`)
 
 ## Verification Commands
 On Windows (no local MSVC linker), execute Rust gates on `lightvela-vm` via `powershell -ExecutionPolicy Bypass -File .\scripts\vm-cargo.ps1 [-PullLock] -CargoCmd "..."` (or `bash ./scripts/vm-cargo.sh [--pull-lock] "..."` in Git Bash):

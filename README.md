@@ -1,7 +1,7 @@
 # NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
 Sistem **100% Pure Rust On-Prem Local LLM + Multimodal RAG & Knowledge Automation** khusus **internal kantor operasional MO NCX** berbasis **Siebel CRM 16 + Oracle Database 12c** (`SOP EBIS`, `SOP RETAIL`, `SOP WIBS`). Dirancang dengan arsitektur **Design 2.5** ([ADR-001](docs/adr/ADR-001-hybrid-python-rust-and-jev-orchestrator.md), [ADR-002](docs/adr/ADR-002-internal-siebel16-oracle12c-zero-db-advisory-and-knowledge-automation.md), & [ADR-003](docs/adr/ADR-003-pure-rust-backend-workspace.md)):
-- **100% Pure Rust Backend Workspace (`ADR-003`):** Satu Cargo Workspace (`crates/sop-core`, `crates/sop-ingestion`, `crates/sop-memory-rag`, `crates/triage-engine`) tanpa Python runtime di server kantor — 1 binary statis (logika API < 256 MB RAM di luar bobot model ML *in-process* `bge-m3` INT8 ~1.2 GB RSS per Spike S2/S2b), *compile-time type safety* lintas modul.
+- **100% Pure Rust Backend Workspace (`ADR-003`):** Satu Cargo Workspace (`crates/sop-core`, `crates/sop-test-support`, `crates/sop-ingestion`, `crates/sop-memory-rag`, `crates/triage-engine`, `crates/hermes-eval`, 0 `openssl-sys`) tanpa Python runtime di server kantor — 4 binary statis (`triage-api`, `triage-automation`, `hermes-eval-daemon`, `sop-ingestion`) dengan *compile-time type safety* lintas modul.
 - **Zero Direct DB / Zero Prod Touch (`ADR-002`):** AI **tidak** melakukan `SELECT`/`UPDATE` ke Oracle 12c maupun eksekusi ke server Siebel 16 — fokus penuh pada panduan *"bagaimana caranya..."*, analisa log paste user, referensi query/command siap salin, *Auto Handover Note*, dan *Auto SOP-Gap Detector*.
 - **100% On-Prem Intranet First + Standalone OpenDesign Portal:** Berjalan penuh di LAN kantor (`vLLM`/`Ollama`, Qdrant, MinIO, PostgreSQL 16, Langfuse, **OpenDesign Web Portal** yang terpisah penuh dari `ncxall.my.id/dashboard`), dengan **Jev (`E1`)** opsional + *offline local fallback*.
 
@@ -49,11 +49,10 @@ Baca dokumen secara berurutan jika baru membuka proyek ini:
 | [infra/HARDWARE-SIZING.md](infra/HARDWARE-SIZING.md) | Panduan sizing GPU Server Kantor (24 GB / 48 GB VRAM `vLLM`) & topologi self-hosted intranet. |
 | [knowledge/domain-pack/README.md](knowledge/domain-pack/README.md) | Struktur konteks statis Siebel 16 & Oracle 12c (*read-only*, nol koneksi DB). |
 | [evals/README.md](evals/README.md) | Skema & rubrik **Golden Benchmark 80–100 Kasus NCX** sebelum rilis ke tim kantor. |
-| [spec/capability-map.md](spec/capability-map.md) | Peta 4 modul Fase 1 (`sop-ingestion` → `sop-memory-rag` → `triage-engine-api` → `opendesign-web-portal`). |
-| [spec/SPEC-sop-ingestion.md](spec/SPEC-sop-ingestion.md) | Spesifikasi resmi Modul #1 (`crates/sop-core` + `crates/sop-ingestion` — Rust DONE & Merged). |
-| [spec/SPEC-sop-memory-rag.md](spec/SPEC-sop-memory-rag.md) | Spesifikasi resmi Modul #2 (`crates/sop-memory-rag` — Approved & Hardened via Spike S2/S2b). |
-| [tasks/plan.md](tasks/plan.md) & [tasks/todo.md](tasks/todo.md) | Rencana teknis & daftar tugas TDD Rust Modul #1. |
-| [AGENTS.md](AGENTS.md), [feature_list.json](feature_list.json), [progress.md](progress.md) | *Agent Harness* (24 skill proyek di `.agents/skills/` + pelacakan progres lintas sesi). |
+| [spec/capability-map.md](spec/capability-map.md) | Peta seluruh modul Fase 1–3, Upgrade U1–U3, & On-Prem UAT (`F0`–`F12` — seluruhnya `done`). |
+| [spec/](spec/) | 12 spesifikasi resmi modul (`SPEC-sop-ingestion` s/d `SPEC-onprem-uat-and-admin-portal-u2-u3`). |
+| [docs/runbooks/ONPREM-UAT-RUNBOOK.md](docs/runbooks/ONPREM-UAT-RUNBOOK.md) | Runbook instalasi UAT on-prem, [infra/docker-compose.onprem.yml](infra/docker-compose.onprem.yml), unit `infra/systemd/*.service`, & [infra/scripts/onprem-uat-smoke.sh](infra/scripts/onprem-uat-smoke.sh) (*Zero Prod Deploy* tanpa persetujuan Owner). |
+| [AGENTS.md](AGENTS.md), [feature_list.json](feature_list.json), [progress.md](progress.md) | *Agent Harness* (24 skill proyek di `.agents/skills/` + status terverifikasi `13/13` fitur `done`). |
 
 ---
 
@@ -82,12 +81,14 @@ gitleaks detect --source . --redact --no-banner
 
 ---
 
-## Urutan Build 3 Fase (100% Pure Rust On-Prem Intranet Kantor)
+## Status Build Lengkap (`F0`–`F12` — 100% Pure Rust + OpenDesign, `13/13 DONE`)
 
-1. **Fase 1 (Aktif — Core RAG, Advisory Triage, Domain Pack & Standalone Portal):**
-   * `crates/sop-core` + `crates/sop-ingestion` *(Rust 2021)*: `zip` + `quick-xml` + `calamine` + `oxidize-pdf`/`lopdf`/`image` + **Secret Scrubber** + Local Vision (`reqwest` DNS-pinned) + Command-Safe Chunker + `knowledge/domain-pack/` (`.md`/`.yaml`) + Async LocalFS/MinIO
-   * `crates/sop-memory-rag` *(Rust)*: `qdrant-client 1.20.0` + `fastembed 7.8.0` (offline local-disk) 1× RPC `query_batch` Hybrid (`bge-m3` INT8 + BM25 Full-Text + `strict_tokens`) + Rust RRF + Reranker opsional GPU + Temporal Versioning
-   * `crates/triage-engine` *(Rust)*: `Axum` + `Rig` + `rmcp` (`modelcontextprotocol/rust-sdk`) + `sqlx` 4-Stage Triage + Offline-First Local Router (+ **Jev** opsional `E1`) + Office RBAC & Immutable Audit Log + *Auto Handover Note* + *Auto SOP-Gap Detector* + **`mistral.rs` (`candle`)** / `vLLM` / `Ollama` + Langfuse OTel
-   * `web/` (`opendesign-web-portal`): Web App Mandiri berbasis OpenDesign (intranet kantor — terpisah penuh dari `ncxall.my.id/dashboard`)
-2. **Fase 2 (Continuous Self-Evaluation — Self-Hosted):** `Graphiti` bi-temporal memory, **Golden Benchmark 80–100 Kasus NCX** (`Promptfoo` + opsi `Jev Score`), *Session-Branch Git PR*, & pemisahan `Redis Cache/Queue`.
-3. **Fase 3 (Self-Hosted Knowledge Automation — Non-DB):** `Kestra/Temporal` internal untuk *SOP freshness audit* & pelaporan berkala berbasis pengetahuan (tetap **Zero Direct DB / Zero Prod Execution**).
+1. **Fase 1 (`F0`–`F4` — Core RAG, Advisory Triage & Standalone Portal — DONE):**
+   * `crates/sop-core` + `crates/sop-ingestion`: parser multimodal `.docx`/`.pdf`/`.xlsx`/`.pptx`/skrip, **Secret Scrubber**, Local Vision-LLM + pure-Rust local `ocrs`/`rten` OCR fallback (`U3`), Command-Safe Chunker, & Async LocalFS/MinIO.
+   * `crates/sop-memory-rag`: `qdrant-client 1.20.0` + `fastembed 7.8.0` offline local-disk 1× RPC `query_batch` Hybrid (`bge-m3` INT8 + BM25 + `strict_tokens`), `moka` embedding cache (`U3`), OOS Domain-Pack threshold guard (`U2`), & Temporal Versioning.
+   * `crates/triage-engine`: `Axum` + `Rig` + `rmcp` + `sqlx` 4-Stage Triage, Qwen3 `<think>` filter + native tool-calling + `ProviderChain` failover + `HybridStructuredRouter` + offline `tokenizers` + GenAI OTel spans (`U1`), Self-RAG Grounding Verifier Critic + User Feedback Loop + Episodic Distillation (`U2`), Office RBAC & Immutable Audit Hash-Chain.
+   * `web/` (`opendesign-web-portal`): Web App Mandiri intranet (terpisah penuh dari `ncxall.my.id/dashboard`) dengan Chat Triage 4-tahap, Feedback UI, serta Panel Admin lengkap (`/admin/documents`, `/admin/assets`, `/admin/gaps`, `/admin/audit`, `/admin/automation`, `/admin/feedback`, `/admin/jobs`).
+2. **Fase 2 (`F5`–`F7` — Domain Pack, Golden Evals, Hermes Loop 2 & Bi-Temporal Memory — DONE):**
+   * `knowledge/domain-pack/` + `evals/` (90 kasus golden benchmark + Promptfoo harness), `crates/hermes-eval` (`hermes-eval-daemon` + evidence-driven LLM skill synthesizer + golden regression case drafter `U3`), & F7 Bi-Temporal Memory (`0008_temporal_memory.sql` + opsional `Graphiti` sidecar).
+3. **Fase 3 & UAT On-Premises (`F8`, `U1`–`U3`, `F12` — Non-DB Automation, Durable Jobs & UAT Package — DONE):**
+   * `triage-automation` berbasis PostgreSQL `FOR UPDATE SKIP LOCKED` durable job queue (`0011_durable_jobs.sql`) + Human Approvals Queue (`0009_self_hosted_automation.sql`), serta paket UAT on-prem lengkap di [docs/runbooks/ONPREM-UAT-RUNBOOK.md](docs/runbooks/ONPREM-UAT-RUNBOOK.md) (tetap **Zero Direct DB / Zero Production Deploy** tanpa persetujuan Owner).

@@ -1,9 +1,9 @@
-# Capability Map: MO NCX SOP Triage AI (`sop-triage-ai`) — Fase 1 Core (100% Pure Rust Backend)
+# Capability Map: MO NCX SOP Triage AI (`sop-triage-ai`) — Fase 1–3, Upgrade U1–U3 & UAT (100% Pure Rust Backend)
 
 - **Design Reference:** [DESIGN.md](../DESIGN.md) (Design 2.5 — 100% Pure Rust On-Prem Siebel 16 / Oracle 12c Advisory)
 - **ADR Reference:** [ADR-001](../docs/adr/ADR-001-hybrid-python-rust-and-jev-orchestrator.md), [ADR-002](../docs/adr/ADR-002-internal-siebel16-oracle12c-zero-db-advisory-and-knowledge-automation.md), & [ADR-003](../docs/adr/ADR-003-pure-rust-backend-workspace.md)
 - **PRD Reference:** [PRD.md](../PRD.md) (PRD 2.5)
-- **Status:** Approved Phase 0 Baseline (Fase 1 of 3-Tier Progressive Rollout)
+- **Status:** Complete (`F0`–`F12` = `13/13 done` in [feature_list.json](../feature_list.json))
 
 ## Module Table
 
@@ -20,7 +20,15 @@
 sop-ingestion (Rust) ──► sop-memory-rag (Rust) ──► triage-engine-api (Rust) ──► opendesign-web-portal (OpenDesign)
 ```
 
-## Deferred Roadmap Boundary (Out of Scope for Fase 1 Specs)
+## Completed Fase 2, Fase 3, Upgrade Slices & On-Prem UAT Modules (`F5`–`F12`)
 
-- **Fase 2 (Self-Evaluation Loop — Self-Hosted):** `graphiti-temporal-memory`, `eval-loop` (`Promptfoo` + Golden Benchmark 80–100 NCX + Session-Branch Git PR), `redis-cache-queue`.
-- **Fase 3 (Self-Hosted Knowledge Automation — Non-DB):** `kestra-temporal-onprem` (*SOP freshness audit* & pelaporan berkala — tetap **Zero Direct DB / Zero Prod Execution**).
+| Module id | Feature ID | Spec | Stack / Scope |
+| :--- | :---: | :--- | :--- |
+| `domain-pack-and-evals` | `F5` | [SPEC-domain-pack-and-evals.md](SPEC-domain-pack-and-evals.md) | `knowledge/domain-pack/` (4 dok), `evals/` (90 kasus golden dataset + Promptfoo harness) |
+| `hermes-eval-loop` | `F6` | [SPEC-hermes-eval-loop.md](SPEC-hermes-eval-loop.md) | `crates/hermes-eval` (`hermes-eval-daemon`), Loop 2 sampling, clustering, isolated `git worktree` proposals |
+| `graphiti-temporal-memory` | `F7` | [SPEC-graphiti-temporal-memory.md](SPEC-graphiti-temporal-memory.md) | PG `0008_temporal_memory.sql` bi-temporal episodes/edges, MCP tool #6, optional `Graphiti` sidecar |
+| `self-hosted-automation` | `F8` | [SPEC-self-hosted-automation.md](SPEC-self-hosted-automation.md) | PG `0009_self_hosted_automation.sql`, `triage-automation` non-DB daemon, `/admin/automation` portal |
+| `u1-runtime-intelligence` | `F9` | [SPEC-u1-runtime-intelligence.md](SPEC-u1-runtime-intelligence.md) | Qwen3 `<think>` filter, native tool-calling, `ProviderChain`, `HybridStructuredRouter`, offline `tokenizers`, GenAI OTel |
+| `u2-self-rag-feedback-memory` | `F10` | [SPEC-u2-self-rag-feedback-memory.md](SPEC-u2-self-rag-feedback-memory.md) | OOS Domain-Pack floor, Self-RAG Verifier Critic, PG `0010_triage_feedback.sql` + UI, `VERDICT` episodic distillation |
+| `u3-hermes-synthesis-durable-cache-ocr` | `F11` | [SPEC-u3-hermes-synthesis-durable-cache-ocr.md](SPEC-u3-hermes-synthesis-durable-cache-ocr.md) | LLM Skill Synthesizer + regression YAML draft, PG `0011_durable_jobs.sql` (`SKIP LOCKED`), `moka` caches, pure-Rust `ocrs`/`rten` OCR |
+| `onprem-uat-and-admin-portal-u2-u3` | `F12` | [SPEC-onprem-uat-and-admin-portal-u2-u3.md](SPEC-onprem-uat-and-admin-portal-u2-u3.md) | `/admin/feedback` & `/admin/jobs` portal tabs, `infra/docker-compose.onprem.yml`, `infra/systemd/*.service`, `onprem-uat-smoke.sh`, `ONPREM-UAT-RUNBOOK.md` |

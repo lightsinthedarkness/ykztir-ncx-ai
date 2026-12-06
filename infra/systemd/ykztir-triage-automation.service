@@ -1,0 +1,30 @@
+[Unit]
+Description=MO NCX Non-DB Knowledge Automation Daemon (ykztir-ncx-ai)
+After=network-online.target ykztir-triage-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ykztir
+Group=ykztir
+WorkingDirectory=/opt/ykztir-ncx-ai
+EnvironmentFile=/etc/ykztir-ncx-ai/triage.env
+ExecStart=/opt/ykztir-ncx-ai/bin/triage-automation --workflow all --interval-secs 3600
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=30s
+
+# Least-privilege hardening (MemoryDenyWriteExecute omitted for ONNX Runtime compatibility)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadOnlyPaths=/opt/ykztir-ncx-ai /var/lib/ykztir-ncx-ai/assets
+
+[Install]
+WantedBy=multi-user.target

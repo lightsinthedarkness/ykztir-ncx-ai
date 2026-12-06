@@ -1,0 +1,31 @@
+[Unit]
+Description=MO NCX Hermes Loop 2 Continuous Evaluation Daemon (ykztir-ncx-ai)
+After=network-online.target ykztir-triage-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ykztir
+Group=ykztir
+WorkingDirectory=/opt/ykztir-ncx-ai
+EnvironmentFile=/etc/ykztir-ncx-ai/hermes.env
+ExecStart=/opt/ykztir-ncx-ai/bin/hermes-eval-daemon --interval-secs 3600 --lookback-hours 24
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=60s
+
+# Least-privilege hardening: write access scoped strictly to isolated proposal repo worktrees
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadOnlyPaths=/opt/ykztir-ncx-ai
+ReadWritePaths=/var/lib/ykztir-ncx-ai/repo
+
+[Install]
+WantedBy=multi-user.target

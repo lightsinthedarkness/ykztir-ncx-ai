@@ -1,0 +1,46 @@
+# On-Premises UAT / Intranet Foundation Stack (`F12-onprem-uat-and-admin-portal-u2-u3`)
+#
+# Provides local PostgreSQL 16 (digest-pinned, identical to CI) and Qdrant v1.20.2.
+# Rust services (`triage-api`, `triage-automation`, `hermes-eval-daemon`) run natively on
+# the host via hardened systemd units (`infra/systemd/*.service`).
+#
+# Hardening & Policy Rules:
+# - Strictly advisory / Zero Direct DB to Oracle 12c or Siebel 16 (ADR-002).
+# - All ports bound exclusively to 127.0.0.1 (reverse-proxy TLS terminates intranet traffic).
+# - Explicit pinned image tags / SHA-256 digests (zero `:latest`).
+# - Zero hardcoded secrets â€” inject via environment variables.
+# - Host-side Qdrant readiness check: `curl --fail --noproxy '*' http://127.0.0.1:6333/readyz`.
+
+services:
+  postgres:
+    image: postgres:16@sha256:e8a7960781a4aeb21928aa4565124f0e469bd27e0bcc4321d8b9102145312f84
+    container_name: ykztir-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-triage}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set strong PostgreSQL password}"
+      POSTGRES_DB: "${POSTGRES_DB:-ykztir_triage}"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.2
+    container_name: ykztir-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+volumes:
+  pg_data:
+  qdrant_data:

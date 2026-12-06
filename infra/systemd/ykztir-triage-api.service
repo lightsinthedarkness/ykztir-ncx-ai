@@ -1,0 +1,33 @@
+[Unit]
+Description=MO NCX SOP Triage Engine API & OpenDesign Portal (ykztir-ncx-ai)
+After=network-online.target
+Wants=network-online.target
+# Optional: uncomment if PostgreSQL/Qdrant are managed via local Docker Compose
+# After=docker.service
+
+[Service]
+Type=simple
+User=ykztir
+Group=ykztir
+WorkingDirectory=/opt/ykztir-ncx-ai
+EnvironmentFile=/etc/ykztir-ncx-ai/triage.env
+ExecStart=/opt/ykztir-ncx-ai/bin/triage-api
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Least-privilege hardening (zero ReadWritePaths: triage-api only reads approved assets)
+# Note: MemoryDenyWriteExecute is intentionally omitted for ONNX Runtime (fastembed/ort).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadOnlyPaths=/opt/ykztir-ncx-ai /var/lib/ykztir-ncx-ai/assets
+
+[Install]
+WantedBy=multi-user.target

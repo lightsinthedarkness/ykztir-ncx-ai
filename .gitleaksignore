@@ -3,3 +3,5 @@ bbf6f5bec3d71cc129144e4591da541dfa040c17:.agents/skills/workers-best-practices/r
 # Verified false positive: synthetic sequential-hex JWT test fixture ("0123456789abcdef" x 2) in U2 tests, replaced at HEAD with low-entropy repeat
 10b2ae3604c9ec5cdd05f3eb8a2bbd542279404f:crates/triage-engine/tests/feedback_api_test.rs:generic-api-key:59
 c8de7e883398249a5510060d625eedb1df5a51ed:crates/triage-engine/tests/verifier_test.rs:generic-api-key:281
+# Verified false positive: synthetic curl -u unit-test fixture for secret scrubber in F13 Wave 2, constructed dynamically at HEAD
+9be49ce38da245b2e99573a13bd4ef169c09fb9f:crates/sop-core/tests/scrubber_test.rs:curl-auth-user:130

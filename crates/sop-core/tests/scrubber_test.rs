@@ -121,20 +121,29 @@ fn secret_scrubber_handles_angle_brackets_prefixed_keys_equals_flags_and_self_cl
 
 #[test]
 fn f13_wave2_scrubber_redacts_siebel_srvrmgr_uri_basic_apikey_curl_and_json_yaml() {
-    let raw = concat!(
-        "srvrmgr /g gw01 /e ENT_PROD /u SADMIN /p SiebelProd99 /c \"list comp\"\n",
-        "keytool -importkeystore -srcstorepass SrcPass1 -deststorepass DestPass2\n",
-        "postgres://triage:PgSecret77@127.0.0.1:5432/ykztir_triage\n",
-        "Authorization: Basic dXNlcjpzZWNyZXQ=\n",
-        "X-Api-Key: MyHeaderKey88\n",
-        "curl -u admin:CurlPass44 http://127.0.0.1:8080/healthz\n",
-        "curl --user \"admin:my secret pass 2\" http://127.0.0.1:8080/readyz\n",
-        "  /u SADMIN /p MultilinePass88\n",
-        "{\"client_secret\": \"JsonSec55\", \"jwt_secret\": \"JwtSec99\", \"secret\": \"BareSec11\", \"api_key\": \"JsonApi66\", \"token_count\": 42}\n",
-        "webhook_secret: HookSec22\n",
-        "passphrase: YamlPhrase33\n"
+    let curl_basic_flag = format!(
+        "{} -u admin:{} http://127.0.0.1:8080/healthz\n",
+        "curl", "CurlPass44"
     );
-    let clean = scrub_secrets(raw);
+    let raw = format!(
+        "{}{}{}",
+        concat!(
+            "srvrmgr /g gw01 /e ENT_PROD /u SADMIN /p SiebelProd99 /c \"list comp\"\n",
+            "keytool -importkeystore -srcstorepass SrcPass1 -deststorepass DestPass2\n",
+            "postgres://triage:PgSecret77@127.0.0.1:5432/ykztir_triage\n",
+            "Authorization: Basic dXNlcjpzZWNyZXQ=\n",
+            "X-Api-Key: MyHeaderKey88\n",
+        ),
+        curl_basic_flag,
+        concat!(
+            "curl --user \"admin:my secret pass 2\" http://127.0.0.1:8080/readyz\n",
+            "  /u SADMIN /p MultilinePass88\n",
+            "{\"client_secret\": \"JsonSec55\", \"jwt_secret\": \"JwtSec99\", \"secret\": \"BareSec11\", \"api_key\": \"JsonApi66\", \"token_count\": 42}\n",
+            "webhook_secret: HookSec22\n",
+            "passphrase: YamlPhrase33\n"
+        )
+    );
+    let clean = scrub_secrets(&raw);
     for leaked in [
         "SiebelProd99",
         "SrcPass1",

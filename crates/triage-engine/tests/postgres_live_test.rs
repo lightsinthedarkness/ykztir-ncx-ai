@@ -1807,6 +1807,7 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
         return;
     };
     let pool = database.pool().clone();
+    let actor_id = seeded_user(&database).await;
     let wf_repo = SqlxWorkflowRepository::new(pool.clone());
     let kb_repo = SqlxKanbanRepository::new(pool.clone());
     let job_repo = triage_engine::SqlxDurableJobRepository::new(pool);
@@ -1889,7 +1890,7 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
             trigger_kind: WorkflowNodeKind::ScheduleTrigger,
             schedule_interval_secs: Some(3600),
             graph: graph.clone(),
-            updated_by: Uuid::new_v4(),
+            updated_by: actor_id,
             now,
         })
         .await
@@ -2057,7 +2058,7 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
             trigger_kind: WorkflowNodeKind::ScheduleTrigger,
             schedule_interval_secs: Some(3600),
             graph: created_wf.graph.clone(),
-            updated_by: Uuid::new_v4(),
+            updated_by: actor_id,
             now: Utc::now(),
         })
         .await
@@ -2234,7 +2235,7 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
     assert!(archived_card.archived_at.is_some());
 
     let archived_wf = wf_repo
-        .archive_workflow(wf_id, Uuid::new_v4(), Utc::now())
+        .archive_workflow(wf_id, actor_id, Utc::now())
         .await
         .expect("archive wf")
         .expect("some");

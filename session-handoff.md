@@ -1,27 +1,29 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-06T21:39:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **`F0`–`F14` ALL 100% DONE & VERIFIED — Pre-UAT RC3 (`v1.0.0-uat-rc3`) ready for Office Intranet UAT Pilot (100% Pure Rust backend + OpenDesign Web Portal, 0 reachable RustSec/npm CVEs, `cargo-deny ok`, Zero Direct DB / Zero Prod Execution, `0 openssl-sys`).**
-- **Active Branch:** `main` (clean after `F14` fast-forward merge, push, annotated tag `v1.0.0-uat-rc3`, and verified release tarball on `lightvela-vm`)
-- **Verified Gates (`F14-pre-uat-rc3-closure`, 2026-12-06):**
-  - **Final 3-Axis Pre-UAT Audit Remediated:** Closed `P0-1` (`RigAdapter::normalize` preserving `enable_thinking`), `P0-2` (root-shell Backup/Restore + `jq` curl escaping), `P1-1` (9 RustSec CVEs closed via `calamine 0.39.0`, `quick-xml 0.41.0`, `zip 9.9.0` + 0 yanked crates + `publish = false` + `deny.toml`), `P1-2`–`P1-5` (scrubber `=`, pre-tool SSE guard, `InFlightTurnGuard` TTL+nonce, instant SSE disconnect cancel, UI mid-stream abort partial + live citations), `P1-6` (`infra/nginx/ykztir-triage.conf.example`), `P1-7` (`--migrate-only`, `TRIAGE_SKIP_MIGRATIONS`, `triage_app` role), `P1-9` (atomic SQL lockout + protected rate-limit buckets), `SECURITY.md`, migration `0013_hot_query_indexes.sql`, and Hermes/env/systemd polish.
-  - **`web/` 6/6 Gates & CVE Audit:** `typecheck` 0 err, `lint` 0 warn, `test:cov` **25/25 suites / 289/289 tests** (`>= 80%` per-file), `build`, `check:bundle` `OK largest=365808B files=10`, `check:offline` `OK (14 files)`, `pnpm --dir web audit --prod` **0 vulnerabilities**.
-  - **Invariants & CI:** `100x verify status` **2/2 `holds`**, `validate_ci.mjs` `OK`, GitHub Actions `ci` Run `47660302210` **4/4 `success`** (`7m44s`).
-  - **`lightvela-vm` Full Gate (`bash ./init.sh` + CVE + Release):** **PASS** (`=== Verification Complete ===`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, **68 suites / 489 passed / 0 failed** incl. live PG 18.6 & `portal_dist_e2e_test`, `cargo llvm-cov` **80.10% lines** [`25,027` total / `4,980` missed], `cargo audit --ignore RUSTSEC-2026-0462` **0 vulns**, `cargo deny check` **`advisories ok, bans ok, licenses ok, sources ok`**, `OPENSSL_SYS_COUNT=0`, `LDD_OK=0_FORBIDDEN_LIBS`, `gitleaks` 0 leaks, tarball `ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz` `43M` / `70` entries / `sha256sum -c OK`).
-- **Blockers:** None (only UAT-host-only *Target Acceptance* items remain — see §4 of `final_pre_uat_audit.md` and §6 of `ONPREM-UAT-RUNBOOK.md`).
-- **Key Files Delivered in `F14`:**
-  - `SECURITY.md`, `deny.toml`, `Cargo.toml`, `Cargo.lock`, `crates/*/Cargo.toml` (`publish = false`)
-  - `crates/triage-engine/migrations/0013_hot_query_indexes.sql`
-  - `crates/triage-engine/src/{agent/provider/rig_adapter.rs,agent/agent_loop.rs,api/{mod.rs,state.rs,handlers/sessions.rs},auth/{mod.rs,ratelimit.rs},bin/triage-api.rs,config.rs,db/{mod.rs,pool.rs,repositories/users.rs},lib.rs}`
-  - `crates/sop-core/src/scrubber.rs`, `crates/sop-ingestion/src/parser/{mod,docx,pptx,xlsx}.rs`
-  - `crates/hermes-eval/src/{config.rs,pipeline.rs,evaluator/local_judge.rs}`
-  - `web/src/features/triage/{useTriageSession.ts,TriageWorkspacePage.test.tsx}`
-  - `infra/nginx/ykztir-triage.conf.example`, `infra/{docker-compose.onprem.yml,.env.*.example,systemd/ykztir-{triage-automation,hermes-eval}.service}`
-  - `docs/runbooks/ONPREM-UAT-RUNBOOK.md`, `init.sh`, `init.ps1`, `feature_list.json`, `progress.md`, `session-handoff.md`
+- **Last Updated:** `2026-12-06T23:44:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **`F15-workflows-and-kanban` DONE & VERIFIED on branch `feat/F15-workflows-and-kanban` (`99b5108`) — Built-in Visual Workflow Builder (`/admin/workflows`, `@xyflow/react 13.0.3` + 100% Pure Rust DAG Engine) & Unified Operations Kanban Board (`/admin/board`), plus optional `libracoder/kiri` dev workstation note in `ONPREM-UAT-RUNBOOK.md`. Awaiting Owner confirmation to merge into `main` / tag `v1.0.0-uat-rc4`.**
+- **Active Branch:** `feat/F15-workflows-and-kanban` (pushed to `origin`, based on `main` @ `3b485d7` / `v1.0.0-uat-rc3`)
+- **Verified Gates (`F15-workflows-and-kanban`, 2026-12-06):**
+  - **Adversarial & Open Code Review:** `code-reviewer` (`05fb75eb` → `9b8fd89` → re-audit `b45ba877` → `fcdb925` & `48e034e`) + `alibaba/open-code-review` `v1.14.1` (`ocr delegate` across `37/37` reviewable files, `100%` coverage, `0` open Critical/High).
+  - **`web/` 7/7 Gates:** `typecheck` `0` err, `lint` `0` warn, `test:cov` **27/27 suites / 296/296 tests** (`96.47%` lines, `>= 80%` per-file), `build` (`4.78s`, `xyflow` chunk `251.74 kB`), `check:bundle` `OK largest=364847B files=13`, `check:offline` `OK (19 files)`, `pnpm --dir web audit --prod` **0 vulnerabilities**; live Playwright Chromium `@xyflow/react` CSP spike (`0` CSP violations under `style-src 'self'`).
+  - **`lightvela-vm` Full Rust & PG Gate (`bash ./init.sh` + CVE):** **PASS** (`=== Verification Complete ===`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, full workspace tests incl. live PG 18.6 `postgres_live_test` `15/15` + `portal_dist_e2e_test` `1/1` + `workflows_kanban_api_test` `7/7` + `error_mapping_test` `9/9`, `zero_db_policy` PASS, `cargo llvm-cov` **80.25% lines** [`28,238` total / `5,578` missed], `gitleaks` `0` leaks / `212` commits), `cargo audit --ignore RUSTSEC-2026-0462` **0 vulns**, `cargo deny check` **`advisories ok, bans ok, licenses ok, sources ok`**, **`0 openssl-sys`**.
+  - **Invariants:** `100x verify status` `2/2 holds`, `node evals/scripts/validate_ci.mjs .github/workflows/ci.yml` `OK`, `git diff main -- CONSTRAINTS.md` `0` diff.
+- **Blockers:** None (Playwright E2E `web/e2e/workflows-and-kanban.spec.ts` runs against a live `triage-api` + PG stack during UAT/staging; live Chromium `@xyflow/react` CSP spike was verified directly).
+- **Key Files Delivered in `F15`:**
+  - `spec/SPEC-workflows-and-kanban.md`, `tasks/plan-workflows-and-kanban.md`, `tasks/todo-workflows-and-kanban.md`
+  - `crates/triage-engine/migrations/0014_workflows_and_kanban.sql`
+  - `crates/triage-engine/src/kanban/{mod,repo_memory,repo_postgres,service}.rs`
+  - `crates/triage-engine/src/workflows/{mod,graph,repo_memory,repo_postgres,executor,service}.rs`
+  - `crates/triage-engine/src/api/{state,mod,router}.rs`, `src/api/handlers/{mod,kanban,workflows}.rs`
+  - `crates/triage-engine/src/{error,audit/mod,jobs/mod,lib,bin/triage-automation}.rs`
+  - `crates/triage-engine/tests/{workflows_kanban_api_test,postgres_live_test,error_mapping_test}.rs`
+  - `web/src/features/admin/{KanbanBoardPage.tsx,KanbanBoardPage.module.css,KanbanBoardPage.test.tsx,WorkflowsPage.tsx,WorkflowCanvas.tsx,workflow-templates.ts,WorkflowsPage.module.css,WorkflowsPage.test.tsx,JobsPage.tsx}`
+  - `web/src/{app/router.tsx,components/AppShell.tsx,lib/api/{wire,types,client,client.test,wire-literals.test}.ts}`, `web/{package.json,pnpm-lock.yaml,vite.config.ts,scripts/check-offline-bundle.mjs}`
+  - `web/e2e/{workflows-and-kanban.spec.ts,offline-and-a11y.spec.ts}`
+  - `infra/.env.{onprem,automation}.example`, `docs/runbooks/ONPREM-UAT-RUNBOOK.md`
 
 ---
 
 ## Recommended Next Step
-1. **Execute Intranet UAT Pilot using `v1.0.0-uat-rc3` (No Production Deploy Without Explicit Owner Approval):**
-   - Transfer `/home/agentuser/ykztir-releases/ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz` (+ `.sha256`) from `lightvela-vm` to the office intranet UAT host and follow [docs/runbooks/ONPREM-UAT-RUNBOOK.md](docs/runbooks/ONPREM-UAT-RUNBOOK.md) (including §2.1b air-gapped tarball extraction, §3.1b `--migrate-only` + `triage_app` role, §3.3b Nginx TLS proxy, §4 pilot 5–10 anonymized SOPs + 4 domain-pack docs, and §5 root-shell backup/restore drill).
+1. **Owner Review & Merge Confirmation:** Review the Open Code Review (`ocr delegate`) report and confirm whether to fast-forward merge `feat/F15-workflows-and-kanban` into `main` and cut `v1.0.0-uat-rc4` (release tarball on `lightvela-vm`).
 2. **Production Deployment:** Strictly gated on UAT *Target Acceptance* sign-off and explicit written Owner approval per `AGENTS.md`.

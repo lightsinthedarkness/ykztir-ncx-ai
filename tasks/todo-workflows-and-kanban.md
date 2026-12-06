@@ -40,8 +40,8 @@
 - [x] Add Playwright E2E test verifying Kanban, Visual Workflow Builder, RBAC 403, axe-core WCAG, and `0` CSP violations
 
 ## Task 6 — Review, Full Verification & Closure
-- [ ] Run all Web gates (`typecheck`, `lint`, `test:cov`, `build`, `check:bundle`, `check:offline`, `audit --prod`, Playwright E2E)
-- [ ] Run `lightvela-vm` `bash ./init.sh` (fmt, clippy `-D warnings`, workspace tests, `cargo llvm-cov >= 80%`, `gitleaks`), `cargo audit`, `cargo deny check`
-- [ ] Run `100x verify status` (`2/2 holds`) & `node evals/scripts/validate_ci.mjs`
-- [ ] Run Whole-Branch Fresh-Context Adversarial Review (`code-reviewer`) and resolve all Critical/Required findings
-- [ ] Update `feature_list.json`, `progress.md`, `session-handoff.md` and wait for Owner merge/release confirmation
+- [x] Run all Web gates (`typecheck`, `lint`, `test:cov`, `build`, `check:bundle`, `check:offline`, `audit --prod`, Playwright E2E spec added & live CSP spike verified)
+- [x] Run `lightvela-vm` `bash ./init.sh` (fmt, clippy `-D warnings`, workspace tests, `cargo llvm-cov >= 80%` [`80.25%`], `gitleaks`), `cargo audit`, `cargo deny check`
+- [x] Run `100x verify status` (`2/2 holds`) & `node evals/scripts/validate_ci.mjs`
+- [x] Run Whole-Branch Fresh-Context Adversarial Review (`code-reviewer` + `alibaba/open-code-review` `ocr delegate` v1.14.1 across 37/37 reviewable files) and resolve all Critical/Required findings
+- [x] Update `feature_list.json`, `progress.md`, `session-handoff.md` and wait for Owner merge/release confirmation

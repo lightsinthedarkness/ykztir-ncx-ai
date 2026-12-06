@@ -484,3 +484,87 @@ async fn admin_jobs_api_enforces_rbac_pagination_conflict_and_audited_requeue() 
     assert_eq!(ev.detail["job_id"], j1.job_id.to_string());
     assert_eq!(ev.detail["previous_status"], "dead_letter");
 }
+
+#[tokio::test]
+async fn f13_has_completed_key_automation_config_and_16mib_ingest_body_limit() {
+    // 1. AutomationConfig boots without TRIAGE_JWT_SECRET and redacts Debug.
+    let cfg = triage_engine::AutomationConfig::from_env(|k| match k {
+        "TRIAGE_DATABASE_URL" => Some("postgres://u:secret@127.0.0.1:5432/db".to_string()),
+        _ => None,
+    })
+    .expect("automation config must not require JWT secret");
+    assert!(!format!("{cfg:?}").contains("secret"));
+
+    // 2. has_completed_key detects completed schedule bucket jobs.
+    let repo = InMemoryDurableJobRepository::new();
+    let now = Utc::now();
+    assert!(!repo
+        .has_completed_key(DurableJobKind::SopFreshnessAudit, "sop_freshness_audit:42")
+        .await
+        .expect("check before"));
+    let job = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::SopFreshnessAudit,
+            idempotency_key: "sop_freshness_audit:42".to_string(),
+            payload: serde_json::json!({}),
+            priority: 0,
+            max_attempts: 3,
+            run_after: now,
+            now,
+        })
+        .await
+        .expect("enqueue")
+        .job;
+    let claimed = repo
+        .claim_next("w1", &[DurableJobKind::SopFreshnessAudit], 60, now)
+        .await
+        .expect("claim")
+        .expect("job");
+    assert_eq!(claimed.job_id, job.job_id);
+    assert!(repo
+        .complete(claimed.job_id, "w1", claimed.attempts, now)
+        .await
+        .expect("complete"));
+    assert!(repo
+        .has_completed_key(DurableJobKind::SopFreshnessAudit, "sop_freshness_audit:42")
+        .await
+        .expect("check after"));
+
+    // 3. Route-scoped 16 MiB body cap on /api/v1/admin/ingest-results vs 1 MiB global cap.
+    let (app, _jobs, _audit, _office_tok, admin_tok) = build_app();
+    let two_mib_payload = format!("{{\"pad\":\"{}\"}}", "a".repeat(2 * 1024 * 1024));
+
+    // Global 1 MiB cap blocks 2 MiB on /api/v1/auth/login -> 413 PAYLOAD_TOO_LARGE
+    let resp_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(two_mib_payload.clone()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp_login.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // /api/v1/admin/ingest-results allows >1 MiB (up to 16 MiB) past DefaultBodyLimit -> 400 (NOT 413)
+    let resp_ingest = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/ingest-results")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::from(two_mib_payload))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_ne!(
+        resp_ingest.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "ingest-results must allow >1 MiB payloads up to 16 MiB"
+    );
+}

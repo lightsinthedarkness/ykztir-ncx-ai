@@ -32,6 +32,7 @@ sop-memory-rag = { path = "../sop-memory-rag" }
 sqlx.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

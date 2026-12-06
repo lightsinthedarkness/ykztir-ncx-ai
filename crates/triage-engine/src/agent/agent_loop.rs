@@ -665,6 +665,10 @@ pub struct AgentLoop {
     session_tokens: u32,
     /// Authenticated caller attributed to every TOOL_RECEIPT written by this loop.
     actor: Option<Uuid>,
+    /// Authenticated caller role used to filter advertised admin-only tool schemas.
+    caller_role: Option<crate::auth::rbac::Role>,
+    /// Disables tool advertisements for stages/turns where tool calls are unnecessary.
+    tools_disabled: bool,
     /// Optional `<immutable_soul>` + `<segment_skill>` prefix prepended before `SYSTEM_FRAME_RULE`.
     system_prefix: Option<String>,
 }
@@ -696,6 +700,8 @@ impl AgentLoop {
             next_turn_index: 0,
             session_tokens: 0,
             actor: None,
+            caller_role: None,
+            tools_disabled: false,
             system_prefix: None,
         })
     }
@@ -703,6 +709,18 @@ impl AgentLoop {
     /// Attributes every TOOL_RECEIPT written by this loop to the authenticated caller.
     pub fn with_actor(mut self, actor_user_id: Uuid) -> Self {
         self.actor = Some(actor_user_id);
+        self
+    }
+
+    /// Sets the caller role so admin-only tools are never advertised to `user_kantor`.
+    pub fn with_role(mut self, role: crate::auth::rbac::Role) -> Self {
+        self.caller_role = Some(role);
+        self
+    }
+
+    /// Explicitly disables tool advertisements for turns that only acknowledge or summarize.
+    pub fn with_tools_disabled(mut self, disabled: bool) -> Self {
+        self.tools_disabled = disabled;
         self
     }
 
@@ -824,12 +842,16 @@ impl AgentLoop {
     }
 
     fn openai_tools_for_stage(&self, stage: TriageStage) -> Vec<OpenAiToolDef> {
-        if stage == TriageStage::Interview {
+        if self.tools_disabled || matches!(stage, TriageStage::Interview | TriageStage::Verdict) {
             return Vec::new();
         }
+        let hide_admin_tools = self.caller_role == Some(crate::auth::rbac::Role::UserKantor);
         self.parser
             .specs()
             .iter()
+            .filter(|spec| {
+                !(hide_admin_tools && spec.name == crate::mcp::registry::TOOL_DOCUMENT_LIST)
+            })
             .map(|spec| {
                 OpenAiToolDef::function(
                     spec.name.clone(),
@@ -1059,6 +1081,15 @@ impl AgentLoop {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     let observation = error.to_observation("tool_call");
+                    // Preserve strict user/assistant alternation before pushing tool observation.
+                    self.push_turn(
+                        input.stage,
+                        TurnRole::Assistant,
+                        reply.clone(),
+                        None,
+                        None,
+                        Vec::new(),
+                    );
                     self.push_turn(
                         input.stage,
                         TurnRole::Tool,
@@ -1105,6 +1136,14 @@ impl AgentLoop {
                         );
                         self.push_turn(
                             input.stage,
+                            TurnRole::Assistant,
+                            format!("Memanggil alat `{}`.", attribute_value(&call.name)),
+                            Some(call.name.clone()),
+                            None,
+                            Vec::new(),
+                        );
+                        self.push_turn(
+                            input.stage,
                             TurnRole::Tool,
                             render_observation(&observation),
                             Some(call.name.clone()),
@@ -1144,6 +1183,16 @@ impl AgentLoop {
                     let result = self.tools.execute(&call).await;
                     steps = steps.saturating_add(1);
                     let duration_ms = self.clock.now_ms().saturating_sub(tool_started);
+                    // Record the assistant's tool invocation before pushing the tool observation
+                    // so multi-step chat templates never see consecutive `role: "user"` messages.
+                    self.push_turn(
+                        input.stage,
+                        TurnRole::Assistant,
+                        format!("Memanggil alat `{}`.", attribute_value(&call.name)),
+                        Some(call.name.clone()),
+                        None,
+                        Vec::new(),
+                    );
                     match result {
                         Ok(tool_result) => {
                             let scrubbed_full = scrub_secrets(&tool_result.text);

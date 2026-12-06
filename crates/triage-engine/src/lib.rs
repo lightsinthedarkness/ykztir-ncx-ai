@@ -62,9 +62,9 @@ pub use auth::ratelimit::RateLimiter;
 pub use auth::rbac::{Principal, Role};
 pub use auth::AuthService;
 pub use config::{
-    AgentLoopConfig, LockoutConfig, RateLimitConfig, TriageConfig, DEFAULT_JWT_AUDIENCE,
-    DEFAULT_JWT_ISSUER, MAX_ACCESS_TOKEN_TTL_SECS, MAX_REFRESH_TOKEN_TTL_SECS,
-    MIN_JWT_SECRET_BYTES,
+    AgentLoopConfig, AutomationConfig, LockoutConfig, RateLimitConfig, TriageConfig,
+    DEFAULT_JWT_AUDIENCE, DEFAULT_JWT_ISSUER, MAX_ACCESS_TOKEN_TTL_SECS,
+    MAX_REFRESH_TOKEN_TTL_SECS, MIN_JWT_SECRET_BYTES,
 };
 pub use db::pool::Database;
 pub use db::repositories::assets::{
@@ -111,7 +111,7 @@ pub use jobs::{
     retry_backoff_secs, scrub_json_value, DurableJobFilter, DurableJobKind, DurableJobPage,
     DurableJobRecord, DurableJobRepository, DurableJobStatus, EnqueueJobInput, EnqueueJobOutcome,
     InMemoryDurableJobRepository, SqlxDurableJobRepository, DEFAULT_JOB_LEASE_SECS,
-    DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE, MAX_JOB_PAYLOAD_BYTES,
+    DEFAULT_JOB_MAX_ATTEMPTS, HERMES_JOB_LEASE_SECS, MAX_JOBS_PER_CYCLE, MAX_JOB_PAYLOAD_BYTES,
 };
 pub use mcp::{
     run_mcp, tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry, TriageMcpServer,
@@ -127,6 +127,8 @@ pub use state::{
     SlotPatch, StageNotice, StageSignal, StateMachine, StateMachineConfig, StructuredRouter,
     Transition, TriageSlots, TriageStage, TriageState, VerdictKind, MAX_ROUTER_INPUT_CHARS,
 };
+
+pub use telemetry::init_logging;
 
 /// Crate/binary identity used in logs, traces and the health payload.
 pub const APP_NAME: &str = "triage-engine";

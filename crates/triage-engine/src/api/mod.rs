@@ -53,6 +53,7 @@ pub const BGE_MODEL_PATH_ENV: &str = "TRIAGE_BGE_MODEL_PATH";
 pub const BGE_TOKENIZER_DIR_ENV: &str = "TRIAGE_BGE_TOKENIZER_DIR";
 pub const RERANKER_MODEL_PATH_ENV: &str = "TRIAGE_RERANKER_MODEL_PATH";
 pub const RERANKER_TOKENIZER_DIR_ENV: &str = "TRIAGE_RERANKER_TOKENIZER_DIR";
+pub const MIN_RERANK_SCORE_ENV: &str = "TRIAGE_MIN_RERANK_SCORE";
 pub const MODEL_BASE_URL_ENV: &str = "TRIAGE_MODEL_BASE_URL";
 pub const MODEL_NAME_ENV: &str = "TRIAGE_MODEL_NAME";
 pub const MODEL_API_KEY_ENV: &str = "TRIAGE_MODEL_API_KEY";
@@ -350,6 +351,7 @@ pub(crate) struct RetrievalEnv {
     pub bge_tokenizer_dir: Option<String>,
     pub reranker_model_path: Option<String>,
     pub reranker_tokenizer_dir: Option<String>,
+    pub min_rerank_score: Option<String>,
 }
 
 impl std::fmt::Debug for RetrievalEnv {
@@ -364,6 +366,7 @@ impl std::fmt::Debug for RetrievalEnv {
             .field("bge_tokenizer_dir", &self.bge_tokenizer_dir)
             .field("reranker_model_path", &self.reranker_model_path)
             .field("reranker_tokenizer_dir", &self.reranker_tokenizer_dir)
+            .field("min_rerank_score", &self.min_rerank_score)
             .finish()
     }
 }
@@ -377,6 +380,7 @@ impl RetrievalEnv {
             bge_tokenizer_dir: env_nonempty(BGE_TOKENIZER_DIR_ENV),
             reranker_model_path: env_nonempty(RERANKER_MODEL_PATH_ENV),
             reranker_tokenizer_dir: env_nonempty(RERANKER_TOKENIZER_DIR_ENV),
+            min_rerank_score: env_nonempty(MIN_RERANK_SCORE_ENV),
         }
     }
 }
@@ -466,10 +470,30 @@ pub(crate) fn build_retrieval_stack_from(
         ));
     };
     crate::http_client::validate_local_service_url(&url)?;
+    let parsed_min_rerank_score = match env.min_rerank_score.as_deref() {
+        Some(raw) => {
+            let value = raw.trim().parse::<f32>().map_err(|_| {
+                config_invalid("TRIAGE_MIN_RERANK_SCORE must be a finite floating-point number")
+            })?;
+            if !value.is_finite() {
+                return Err(config_invalid(
+                    "TRIAGE_MIN_RERANK_SCORE must be a finite floating-point number",
+                ));
+            }
+            Some(value)
+        }
+        None => None,
+    };
     let reranker = configure_reranker(reranker_model, reranker_tokenizer)?;
+    let min_rerank_score = if reranker.is_some() {
+        Some(parsed_min_rerank_score.unwrap_or(0.0))
+    } else {
+        None
+    };
     let memory_config = SopMemoryConfig {
         qdrant_url: url,
         api_key: env.qdrant_api_key.clone(),
+        min_rerank_score,
         ..SopMemoryConfig::default()
     };
     let transport = Arc::new(QdrantGrpcTransport::connect(&memory_config).map_err(|_| {
@@ -513,6 +537,61 @@ pub(crate) fn build_retrieval_stack_from(
     let store = QdrantSopStore::new(memory_config, transport, embedder)
         .map_err(|_| config_invalid("failed to build the Qdrant vector store"))?;
     Ok((retriever, Arc::new(store)))
+}
+
+/// Zero-ONNX embedder stub for metadata-only daemons (`triage-automation`) that only read
+/// Qdrant document versions (`active_version`) and never compute dense embeddings (F13 P1-14).
+struct NoopDenseEmbedder;
+
+#[async_trait::async_trait]
+impl DenseEmbedder for NoopDenseEmbedder {
+    fn dimension(&self) -> usize {
+        sop_memory_rag::DEFAULT_BGE_M3_DIM
+    }
+
+    fn max_length(&self) -> usize {
+        sop_memory_rag::MAX_MODEL_CONTEXT_LENGTH
+    }
+
+    async fn embed(
+        &self,
+        _texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, sop_memory_rag::SopMemoryError> {
+        Err(sop_memory_rag::SopMemoryError::new(
+            sop_memory_rag::SopMemoryErrorCode::ModelLoadFailed,
+            "NoopDenseEmbedder does not support embedding; use triage-api for ingest/search",
+        ))
+    }
+}
+
+/// Builds a lightweight Qdrant version-reader store without loading BGE-M3 ONNX weights.
+/// Falls back to `NoopVectorStore` when `TRIAGE_QDRANT_URL` is unset.
+pub fn build_qdrant_version_store() -> Result<Arc<dyn SopVectorStore>, TriageError> {
+    build_qdrant_version_store_from(
+        env_nonempty(QDRANT_URL_ENV).as_deref(),
+        env_nonempty(QDRANT_API_KEY_ENV),
+    )
+}
+
+pub(crate) fn build_qdrant_version_store_from(
+    qdrant_url: Option<&str>,
+    qdrant_api_key: Option<String>,
+) -> Result<Arc<dyn SopVectorStore>, TriageError> {
+    let Some(url) = qdrant_url else {
+        return Ok(Arc::new(state::NoopVectorStore));
+    };
+    crate::http_client::validate_local_service_url(url)?;
+    let memory_config = SopMemoryConfig {
+        qdrant_url: url.to_string(),
+        api_key: qdrant_api_key,
+        ..SopMemoryConfig::default()
+    };
+    let transport = Arc::new(QdrantGrpcTransport::connect(&memory_config).map_err(|_| {
+        config_invalid("failed to configure the Qdrant gRPC transport for automation")
+    })?);
+    let store = QdrantSopStore::new(memory_config, transport, Arc::new(NoopDenseEmbedder))
+        .map_err(|_| config_invalid("failed to build the Qdrant version store"))?;
+    Ok(Arc::new(store))
 }
 
 /// The router is exposed for tests and for embedding the API in another process.
@@ -596,6 +675,28 @@ mod tests {
     fn a_reranker_model_that_cannot_load_fails_closed() {
         assert!(matches!(
             configure_reranker(Some("/nonexistent/reranker.onnx"), Some("/nonexistent")),
+            Err(error) if error.code == TriageErrorCode::ConfigInvalid
+        ));
+    }
+
+    #[test]
+    fn f13_qdrant_version_store_and_min_rerank_score_validation() {
+        // Zero-ONNX version store works without BGE-M3 and blocks public/IMDS URLs.
+        assert!(super::build_qdrant_version_store_from(None, None).is_ok());
+        assert!(
+            super::build_qdrant_version_store_from(Some("http://127.0.0.1:6334"), None).is_ok()
+        );
+        assert!(super::build_qdrant_version_store_from(Some("http://8.8.8.8:6334"), None).is_err());
+
+        let bad_rerank_env = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            bge_model_path: Some("/nonexistent/model.onnx".to_string()),
+            bge_tokenizer_dir: Some("/nonexistent".to_string()),
+            min_rerank_score: Some("NaN".to_string()),
+            ..RetrievalEnv::default()
+        };
+        assert!(matches!(
+            build_retrieval_stack_from(&bad_rerank_env),
             Err(error) if error.code == TriageErrorCode::ConfigInvalid
         ));
     }

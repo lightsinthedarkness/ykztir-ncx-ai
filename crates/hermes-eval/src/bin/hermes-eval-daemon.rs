@@ -16,8 +16,8 @@ use hermes_eval::{
 use triage_engine::db::pool::{Database, DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
 use triage_engine::{
     DurableJobKind, DurableJobRepository, EnqueueJobInput, JevClient, SqlxDurableJobRepository,
-    SqlxHermesRepository, TriageError, TriageErrorCode, DEFAULT_JOB_LEASE_SECS,
-    DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
+    SqlxHermesRepository, TriageError, TriageErrorCode, DEFAULT_JOB_MAX_ATTEMPTS,
+    HERMES_JOB_LEASE_SECS, MAX_JOBS_PER_CYCLE,
 };
 
 #[derive(Debug, Parser)]
@@ -27,9 +27,13 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     once: bool,
 
-    /// Periodic interval in seconds (minimum 60) when not using --once.
+    /// Periodic schedule bucket interval in seconds (minimum 60) when not using --once.
     #[arg(long, default_value_t = 300)]
     interval_secs: u64,
+
+    /// Queue poll interval in seconds (5..=300) for fast retry and manual requeue pickup.
+    #[arg(long, default_value_t = 15)]
+    poll_secs: u64,
 
     /// Lookback window in hours for fetching completed sessions.
     #[arg(long, default_value_t = 24)]
@@ -41,6 +45,12 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         return Err(TriageError::new(
             TriageErrorCode::ConfigInvalid,
             format!("--interval-secs must be >= {MIN_INTERVAL_SECS}"),
+        ));
+    }
+    if !(5..=300).contains(&cli.poll_secs) {
+        return Err(TriageError::new(
+            TriageErrorCode::ConfigInvalid,
+            "--poll-secs must be within 5..=300",
         ));
     }
     let cfg = HermesConfig::from_env(|k| std::env::var(k).ok())?;
@@ -140,24 +150,30 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
     loop {
         let cycle_now = Utc::now();
         let bucket = cycle_now.timestamp() / bucket_secs;
-        let _ = job_repo
-            .enqueue(EnqueueJobInput {
-                job_kind: DurableJobKind::HermesEvalCycle,
-                idempotency_key: format!("hermes_eval_cycle:{bucket}"),
-                payload: serde_json::json!({ "lookback_hours": default_lookback_hours }),
-                priority: 0,
-                max_attempts: DEFAULT_JOB_MAX_ATTEMPTS,
-                run_after: cycle_now,
-                now: cycle_now,
-            })
-            .await?;
+        let idempotency_key = format!("hermes_eval_cycle:{bucket}");
+        if !job_repo
+            .has_completed_key(DurableJobKind::HermesEvalCycle, &idempotency_key)
+            .await?
+        {
+            let _ = job_repo
+                .enqueue(EnqueueJobInput {
+                    job_kind: DurableJobKind::HermesEvalCycle,
+                    idempotency_key,
+                    payload: serde_json::json!({ "lookback_hours": default_lookback_hours }),
+                    priority: 0,
+                    max_attempts: DEFAULT_JOB_MAX_ATTEMPTS,
+                    run_after: cycle_now,
+                    now: cycle_now,
+                })
+                .await?;
+        }
 
         for _ in 0..MAX_JOBS_PER_CYCLE {
             let Some(claimed) = job_repo
                 .claim_next(
                     &worker_id,
                     &allowed_kinds,
-                    DEFAULT_JOB_LEASE_SECS,
+                    HERMES_JOB_LEASE_SECS,
                     Utc::now(),
                 )
                 .await?
@@ -219,7 +235,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             return Ok(());
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(cli.interval_secs)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(cli.poll_secs)) => {}
             _ = daemon_shutdown_signal() => {
                 tracing::info!("received shutdown signal, exiting hermes-eval-daemon");
                 return Ok(());
@@ -252,6 +268,7 @@ async fn daemon_shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    triage_engine::init_logging();
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,

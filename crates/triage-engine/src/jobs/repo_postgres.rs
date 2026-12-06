@@ -382,4 +382,23 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         tx.commit().await.map_err(db_err)?;
         row_to_record(&updated)
     }
+
+    async fn has_completed_key(
+        &self,
+        job_kind: DurableJobKind,
+        idempotency_key: &str,
+    ) -> Result<bool, TriageError> {
+        let key = idempotency_key.trim();
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM durable_jobs \
+             WHERE job_kind = $1 AND idempotency_key = $2 AND status = 'completed' \
+             LIMIT 1",
+        )
+        .bind(job_kind.as_str())
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(found.is_some())
+    }
 }

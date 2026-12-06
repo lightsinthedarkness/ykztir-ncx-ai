@@ -719,3 +719,69 @@ impl TriageConfig {
         Ok(())
     }
 }
+
+/// Least-privilege configuration for `triage-automation` (`F13` P1-14): requires only
+/// PostgreSQL and optional Graphiti sidecar settings — never requires `TRIAGE_JWT_SECRET`.
+pub struct AutomationConfig {
+    pub database_url: String,
+    pub graphiti: GraphitiConfig,
+}
+
+impl fmt::Debug for AutomationConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutomationConfig")
+            .field("database_url", &"<REDACTED>")
+            .field("graphiti", &self.graphiti)
+            .finish()
+    }
+}
+
+impl AutomationConfig {
+    pub fn from_process_env() -> Result<Self, TriageError> {
+        Self::from_env(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_env<F>(get: F) -> Result<Self, TriageError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let database_url = match get("TRIAGE_DATABASE_URL").or_else(|| get("DATABASE_URL")) {
+            Some(v) if !v.trim().is_empty() => v,
+            _ => {
+                return Err(invalid_config(
+                    "TRIAGE_DATABASE_URL or DATABASE_URL is required",
+                ));
+            }
+        };
+        let graphiti_timeout_ms = match get("TRIAGE_GRAPHITI_TIMEOUT_MS") {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map_err(|_| {
+                invalid_config("TRIAGE_GRAPHITI_TIMEOUT_MS must be an unsigned integer")
+            })?,
+            _ => crate::memory::DEFAULT_GRAPHITI_TIMEOUT_MS,
+        };
+        let graphiti = GraphitiConfig {
+            base_url: get("TRIAGE_GRAPHITI_BASE_URL").filter(|v| !v.trim().is_empty()),
+            api_key: get("TRIAGE_GRAPHITI_API_KEY").filter(|v| !v.trim().is_empty()),
+            timeout_ms: graphiti_timeout_ms,
+            group_id: get("TRIAGE_GRAPHITI_GROUP_ID")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| crate::memory::DEFAULT_GRAPHITI_GROUP_ID.to_string()),
+        };
+        let cfg = Self {
+            database_url,
+            graphiti,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), TriageError> {
+        validate_url(
+            "TRIAGE_DATABASE_URL",
+            &self.database_url,
+            &["postgres://", "postgresql://"],
+        )?;
+        self.graphiti.validate()?;
+        Ok(())
+    }
+}

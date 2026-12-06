@@ -50,6 +50,7 @@ export function AutomationPage() {
   const [failure, setFailure] = useState<StreamFailure | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const generation = useRef(0);
+  const inFlightAction = useRef(false);
 
   const loadAll = useCallback(async () => {
     const reqGen = ++generation.current;
@@ -111,19 +112,29 @@ export function AutomationPage() {
   };
 
   const decideApproval = async (approvalId: string, decision: AssetReviewDecision) => {
-    if (reviewingId !== null) {
+    if (inFlightAction.current || reviewingId !== null) {
       return;
     }
+    inFlightAction.current = true;
+    const reqGen = generation.current;
     setReviewingId(approvalId);
     setFailure(null);
     setNotice(null);
     try {
       const updated = await api.reviewAutomationApproval(approvalId, decision, notes[approvalId]);
+      if (generation.current !== reqGen) {
+        return;
+      }
       setApprovals((prev) =>
-        prev.map((item) => (item.approval_id === approvalId ? updated : item)),
+        approvalFilter === "pending"
+          ? prev.filter((item) => item.approval_id !== approvalId)
+          : prev.map((item) => (item.approval_id === approvalId ? updated : item)),
       );
       setNotice("Draft otomasi " + APPROVAL_LABEL[updated.status].toLowerCase() + ".");
     } catch (error) {
+      if (generation.current !== reqGen) {
+        return;
+      }
       if (error instanceof ApiError && error.code === "REVIEW_CONFLICT") {
         await loadAll();
         setFailure(toFailure(error));
@@ -131,24 +142,33 @@ export function AutomationPage() {
         setFailure(toFailure(error));
       }
     } finally {
+      inFlightAction.current = false;
       setReviewingId(null);
     }
   };
 
   const decideProposal = async (proposalId: string, decision: AssetReviewDecision) => {
-    if (reviewingId !== null) {
+    if (inFlightAction.current || reviewingId !== null) {
       return;
     }
+    inFlightAction.current = true;
+    const reqGen = generation.current;
     setReviewingId(proposalId);
     setFailure(null);
     setNotice(null);
     try {
       const updated = await api.reviewSkillProposal(proposalId, decision, notes[proposalId]);
+      if (generation.current !== reqGen) {
+        return;
+      }
       setProposals((prev) =>
         prev.map((item) => (item.proposal_id === proposalId ? updated : item)),
       );
       setNotice("Usulan skill " + updated.target_path + " berstatus " + updated.status + ".");
     } catch (error) {
+      if (generation.current !== reqGen) {
+        return;
+      }
       if (error instanceof ApiError && error.code === "PROPOSAL_REVIEW_CONFLICT") {
         await loadAll();
         setFailure(toFailure(error));
@@ -156,6 +176,7 @@ export function AutomationPage() {
         setFailure(toFailure(error));
       }
     } finally {
+      inFlightAction.current = false;
       setReviewingId(null);
     }
   };
@@ -165,12 +186,12 @@ export function AutomationPage() {
       <h1>Otomasi Pengetahuan, Approval Queue &amp; Memori Bi-Temporal</h1>
 
       {failure !== null ? (
-        <div role="alert" className={adminStyles.alert}>
+        <div role="alert" className={`${adminStyles.banner} ${adminStyles.bannerError}`}>
           {failureText(failure)}
         </div>
       ) : null}
       {notice !== null ? (
-        <div role="status" className={adminStyles.notice}>
+        <div role="status" className={`${adminStyles.banner} ${adminStyles.bannerOk}`}>
           {notice}
         </div>
       ) : null}

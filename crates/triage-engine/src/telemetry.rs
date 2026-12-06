@@ -338,3 +338,15 @@ pub fn verifier_span_attributes(
         ("verifier.duration_ms".to_string(), duration_ms.to_string()),
     ])
 }
+
+/// Initializes a structured stderr `tracing_subscriber` honoring `RUST_LOG` (default `info`).
+/// Idempotent: safe to call multiple times in tests or binaries.
+pub fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+}

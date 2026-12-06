@@ -172,7 +172,10 @@ describe("AutomationPage", () => {
     await waitFor(() => {
       expect(api.reviewAutomationApproval).toHaveBeenCalledWith("app-1", "approved", "Sudah dicek");
     });
-    expect(await screen.findByText("Catatan review: Sudah dicek")).toBeTruthy();
+    expect(await screen.findByText("Tidak ada draft otomasi pada status ini.")).toBeTruthy();
+    const statusBanner = screen.getByRole("status");
+    expect(statusBanner.textContent).toContain("Draft otomasi disetujui.");
+    expect(statusBanner.className).toContain("banner");
 
     fireEvent.change(screen.getByLabelText("Catatan proposal hermes/ebis-fix-1"), {
       target: { value: "Mantap" },

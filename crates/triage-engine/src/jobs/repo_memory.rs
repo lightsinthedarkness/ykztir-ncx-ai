@@ -302,4 +302,21 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
         job.updated_at = now;
         Ok(job.clone())
     }
+
+    async fn has_completed_key(
+        &self,
+        job_kind: DurableJobKind,
+        idempotency_key: &str,
+    ) -> Result<bool, TriageError> {
+        let key = idempotency_key.trim();
+        let guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(guard.iter().any(|j| {
+            j.job_kind == job_kind
+                && j.idempotency_key == key
+                && j.status == DurableJobStatus::Completed
+        }))
+    }
 }

@@ -8,14 +8,15 @@ Type=simple
 User=ykztir
 Group=ykztir
 WorkingDirectory=/opt/ykztir-ncx-ai
-EnvironmentFile=/etc/ykztir-ncx-ai/triage.env
-ExecStart=/opt/ykztir-ncx-ai/bin/triage-automation --workflow all --interval-secs 3600
+EnvironmentFile=/etc/ykztir-ncx-ai/automation.env
+ExecStart=/opt/ykztir-ncx-ai/bin/triage-automation --workflow all --interval-secs 3600 --poll-secs 15
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
 
-# Least-privilege hardening (MemoryDenyWriteExecute omitted for ONNX Runtime compatibility)
+# Least-privilege hardening (zero ONNX Runtime in triage-automation -> MemoryDenyWriteExecute safe)
 NoNewPrivileges=true
+MemoryDenyWriteExecute=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true

@@ -16,6 +16,8 @@ use crate::api::static_portal;
 
 /// Global JSON body cap; the session handler narrows `content`/`log_paste` further.
 pub const MAX_JSON_BODY_BYTES: usize = 1024 * 1024;
+/// Route-scoped body cap for `/api/v1/admin/ingest-results` (SOP chunk batches up to 16 MiB).
+pub const MAX_INGEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 pub const MAX_REQUEST_ID_BYTES: usize = 128;
 
@@ -48,8 +50,11 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/sessions/{session_id}/feedback",
             get(feedback::list_session_feedback).post(feedback::submit_session_feedback),
         )
-        // Task 5/6 admin surface.
-        .route("/api/v1/admin/ingest-results", post(admin::register_ingest))
+        // Task 5/6 admin surface (route-scoped 16 MiB body cap for SOP ingest payloads).
+        .route(
+            "/api/v1/admin/ingest-results",
+            post(admin::register_ingest).layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES)),
+        )
         .route("/api/v1/admin/documents", get(admin::list_documents))
         .route(
             "/api/v1/admin/documents/similar",

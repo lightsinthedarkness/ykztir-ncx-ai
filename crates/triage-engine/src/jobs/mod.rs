@@ -20,6 +20,8 @@ pub use repo_postgres::SqlxDurableJobRepository;
 
 pub const MAX_JOBS_PER_CYCLE: usize = 32;
 pub const DEFAULT_JOB_LEASE_SECS: i64 = 300;
+/// Longer lease for Loop 2 Hermes evaluation cycles (up to 30 min within MAX_JOB_LEASE_SECS).
+pub const HERMES_JOB_LEASE_SECS: i64 = 1_800;
 pub const MIN_JOB_LEASE_SECS: i64 = 10;
 pub const MAX_JOB_LEASE_SECS: i64 = 3_600;
 pub const MAX_JOB_PAYLOAD_BYTES: usize = 16_384;
@@ -299,6 +301,14 @@ pub trait DurableJobRepository: Send + Sync {
         job_id: Uuid,
         now: DateTime<Utc>,
     ) -> Result<DurableJobRecord, TriageError>;
+
+    /// Returns `true` if a `completed` job already exists for `(job_kind, idempotency_key)`,
+    /// preventing daemon restarts within the same schedule bucket from re-running work.
+    async fn has_completed_key(
+        &self,
+        job_kind: DurableJobKind,
+        idempotency_key: &str,
+    ) -> Result<bool, TriageError>;
 }
 
 #[cfg(test)]

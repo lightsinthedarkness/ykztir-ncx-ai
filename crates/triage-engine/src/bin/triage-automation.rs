@@ -19,9 +19,9 @@ use triage_engine::memory::{
     GraphitiSidecarClient, SqlxTemporalMemoryRepository, TemporalMemoryService,
 };
 use triage_engine::{
-    AuditSink, ChainedAuditSink, Database, DurableJobKind, DurableJobRepository, EnqueueJobInput,
-    PostgresAuditStore, SqlxDocumentRepository, SqlxDurableJobRepository, SqlxGapRepository,
-    SqlxHermesRepository, TriageConfig, TriageError, TriageErrorCode, DEFAULT_JOB_LEASE_SECS,
+    AuditSink, AutomationConfig, ChainedAuditSink, Database, DurableJobKind, DurableJobRepository,
+    EnqueueJobInput, PostgresAuditStore, SqlxDocumentRepository, SqlxDurableJobRepository,
+    SqlxGapRepository, SqlxHermesRepository, TriageError, TriageErrorCode, DEFAULT_JOB_LEASE_SECS,
     DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
 };
 
@@ -37,9 +37,12 @@ struct Cli {
     /// Run a single cycle and exit (0 on success, 1 on failure).
     #[arg(long, default_value_t = false)]
     once: bool,
-    /// Daemon sleep interval in seconds (>= 300).
+    /// Daemon schedule bucket interval in seconds (>= 300).
     #[arg(long, default_value_t = 3600)]
     interval_secs: u64,
+    /// Queue poll interval in seconds (5..=300) for fast retry and manual requeue pickup.
+    #[arg(long, default_value_t = 15)]
+    poll_secs: u64,
     /// Stale threshold in days for sop_freshness_audit (1..=3650).
     #[arg(long, default_value_t = DEFAULT_STALE_DAYS)]
     stale_days: u32,
@@ -98,6 +101,12 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             "--interval-secs must be >= 300",
         ));
     }
+    if !(5..=300).contains(&cli.poll_secs) {
+        return Err(TriageError::new(
+            TriageErrorCode::ConfigInvalid,
+            "--poll-secs must be within 5..=300",
+        ));
+    }
     if !(MIN_STALE_DAYS..=MAX_STALE_DAYS).contains(&cli.stale_days) {
         return Err(TriageError::new(
             TriageErrorCode::ConfigInvalid,
@@ -105,7 +114,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         ));
     }
     let workflows = resolve_workflows(&cli.workflow)?;
-    let config = TriageConfig::from_process_env()?;
+    let config = AutomationConfig::from_process_env()?;
     let database = Database::connect(
         &config.database_url,
         DEFAULT_MAX_CONNECTIONS,
@@ -133,7 +142,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         audit.clone(),
         sidecar,
     ));
-    let (_retriever, vector_store) = triage_engine::api::build_retrieval_stack()?;
+    let vector_store = triage_engine::api::build_qdrant_version_store()?;
 
     let service = AutomationService::new(
         automation_repo,
@@ -163,6 +172,12 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         for &kind in &workflows {
             let job_kind = workflow_to_job_kind(kind);
             let idempotency_key = format!("{}:{bucket}", job_kind.as_str());
+            if job_repo
+                .has_completed_key(job_kind, &idempotency_key)
+                .await?
+            {
+                continue;
+            }
             let _ = job_repo
                 .enqueue(EnqueueJobInput {
                     job_kind,
@@ -261,7 +276,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             return Ok(());
         }
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(cli.interval_secs)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(cli.poll_secs)) => {}
             _ = shutdown_signal() => {
                 tracing::info!("received shutdown signal, exiting triage-automation");
                 return Ok(());
@@ -294,6 +309,7 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    triage_engine::init_logging();
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,

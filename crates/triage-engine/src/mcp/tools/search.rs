@@ -13,6 +13,7 @@ use crate::retrieval::TurnQuery;
 pub const DEFAULT_TOP_K: usize = 5;
 pub const MIN_TOP_K: usize = 1;
 pub const MAX_TOP_K: usize = 10;
+pub const MAX_TOOL_EXCERPT_CHARS: usize = 600;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -55,7 +56,18 @@ pub async fn sop_search(
     let citations = retrieval
         .citations
         .iter()
-        .map(|citation| {
+        .enumerate()
+        .map(|(idx, citation)| {
+            let excerpt: String = retrieval
+                .prompt_chunks
+                .get(idx)
+                .map(|chunk| {
+                    scrub_secrets(&chunk.content)
+                        .chars()
+                        .take(MAX_TOOL_EXCERPT_CHARS)
+                        .collect()
+                })
+                .unwrap_or_default();
             json!({
                 "doc_id": citation.doc_id,
                 "source_filename": scrub_secrets(&citation.source_filename),
@@ -64,6 +76,7 @@ pub async fn sop_search(
                 "section_heading": scrub_secrets(&citation.section_heading),
                 "content_sha256": citation.content_sha256,
                 "asset_ids": citation.asset_ids,
+                "excerpt": excerpt,
             })
         })
         .collect::<Vec<Value>>();

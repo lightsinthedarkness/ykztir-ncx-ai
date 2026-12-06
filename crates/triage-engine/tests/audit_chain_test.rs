@@ -378,3 +378,26 @@ async fn verify_reports_a_missing_anchor_without_falling_back_to_genesis() {
     assert_eq!(beyond.checked, 0);
     assert_eq!(beyond.head_hash, None);
 }
+
+#[tokio::test]
+async fn f13_chained_audit_sink_populates_session_id_column_from_detail() {
+    use triage_engine::{AuditEvent, AuditEventKind, AuditSink, ChainedAuditSink};
+    let store = Arc::new(InMemoryAuditStore::new());
+    let sink = ChainedAuditSink::new(store.clone());
+    let sid = Uuid::new_v4();
+    sink.append(
+        AuditEvent::new(
+            AuditEventKind::StageTransition,
+            Some(Uuid::new_v4()),
+            json!({ "session_id": sid.to_string(), "to": "ANALYZE" }),
+        )
+        .with_request_id("req-session-1"),
+    )
+    .await
+    .expect("append");
+    let rows = store.all().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id, Some(sid));
+    let report = sink.chain().verify(1, None).await.expect("verify");
+    assert_eq!(report.first_broken_seq, None);
+}

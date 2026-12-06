@@ -509,19 +509,24 @@ fn agent_loop_config(state: &ApiState, elapsed: std::time::Duration) -> AgentLoo
     config
 }
 
+struct AgentTurnContext<'a> {
+    session_id: Uuid,
+    triage: &'a crate::state::TriageState,
+    tools_disabled: bool,
+    elapsed: std::time::Duration,
+}
+
 async fn run_agent_turn(
     state: &ApiState,
     principal: &Principal,
-    session: &SessionRecord,
-    triage: &crate::state::TriageState,
+    ctx: AgentTurnContext<'_>,
     input: TurnInput,
-    elapsed: std::time::Duration,
     sink: Option<&mut TurnEmitter>,
 ) -> Result<(LoopOutcome, bool), TriageError> {
     let model = state.model().ok_or_else(|| {
         TriageError::new(TriageErrorCode::Internal, "the turn has no model to call")
     })?;
-    let config = agent_loop_config(state, elapsed);
+    let config = agent_loop_config(state, ctx.elapsed);
     let registry = Arc::new(
         ToolRegistry::new(
             state.retrieval_service(),
@@ -552,17 +557,20 @@ async fn run_agent_turn(
         Arc::new(crate::agent::MonotonicClock::new()),
     )?
     .with_actor(principal.user_id)
+    .with_role(principal.role)
+    .with_tools_disabled(ctx.tools_disabled)
     .with_max_completion_tokens(state.max_completion_tokens())
     .with_token_counter(state.token_counter());
     if let Some(loader) = &state.skill_loader {
-        let seg = triage
+        let seg = ctx
+            .triage
             .slots
             .segment
             .unwrap_or(sop_core::SopSegment::General);
-        let ctx = loader.load_for_segment(seg)?;
-        agent = agent.with_system_prefix(crate::agent::format_system_prompt_prefix(&ctx));
+        let prompt_ctx = loader.load_for_segment(seg)?;
+        agent = agent.with_system_prefix(crate::agent::format_system_prompt_prefix(&prompt_ctx));
     }
-    agent.seed_history(conversation_history(state, session.session_id, triage.stage).await?);
+    agent.seed_history(conversation_history(state, ctx.session_id, ctx.triage.stage).await?);
 
     let mut streamed = false;
     let outcome = match sink {
@@ -1064,10 +1072,13 @@ async fn run_turn(
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
-                session,
-                &triage,
+                AgentTurnContext {
+                    session_id: session.session_id,
+                    triage: &triage,
+                    tools_disabled: previous_stage == TriageStage::Interview,
+                    elapsed: turn_started.elapsed(),
+                },
                 input,
-                turn_started.elapsed(),
                 stream_sink,
             )
             .await

@@ -695,11 +695,59 @@ async fn kv_cache_system_prompt_is_byte_identical_across_stages_and_interview_bl
             "system prompt diverged at request {idx}"
         );
     }
-    // Native tool schemas omitted in INTERVIEW (requests 0 & 1), present in ANALYZE/CONFIRM/VERDICT.
+    // Native tool schemas omitted in INTERVIEW (requests 0 & 1) and VERDICT (request 4),
+    // present in ANALYZE (request 2) and CONFIRM (request 3) (F13 P1-10).
     assert!(seen[0].tools.is_empty());
     assert!(seen[1].tools.is_empty());
     assert_eq!(seen[2].tools.len(), 1);
     assert_eq!(seen[2].tools[0].function.name, "sop_search");
     assert_eq!(seen[3].tools.len(), 1);
-    assert_eq!(seen[4].tools.len(), 1);
+    assert!(seen[4].tools.is_empty());
+
+    // Verify strict user/assistant alternation (no consecutive ChatRole::User messages on Step 2+).
+    for (req_idx, req) in seen.iter().enumerate() {
+        for pair in req.messages.windows(2) {
+            assert_ne!(
+                pair[0].role,
+                pair[1].role,
+                "consecutive identical roles in request {req_idx}: {:?}",
+                pair.iter().map(|m| m.role).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn f13_user_kantor_does_not_receive_admin_document_list_tool_schema() {
+    let model = Arc::new(ScriptedModel::new(vec!["siap".to_string()], "siap", 1));
+    let tool = Arc::new(FixedTool {
+        result: Ok(loop_result("unused")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let specs = vec![
+        ToolSpec::new("sop_search", json!({ "type": "object" })),
+        ToolSpec::new("document_list", json!({ "type": "object" })),
+    ];
+    let mut engine = AgentLoop::new(
+        AgentLoopConfig::default(),
+        model.clone(),
+        tool,
+        ToolCallParser::new(specs),
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(MonotonicClock::new()),
+    )
+    .expect("loop")
+    .with_role(triage_engine::Role::UserKantor);
+
+    engine
+        .run_turn(&TurnInput::new("cek SOP", TriageStage::Analyze))
+        .await
+        .expect("turn");
+    let seen = model.seen.lock().await;
+    let names: Vec<&str> = seen[0]
+        .tools
+        .iter()
+        .map(|t| t.function.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["sop_search"]);
 }

@@ -42,8 +42,14 @@ impl<S: AuditStore> AuditSink for ChainedAuditSink<S> {
             .request_id
             .clone()
             .unwrap_or_else(|| self.fallback_request_id.clone());
+        let session_id = event
+            .detail
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| uuid::Uuid::parse_str(s).ok());
         let append = AuditAppend::new(event.kind.as_str(), request_id)
             .with_actor(event.actor_user_id)
+            .with_session(session_id)
             .with_payload(event.detail);
         self.chain.append(append).await.map(|_| ())
     }

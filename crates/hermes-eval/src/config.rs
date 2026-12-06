@@ -12,6 +12,9 @@ pub const DEFAULT_PASS_SAMPLE_RATE_BPS: u32 = 1_500; // 15%
 pub const DEFAULT_MIN_CLUSTER_SIZE: usize = 3;
 pub const DEFAULT_BATCH_LIMIT: usize = 100;
 pub const MIN_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_HERMES_OUTBOUND_TIMEOUT_MS: u64 = 60_000;
+pub const MIN_HERMES_OUTBOUND_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_HERMES_OUTBOUND_TIMEOUT_MS: u64 = 180_000;
 
 #[derive(Clone)]
 pub struct HermesConfig {
@@ -22,6 +25,7 @@ pub struct HermesConfig {
     pub batch_limit: usize,
     pub judge_base_url: String,
     pub judge_model: String,
+    pub judge_api_key: Option<String>,
     pub langfuse_base_url: Option<String>,
     pub langfuse_public_key: Option<String>,
     pub langfuse_secret_key: Option<String>,
@@ -40,6 +44,10 @@ impl fmt::Debug for HermesConfig {
             .field("batch_limit", &self.batch_limit)
             .field("judge_base_url", &self.judge_base_url)
             .field("judge_model", &self.judge_model)
+            .field(
+                "judge_api_key",
+                &self.judge_api_key.as_ref().map(|_| "<REDACTED>"),
+            )
             .field(
                 "langfuse_base_url",
                 &self.langfuse_base_url.as_ref().map(|_| "<REDACTED>"),
@@ -116,6 +124,25 @@ impl HermesConfig {
         let e1_enabled = get("HERMES_E1_ENABLED")
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let outbound_timeout_ms = match get("HERMES_OUTBOUND_TIMEOUT_MS") {
+            None => DEFAULT_HERMES_OUTBOUND_TIMEOUT_MS,
+            Some(v) => v.parse::<u64>().map_err(|_| {
+                TriageError::new(
+                    TriageErrorCode::ConfigInvalid,
+                    "HERMES_OUTBOUND_TIMEOUT_MS must be an integer",
+                )
+            })?,
+        };
+        if !(MIN_HERMES_OUTBOUND_TIMEOUT_MS..=MAX_HERMES_OUTBOUND_TIMEOUT_MS)
+            .contains(&outbound_timeout_ms)
+        {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                format!(
+                    "HERMES_OUTBOUND_TIMEOUT_MS must be within {MIN_HERMES_OUTBOUND_TIMEOUT_MS}..={MAX_HERMES_OUTBOUND_TIMEOUT_MS}"
+                ),
+            ));
+        }
 
         let cfg = Self {
             evaluator_version: get("HERMES_EVALUATOR_VERSION")
@@ -126,13 +153,17 @@ impl HermesConfig {
             batch_limit,
             judge_base_url,
             judge_model,
+            judge_api_key: get("HERMES_JUDGE_API_KEY").or_else(|| get("TRIAGE_MODEL_API_KEY")),
             langfuse_base_url: get("HERMES_LANGFUSE_BASE_URL"),
             langfuse_public_key: get("HERMES_LANGFUSE_PUBLIC_KEY"),
             langfuse_secret_key: get("HERMES_LANGFUSE_SECRET_KEY"),
             repo_root,
             base_ref: get("HERMES_BASE_REF").unwrap_or_else(|| "HEAD".to_string()),
             e1_enabled,
-            http: OutboundClientConfig::default(),
+            http: OutboundClientConfig {
+                timeout_ms: outbound_timeout_ms,
+                ..OutboundClientConfig::default()
+            },
         };
         cfg.validate()?;
         Ok(cfg)

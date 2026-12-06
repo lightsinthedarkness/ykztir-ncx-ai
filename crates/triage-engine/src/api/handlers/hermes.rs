@@ -174,6 +174,15 @@ pub async fn record_proposal_benchmark(
         )
         .with_request_id(request_id));
     }
+    // Fail-closed quality floor (CONSTRAINTS.md / SPEC-F13 P1-11): `passed: true` is forbidden
+    // unless both recall_at_5 >= 0.90 and faithfulness >= 0.95 are met.
+    if body.passed && (body.recall_at_5 < 0.90 || body.faithfulness < 0.95) {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "benchmark cannot be marked passed when recall_at_5 < 0.90 or faithfulness < 0.95",
+        )
+        .with_request_id(request_id));
+    }
 
     let updated = state
         .hermes

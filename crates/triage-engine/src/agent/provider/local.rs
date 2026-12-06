@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::agent::think_filter::strip_think_blocks;
 use crate::error::{TriageError, TriageErrorCode};
-use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
+use crate::http_client::{read_bounded_body, OutboundClientConfig};
 
 use super::{
     CompletionRequest, CompletionResponse, CompletionStream, ResponseFormat, StreamSideChannel,
@@ -245,7 +245,7 @@ impl LocalModelClient {
         outbound: &OutboundClientConfig,
     ) -> Result<Self, TriageError> {
         config.validate()?;
-        let http = build_outbound_client(outbound)?;
+        let http = crate::http_client::build_pinned_local_client(&config.base_url, outbound)?;
         Ok(Self { http, config })
     }
 

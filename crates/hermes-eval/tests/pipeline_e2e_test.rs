@@ -112,6 +112,7 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
             LocalJudgeEvaluator::new(LocalJudgeConfig {
                 base_url: judge_server.uri(),
                 model: "local-judge".to_string(),
+                api_key: None,
                 http: OutboundClientConfig::default(),
             })
             .expect("judge"),
@@ -121,6 +122,7 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
             LlmSkillSynthesizer::new(LocalSynthesizerConfig {
                 base_url: synth_server.uri(),
                 model: "local-synth".to_string(),
+                api_key: None,
                 http: OutboundClientConfig::default(),
             })
             .expect("synthesizer"),

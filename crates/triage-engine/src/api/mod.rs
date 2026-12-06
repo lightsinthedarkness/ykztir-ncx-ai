@@ -48,6 +48,7 @@ pub use router::router;
 pub use state::ApiState;
 
 pub const QDRANT_URL_ENV: &str = "TRIAGE_QDRANT_URL";
+pub const QDRANT_API_KEY_ENV: &str = "TRIAGE_QDRANT_API_KEY";
 pub const BGE_MODEL_PATH_ENV: &str = "TRIAGE_BGE_MODEL_PATH";
 pub const BGE_TOKENIZER_DIR_ENV: &str = "TRIAGE_BGE_TOKENIZER_DIR";
 pub const RERANKER_MODEL_PATH_ENV: &str = "TRIAGE_RERANKER_MODEL_PATH";
@@ -110,19 +111,22 @@ pub async fn run_api() -> Result<(), TriageError> {
     ));
     let audit_reader: Arc<dyn AuditStore> = audit_store;
     let jwt = Arc::new(JwtSigner::new(JwtConfig::from_triage_config(&config))?);
-    let limiter = Arc::new(RateLimiter::new());
+    // Split unauthenticated login/refresh buckets from authenticated user API buckets so
+    // unauthenticated username spraying can never evict active authenticated rate-limit state.
+    let public_limiter = Arc::new(RateLimiter::new());
+    let auth_limiter = Arc::new(RateLimiter::new());
     let auth_service = Arc::new(AuthService::new(
         users.clone(),
         refresh_tokens,
         jwt.clone(),
         audit.clone(),
-        limiter.clone(),
+        public_limiter,
         AuthServiceConfig::from_triage_config(&config),
     )?);
     let app_state = AppState::new(
         jwt,
         users,
-        limiter,
+        auth_limiter,
         config.rate_limit.clone(),
         audit.clone(),
     );
@@ -338,19 +342,37 @@ pub type RetrievalStack = (Arc<dyn SopRetriever>, Arc<dyn SopVectorStore>);
 
 /// Retrieval settings read from the process environment, kept as data so the resolver can
 /// be tested without mutating process globals (the workspace forbids env mutation).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct RetrievalEnv {
     pub qdrant_url: Option<String>,
+    pub qdrant_api_key: Option<String>,
     pub bge_model_path: Option<String>,
     pub bge_tokenizer_dir: Option<String>,
     pub reranker_model_path: Option<String>,
     pub reranker_tokenizer_dir: Option<String>,
 }
 
+impl std::fmt::Debug for RetrievalEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetrievalEnv")
+            .field("qdrant_url", &self.qdrant_url)
+            .field(
+                "qdrant_api_key",
+                &self.qdrant_api_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("bge_model_path", &self.bge_model_path)
+            .field("bge_tokenizer_dir", &self.bge_tokenizer_dir)
+            .field("reranker_model_path", &self.reranker_model_path)
+            .field("reranker_tokenizer_dir", &self.reranker_tokenizer_dir)
+            .finish()
+    }
+}
+
 impl RetrievalEnv {
     pub(crate) fn from_process_env() -> Self {
         Self {
             qdrant_url: env_nonempty(QDRANT_URL_ENV),
+            qdrant_api_key: env_nonempty(QDRANT_API_KEY_ENV),
             bge_model_path: env_nonempty(BGE_MODEL_PATH_ENV),
             bge_tokenizer_dir: env_nonempty(BGE_TOKENIZER_DIR_ENV),
             reranker_model_path: env_nonempty(RERANKER_MODEL_PATH_ENV),
@@ -443,9 +465,11 @@ pub(crate) fn build_retrieval_stack_from(
             "TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR must be set together",
         ));
     };
+    crate::http_client::validate_local_service_url(&url)?;
     let reranker = configure_reranker(reranker_model, reranker_tokenizer)?;
     let memory_config = SopMemoryConfig {
         qdrant_url: url,
+        api_key: env.qdrant_api_key.clone(),
         ..SopMemoryConfig::default()
     };
     let transport = Arc::new(QdrantGrpcTransport::connect(&memory_config).map_err(|_| {

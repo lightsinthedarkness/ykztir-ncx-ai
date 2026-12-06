@@ -6,12 +6,17 @@ pub const REDACTED_SECRET: &str = "<REDACTED_SECRET>";
 struct ScrubberRules {
     pem: Regex,
     bearer: Regex,
+    auth_header: Regex,
     xml_elem: Regex,
     xml_attr: Regex,
     cli_flag: Regex,
+    srvrmgr_pass: Regex,
+    curl_user: Regex,
+    uri_cred: Regex,
     shell_export: Regex,
     identified_by: Regex,
     oracle_conn: Regex,
+    colon_secret: Regex,
     kv_plain: Regex,
 }
 
@@ -25,6 +30,10 @@ fn rules() -> Option<&'static ScrubberRules> {
                 )
                 .ok()?,
                 bearer: Regex::new(r"(?i)(Authorization\s*:\s*Bearer\s+)(\S+)").ok()?,
+                auth_header: Regex::new(
+                    r"(?i)((?:Authorization\s*:\s*(?:Basic|Token|ApiKey)\s+)|(?:(?:x-api-key|api-key|x-auth-token)\s*:\s*))(\S+)",
+                )
+                .ok()?,
                 // Disallow self-closing `<Password/>` and support optional XML namespace prefix (`<ns:Password>`).
                 xml_elem: Regex::new(
                     r#"(?is)(<(?:[a-z0-9_-]+:)?Password(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*[^/>])?>)(.*?)(</(?:[a-z0-9_-]+:)?Password>)"#,
@@ -35,11 +44,24 @@ fn rules() -> Option<&'static ScrubberRules> {
                     r#"(?i)((?:[a-z0-9_.-]*)(?:password|passwd|pwd)\s*=\s*)(["'])([^"']*)(["'])"#,
                 )
                 .ok()?,
-                // Supports `-storepass val`, `-storepass=val`, `-keypass val`, `--password 'val'`
+                // Supports `-storepass val`, `-srcstorepass val`, `-deststorepass val`, `-keypass val`, `--password 'val'`
                 cli_flag: Regex::new(
-                    r#"(?i)(-(?:storepass|keypass|-?password)(?:\s+|=))(?:'([^']*)'|"([^"]*)"|(\S+))"#,
+                    r#"(?i)(-(?:(?:src|dest)?(?:storepass|keypass)|-?password)(?:\s+|=))(?:'([^']*)'|"([^"]*)"|(\S+))"#,
                 )
                 .ok()?,
+                // Siebel 16 `srvrmgr /g gw /e ent /u SADMIN /p <PASS>`
+                srvrmgr_pass: Regex::new(
+                    r#"(?i)(\bsrvrmgr\b[^\n]*?\s/p\s+)(?:'([^']*)'|"([^"]*)"|(\S+))"#,
+                )
+                .ok()?,
+                // `curl -u user:pass` / `curl --user "user:pass"`
+                curl_user: Regex::new(
+                    r#"(?i)(\bcurl\b[^\n]*?\s(?:-u|--user)(?:\s+|=)(?:["']?)[^:\s"']+:)(?:'([^']*)'|"([^"]*)"|([^\s"']+))"#,
+                )
+                .ok()?,
+                // RFC 3986 URI embedded credentials (`postgres://user:pass@host`, `https://user:pass@host`)
+                uri_cred: Regex::new(r"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)")
+                    .ok()?,
                 shell_export: Regex::new(
                     r#"(?i)(\bexport\s+[A-Z0-9_]*(?:PASS|PASSWORD|SECRET|TOKEN|KEY)[A-Z0-9_]*\s*=\s*)(?:"([^"]*)"|'([^']*)'|(\S+))"#,
                 )
@@ -51,6 +73,11 @@ fn rules() -> Option<&'static ScrubberRules> {
                 // Avoid matching HTTP/HTTPS URLs (`https://host/user@domain`) by requiring start/whitespace/delimiter before user/pass@tns.
                 oracle_conn: Regex::new(
                     r#"(?i)(^|[\s"'(=;])((?:jdbc:[a-z0-9:]+:)?[a-z][a-z0-9_.$#-]*)/([^\s/@;'"()]+)(@[a-z0-9_./:()-]+)"#,
+                )
+                .ok()?,
+                // JSON & YAML colon-delimited secrets (`"password": "..."`, `api_key: ...`, `client_secret: ...`)
+                colon_secret: Regex::new(
+                    r#"(?i)(["']?[a-z0-9_.-]*(?:password|passwd|pwd|client_secret|api_?secret|api_?key|access_?token|refresh_?token|private_?key|passphrase)["']?\s*:\s*)(?:"([^"]*)"|'([^']*)'|([^\s,"'{}\[\]]+))"#,
                 )
                 .ok()?,
                 // Matches `password=`, `db_password=`, `-Djavax.net.ssl.keyStorePassword=`
@@ -83,6 +110,18 @@ pub fn scrub_secrets(input: &str) -> String {
 
     let s = r
         .bearer
+        .replace_all(&s, |caps: &Captures<'_>| {
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if val == REDACTED_SECRET {
+                caps[0].to_string()
+            } else {
+                format!("{}{REDACTED_SECRET}", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let s = r
+        .auth_header
         .replace_all(&s, |caps: &Captures<'_>| {
             let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             if val == REDACTED_SECRET {
@@ -130,6 +169,42 @@ pub fn scrub_secrets(input: &str) -> String {
         .into_owned();
 
     let s = r
+        .srvrmgr_pass
+        .replace_all(&s, |caps: &Captures<'_>| {
+            let val = captured_value(caps, &[2, 3, 4]);
+            if val == REDACTED_SECRET {
+                caps[0].to_string()
+            } else {
+                format!("{}{REDACTED_SECRET}", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let s = r
+        .curl_user
+        .replace_all(&s, |caps: &Captures<'_>| {
+            let val = captured_value(caps, &[2, 3, 4]);
+            if val == REDACTED_SECRET {
+                caps[0].to_string()
+            } else {
+                format!("{}{REDACTED_SECRET}", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let s = r
+        .uri_cred
+        .replace_all(&s, |caps: &Captures<'_>| {
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if val == REDACTED_SECRET {
+                caps[0].to_string()
+            } else {
+                format!("{}{REDACTED_SECRET}{}", &caps[1], &caps[3])
+            }
+        })
+        .into_owned();
+
+    let s = r
         .shell_export
         .replace_all(&s, |caps: &Captures<'_>| {
             let val = captured_value(caps, &[2, 3, 4]);
@@ -167,6 +242,22 @@ pub fn scrub_secrets(input: &str) -> String {
                 caps[0].to_string()
             } else {
                 format!("{lead}{user}/{REDACTED_SECRET}{tns}")
+            }
+        })
+        .into_owned();
+
+    let s = r
+        .colon_secret
+        .replace_all(&s, |caps: &Captures<'_>| {
+            let val = captured_value(caps, &[2, 3, 4]);
+            if val == REDACTED_SECRET || val.is_empty() {
+                caps[0].to_string()
+            } else if caps.get(2).is_some() {
+                format!("{}\"{REDACTED_SECRET}\"", &caps[1])
+            } else if caps.get(3).is_some() {
+                format!("{}'{REDACTED_SECRET}'", &caps[1])
+            } else {
+                format!("{}{REDACTED_SECRET}", &caps[1])
             }
         })
         .into_owned();

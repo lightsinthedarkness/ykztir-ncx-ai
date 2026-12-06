@@ -94,6 +94,7 @@ pub struct AuthService {
     jwt: Arc<JwtSigner>,
     audit: Arc<dyn AuditSink>,
     limiter: Arc<RateLimiter>,
+    argon2_permits: Arc<tokio::sync::Semaphore>,
     config: AuthServiceConfig,
     dummy_hash: String,
 }
@@ -109,15 +110,55 @@ impl AuthService {
     ) -> Result<Self, TriageError> {
         config.validate()?;
         let dummy_hash = config.password.hash_password(DUMMY_PASSWORD)?;
+        let permits = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .max(4);
         Ok(Self {
             users,
             refresh_tokens,
             jwt,
             audit,
             limiter,
+            argon2_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
             config,
             dummy_hash,
         })
+    }
+
+    async fn verify_password_offloaded(
+        &self,
+        password: &str,
+        hash: &str,
+    ) -> Result<bool, TriageError> {
+        let _permit = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.argon2_permits.acquire(),
+        )
+        .await
+        .map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::RateLimited,
+                "authentication service is temporarily saturated; retry shortly",
+            )
+        })?
+        .map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::Internal,
+                "password verification semaphore closed",
+            )
+        })?;
+        let cfg = self.config.password;
+        let password_owned = password.to_string();
+        let hash_owned = hash.to_string();
+        tokio::task::spawn_blocking(move || cfg.verify_password(&password_owned, &hash_owned))
+            .await
+            .map_err(|_| {
+                TriageError::new(
+                    TriageErrorCode::Internal,
+                    "password verification worker failed",
+                )
+            })?
     }
 
     pub fn config(&self) -> &AuthServiceConfig {
@@ -153,18 +194,28 @@ impl AuthService {
 
         let found = self.users.find_by_username(username).await?;
         let Some(user) = found else {
-            // Burn the same argon2 work as a real account so latency cannot enumerate users.
+            // Burn the same argon2 work off the Tokio runtime so latency cannot enumerate users
+            // and concurrent unknown-user probes cannot stall async workers.
             let _ = self
-                .config
-                .password
-                .verify_password(password, &self.dummy_hash)?;
-            self.audit
-                .append(AuditEvent::new(
-                    AuditEventKind::LoginFailed,
-                    None,
-                    serde_json::json!({ "reason": "unknown_user" }),
-                ))
+                .verify_password_offloaded(password, &self.dummy_hash)
                 .await?;
+            // Cap serialized audit_log writes on unknown-username floods while auditing normal probes.
+            if self
+                .limiter
+                .check("audit:unknown_user", 20, tokio::time::Instant::now())
+                .await
+                .is_ok()
+            {
+                self.audit
+                    .append(AuditEvent::new(
+                        AuditEventKind::LoginFailed,
+                        None,
+                        serde_json::json!({ "reason": "unknown_user" }),
+                    ))
+                    .await?;
+            } else {
+                tracing::warn!("throttled unknown_user login_failed audit write under flood");
+            }
             return Err(invalid_credentials());
         };
 
@@ -181,9 +232,8 @@ impl AuthService {
 
         // Verify before the is_active check so a disabled account costs the same time.
         let verified = self
-            .config
-            .password
-            .verify_password(password, &user.password_hash)?;
+            .verify_password_offloaded(password, &user.password_hash)
+            .await?;
         if !verified || !user.is_active {
             let attempts = user.failed_login_count.saturating_add(1);
             let locked_until = if attempts >= self.config.lockout.max_failed_logins {
@@ -235,15 +285,9 @@ impl AuthService {
     ) -> Result<TokenPair, TriageError> {
         validate_refresh_token_shape(raw_refresh_token)?;
         let digest = hash_refresh_token(raw_refresh_token.trim());
-        // Throttle both repeated-token probes and random-token DB floods before PostgreSQL.
+        // Throttle repeated probes against the same token digest without a global shared bucket
+        // (which would allow an unauthenticated intranet client to DoS all valid sessions).
         let now_instant = tokio::time::Instant::now();
-        self.limiter
-            .check(
-                "refresh:global",
-                self.config.login_per_minute.saturating_mul(6),
-                now_instant,
-            )
-            .await?;
         let mut bucket = String::from("refresh:");
         for byte in digest.iter().take(8) {
             use std::fmt::Write;

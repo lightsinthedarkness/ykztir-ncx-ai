@@ -149,6 +149,7 @@ pub trait SkillProposalSynthesizer: Send + Sync {
 pub struct LocalSynthesizerConfig {
     pub base_url: String,
     pub model: String,
+    pub api_key: Option<String>,
     pub http: OutboundClientConfig,
 }
 
@@ -157,6 +158,7 @@ impl fmt::Debug for LocalSynthesizerConfig {
         f.debug_struct("LocalSynthesizerConfig")
             .field("base_url", &"<REDACTED>")
             .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<REDACTED>"))
             .finish()
     }
 }
@@ -166,6 +168,7 @@ pub struct LlmSkillSynthesizer {
     client: reqwest::Client,
     base_url: String,
     model: String,
+    api_key: Option<String>,
 }
 
 impl fmt::Debug for LlmSkillSynthesizer {
@@ -173,6 +176,7 @@ impl fmt::Debug for LlmSkillSynthesizer {
         f.debug_struct("LlmSkillSynthesizer")
             .field("base_url", &"<REDACTED>")
             .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<REDACTED>"))
             .finish()
     }
 }
@@ -191,6 +195,7 @@ impl LlmSkillSynthesizer {
             client,
             base_url: cfg.base_url.trim_end_matches('/').to_string(),
             model,
+            api_key: cfg.api_key.filter(|k| !k.trim().is_empty()),
         })
     }
 }
@@ -305,18 +310,17 @@ impl SkillProposalSynthesizer for LlmSkillSynthesizer {
         });
 
         let url = format!("{}/v1/chat/completions", self.base_url);
-        let mut resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| {
-                TriageError::new(
-                    TriageErrorCode::ModelUnavailable,
-                    "local skill synthesizer request failed",
-                )
-            })?;
+        let mut req_builder = self.client.post(&url).json(&body);
+        if let Some(key) = &self.api_key {
+            req_builder =
+                req_builder.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let mut resp = req_builder.send().await.map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::ModelUnavailable,
+                "local skill synthesizer request failed",
+            )
+        })?;
         if !resp.status().is_success() {
             return Err(TriageError::new(
                 TriageErrorCode::ModelUnavailable,
@@ -430,6 +434,7 @@ mod tests {
         let synth = LlmSkillSynthesizer::new(LocalSynthesizerConfig {
             base_url: server.uri(),
             model: "local-synth".to_string(),
+            api_key: None,
             http: OutboundClientConfig::default(),
         })
         .expect("synth");
@@ -470,6 +475,7 @@ mod tests {
         let synth = LlmSkillSynthesizer::new(LocalSynthesizerConfig {
             base_url: server.uri(),
             model: "local-synth".to_string(),
+            api_key: None,
             http: OutboundClientConfig::default(),
         })
         .expect("synth");

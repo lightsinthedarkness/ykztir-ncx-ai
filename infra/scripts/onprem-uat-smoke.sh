@@ -51,7 +51,11 @@ if [ "${CHECK_QDRANT}" = "1" ]; then
       ;;
   esac
   echo "[3/4] Checking host-side Qdrant readiness on ${QDRANT_HTTP_URL}/readyz..."
-  "${CURL_COMMON[@]}" "${QDRANT_HTTP_URL}/readyz" >/dev/null
+  if [ -n "${QDRANT_API_KEY:-}" ]; then
+    printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}" | "${CURL_COMMON[@]}" --config - "${QDRANT_HTTP_URL}/readyz" >/dev/null
+  else
+    "${CURL_COMMON[@]}" "${QDRANT_HTTP_URL}/readyz" >/dev/null
+  fi
   echo "  OK: Qdrant /readyz returned 200"
 else
   echo "[3/4] Skipping Qdrant host-side check (set CHECK_QDRANT=1 to enable)"

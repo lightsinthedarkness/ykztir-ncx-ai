@@ -97,6 +97,7 @@ mod tests {
         let local = LocalJudgeEvaluator::new(LocalJudgeConfig {
             base_url: local_server.uri(),
             model: "local".to_string(),
+            api_key: None,
             http: OutboundClientConfig::default(),
         })
         .expect("local");

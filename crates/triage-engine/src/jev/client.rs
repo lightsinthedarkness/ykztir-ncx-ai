@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::{TriageError, TriageErrorCode};
-use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
+use crate::http_client::{read_bounded_body, OutboundClientConfig};
 
 use super::payload::JevPayload;
 
@@ -144,7 +144,7 @@ struct JevResponse {
 impl JevClient {
     pub fn new(config: JevConfig, outbound: &OutboundClientConfig) -> Result<Self, TriageError> {
         config.validate()?;
-        let http = build_outbound_client(outbound)?;
+        let http = crate::http_client::build_pinned_https_client(&config.base_url, outbound)?;
         Ok(Self { http, config })
     }
 

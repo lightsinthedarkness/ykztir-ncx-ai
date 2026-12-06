@@ -64,9 +64,15 @@ impl TraceSource for PostgresTraceSource {
             "SELECT s.session_id,
                     COALESCE(s.segment, 'GENERAL') AS segment,
                     s.created_at,
-                    EXISTS (
-                        SELECT 1 FROM triage_messages m
-                        WHERE m.session_id = s.session_id AND m.is_error = TRUE
+                    (
+                        EXISTS (
+                            SELECT 1 FROM triage_messages m
+                            WHERE m.session_id = s.session_id AND m.is_error = TRUE
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM triage_feedback f
+                            WHERE f.session_id = s.session_id AND f.rating = 'unhelpful'
+                        )
                     ) AS had_error,
                     (
                         EXISTS (SELECT 1 FROM sop_gaps g WHERE g.session_id = s.session_id)
@@ -81,15 +87,20 @@ impl TraceSource for PostgresTraceSource {
                               OR a.payload::text ILIKE '%injection_refused%'
                           )
                     ) AS had_refusal,
-                    (COALESCE(s.ambiguous_confirmations, 0) > 0) AS had_post_confirm_correction,
+                    (COALESCE(s.hops, 0) > 0 OR COALESCE(s.ambiguous_confirmations, 0) > 0) AS had_post_confirm_correction,
                     (SELECT COUNT(*)::BIGINT FROM triage_messages m WHERE m.session_id = s.session_id) AS message_count,
                     COALESCE((
-                        SELECT string_agg(m.role || ': ' || left(m.content, 300), E'\\n' ORDER BY m.created_at ASC)
+                        SELECT string_agg(
+                            m.role || ': ' || left(m.content, 300),
+                            E'\\n'
+                            ORDER BY m.turn_index ASC, m.role_order ASC, m.created_at ASC
+                        )
                         FROM (
-                            SELECT role, content, created_at
+                            SELECT role, content, created_at, turn_index,
+                                   CASE role WHEN 'user' THEN 0 WHEN 'tool' THEN 1 ELSE 2 END AS role_order
                             FROM triage_messages
                             WHERE session_id = s.session_id
-                            ORDER BY created_at DESC
+                            ORDER BY turn_index DESC, role_order DESC, created_at DESC
                             LIMIT 8
                         ) m
                     ), '') AS transcript_excerpt

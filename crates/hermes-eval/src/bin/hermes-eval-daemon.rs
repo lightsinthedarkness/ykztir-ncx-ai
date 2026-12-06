@@ -76,6 +76,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
     let local_judge = LocalJudgeEvaluator::new(LocalJudgeConfig {
         base_url: cfg.judge_base_url.clone(),
         model: cfg.judge_model.clone(),
+        api_key: cfg.judge_api_key.clone(),
         http: cfg.http.clone(),
     })?;
     let jev_client =
@@ -91,6 +92,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         LlmSkillSynthesizer::new(LocalSynthesizerConfig {
             base_url: cfg.judge_base_url.clone(),
             model: cfg.judge_model.clone(),
+            api_key: cfg.judge_api_key.clone(),
             http: cfg.http.clone(),
         })?,
     ));

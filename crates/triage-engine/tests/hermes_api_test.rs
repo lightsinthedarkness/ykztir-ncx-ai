@@ -217,6 +217,29 @@ async fn hermes_api_enforces_rbac_benchmark_gate_review_conflicts_and_audit_chai
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
 
+    // 4b. Passed=true below recall/faithfulness floor -> 400 INVALID_ARGUMENT (P1-11)
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &bm_uri,
+        &h.admin_token,
+        Some(json!({"passed": true, "report_sha256": "b".repeat(64), "recall_at_5": 0.89, "faithfulness": 0.99})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &bm_uri,
+        &h.admin_token,
+        Some(json!({"passed": true, "report_sha256": "b".repeat(64), "recall_at_5": 0.95, "faithfulness": 0.94})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+
     // 5. Valid benchmark -> 200 OK (pending_approval)
     let (status, body) = send_json(
         &h.app,

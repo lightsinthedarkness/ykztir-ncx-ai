@@ -15,7 +15,7 @@ use sop_core::scrub_secrets;
 
 use crate::agent::provider::TokenUsage;
 use crate::error::{TriageError, TriageErrorCode};
-use crate::http_client::{build_outbound_client, read_bounded_body, OutboundClientConfig};
+use crate::http_client::{read_bounded_body, OutboundClientConfig};
 
 pub const MAX_OTLP_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -161,7 +161,8 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<TelemetryGuard, Triage
     let Some(endpoint) = config.otlp_endpoint.clone() else {
         return Ok(TelemetryGuard { provider: None });
     };
-    let otlp_http = build_outbound_client(&OutboundClientConfig::default())?;
+    let otlp_http =
+        crate::http_client::build_pinned_local_client(&endpoint, &OutboundClientConfig::default())?;
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_http_client(HardenedOtlpClient::new(otlp_http))

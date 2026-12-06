@@ -194,12 +194,8 @@ pub(crate) fn normalize_image_bytes(
     if lower.ends_with(".emf") || lower.ends_with(".wmf") {
         return None;
     }
-    if raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Some((raw.to_vec(), "png".to_string(), "image/png".to_string()));
-    }
-    if raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some((raw.to_vec(), "jpg".to_string(), "image/jpeg".to_string()));
-    }
+    // Always validate dimensions & decode within strict bounds (blocking pixel-flood PNG/JPEG
+    // polyglots) instead of trusting raw magic bytes alone.
     let mut reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .ok()?;
@@ -208,7 +204,16 @@ pub(crate) fn normalize_image_bytes(
     img_limits.max_image_height = Some(16_384);
     img_limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(img_limits);
+    let format = reader.format();
     let decoded = reader.decode().ok()?;
+    if format == Some(ImageFormat::Png)
+        && raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+    {
+        return Some((raw.to_vec(), "png".to_string(), "image/png".to_string()));
+    }
+    if format == Some(ImageFormat::Jpeg) && raw.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some((raw.to_vec(), "jpg".to_string(), "image/jpeg".to_string()));
+    }
     let mut out = Cursor::new(Vec::new());
     decoded.write_to(&mut out, ImageFormat::Png).ok()?;
     Some((out.into_inner(), "png".to_string(), "image/png".to_string()))

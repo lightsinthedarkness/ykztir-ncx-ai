@@ -193,6 +193,36 @@ fn resolve_url_addrs(url: &Url) -> Result<(String, Vec<SocketAddr>), TriageError
     Ok((host.to_string(), addrs))
 }
 
+/// Validates that a local service URL (e.g., Qdrant gRPC, local LLM, OTLP) uses http(s) and
+/// resolves exclusively to private/loopback/Tailscale addresses (blocking public IPs and IMDS).
+pub fn validate_local_service_url(raw_url: &str) -> Result<(), TriageError> {
+    let url = Url::parse(raw_url).map_err(|_| {
+        TriageError::new(
+            TriageErrorCode::ConfigInvalid,
+            "local service URL must be a valid http/https URL",
+        )
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(TriageError::new(
+            TriageErrorCode::ConfigInvalid,
+            "local service URL scheme must be http or https",
+        ));
+    }
+    let (host, addrs) = resolve_url_addrs(&url)?;
+    for addr in &addrs {
+        if !is_allowed_private_ip(addr.ip()) {
+            return Err(TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                format!(
+                    "refusing non-private or IMDS address {} for {host}",
+                    addr.ip()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Builds an SSRF-hardened client pinned to verified private/loopback/Tailscale IPs via
 /// `.resolve_to_addrs(...)` (spec F6 §2 H5, mirroring `sop-ingestion/src/vision.rs`).
 pub fn build_pinned_local_client(
@@ -336,5 +366,9 @@ mod pinned_tests {
         assert!(build_pinned_https_client("http://127.0.0.1:8080", &cfg).is_ok());
         assert!(build_pinned_https_client("http://10.0.0.5:8080", &cfg).is_err());
         assert!(build_pinned_https_client("https://169.254.169.254/latest", &cfg).is_err());
+        assert!(validate_local_service_url("http://127.0.0.1:6334").is_ok());
+        assert!(validate_local_service_url("http://100.76.73.71:6334").is_ok());
+        assert!(validate_local_service_url("http://8.8.8.8:6334").is_err());
+        assert!(validate_local_service_url("http://169.254.169.254/latest").is_err());
     }
 }

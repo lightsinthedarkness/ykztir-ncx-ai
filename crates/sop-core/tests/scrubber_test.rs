@@ -118,3 +118,36 @@ fn secret_scrubber_handles_angle_brackets_prefixed_keys_equals_flags_and_self_cl
     // Idempotency check
     assert_eq!(scrub_secrets(&clean), clean);
 }
+
+#[test]
+fn f13_wave2_scrubber_redacts_siebel_srvrmgr_uri_basic_apikey_curl_and_json_yaml() {
+    let raw = concat!(
+        "srvrmgr /g gw01 /e ENT_PROD /u SADMIN /p SiebelProd99 /c \"list comp\"\n",
+        "keytool -importkeystore -srcstorepass SrcPass1 -deststorepass DestPass2\n",
+        "postgres://triage:PgSecret77@127.0.0.1:5432/ykztir_triage\n",
+        "Authorization: Basic dXNlcjpzZWNyZXQ=\n",
+        "X-Api-Key: MyHeaderKey88\n",
+        "curl -u admin:CurlPass44 http://127.0.0.1:8080/healthz\n",
+        "{\"client_secret\": \"JsonSec55\", \"api_key\": \"JsonApi66\", \"token_count\": 42}\n",
+        "passphrase: YamlPhrase33\n"
+    );
+    let clean = scrub_secrets(raw);
+    for leaked in [
+        "SiebelProd99",
+        "SrcPass1",
+        "DestPass2",
+        "PgSecret77",
+        "dXNlcjpzZWNyZXQ=",
+        "MyHeaderKey88",
+        "CurlPass44",
+        "JsonSec55",
+        "JsonApi66",
+        "YamlPhrase33",
+    ] {
+        assert!(!clean.contains(leaked), "leaked '{leaked}' in:\n{clean}");
+    }
+    assert!(clean.contains("srvrmgr /g gw01 /e ENT_PROD /u SADMIN /p <REDACTED_SECRET>"));
+    assert!(clean.contains("postgres://triage:<REDACTED_SECRET>@127.0.0.1:5432/ykztir_triage"));
+    assert!(clean.contains("\"token_count\": 42"));
+    assert_eq!(scrub_secrets(&clean), clean, "scrubber must be idempotent");
+}

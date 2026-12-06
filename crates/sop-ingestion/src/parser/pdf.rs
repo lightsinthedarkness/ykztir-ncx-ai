@@ -54,7 +54,10 @@ fn decompress_stream_bounded(stream: &Stream, cap: u64) -> Result<Vec<u8>, SopIn
         let mut decoder = ZlibDecoder::new(stream.content.as_slice()).take(cap.saturating_add(1));
         let mut out = Vec::new();
         if decoder.read_to_end(&mut out).is_err() {
-            return Ok(stream.content.clone());
+            return Err(SopIngestionError::new(
+                SopIngestionErrorCode::CorruptFile,
+                "PDF FlateDecode stream is corrupt or unreadable",
+            ));
         }
         if (out.len() as u64) > cap {
             return Err(SopIngestionError::new(
@@ -65,17 +68,22 @@ fn decompress_stream_bounded(stream: &Stream, cap: u64) -> Result<Vec<u8>, SopIn
         return Ok(out);
     }
 
-    let pixels = match stream.decompressed_content() {
-        Ok(buf) => buf,
-        Err(_) => stream.content.clone(),
-    };
-    if (pixels.len() as u64) > cap {
+    // Fail closed on chained or unsupported decompression filters (e.g. [/FlateDecode /FlateDecode])
+    // instead of calling unbounded `stream.decompressed_content()`.
+    if stream.dict.get(b"Filter").is_ok() {
+        return Err(SopIngestionError::new(
+            SopIngestionErrorCode::ResourceLimitExceeded,
+            "unsupported or chained PDF image decompression filter rejected",
+        ));
+    }
+
+    if (stream.content.len() as u64) > cap {
         return Err(SopIngestionError::new(
             SopIngestionErrorCode::ResourceLimitExceeded,
             "PDF image stream exceeds max_uncompressed_entry_bytes",
         ));
     }
-    Ok(pixels)
+    Ok(stream.content.clone())
 }
 
 fn encode_raw_pdf_image_to_png(
@@ -177,13 +185,41 @@ fn encode_raw_pdf_image_to_png(
     )))
 }
 
+pub const MAX_PDF_PAGES: usize = 500;
+
 pub fn parse_pdf(
     bytes: &[u8],
     source_filename: &str,
     source_file_sha256: &str,
     limits: &ResourceLimits,
 ) -> Result<ParsedDocument, SopIngestionError> {
-    // 1. Run pdf-extract first and release its internal lopdf::Document before loading ours (halves peak RAM).
+    // 1. Validate PDF structure, encryption, and page cap via lopdf BEFORE running pdf-extract.
+    let doc = Document::load_mem(bytes).map_err(|_| {
+        SopIngestionError::new(
+            SopIngestionErrorCode::CorruptFile,
+            "failed to parse PDF structure",
+        )
+    })?;
+
+    if doc.is_encrypted() {
+        return Err(SopIngestionError::new(
+            SopIngestionErrorCode::CorruptFile,
+            "encrypted PDF is not readable without credentials",
+        ));
+    }
+
+    let pages = doc.get_pages();
+    if pages.len() > MAX_PDF_PAGES {
+        return Err(SopIngestionError::new(
+            SopIngestionErrorCode::ResourceLimitExceeded,
+            format!(
+                "PDF page count {} exceeds limit {MAX_PDF_PAGES}",
+                pages.len()
+            ),
+        ));
+    }
+
+    // 2. Extract born-digital text blocks once structure/encryption/page bounds are verified.
     let mut blocks = Vec::new();
     if let Ok(raw_text) = pdf_extract::extract_text_from_mem(bytes) {
         for (page_idx, page_text) in raw_text.split('\x0c').enumerate() {
@@ -206,27 +242,12 @@ pub fn parse_pdf(
         }
     }
 
-    // 2. Load lopdf::Document for structure/encryption check & XObject image extraction.
-    let doc = Document::load_mem(bytes).map_err(|_| {
-        SopIngestionError::new(
-            SopIngestionErrorCode::CorruptFile,
-            "failed to parse PDF structure",
-        )
-    })?;
-
-    if doc.is_encrypted() {
-        return Err(SopIngestionError::new(
-            SopIngestionErrorCode::CorruptFile,
-            "encrypted PDF is not readable without credentials",
-        ));
-    }
-
     let mut images = Vec::new();
     let mut total_img_bytes = 0usize;
     let mut total_uncompressed = 0u64;
     let mut seen_objects = HashSet::new();
 
-    for (page_num, page_id) in doc.get_pages() {
+    for (page_num, page_id) in pages {
         let page_label = format!("Page {page_num}");
         let section_path = vec![page_label.clone()];
         let anchor_block = blocks
@@ -304,4 +325,42 @@ pub fn parse_pdf(
         blocks,
         images,
     })
+}
+
+#[cfg(test)]
+mod pdf_filter_tests {
+    use super::*;
+    use lopdf::Dictionary;
+
+    #[test]
+    fn decompress_stream_rejects_chained_and_unsupported_filters() {
+        let mut chained_dict = Dictionary::new();
+        chained_dict.set(
+            "Filter",
+            Object::Array(vec![
+                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"FlateDecode".to_vec()),
+            ]),
+        );
+        let chained = Stream::new(
+            chained_dict,
+            vec![0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        let err = decompress_stream_bounded(&chained, 1024).expect_err("chained filter must fail");
+        assert_eq!(err.code, SopIngestionErrorCode::ResourceLimitExceeded);
+
+        let mut lzw_dict = Dictionary::new();
+        lzw_dict.set("Filter", Object::Name(b"LZWDecode".to_vec()));
+        let lzw = Stream::new(lzw_dict, vec![0x80, 0x01]);
+        let err = decompress_stream_bounded(&lzw, 1024).expect_err("unsupported filter must fail");
+        assert_eq!(err.code, SopIngestionErrorCode::ResourceLimitExceeded);
+    }
+
+    #[test]
+    fn normalize_image_bytes_rejects_corrupt_png_and_jpeg_payloads() {
+        let bad_png = b"\x89PNG\r\n\x1a\nnot-a-valid-png";
+        assert!(normalize_image_bytes(bad_png, "bad.png").is_none());
+        let bad_jpg = b"\xff\xd8\xff\xe0not-a-valid-jpeg";
+        assert!(normalize_image_bytes(bad_jpg, "bad.jpg").is_none());
+    }
 }

@@ -4,6 +4,8 @@ import {
   ASSET_REVIEW_DECISIONS,
   ASSET_REVIEW_STATUSES,
   CITATION_STATUSES,
+  DURABLE_JOB_KINDS,
+  DURABLE_JOB_STATUSES,
   ERROR_CODES,
   GAP_STATUSES,
   ROLES,
@@ -50,6 +52,16 @@ describe("wire literals", () => {
     expect(ERROR_CODES).toContain("AUDIT_CHAIN_BROKEN");
     expect(ERROR_CODES).toContain("REFRESH_REUSE_DETECTED");
     expect(ERROR_CODES).toContain("JOB_NOT_FOUND");
+  });
+
+  it("locks durable job kinds and statuses", () => {
+    expect([...DURABLE_JOB_KINDS]).toEqual([
+      "sop_freshness_audit",
+      "knowledge_consistency_sync",
+      "periodic_triage_report_draft",
+      "hermes_eval_cycle",
+    ]);
+    expect([...DURABLE_JOB_STATUSES]).toEqual(["queued", "running", "completed", "dead_letter"]);
   });
 
   it("narrows known codes and rejects unknown ones", () => {

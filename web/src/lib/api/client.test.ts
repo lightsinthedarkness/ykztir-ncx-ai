@@ -325,6 +325,22 @@ describe("api client hardening", () => {
     expect(fbAdminCalls[0]?.url).toBe(
       "/api/v1/admin/feedback?rating=unhelpful&limit=20&cursor=c1",
     );
+
+    const jobsCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listAdminJobs({
+      status: "dead_letter",
+      jobKind: "hermes_eval_cycle",
+      limit: 15,
+      cursor: "jcur",
+    });
+    expect(jobsCalls[0]?.url).toBe(
+      "/api/v1/admin/jobs?status=dead_letter&job_kind=hermes_eval_cycle&limit=15&cursor=jcur",
+    );
+
+    const reqCalls = stubFetch(jsonOk({ job_id: "job-1", status: "queued" }));
+    await api.requeueDurableJob("job/1");
+    expect(reqCalls[0]?.url).toBe("/api/v1/admin/jobs/job%2F1/requeue");
+    expect(reqCalls[0]?.init.method).toBe("POST");
   });
 });
 

@@ -39,6 +39,12 @@ const AuditPage = lazyPage(async () => ({
 const AutomationPage = lazyPage(async () => ({
   default: (await import("../features/admin/AutomationPage")).AutomationPage,
 }));
+const FeedbackPage = lazyPage(async () => ({
+  default: (await import("../features/admin/FeedbackPage")).FeedbackPage,
+}));
+const JobsPage = lazyPage(async () => ({
+  default: (await import("../features/admin/JobsPage")).JobsPage,
+}));
 
 /** The single route table; tests build a memory router from it. */
 export const routes: RouteObject[] = [
@@ -63,6 +69,8 @@ export const routes: RouteObject[] = [
               { path: "gaps", element: GapsPage },
               { path: "audit", element: AuditPage },
               { path: "automation", element: AutomationPage },
+              { path: "feedback", element: FeedbackPage },
+              { path: "jobs", element: JobsPage },
             ],
           },
         ],

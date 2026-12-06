@@ -33,6 +33,18 @@ export const FEEDBACK_REASON_CODES = [
   "unsafe_or_off_topic",
   "other",
 ] as const;
+export const DURABLE_JOB_KINDS = [
+  "sop_freshness_audit",
+  "knowledge_consistency_sync",
+  "periodic_triage_report_draft",
+  "hermes_eval_cycle",
+] as const;
+export const DURABLE_JOB_STATUSES = [
+  "queued",
+  "running",
+  "completed",
+  "dead_letter",
+] as const;
 
 /** All 40 error codes from the backend taxonomy (error.rs). */
 export const ERROR_CODES = [
@@ -92,6 +104,8 @@ export type SkillProposalStatus = (typeof SKILL_PROPOSAL_STATUSES)[number];
 export type Role = (typeof ROLES)[number];
 export type FeedbackRating = (typeof FEEDBACK_RATINGS)[number];
 export type FeedbackReasonCode = (typeof FEEDBACK_REASON_CODES)[number];
+export type DurableJobKind = (typeof DURABLE_JOB_KINDS)[number];
+export type DurableJobStatus = (typeof DURABLE_JOB_STATUSES)[number];
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
 /** Narrows an arbitrary backend string to a known code without widening the union. */

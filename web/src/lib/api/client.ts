@@ -15,6 +15,10 @@ import type {
   CloseSessionResponse,
   ConsistencyResponse,
   DocumentListResponse,
+  DurableJobDto,
+  DurableJobKind,
+  DurableJobListResponse,
+  DurableJobStatus,
   FeedbackDto,
   FeedbackRating,
   GapListResponse,
@@ -426,6 +430,30 @@ export const api = {
         cursor: params.cursor,
       }),
       { headers: { Accept: "application/json" } },
+    );
+  },
+
+  listAdminJobs(params: {
+    status?: DurableJobStatus;
+    jobKind?: DurableJobKind;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<DurableJobListResponse> {
+    return requestJson<DurableJobListResponse>(
+      withQuery("/api/v1/admin/jobs", {
+        status: params.status,
+        job_kind: params.jobKind,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  requeueDurableJob(jobId: string): Promise<DurableJobDto> {
+    return requestJson<DurableJobDto>(
+      "/api/v1/admin/jobs/" + encodeURIComponent(jobId) + "/requeue",
+      { method: "POST", headers: { Accept: "application/json" } },
     );
   },
 };

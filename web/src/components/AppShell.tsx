@@ -18,6 +18,8 @@ const ADMIN_LINKS = [
   { to: "/admin/gaps", label: "SOP-Gap" },
   { to: "/admin/audit", label: "Audit Log" },
   { to: "/admin/automation", label: "Otomasi & Approval" },
+  { to: "/admin/feedback", label: "Feedback User" },
+  { to: "/admin/jobs", label: "Antrean Job" },
 ] as const;
 
 function cssClass(name: string): string {

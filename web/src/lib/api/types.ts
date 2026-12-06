@@ -4,6 +4,8 @@ import type {
   AssetReviewStatus,
   AutomationWorkflowKind,
   CitationStatus,
+  DurableJobKind,
+  DurableJobStatus,
   ErrorCode,
   FeedbackRating,
   FeedbackReasonCode,
@@ -22,6 +24,8 @@ export type {
   AssetReviewStatus,
   AutomationWorkflowKind,
   CitationStatus,
+  DurableJobKind,
+  DurableJobStatus,
   ErrorCode,
   FeedbackRating,
   FeedbackReasonCode,
@@ -485,5 +489,28 @@ export interface SessionFeedbackResponse {
 
 export interface AdminFeedbackResponse {
   items: FeedbackDto[];
+  next_cursor: string | null;
+}
+
+export interface DurableJobDto {
+  job_id: string;
+  job_kind: DurableJobKind;
+  idempotency_key: string;
+  payload: JsonValue;
+  status: DurableJobStatus;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  run_after: string;
+  leased_by: string | null;
+  lease_expires_at: string | null;
+  last_error_code: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface DurableJobListResponse {
+  items: DurableJobDto[];
   next_cursor: string | null;
 }

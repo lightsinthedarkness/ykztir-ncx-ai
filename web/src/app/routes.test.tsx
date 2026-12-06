@@ -46,6 +46,8 @@ describe("routes", () => {
     vi.spyOn(api, "listAssets").mockResolvedValue({ items: [], next_cursor: null });
     vi.spyOn(api, "listGaps").mockResolvedValue({ items: [], next_cursor: null });
     vi.spyOn(api, "listAudit").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listAdminFeedback").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listAdminJobs").mockResolvedValue({ items: [], next_cursor: null });
     document.documentElement.dataset.theme = "light";
   });
 
@@ -84,6 +86,8 @@ describe("routes", () => {
       ["/admin/assets", "Review Aset"],
       ["/admin/gaps", "Gap SOP"],
       ["/admin/audit", "Audit Log"],
+      ["/admin/feedback", "Feedback User"],
+      ["/admin/jobs", "Antrean Job"],
     ] as const;
 
     for (const [path, heading] of pages) {
@@ -140,7 +144,15 @@ describe("routes", () => {
     renderAt("/admin/documents");
 
     await screen.findByRole("heading", { name: "Dokumen SOP" });
-    for (const label of ["Dokumen SOP", "Review Aset", "SOP-Gap", "Audit Log"]) {
+    for (const label of [
+      "Dokumen SOP",
+      "Review Aset",
+      "SOP-Gap",
+      "Audit Log",
+      "Otomasi & Approval",
+      "Feedback User",
+      "Antrean Job",
+    ]) {
       expect(screen.getByRole("link", { name: label })).toBeTruthy();
     }
     expect(screen.getByText("admin_sop")).toBeTruthy();

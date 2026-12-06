@@ -6,7 +6,7 @@ pub mod xlsx;
 
 use image::{ImageFormat, ImageReader, Limits as ImageLimits};
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use sop_core::{sha256_bytes, ParsedDocument, SopIngestionError, SopIngestionErrorCode};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -149,7 +149,7 @@ pub(crate) fn parse_rels(xml: &str, base_dir: &str) -> HashMap<String, String> {
 
                 for attr in e.attributes().flatten() {
                     let key = local_name(attr.key.as_ref());
-                    if let Ok(val) = attr.unescape_value() {
+                    if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
                         if key == b"Id" {
                             id = Some(val.into_owned());
                         } else if key == b"Target" {
@@ -182,6 +182,20 @@ pub(crate) fn local_name(raw: &[u8]) -> &[u8] {
         Some(idx) => &raw[idx + 1..],
         None => raw,
     }
+}
+
+/// Resolves an XML general/character entity reference (`&amp;`, `&lt;`, `&#x20;`, etc.)
+/// emitted as `Event::GeneralRef` by `quick-xml >= 0.38`.
+pub(crate) fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> Option<String> {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        return Some(ch.to_string());
+    }
+    if let Ok(name) = e.xml_content(XmlVersion::Implicit1_0) {
+        if let Some(resolved) = quick_xml::escape::resolve_xml_entity(&name) {
+            return Some(resolved.to_string());
+        }
+    }
+    None
 }
 
 /// Normalize extracted image bytes to PNG or JPEG.

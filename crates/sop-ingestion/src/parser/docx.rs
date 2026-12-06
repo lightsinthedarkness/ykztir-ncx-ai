@@ -1,9 +1,9 @@
 use crate::parser::{
     check_image_budget, local_name, normalize_image_bytes, open_checked_zip, parse_rels,
-    read_zip_entry_bounded, ResourceLimits,
+    read_zip_entry_bounded, resolve_general_ref, ResourceLimits,
 };
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use sop_core::{
     BlockType, ParsedBlock, ParsedDocument, ParsedImage, SopIngestionError, SopIngestionErrorCode,
 };
@@ -23,7 +23,7 @@ fn parse_styles_outline_levels(xml: &str) -> HashMap<String, usize> {
                 current_style_id = None;
                 for attr in e.attributes().flatten() {
                     if local_name(attr.key.as_ref()) == b"styleId" {
-                        if let Ok(v) = attr.unescape_value() {
+                        if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                             current_style_id = Some(v.into_owned());
                         }
                     }
@@ -35,7 +35,7 @@ fn parse_styles_outline_levels(xml: &str) -> HashMap<String, usize> {
                 if let Some(ref sid) = current_style_id {
                     for attr in e.attributes().flatten() {
                         if local_name(attr.key.as_ref()) == b"val" {
-                            if let Ok(v) = attr.unescape_value() {
+                            if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                 if let Ok(lvl) = v.parse::<usize>() {
                                     levels.insert(sid.clone(), lvl);
                                 }
@@ -281,7 +281,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"val" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.style = Some(v.into_owned());
                                     }
                                 }
@@ -292,7 +292,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"val" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.outline = v.parse::<usize>().ok();
                                     }
                                 }
@@ -303,7 +303,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"embed" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.rids.push(v.into_owned());
                                     }
                                 }
@@ -314,7 +314,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"id" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.rids.push(v.into_owned());
                                     }
                                 }
@@ -344,7 +344,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"val" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.style = Some(v.into_owned());
                                     }
                                 }
@@ -355,7 +355,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"val" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.outline = v.parse::<usize>().ok();
                                     }
                                 }
@@ -366,7 +366,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"embed" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.rids.push(v.into_owned());
                                     }
                                 }
@@ -377,7 +377,7 @@ pub fn parse_docx(
                         if let Some(cur) = para_stack.last_mut() {
                             for attr in e.attributes().flatten() {
                                 if local_name(attr.key.as_ref()) == b"id" {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cur.rids.push(v.into_owned());
                                     }
                                 }
@@ -391,8 +391,19 @@ pub fn parse_docx(
                 if fallback_depth == 0 {
                     if let Some(cur) = para_stack.last_mut() {
                         if cur.in_text {
-                            if let Ok(t) = e.unescape() {
+                            if let Ok(t) = e.xml_content(XmlVersion::Implicit1_0) {
                                 cur.text.push_str(&t);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if fallback_depth == 0 {
+                    if let Some(cur) = para_stack.last_mut() {
+                        if cur.in_text {
+                            if let Some(resolved) = resolve_general_ref(e) {
+                                cur.text.push_str(&resolved);
                             }
                         }
                     }

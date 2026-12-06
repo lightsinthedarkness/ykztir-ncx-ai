@@ -10,13 +10,35 @@ fn run_hash_password() -> Result<(), String> {
         .read_line(&mut line)
         .map_err(|err| format!("failed to read password from stdin: {err}"))?;
     let trimmed = line.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return Err("password from stdin must not be empty".to_string());
+    if trimmed.chars().count() < 8 {
+        return Err("password from stdin must be at least 8 characters".to_string());
     }
     let hash = triage_engine::Argon2Config::production()
         .hash_password(trimmed)
         .map_err(|err| err.to_string())?;
     println!("{hash}");
+    Ok(())
+}
+
+async fn run_migrate_only() -> Result<(), String> {
+    let url = std::env::var("TRIAGE_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("DATABASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .ok_or_else(|| "TRIAGE_DATABASE_URL or DATABASE_URL is required".to_string())?;
+    let db = triage_engine::Database::connect(
+        &url,
+        2,
+        triage_engine::db::pool::DEFAULT_ACQUIRE_TIMEOUT_MS,
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    db.run_migrations().await.map_err(|err| err.to_string())?;
+    println!("migrations applied");
     Ok(())
 }
 
@@ -26,6 +48,13 @@ async fn main() {
     if args.iter().any(|a| a == "--hash-password") {
         if let Err(error) = run_hash_password() {
             eprintln!("triage-api --hash-password: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--migrate-only") {
+        if let Err(error) = run_migrate_only().await {
+            eprintln!("triage-api --migrate-only: {error}");
             std::process::exit(1);
         }
         return;

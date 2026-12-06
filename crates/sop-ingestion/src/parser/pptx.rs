@@ -1,9 +1,9 @@
 use crate::parser::{
     check_image_budget, local_name, normalize_image_bytes, open_checked_zip, parse_rels,
-    read_zip_entry_bounded, ResourceLimits,
+    read_zip_entry_bounded, resolve_general_ref, ResourceLimits,
 };
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::{Reader, XmlVersion};
 use sop_core::{
     BlockType, ParsedBlock, ParsedDocument, ParsedImage, SopIngestionError, SopIngestionErrorCode,
 };
@@ -28,7 +28,7 @@ fn parse_slide_rids(presentation_xml: &str) -> Vec<String> {
             {
                 for attr in e.attributes().flatten() {
                     if local_name(attr.key.as_ref()) == b"id" && attr.key.as_ref().contains(&b':') {
-                        if let Ok(v) = attr.unescape_value() {
+                        if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                             rids.push(v.into_owned());
                         }
                     }
@@ -164,7 +164,7 @@ pub fn parse_pptx(
                     b"blip" => {
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()) == b"embed" {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                     slide_rids.push(v.into_owned());
                                 }
                             }
@@ -177,7 +177,7 @@ pub fn parse_pptx(
                     b"blip" => {
                         for attr in e.attributes().flatten() {
                             if local_name(attr.key.as_ref()) == b"embed" {
-                                if let Ok(v) = attr.unescape_value() {
+                                if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                     slide_rids.push(v.into_owned());
                                 }
                             }
@@ -186,8 +186,13 @@ pub fn parse_pptx(
                     _ => {}
                 },
                 Ok(Event::Text(ref e)) if in_t => {
-                    if let Ok(t) = e.unescape() {
+                    if let Ok(t) = e.xml_content(XmlVersion::Implicit1_0) {
                         para.push_str(&t);
+                    }
+                }
+                Ok(Event::GeneralRef(ref e)) if in_t => {
+                    if let Some(resolved) = resolve_general_ref(e) {
+                        para.push_str(&resolved);
                     }
                 }
                 Ok(Event::End(ref e)) => match local_name(e.name().as_ref()) {

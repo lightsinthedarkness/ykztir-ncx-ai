@@ -121,9 +121,19 @@ impl HermesConfig {
                 "HERMES_REPO_ROOT is required",
             )
         })?);
-        let e1_enabled = get("HERMES_E1_ENABLED")
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
+        let e1_enabled = match get("HERMES_E1_ENABLED") {
+            None => false,
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(TriageError::new(
+                        TriageErrorCode::ConfigInvalid,
+                        "HERMES_E1_ENABLED must be one of 1/0/true/false/yes/no/on/off",
+                    ));
+                }
+            },
+        };
         let outbound_timeout_ms = match get("HERMES_OUTBOUND_TIMEOUT_MS") {
             None => DEFAULT_HERMES_OUTBOUND_TIMEOUT_MS,
             Some(v) => v.parse::<u64>().map_err(|_| {

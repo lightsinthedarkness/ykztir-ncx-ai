@@ -133,5 +133,6 @@ pub use telemetry::init_logging;
 /// Crate/binary identity used in logs, traces and the health payload.
 pub const APP_NAME: &str = "triage-engine";
 
-/// Embedded migrations: 0001 auth, 0002–0003 registry, 0004 audit chain, 0005 audit TRUNCATE guard.
+/// Embedded additive migrations (`0001`–`0013`): auth, triage, registry, audit chain,
+/// confirmation counters, Hermes eval, bi-temporal memory, automation, feedback, durable jobs, and indexes.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

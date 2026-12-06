@@ -450,9 +450,12 @@ pub(crate) fn build_retrieval_stack_from(
         .filter(|value| value.is_some())
         .count();
     if configured == 0 {
-        if reranker_model.is_some() {
+        if reranker_model.is_some()
+            || env.qdrant_api_key.is_some()
+            || env.min_rerank_score.is_some()
+        {
             return Err(config_invalid(
-                "the local reranker requires TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR",
+                "TRIAGE_QDRANT_API_KEY, TRIAGE_MIN_RERANK_SCORE and reranker vars require TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR",
             ));
         }
         return Ok((

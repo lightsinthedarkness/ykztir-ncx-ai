@@ -664,6 +664,8 @@ fn sse_stream_response(turn: StreamingTurn) -> Response {
         keepalive.tick().await;
         loop {
             tokio::select! {
+                biased;
+                _ = wire_tx.closed() => break,
                 maybe = event_rx.recv() => match maybe {
                     Some(event) => {
                         if wire_tx.send(event.encode()).await.is_err() {
@@ -686,34 +688,48 @@ fn sse_stream_response(turn: StreamingTurn) -> Response {
         // Declare emitter before _guard so Rust drops _guard (releasing the in-flight lock)
         // before dropping emitter (closing the SSE EOF), preventing a fast client from racing
         // into 409 TURN_IN_FLIGHT immediately after receiving `event: done`.
+        let cancel_tx = sender.clone();
         let mut emitter = TurnEmitter::streaming(sender);
         let _guard = guard;
-        let started = tokio::time::timeout(
-            timeout,
-            run_turn(
-                &state,
-                &principal,
-                &session,
-                &request,
-                log_paste.as_deref(),
-                &request_id,
-                Some(&mut emitter),
-            ),
-        )
-        .await;
-        match started {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                let stage = TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
-                emit_terminal(&mut emitter, &request_id, stage, &error).await;
-            }
-            Err(_) => {
-                let stage = TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
-                let error = TriageError::new(
-                    TriageErrorCode::TurnTimeout,
-                    "the turn exceeded the wall clock",
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_tx.closed() => {
+                tracing::debug!(
+                    session_id = %session.session_id,
+                    "SSE client disconnected; cancelling in-flight turn"
                 );
-                emit_terminal(&mut emitter, &request_id, stage, &error).await;
+                None
+            }
+            res = tokio::time::timeout(
+                timeout,
+                run_turn(
+                    &state,
+                    &principal,
+                    &session,
+                    &request,
+                    log_paste.as_deref(),
+                    &request_id,
+                    Some(&mut emitter),
+                ),
+            ) => Some(res),
+        };
+        if let Some(started) = outcome {
+            match started {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    let stage =
+                        TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
+                    emit_terminal(&mut emitter, &request_id, stage, &error).await;
+                }
+                Err(_) => {
+                    let stage =
+                        TriageStage::parse(&session.stage).unwrap_or(TriageStage::Interview);
+                    let error = TriageError::new(
+                        TriageErrorCode::TurnTimeout,
+                        "the turn exceeded the wall clock",
+                    );
+                    emit_terminal(&mut emitter, &request_id, stage, &error).await;
+                }
             }
         }
     });
@@ -1100,13 +1116,15 @@ async fn run_turn(
             } else {
                 sink.as_deref_mut()
             };
+            let tools_disabled = previous_stage == TriageStage::Interview
+                || (triage.stage == TriageStage::Analyze && input.chunks.is_empty());
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
                 AgentTurnContext {
                     session_id: session.session_id,
                     triage: &triage,
-                    tools_disabled: previous_stage == TriageStage::Interview,
+                    tools_disabled,
                     elapsed: turn_started.elapsed(),
                 },
                 input,

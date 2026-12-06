@@ -68,7 +68,12 @@ pub fn parse_xlsx(
     let mut archive = open_checked_zip(bytes, limits)?;
     let mut total_read = 0u64;
     let entry_names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.into_owned()))
+        })
         .collect();
 
     let mut media_names: Vec<String> = entry_names

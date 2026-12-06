@@ -22,3 +22,7 @@ ts	id	event	commit	hash	note	result
 2026-12-06T08:32:44Z	sop-doc-id-bounds-and-collision	sync	c4ded3b	b3730eb68f33a4ed	Broadened JSON/YAML secret rule, quoted curl -u password with spaces, and multiline /u.../p rule; all 9 core scrubber rules and make_doc_id invariants intact.	holds
 2026-12-06T12:23:00Z	zero-db-and-ssh-policy	run	cf689e2	52b0dea2918b5d3e	exit 0, 0.2 s	holds
 2026-12-06T12:23:00Z	zero-db-and-ssh-policy	sync	cf689e2	52b0dea2918b5d3e	Added ECC alignment configs rustfmt.toml and deny.toml (which additionally bans openssl-sys and all 10 ADR-002 Oracle/SSH crates); zero banned crates in Cargo manifests or Cargo.lock.	holds
+2026-12-06T14:20:31Z	zero-db-and-ssh-policy	run	81ef57d	6434d2f8023a919d	exit 0, 0.1 s	holds
+2026-12-06T14:20:31Z	sop-doc-id-bounds-and-collision	run	81ef57d	f92922ec9e1ed091	exit 0, 0.2 s	holds
+2026-12-06T14:20:50Z	zero-db-and-ssh-policy	sync	81ef57d	6434d2f8023a919d	F14: upgraded calamine 0.39, quick-xml 0.41, zip 9.9, added publish=false; cargo deny check ok with 0 ADR-002/OpenSSL crates	holds
+2026-12-06T14:20:50Z	sop-doc-id-bounds-and-collision	sync	81ef57d	f92922ec9e1ed091	F14: expanded scrubber xml_attr & kv_plain for equals-delimited secret/api_key/token/private_key/passphrase; scrubber_test 9/9 passed	holds

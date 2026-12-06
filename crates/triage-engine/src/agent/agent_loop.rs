@@ -186,7 +186,10 @@ impl<'a> TokenForwarder<'a> {
 
     /// Emits the last buffered text only when the reply parsed as a plain answer.
     async fn finish(mut self, emit_rest: bool) {
-        if emit_rest && !self.held.is_empty() {
+        if !emit_rest {
+            return;
+        }
+        if !self.held.is_empty() {
             let held = std::mem::take(&mut self.held);
             self.forward_text(&held).await;
         }
@@ -286,6 +289,7 @@ async fn streamed_reply(
     sink: &mut dyn TokenSink,
 ) -> Result<StreamedOutcome, TriageError> {
     let started_ms = clock.now_ms();
+    let has_tools = !request.tools.is_empty();
     let mut stream = model.complete_stream(request).await?;
     let provider_id = stream.provider_id().to_string();
     let mut accumulated = String::new();
@@ -302,13 +306,17 @@ async fn streamed_reply(
         let visible = think_stripper.push(&delta)?;
         if !visible.is_empty() {
             accumulated.push_str(&visible);
-            forwarder.observe(&visible).await;
+            if !has_tools {
+                forwarder.observe(&visible).await;
+            }
         }
     }
     let tail_visible = think_stripper.finish()?;
     if !tail_visible.is_empty() {
         accumulated.push_str(&tail_visible);
-        forwarder.observe(&tail_visible).await;
+        if !has_tools {
+            forwarder.observe(&tail_visible).await;
+        }
     }
     let usage = stream.reported_usage();
     let mut tool_call_tokens: usize = 0;
@@ -327,9 +335,14 @@ async fn streamed_reply(
         }
         let reply = scrub_secrets(&accumulated);
         let parsed = parser.parse(&reply);
-        forwarder
-            .finish(matches!(&parsed, Ok(ParseOutcome::NoToolCall)))
-            .await;
+        if matches!(&parsed, Ok(ParseOutcome::NoToolCall)) {
+            if has_tools {
+                forwarder.forward_text(&reply).await;
+            }
+            forwarder.finish(true).await;
+        } else {
+            forwarder.finish(false).await;
+        }
         (reply, parsed)
     };
     let estimated_tokens = usage.map(|u| u.total_tokens).unwrap_or_else(|| {

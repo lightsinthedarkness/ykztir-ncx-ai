@@ -604,4 +604,62 @@ describe("TriageWorkspacePage", () => {
     expect(screen.queryByText("Jawaban terpotong")).toBeNull();
     expect(screen.getAllByRole("button", { name: "Membantu" })).toHaveLength(2);
   });
+
+  it("retains live citations on prior turn across subsequent send and marks mid-stream abort as partial", async () => {
+    vi.mocked(api.getSession).mockResolvedValueOnce(detail({ messages: [] }));
+    streamMock.mockImplementationOnce(async (_sid, _body, handlers) => {
+      handlers.onStage?.({ stage: "CONFIRM", previous_stage: "ANALYZE", fast_path: false, turn_index: 0 });
+      handlers.onToken?.({ delta: "Analisis OHS selesai." });
+      handlers.onCitations?.({
+        status: "matched",
+        hits: [
+          {
+            doc_id: "sop-ohs-1",
+            source_filename: "sop_ohs.docx",
+            segment: "EBIS",
+            doc_version: 1,
+            section_heading: "Restart OHS",
+            content_sha256: "a".repeat(64),
+            asset_ids: [],
+          },
+        ],
+      });
+      handlers.onDone?.({
+        request_id: "req-cit-1",
+        trace_id: null,
+        stage: "CONFIRM",
+        verdict_kind: null,
+        audit_seq: null,
+        partial: false,
+      });
+      return { sawDone: true };
+    });
+
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByLabelText("Pesan triage");
+    await sendMessage("OHS error");
+    expect(await screen.findByText(/sop_ohs\.docx/)).toBeTruthy();
+
+    // Send a second turn that emits a token and is aborted mid-stream by the user:
+    // Turn 0 citation must remain visible, and mid-stream abort must surface the partial banner.
+    streamMock.mockImplementationOnce(
+      (_sid, _body, handlers, options) =>
+        new Promise((_resolve, reject) => {
+          handlers.onStage?.({ stage: "VERDICT", previous_stage: "CONFIRM", fast_path: false, turn_index: 1 });
+          handlers.onToken?.({ delta: "Sebagian jawaban..." });
+          options?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        }),
+    );
+    await sendMessage("Ya sesuai");
+    expect(await screen.findByText("Sebagian jawaban...")).toBeTruthy();
+    expect(screen.getByText(/sop_ohs\.docx/)).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Hentikan" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Hentikan" })).toBeNull();
+    });
+    expect(screen.getByRole("button", { name: /Muat ulang/i })).toBeTruthy();
+  });
 });

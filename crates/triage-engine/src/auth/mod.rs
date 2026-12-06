@@ -235,14 +235,15 @@ impl AuthService {
             .verify_password_offloaded(password, &user.password_hash)
             .await?;
         if !verified || !user.is_active {
-            let attempts = user.failed_login_count.saturating_add(1);
-            let locked_until = if attempts >= self.config.lockout.max_failed_logins {
-                Some(now + Duration::seconds(self.config.lockout.lockout_secs as i64))
-            } else {
-                None
-            };
-            self.users
-                .record_failed_login(user.user_id, attempts, locked_until)
+            let candidate_lockout_until =
+                now + Duration::seconds(self.config.lockout.lockout_secs as i64);
+            let (attempts, locked_until) = self
+                .users
+                .increment_failed_login(
+                    user.user_id,
+                    self.config.lockout.max_failed_logins,
+                    candidate_lockout_until,
+                )
                 .await?;
             self.audit
                 .append(AuditEvent::new(

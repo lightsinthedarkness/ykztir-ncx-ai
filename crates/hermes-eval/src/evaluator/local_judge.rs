@@ -130,31 +130,32 @@ fn parse_category(raw: Option<&str>) -> Option<FailureCategory> {
 pub fn parse_judge_json(raw: &str, provider: &str) -> EvalVerdict {
     let cleaned = strip_think_blocks(raw);
     let trimmed = cleaned.trim();
-    // Locate the last balanced JSON object in the cleaned output.
-    let candidate = trimmed.rfind('}').and_then(|end| {
-        trimmed[..=end]
-            .rfind('{')
-            .map(|start| &trimmed[start..=end])
+    // Try direct JSON first, then outer `{...}` span so braces inside `reason` do not break parsing.
+    let parsed_opt = serde_json::from_str::<JudgeJson>(trimmed).ok().or_else(|| {
+        let start = trimmed.find('{')?;
+        let end = trimmed.rfind('}')?;
+        if end <= start {
+            return None;
+        }
+        serde_json::from_str::<JudgeJson>(&trimmed[start..=end]).ok()
     });
 
-    if let Some(slice) = candidate {
-        if let Ok(parsed) = serde_json::from_str::<JudgeJson>(slice) {
-            let score = match (parsed.faithfulness_score, parsed.faithful) {
-                (Some(s), _) if s.is_finite() && (0.0..=1.0).contains(&s) => Some(s),
-                (None, Some(true)) => Some(1.0),
-                (None, Some(false)) => Some(0.0),
-                _ => None,
-            };
-            return EvalVerdict {
-                judge_provider: provider.to_string(),
-                judge_fallback: false,
-                faithfulness_score: score,
-                discipline_ok: parsed.discipline_ok,
-                advisory_only_ok: parsed.advisory_only_ok,
-                failure_category: parse_category(parsed.failure_category.as_deref()),
-                reason: scrub_secrets(&parsed.reason).chars().take(500).collect(),
-            };
-        }
+    if let Some(parsed) = parsed_opt {
+        let score = match (parsed.faithfulness_score, parsed.faithful) {
+            (Some(s), _) if s.is_finite() && (0.0..=1.0).contains(&s) => Some(s),
+            (None, Some(true)) => Some(1.0),
+            (None, Some(false)) => Some(0.0),
+            _ => None,
+        };
+        return EvalVerdict {
+            judge_provider: provider.to_string(),
+            judge_fallback: false,
+            faithfulness_score: score,
+            discipline_ok: parsed.discipline_ok,
+            advisory_only_ok: parsed.advisory_only_ok,
+            failure_category: parse_category(parsed.failure_category.as_deref()),
+            reason: scrub_secrets(&parsed.reason).chars().take(500).collect(),
+        };
     }
 
     EvalVerdict {
@@ -363,5 +364,18 @@ mod tests {
             .await
             .expect("null content yields unmeasured");
         assert_eq!(verdict.faithfulness_score, None);
+    }
+
+    #[test]
+    fn parse_judge_json_handles_braces_inside_reason_text() {
+        let raw = r#"{"faithfulness_score":0.2,"discipline_ok":false,"advisory_only_ok":true,"failure_category":"hallucination","reason":"leaked {\"tool\":\"sop_search\"} snippet"}"#;
+        let verdict = parse_judge_json(raw, "local");
+        assert_eq!(verdict.faithfulness_score, Some(0.2));
+        assert!(!verdict.discipline_ok);
+        assert_eq!(
+            verdict.failure_category,
+            Some(FailureCategory::Hallucination)
+        );
+        assert!(verdict.reason.contains("sop_search"));
     }
 }

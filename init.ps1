@@ -75,5 +75,5 @@ if (Test-Path "Cargo.toml") {
 Write-Host "=== Verification Complete ===" -ForegroundColor Green
 Write-Host "Next steps:"
 Write-Host "1. Read feature_list.json and session-handoff.md"
-Write-Host "2. Work on ONE unfinished feature (F1-sop-ingestion)"
+Write-Host "2. Work on the next active task in feature_list.json / session-handoff.md"
 Write-Host "3. Re-run .\init.ps1 (or ./init.sh) before claiming done"

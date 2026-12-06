@@ -707,6 +707,10 @@ async fn agent_loop_streaming_accounts_tokens_for_tool_call_only_stream_without_
         !emitted.contains("tool_calls") && !emitted.contains("\"arguments\""),
         "raw tool JSON must never leak to SSE sink: {emitted}"
     );
+    assert!(
+        !emitted.contains("Memeriksa SOP terkait."),
+        "pre-tool step preamble must never leak into final SSE bubble: {emitted}"
+    );
     assert!(emitted.contains("Silakan cek akun DB."));
     assert_eq!(outcome.observations.len(), 1);
     assert!(outcome.observations[0].ok);

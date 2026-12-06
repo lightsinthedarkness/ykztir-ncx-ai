@@ -168,3 +168,35 @@ fn f13_wave2_scrubber_redacts_siebel_srvrmgr_uri_basic_apikey_curl_and_json_yaml
     assert!(clean.contains("\"token_count\": 42"));
     assert_eq!(scrub_secrets(&clean), clean, "scrubber must be idempotent");
 }
+
+#[test]
+fn f14_scrubber_redacts_equals_delimited_non_password_secrets_without_mangling_benign_keys() {
+    let raw = concat!(
+        "TRIAGE_JWT_SECRET=SuperJwtSecretValue123456\n",
+        "API_KEY=PlainApiKey77\n",
+        "api_key=\"QuotedApiKey88\"\n",
+        "https://intranet.local/cb?access_token=TokQry99&refresh_token=RefQry11&max_tokens=512\n",
+        "<Service client_secret=\"XmlClientSec44\" auth_token='XmlAuthTok55' max_tokens=\"512\"/>\n",
+        "private_key=PrivKeyVal33\n",
+        "passphrase=PhraseVal66\n",
+        "token_count=42\n"
+    );
+    let clean = scrub_secrets(raw);
+    for leaked in [
+        "SuperJwtSecretValue123456",
+        "PlainApiKey77",
+        "QuotedApiKey88",
+        "TokQry99",
+        "RefQry11",
+        "XmlClientSec44",
+        "XmlAuthTok55",
+        "PrivKeyVal33",
+        "PhraseVal66",
+    ] {
+        assert!(!clean.contains(leaked), "leaked '{leaked}' in:\n{clean}");
+    }
+    assert!(clean.contains("max_tokens=512"));
+    assert!(clean.contains("max_tokens=\"512\""));
+    assert!(clean.contains("token_count=42"));
+    assert_eq!(scrub_secrets(&clean), clean, "scrubber must be idempotent");
+}

@@ -208,19 +208,34 @@ function reducer(state: TriageState, action: Action): TriageState {
     case "error":
       return { ...state, failure: action.failure };
     case "done": {
+      let attachedCitations = false;
       const messages =
         !action.partial && state.draftTurn !== null
-          ? state.messages.map((message) =>
-              message.turn_index === state.draftTurn && message.persisted === false
-                ? { ...message, persisted: true }
-                : message,
-            )
+          ? state.messages.map((message) => {
+              if (message.turn_index === state.draftTurn && message.persisted === false) {
+                if (message.role === "assistant" && state.citations !== null) {
+                  attachedCitations = true;
+                  return {
+                    ...message,
+                    persisted: true,
+                    citations: {
+                      status: state.citations.status,
+                      hits: state.citations.hits,
+                      gap: null,
+                    },
+                  };
+                }
+                return { ...message, persisted: true };
+              }
+              return message;
+            })
           : state.messages;
       return {
         ...state,
         stage: action.stage,
         verdictKind: action.verdictKind,
         partial: action.partial,
+        citations: attachedCitations ? null : state.citations,
         messages,
       };
     }
@@ -356,6 +371,7 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
         logPaste === undefined || logPaste.length === 0
           ? { content }
           : { content, log_paste: logPaste };
+      let sawToken = false;
       try {
         const result = await streamMessage(
           sessionId,
@@ -373,6 +389,7 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
               guarded({ type: "slots", slots: event.slots, missing: event.missing });
             },
             onToken: (event) => {
+              sawToken = true;
               guarded({ type: "token", delta: event.delta });
             },
             onCitations: (event) => {
@@ -406,7 +423,11 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
           guarded({ type: "partial" });
         }
       } catch (caught) {
-        if (!isAbort(caught)) {
+        if (isAbort(caught)) {
+          if (sawToken) {
+            guarded({ type: "partial" });
+          }
+        } else {
           const failure = toFailure(caught);
           guarded({ type: "error", failure });
           if (failure.code === "STAGE_CONFLICT" && failure.reason === "SESSION_CLOSED") {

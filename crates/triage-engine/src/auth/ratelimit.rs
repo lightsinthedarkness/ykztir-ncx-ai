@@ -108,15 +108,34 @@ impl RateLimiter {
         });
     }
 
+    fn is_protected_bucket(key: &str) -> bool {
+        key.starts_with("user:") || key.starts_with("audit:")
+    }
+
     fn evict_oldest(buckets: &mut HashMap<String, VecDeque<Instant>>, now: Instant) {
         Self::prune(buckets, now);
         while buckets.len() >= MAX_TRACKED_BUCKETS {
-            let oldest = buckets
+            // Prefer evicting unauthenticated public buckets (login:/refresh:) with fewest hits
+            // and oldest timestamp so username spraying cannot clear `user:` or `audit:` quotas.
+            let oldest_public = buckets
                 .iter()
-                .filter_map(|(key, entry)| entry.front().map(|front| (key.clone(), *front)))
-                .min_by_key(|(_, instant)| *instant);
-            match oldest {
-                Some((key, _)) => {
+                .filter(|(key, _)| !Self::is_protected_bucket(key))
+                .filter_map(|(key, entry)| {
+                    entry
+                        .front()
+                        .map(|front| (key.clone(), entry.len(), *front))
+                })
+                .min_by_key(|(_, len, instant)| (*len, *instant))
+                .map(|(key, _, _)| key);
+            let victim = oldest_public.or_else(|| {
+                buckets
+                    .iter()
+                    .filter_map(|(key, entry)| entry.front().map(|front| (key.clone(), *front)))
+                    .min_by_key(|(_, instant)| *instant)
+                    .map(|(key, _)| key)
+            });
+            match victim {
+                Some(key) => {
                     buckets.remove(&key);
                 }
                 None => break,

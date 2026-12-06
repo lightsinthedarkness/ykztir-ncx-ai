@@ -224,6 +224,14 @@ pub trait UserRepository: Send + Sync {
         failed_login_count: u32,
         locked_until: Option<DateTime<Utc>>,
     ) -> Result<(), TriageError>;
+    /// Atomically increments `failed_login_count` and sets `locked_until` once
+    /// `max_failed_logins` is reached, returning the updated `(attempts, locked_until)`.
+    async fn increment_failed_login(
+        &self,
+        user_id: Uuid,
+        max_failed_logins: u32,
+        lockout_until: DateTime<Utc>,
+    ) -> Result<(u32, Option<DateTime<Utc>>), TriageError>;
     async fn reset_failures(&self, user_id: Uuid) -> Result<(), TriageError>;
 }
 
@@ -334,6 +342,24 @@ impl UserRepository for InMemoryUserRepository {
         user.failed_login_count = failed_login_count;
         user.locked_until = locked_until;
         Ok(())
+    }
+
+    async fn increment_failed_login(
+        &self,
+        user_id: Uuid,
+        max_failed_logins: u32,
+        lockout_until: DateTime<Utc>,
+    ) -> Result<(u32, Option<DateTime<Utc>>), TriageError> {
+        let mut users = self.users.lock().await;
+        let user = users
+            .iter_mut()
+            .find(|user| user.user_id == user_id)
+            .ok_or_else(|| not_found("user disappeared during failed-login update"))?;
+        user.failed_login_count = user.failed_login_count.saturating_add(1);
+        if user.failed_login_count >= max_failed_logins {
+            user.locked_until = Some(lockout_until);
+        }
+        Ok((user.failed_login_count, user.locked_until))
     }
 
     async fn reset_failures(&self, user_id: Uuid) -> Result<(), TriageError> {

@@ -70,5 +70,5 @@ fi
 echo "=== Verification Complete ==="
 echo "Next steps:"
 echo "1. Read feature_list.json and session-handoff.md"
-echo "2. Work on ONE unfinished feature (F1-sop-ingestion)"
+echo "2. Work on the next active task in feature_list.json / session-handoff.md"
 echo "3. Re-run ./init.sh (or .\init.ps1) before claiming done"

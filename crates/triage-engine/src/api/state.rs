@@ -77,7 +77,7 @@ pub struct ApiState {
     pub agent: AgentLoopConfig,
     /// Per-completion output token budget (`TRIAGE_MAX_COMPLETION_TOKENS`, default 2048).
     pub max_completion_tokens: u32,
-    in_flight: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    in_flight: Arc<Mutex<HashMap<Uuid, (Uuid, Instant)>>>,
     turn_timeout: Duration,
 }
 
@@ -290,15 +290,21 @@ impl ApiState {
         })
     }
 
-    /// Reserves the single in-flight turn slot for one session. The returned guard frees it
-    /// on drop, including error and panic paths; stale entries expire after 90 s.
+    /// Reserves the single in-flight turn slot for one session. The returned guard frees only
+    /// its own reservation on drop, including error and panic paths; stale entries expire after
+    /// `turn_timeout + 30s` (at least `TURN_GUARD_TTL`).
     pub async fn try_begin_turn(&self, session_id: Uuid) -> Result<InFlightTurnGuard, TriageError> {
+        let ttl = self
+            .turn_timeout
+            .saturating_add(Duration::from_secs(30))
+            .max(TURN_GUARD_TTL);
+        let guard_id = Uuid::new_v4();
         // Never held across an await: the guard is bookkeeping only.
         let mut in_flight = self
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        in_flight.retain(|_, started| started.elapsed() < TURN_GUARD_TTL);
+        in_flight.retain(|_, (_, started)| started.elapsed() < ttl);
         if in_flight.contains_key(&session_id) {
             return Err(TriageError::new(
                 TriageErrorCode::StageConflict,
@@ -306,11 +312,12 @@ impl ApiState {
             )
             .with_details(serde_json::json!({ "reason": "TURN_IN_FLIGHT" })));
         }
-        in_flight.insert(session_id, Instant::now());
+        in_flight.insert(session_id, (guard_id, Instant::now()));
         drop(in_flight);
         Ok(InFlightTurnGuard {
             in_flight: self.in_flight.clone(),
             session_id,
+            guard_id,
         })
     }
 
@@ -333,8 +340,9 @@ impl ApiState {
 
 /// RAII guard for one in-flight turn.
 pub struct InFlightTurnGuard {
-    in_flight: Arc<Mutex<HashMap<Uuid, Instant>>>,
+    in_flight: Arc<Mutex<HashMap<Uuid, (Uuid, Instant)>>>,
     session_id: Uuid,
+    guard_id: Uuid,
 }
 
 impl Drop for InFlightTurnGuard {
@@ -343,7 +351,12 @@ impl Drop for InFlightTurnGuard {
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        in_flight.remove(&self.session_id);
+        if in_flight
+            .get(&self.session_id)
+            .is_some_and(|(id, _)| *id == self.guard_id)
+        {
+            in_flight.remove(&self.session_id);
+        }
     }
 }
 

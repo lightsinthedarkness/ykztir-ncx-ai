@@ -122,6 +122,7 @@ impl RigAdapter {
         let mut normalized = Self::from_rig_request(&rig, request.max_tokens, request.temperature)?;
         normalized.tools = request.tools;
         normalized.response_format = request.response_format;
+        normalized.enable_thinking = request.enable_thinking;
         Ok(normalized)
     }
 }

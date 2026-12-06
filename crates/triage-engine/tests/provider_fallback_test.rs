@@ -332,7 +332,8 @@ async fn provider_chain_streams_with_pre_first_chunk_failover_and_rig_preserves_
             name: "rig_schema".to_string(),
             schema: json!({"type":"object"}),
             strict: false,
-        });
+        })
+        .with_enable_thinking(false);
     let rig_stream = rig_ok.complete_stream(rig_req).await.expect("rig stream");
     assert_eq!(rig_stream.provider_id(), "mistral-rs-local");
     let sent = rig_srv.received_requests().await.expect("rig requests");
@@ -340,6 +341,10 @@ async fn provider_chain_streams_with_pre_first_chunk_failover_and_rig_preserves_
     assert_eq!(sent_body["tool_choice"], "auto");
     assert_eq!(sent_body["tools"][0]["function"]["name"], "sop_search");
     assert_eq!(sent_body["response_format"]["type"], "json_schema");
+    assert_eq!(
+        sent_body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
 }
 
 #[tokio::test]

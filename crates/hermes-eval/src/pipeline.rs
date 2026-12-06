@@ -58,12 +58,148 @@ impl HermesPipeline {
         };
         self.repo.create_run(run.clone()).await?;
 
-        let candidates = match self
-            .source
-            .fetch_candidates(since, until, self.batch_limit)
-            .await
-        {
-            Ok(items) => items,
+        let cycle: Result<(Vec<EvalFindingRecord>, Vec<EvalProposalProvenance>), TriageError> = async {
+            let candidates = self
+                .source
+                .fetch_candidates(since, until, self.batch_limit)
+                .await?;
+
+            let sampled = self.sampler.select(candidates, self.repo.as_ref()).await?;
+            let mut findings = Vec::with_capacity(sampled.len());
+
+            for item in sampled {
+                match item.bucket {
+                    SampleBucket::Fail => run.sampled_fail_count += 1,
+                    SampleBucket::Pass => run.sampled_pass_count += 1,
+                }
+                match self.evaluator.evaluate(&item.candidate).await {
+                    Ok(verdict) => {
+                        if verdict.faithfulness_score.is_none() {
+                            run.unmeasured_count += 1;
+                        } else {
+                            run.evaluated_count += 1;
+                        }
+                        let record = EvalFindingRecord {
+                            finding_id: Uuid::new_v4(),
+                            run_id,
+                            session_id: item.candidate.session_id,
+                            evaluator_version: self.evaluator_version.clone(),
+                            segment: item.candidate.segment,
+                            sample_bucket: item.bucket,
+                            judge_provider: verdict.judge_provider,
+                            judge_fallback: verdict.judge_fallback,
+                            faithfulness_score: verdict.faithfulness_score,
+                            discipline_ok: verdict.discipline_ok,
+                            advisory_only_ok: verdict.advisory_only_ok,
+                            failure_category: verdict.failure_category,
+                            reason: verdict.reason,
+                            created_at: Utc::now(),
+                        };
+                        if self.repo.insert_finding(record.clone()).await? {
+                            findings.push(record);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %item.candidate.session_id,
+                            error = %err,
+                            "per-trace evaluation failed; counting as unmeasured"
+                        );
+                        run.unmeasured_count += 1;
+                    }
+                }
+            }
+
+            let mut recorded_proposals: Vec<EvalProposalProvenance> = Vec::new();
+            let clusters = self.proposal_engine.cluster_failures(&findings);
+            for cluster in clusters {
+                let target_rel = skill_target_path_for_segment(cluster.segment);
+                let existing_path = self.repo_root.join(target_rel);
+                let existing_md = match fs::read_to_string(&existing_path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        tracing::warn!(
+                            target = target_rel,
+                            error = %err,
+                            "skipping proposal because base skill file could not be read"
+                        );
+                        continue;
+                    }
+                };
+                let change = match self
+                    .proposal_engine
+                    .build_proposal_with_synthesizer(
+                        &cluster,
+                        &existing_md,
+                        self.synthesizer.as_deref(),
+                        Utc::now(),
+                    )
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::warn!(target = target_rel, error = %err, "proposal rejected by guard");
+                        continue;
+                    }
+                };
+                match self
+                    .pr_sink
+                    .submit_proposal(
+                        change.segment,
+                        &change.target_path,
+                        &change.branch_name,
+                        &change.title,
+                        &change.diff_summary,
+                        &change.proposed_content,
+                    )
+                    .await
+                {
+                    Ok(sub) => {
+                        let proposal_id = Uuid::new_v4();
+                        let finding_count = cluster.count;
+                        let proposal = SkillProposalRecord {
+                            proposal_id,
+                            run_id,
+                            segment: change.segment,
+                            target_path: change.target_path.clone(),
+                            branch_name: sub.branch_name.clone(),
+                            pr_url: sub.pr_url,
+                            diff_summary: change.diff_summary,
+                            proposed_content_sha256: change.proposed_content_sha256,
+                            benchmark_passed: false,
+                            benchmark_report_sha256: None,
+                            status: SkillProposalStatus::PendingBenchmark,
+                            reviewed_by: None,
+                            review_note: None,
+                            reviewed_at: None,
+                            created_at: Utc::now(),
+                        };
+                        self.repo.create_proposal(proposal).await?;
+                        recorded_proposals.push(EvalProposalProvenance {
+                            proposal_id,
+                            segment: change.segment,
+                            target_path: change.target_path,
+                            branch_name: sub.branch_name,
+                            finding_count,
+                        });
+                        run.proposals_created += 1;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            branch = %change.branch_name,
+                            error = %err,
+                            "GitPrSink submission failed for cluster"
+                        );
+                    }
+                }
+            }
+
+            Ok((findings, recorded_proposals))
+        }
+        .await;
+
+        let (findings, recorded_proposals) = match cycle {
+            Ok(pair) => pair,
             Err(err) => {
                 run.status = EvalRunStatus::Failed;
                 run.finished_at = Some(Utc::now());
@@ -71,136 +207,6 @@ impl HermesPipeline {
                 return Err(err);
             }
         };
-
-        let sampled = self.sampler.select(candidates, self.repo.as_ref()).await?;
-        let mut findings = Vec::with_capacity(sampled.len());
-
-        for item in sampled {
-            match item.bucket {
-                SampleBucket::Fail => run.sampled_fail_count += 1,
-                SampleBucket::Pass => run.sampled_pass_count += 1,
-            }
-            match self.evaluator.evaluate(&item.candidate).await {
-                Ok(verdict) => {
-                    if verdict.faithfulness_score.is_none() {
-                        run.unmeasured_count += 1;
-                    } else {
-                        run.evaluated_count += 1;
-                    }
-                    let record = EvalFindingRecord {
-                        finding_id: Uuid::new_v4(),
-                        run_id,
-                        session_id: item.candidate.session_id,
-                        evaluator_version: self.evaluator_version.clone(),
-                        segment: item.candidate.segment,
-                        sample_bucket: item.bucket,
-                        judge_provider: verdict.judge_provider,
-                        judge_fallback: verdict.judge_fallback,
-                        faithfulness_score: verdict.faithfulness_score,
-                        discipline_ok: verdict.discipline_ok,
-                        advisory_only_ok: verdict.advisory_only_ok,
-                        failure_category: verdict.failure_category,
-                        reason: verdict.reason,
-                        created_at: Utc::now(),
-                    };
-                    if self.repo.insert_finding(record.clone()).await? {
-                        findings.push(record);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        session_id = %item.candidate.session_id,
-                        error = %err,
-                        "per-trace evaluation failed; counting as unmeasured"
-                    );
-                    run.unmeasured_count += 1;
-                }
-            }
-        }
-
-        let mut recorded_proposals: Vec<EvalProposalProvenance> = Vec::new();
-        let clusters = self.proposal_engine.cluster_failures(&findings);
-        for cluster in clusters {
-            let target_rel = skill_target_path_for_segment(cluster.segment);
-            let existing_path = self.repo_root.join(target_rel);
-            let existing_md = match fs::read_to_string(&existing_path) {
-                Ok(text) => text,
-                Err(err) => {
-                    tracing::warn!(
-                        target = target_rel,
-                        error = %err,
-                        "skipping proposal because base skill file could not be read"
-                    );
-                    continue;
-                }
-            };
-            let change = match self
-                .proposal_engine
-                .build_proposal_with_synthesizer(
-                    &cluster,
-                    &existing_md,
-                    self.synthesizer.as_deref(),
-                    Utc::now(),
-                )
-                .await
-            {
-                Ok(c) => c,
-                Err(err) => {
-                    tracing::warn!(target = target_rel, error = %err, "proposal rejected by guard");
-                    continue;
-                }
-            };
-            match self
-                .pr_sink
-                .submit_proposal(
-                    change.segment,
-                    &change.target_path,
-                    &change.branch_name,
-                    &change.title,
-                    &change.diff_summary,
-                    &change.proposed_content,
-                )
-                .await
-            {
-                Ok(sub) => {
-                    let proposal_id = Uuid::new_v4();
-                    let finding_count = cluster.count;
-                    let proposal = SkillProposalRecord {
-                        proposal_id,
-                        run_id,
-                        segment: change.segment,
-                        target_path: change.target_path.clone(),
-                        branch_name: sub.branch_name.clone(),
-                        pr_url: sub.pr_url,
-                        diff_summary: change.diff_summary,
-                        proposed_content_sha256: change.proposed_content_sha256,
-                        benchmark_passed: false,
-                        benchmark_report_sha256: None,
-                        status: SkillProposalStatus::PendingBenchmark,
-                        reviewed_by: None,
-                        review_note: None,
-                        reviewed_at: None,
-                        created_at: Utc::now(),
-                    };
-                    self.repo.create_proposal(proposal).await?;
-                    recorded_proposals.push(EvalProposalProvenance {
-                        proposal_id,
-                        segment: change.segment,
-                        target_path: change.target_path,
-                        branch_name: sub.branch_name,
-                        finding_count,
-                    });
-                    run.proposals_created += 1;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        branch = %change.branch_name,
-                        error = %err,
-                        "GitPrSink submission failed for cluster"
-                    );
-                }
-            }
-        }
 
         run.status = EvalRunStatus::Completed;
         run.finished_at = Some(Utc::now());

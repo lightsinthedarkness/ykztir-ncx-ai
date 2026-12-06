@@ -39,9 +39,9 @@ fn rules() -> Option<&'static ScrubberRules> {
                     r#"(?is)(<(?:[a-z0-9_-]+:)?Password(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*[^/>])?>)(.*?)(</(?:[a-z0-9_-]+:)?Password>)"#,
                 )
                 .ok()?,
-                // Supports `password="..."`, `db_password="..."`, `keyStorePassword="..."`
+                // Supports `password="..."`, `db_password="..."`, `api_key="..."`, `client_secret="..."`, `access_token="..."`
                 xml_attr: Regex::new(
-                    r#"(?i)((?:[a-z0-9_.-]*)(?:password|passwd|pwd)\s*=\s*)(["'])([^"']*)(["'])"#,
+                    r#"(?i)((?:[a-z0-9_.-]*)(?:password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|auth_?token|private_?key|passphrase)\s*=\s*)(["'])([^"']*)(["'])"#,
                 )
                 .ok()?,
                 // Supports `-storepass val`, `-srcstorepass val`, `-deststorepass val`, `-keypass val`, `--password 'val'`
@@ -80,9 +80,9 @@ fn rules() -> Option<&'static ScrubberRules> {
                     r#"(?i)(["']?[a-z0-9_.-]*(?:password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|private_?key|passphrase)["']?\s*:\s*)(?:"([^"]*)"|'([^']*)'|([^\s,"'{}\[\]]+))"#,
                 )
                 .ok()?,
-                // Matches `password=`, `db_password=`, `-Djavax.net.ssl.keyStorePassword=`
+                // Matches `password=`, `db_password=`, `API_KEY=`, `TRIAGE_JWT_SECRET=`, `access_token=`, `-Djavax.net.ssl.keyStorePassword=`
                 kv_plain: Regex::new(
-                    r#"(?i)((?:[a-z0-9_.-]*)(?:password|passwd|pwd)\s*=\s*)([^\s"';&]+)"#,
+                    r#"(?i)((?:[a-z0-9_.-]*)(?:password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|auth_?token|private_?key|passphrase)\s*=\s*)([^\s"';&]+)"#,
                 )
                 .ok()?,
             })

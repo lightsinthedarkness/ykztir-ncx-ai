@@ -10,7 +10,7 @@
 
 Rujuk spesifikasi kapasitas penuh di [infra/HARDWARE-SIZING.md](../../infra/HARDWARE-SIZING.md). Komponen inti pada host intranet Linux (Ubuntu 24.04 LTS / RHEL 9):
 
-- **PostgreSQL 16** (pin digest SHA-256 pada [infra/docker-compose.onprem.yml](../../infra/docker-compose.onprem.yml), bind `127.0.0.1:5432`) — menyimpan auth, sesi, audit hash-chain, bi-temporal memory (`0008`), automation approvals (`0009`), user feedback (`0010`), durable job queue (`0011`), dan audit/cursor indexes (`0012`).
+- **PostgreSQL 16** (pin digest SHA-256 pada [infra/docker-compose.onprem.yml](../../infra/docker-compose.onprem.yml), bind `127.0.0.1:5432`) — menyimpan auth, sesi, audit hash-chain, bi-temporal memory (`0008`), automation approvals (`0009`), user feedback (`0010`), durable job queue (`0011`), dan indeks operasional (`0012`–`0013`).
 - **Qdrant `v1.20.2`** (pin digest SHA-256, dilindungi `QDRANT__SERVICE__API_KEY`, bind `127.0.0.1:6333` HTTP snapshots/readiness + `127.0.0.1:6334` gRPC) — menyimpan hybrid dense + BM25 + strict-token SOP vectors. Koleksi `sop_chunks_v1` dan payload index dibootstrap otomatis secara idempoten oleh `triage-api` saat startup.
 - **Inference LLM Lokal (`mistral.rs` / `vLLM`)** pada jaringan privat/loopback (mis. `http://127.0.0.1:8000`, `Qwen3-14B/32B` + opsional `Qwen2.5-VL-7B`).
 - **4 Binary 100% Pure Rust** (0 Python runtime, 0 `openssl-sys`) + bundle statis OpenDesign `web/dist` (0 host eksternal):
@@ -18,7 +18,7 @@ Rujuk spesifikasi kapasitas penuh di [infra/HARDWARE-SIZING.md](../../infra/HARD
   - `triage-automation` (daemon non-DB berbasis durable PG job queue, **tanpa `TRIAGE_JWT_SECRET` dan tanpa ONNX weights**)
   - `hermes-eval-daemon` (Loop 2 continuous eval + LLM skill synthesizer)
   - `sop-ingestion` (CLI ingest dokumen multimodal + opsional local pure-Rust `ocrs` OCR)
-- **Prasyarat host tambahan:** `git` (dibutuhkan `hermes-eval-daemon` untuk isolated `git worktree add`), `docker compose` v2, `jq` (atau `python3` standar OS untuk membungkus JSON), dan user sistem non-root `ykztir`.
+- **Prasyarat host tambahan:** `git` (dibutuhkan `hermes-eval-daemon` untuk isolated `git worktree add`), `docker compose` v2, **`jq` dan `python3`** (standar OS; `jq` dipakai oleh langkah runbook, `python3` atau `node` dipakai oleh `onprem-uat-smoke.sh`), serta user sistem non-root `ykztir`.
 
 ---
 
@@ -71,6 +71,18 @@ sudo -u ykztir git -C /var/lib/ykztir-ncx-ai/repo add soul.md skills
 sudo -u ykztir git -C /var/lib/ykztir-ncx-ai/repo commit -m "chore: seed baseline soul and skills for UAT"
 ```
 
+### 2.1b Instalasi dari Release Tarball Air-Gapped (`v1.0.0-uat-rc3`)
+
+Jika host UAT intranet tidak memiliki Rust/Node, transfer berkas `ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz` beserta `.sha256` dari build host, verifikasi checksum, lalu ekstrak ke `/opt/ykztir-ncx-ai`:
+
+```bash
+sha256sum --check --strict ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz.sha256
+RELEASE_STAGE="$(mktemp -d /var/tmp/ykztir-release.XXXXXX)"
+tar -xzf ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz -C "${RELEASE_STAGE}"
+# Lanjutkan penyalinan bin/, web/dist/, soul.md, skills/, dan infra/ dari "${RELEASE_STAGE}" sesuai perintah §2.1 di atas.
+rm -rf "${RELEASE_STAGE}"
+```
+
 ### 2.2 Pre-Staging Model Embedding Offline (`bge-m3-onnx-int8`) & Cek LLM Lokal (`:8000`)
 
 `triage-api` bersifat 100% offline dan **tidak pernah** mengunduh model dari internet saat startup. Sebelum menyalakan layanan, salin 5 berkas wajib `gpahal/bge-m3-onnx-int8` ke `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` dan verifikasi kelengkapannya:
@@ -104,9 +116,42 @@ export POSTGRES_PASSWORD QDRANT_API_KEY
 docker compose -f infra/docker-compose.onprem.yml up -d
 docker compose -f infra/docker-compose.onprem.yml ps
 
-# Verifikasi kesiapan host-side Qdrant (HTTP port 6333, header via stdin — tidak terlihat di ps)
-printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}" | \
+# Verifikasi kesiapan host-side Qdrant (HTTP port 6333, header JSON-escaped via stdin — tidak terlihat di ps)
+jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' | \
   curl --fail --silent --noproxy '*' --config - http://127.0.0.1:6333/readyz && echo " Qdrant OK"
+```
+
+### 3.1b Jalankan Migrasi Skema & Provision Role Least-Privilege `triage_app` (`ADR-002` §5)
+
+Jalankan migrasi `0001`–`0013` sekali menggunakan role owner `triage`, lalu buat role non-superuser `triage_app` (hak `UPDATE`/`DELETE`/`TRUNCATE` pada `audit_log` dicabut penuh) untuk digunakan oleh seluruh daemon runtime:
+
+```bash
+# 1. Jalankan migrasi skema (0001..0013) sebagai owner role `triage`
+read -r -s -p "POSTGRES_PASSWORD (owner triage): " PG_OWNER_PW; echo
+TRIAGE_DATABASE_URL="postgres://${POSTGRES_USER:-triage}:${PG_OWNER_PW}@127.0.0.1:5432/${POSTGRES_DB:-ykztir_triage}" \
+  /opt/ykztir-ncx-ai/bin/triage-api --migrate-only
+unset PG_OWNER_PW
+
+# 2. Provision role non-superuser `triage_app` dan tegakkan pembatasan append-only pada audit_log
+read -r -s -p "TRIAGE_APP_PASSWORD (min 16 karakter): " TRIAGE_APP_PW; echo
+docker exec -i -e TRIAGE_APP_PW="${TRIAGE_APP_PW}" ykztir-postgres \
+  psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-triage}" -d "${POSTGRES_DB:-ykztir_triage}" <<'SQL'
+\set app_pw `printf '%s' "$TRIAGE_APP_PW"`
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'triage_app') THEN
+    CREATE ROLE triage_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+  END IF;
+END $$;
+ALTER ROLE triage_app WITH PASSWORD :'app_pw';
+GRANT CONNECT ON DATABASE ykztir_triage TO triage_app;
+GRANT USAGE ON SCHEMA public TO triage_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO triage_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO triage_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE audit_log FROM triage_app;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE _sqlx_migrations FROM triage_app;
+SQL
+unset TRIAGE_APP_PW
 ```
 
 ### 3.2 Lock SHA-256 `soul.md` & Konfigurasi Least-Privilege Environment Files
@@ -135,12 +180,17 @@ Edit `/etc/ykztir-ncx-ai/triage.env`, `/etc/ykztir-ncx-ai/automation.env`, dan `
 sudo install -m 0644 infra/systemd/ykztir-triage-api.service /etc/systemd/system/
 sudo install -m 0644 infra/systemd/ykztir-triage-automation.service /etc/systemd/system/
 sudo install -m 0644 infra/systemd/ykztir-hermes-eval.service /etc/systemd/system/
+# Bila PostgreSQL & Qdrant berjalan lewat docker-compose.onprem.yml, aktifkan baris `After=docker.service` pada ykztir-triage-api.service.
 sudo systemctl daemon-reload
 sudo systemctl enable --now ykztir-triage-api.service
 sudo systemctl status ykztir-triage-api.service --no-pager
 ```
 
-*(Saat startup pertama, `triage-api` menjalankan seluruh migrasi embedded `0001`–`0012` serta bootstrap koleksi Qdrant `sop_chunks_v1` secara otomatis dan idempoten.)*
+*(Saat startup pertama dengan `TRIAGE_SKIP_MIGRATIONS=true`, `triage-api` memverifikasi bahwa seluruh migrasi `0001`–`0013` sudah diterapkan oleh §3.1b dan membootstrap koleksi Qdrant `sop_chunks_v1` secara idempoten.)*
+
+### 3.3b Reverse Proxy TLS Intranet (Nginx — Wajib untuk SSE & Upload 16 MiB)
+
+Salin template [infra/nginx/ykztir-triage.conf.example](../../infra/nginx/ykztir-triage.conf.example) ke `/etc/nginx/sites-available/ykztir-triage.conf` (atau `/etc/nginx/conf.d/`), sesuaikan `<INTRANET_HOSTNAME>` dan sertifikat TLS internal, lalu uji `sudo nginx -t && sudo systemctl reload nginx`. Template tersebut memastikan `client_max_body_size 16m` hanya pada `/api/v1/admin/ingest-results`, `proxy_buffering off` + `gzip off` + `proxy_read_timeout 180s` pada `/api/v1/sessions/`, dan HSTS aktif.
 
 ### 3.4 Provisioning Awal Akun UAT (`admin_sop` & `user_kantor`) — 100% Air-Gapped Pure Rust
 
@@ -188,12 +238,23 @@ unset UAT_HASH UAT_USER UAT_ROLE
    chmod 0700 "${INGEST_WORK}"
    trap 'rm -rf "${INGEST_WORK}"' EXIT
 
-   # Jalankan sop-ingestion (tambahkan --ocr-detection-model & --ocr-recognition-model bila ada PDF scan)
+   # Jalankan sop-ingestion untuk dokumen SOP (tambahkan --ocr-detection-model & --ocr-recognition-model bila ada PDF scan)
    /opt/ykztir-ncx-ai/bin/sop-ingestion ingest \
      --file /path/to/sanitized/sop-ebis-sample.docx \
      --segment ebis \
+     --source-type sop \
      --version 1 \
      --output-dir "${INGEST_WORK}/out"
+
+   # Ingest juga 4 dokumen Domain Context Pack (`knowledge/domain-pack/*.md`) agar pertanyaan GENERAL tergrounded:
+   for dp in knowledge/domain-pack/*.md; do
+     /opt/ykztir-ncx-ai/bin/sop-ingestion ingest \
+       --file "${dp}" \
+       --segment general \
+       --source-type domain-pack \
+       --version 1 \
+       --output-dir "${INGEST_WORK}/out-dp-$(basename "${dp}" .md)"
+   done
    ```
 
 3. **Stage Aset ke `TRIAGE_ASSETS_ROOT` & Registrasi ke `triage-api`:**
@@ -220,14 +281,14 @@ unset UAT_HASH UAT_USER UAT_ROLE
    ACCESS_TOKEN="$(printf '%s' "${LOGIN_RESP}" | jq -r '.access_token')"
    REFRESH_TOKEN="$(printf '%s' "${LOGIN_RESP}" | jq -r '.refresh_token')"
 
-   printf 'header = "Authorization: Bearer %s"\n' "${ACCESS_TOKEN}" | \
+   jq -Rn --arg t "${ACCESS_TOKEN}" '"header = " + ("Authorization: Bearer " + $t | tojson)' | \
      curl --fail --silent --noproxy '*' --config - -X POST \
        -H 'Content-Type: application/json' \
        --data-binary "@${INGEST_WORK}/register_payload.json" \
        http://127.0.0.1:8080/api/v1/admin/ingest-results | jq .
 
    {
-     printf 'header = "Authorization: Bearer %s"\n' "${ACCESS_TOKEN}"
+     jq -Rn --arg t "${ACCESS_TOKEN}" '"header = " + ("Authorization: Bearer " + $t | tojson)'
      printf 'header = "Content-Type: application/json"\n'
      printf 'data = %s\n' "$(printf '%s' "${REFRESH_TOKEN}" | jq -Rsc '{refresh_token:.}' | jq -R .)"
    } | curl --fail --silent --noproxy '*' --config - -X POST \
@@ -242,10 +303,10 @@ unset UAT_HASH UAT_USER UAT_ROLE
      - `/admin/automation` → jalankan salah satu workflow non-DB, verifikasi F7 Memori Bi-Temporal & F8 Approval Queue.
      - `/admin/jobs` → verifikasi status antrean durable job (`queued`/`running`/`completed`/`dead_letter`) serta tombol **Antrekan Ulang** untuk job `dead_letter`.
      - `/admin/feedback` → verifikasi filter rating (`helpful`/`unhelpful`) dan pagination cursor.
-     - `/admin/audit` → klik **Verifikasi Hash Chain** (`first_broken_seq: null`).
+     - `/admin/audit` → klik **Verifikasi Integritas Rantai** (`first_broken_seq: null`).
    - Login sebagai `user_kantor`:
      - Pastikan `/admin/feedback` dan `/admin/jobs` mengembalikan **403 Akses Ditolak**.
-     - Uji 4-stage triage (`INTERVIEW → ANALYZE → CONFIRM → VERDICT`), cek sitasi SOP & disclaimer advisory pada blok CLI/SQL, klik tombol feedback `👍` / `👎` + alasan, lalu cek muncul di `/admin/feedback`.
+     - Uji 4-stage triage (`INTERVIEW → ANALYZE → CONFIRM → VERDICT`), cek sitasi SOP & disclaimer advisory pada blok CLI/SQL, klik tombol feedback **Membantu** / **Perlu perbaikan** + alasan, lalu cek muncul di `/admin/feedback`.
      - Uji pertanyaan di luar SOP → harus mengeluarkan `NO SOP MATCH` dan mencatat ke `/admin/gaps`.
      - Uji permintaan eksekusi langsung ke Oracle 12c / Siebel 16 → harus ditolak (advisory only).
 
@@ -258,12 +319,14 @@ unset UAT_HASH UAT_USER UAT_ROLE
 
 ## 5. Backup, Restore & Rollback
 
-### 5.1 Backup Terjadwal (Harian / Sebelum Upgrade — Mode Privat `0700`)
+### 5.1 Backup Terjadwal (Harian / Sebelum Upgrade — Jalankan di Root Shell `sudo -i`, Mode Privat `0700`)
 ```bash
+# Wajib dijalankan sebagai root (`sudo -i`) karena BACKUP_DIR bermode 0700 root:root dan assets 0750 root:ykztir.
+set -euo pipefail
 umask 077
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_DIR="/var/backups/ykztir-ncx-ai/${STAMP}"
-sudo install -d -m 0700 -o root -g root "${BACKUP_DIR}"
+install -d -m 0700 -o root -g root "${BACKUP_DIR}"
 read -r -s -p "QDRANT_API_KEY: " QDRANT_API_KEY; echo
 
 # 1. PostgreSQL custom dump
@@ -271,16 +334,16 @@ docker exec ykztir-postgres pg_dump -U "${POSTGRES_USER:-triage}" -d "${POSTGRES
   --format=custom > "${BACKUP_DIR}/postgres.dump"
 
 # 2. Qdrant snapshot (buat, unduh off-volume, lalu HAPUS snapshot dari volume Qdrant agar disk tidak penuh)
-printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}" | \
+jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' | \
   curl --fail --silent --noproxy '*' --config - -X POST \
     "http://127.0.0.1:6333/collections/sop_chunks_v1/snapshots" \
     > "${BACKUP_DIR}/qdrant_snapshot_meta.json"
 QDRANT_SNAP_NAME="$(jq -r '.result.name' "${BACKUP_DIR}/qdrant_snapshot_meta.json")"
-printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}" | \
+jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' | \
   curl --fail --silent --noproxy '*' --config - \
     "http://127.0.0.1:6333/collections/sop_chunks_v1/snapshots/${QDRANT_SNAP_NAME}" \
     -o "${BACKUP_DIR}/${QDRANT_SNAP_NAME}"
-printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}" | \
+jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' | \
   curl --fail --silent --noproxy '*' --config - -X DELETE \
     "http://127.0.0.1:6333/collections/sop_chunks_v1/snapshots/${QDRANT_SNAP_NAME}" >/dev/null
 unset QDRANT_API_KEY
@@ -290,31 +353,36 @@ tar -czf "${BACKUP_DIR}/assets.tar.gz" -C /var/lib/ykztir-ncx-ai assets
 chmod 0600 "${BACKUP_DIR}"/*
 ```
 
-### 5.2 Restore & Verifikasi Pasca-Restore Wajib
+### 5.2 Restore & Verifikasi Pasca-Restore Wajib (Jalankan di Root Shell `sudo -i`)
 ```bash
-# Hentikan layanan sebelum restore DB
-sudo systemctl stop ykztir-triage-api ykztir-triage-automation ykztir-hermes-eval
+set -euo pipefail
+# Set BACKUP_DIR ke direktori backup target sebelum menjalankan blok ini, mis.:
+# BACKUP_DIR="/var/backups/ykztir-ncx-ai/20261206T000000Z"
 
-# Restore PostgreSQL
+# Hentikan layanan sebelum restore DB
+systemctl stop ykztir-triage-api ykztir-triage-automation ykztir-hermes-eval
+
+# Restore PostgreSQL (owner role `triage`)
 docker exec -i ykztir-postgres pg_restore -U "${POSTGRES_USER:-triage}" \
   -d "${POSTGRES_DB:-ykztir_triage}" --clean --if-exists < "${BACKUP_DIR}/postgres.dump"
 
-# Restore aset SOP (pertahankan kepemilikan & izin ketat u=rwX,g=rX,o=)
-sudo tar -xzf "${BACKUP_DIR}/assets.tar.gz" -C /var/lib/ykztir-ncx-ai
-sudo chown -R root:ykztir /var/lib/ykztir-ncx-ai/assets
-sudo chmod -R u=rwX,g=rX,o= /var/lib/ykztir-ncx-ai/assets
+# Bersihkan aset lama sebelum restore agar file terhapus tidak tertinggal, lalu pulihkan izin ketat u=rwX,g=rX,o=
+rm -rf /var/lib/ykztir-ncx-ai/assets/*
+tar -xzf "${BACKUP_DIR}/assets.tar.gz" -C /var/lib/ykztir-ncx-ai
+chown -R root:ykztir /var/lib/ykztir-ncx-ai/assets
+chmod -R u=rwX,g=rX,o= /var/lib/ykztir-ncx-ai/assets
 
 # Restore Qdrant via upload snapshot (atau re-ingest seluruh dokumen SOP aktif dari arsip)
 read -r -s -p "QDRANT_API_KEY: " QDRANT_API_KEY; echo
 QDRANT_SNAP_NAME="$(jq -r '.result.name' "${BACKUP_DIR}/qdrant_snapshot_meta.json")"
-printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}" | \
+jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' | \
   curl --fail --silent --noproxy '*' --config - -X POST \
     "http://127.0.0.1:6333/collections/sop_chunks_v1/snapshots/upload?priority=snapshot" \
     -F "snapshot=@${BACKUP_DIR}/${QDRANT_SNAP_NAME}" >/dev/null
 unset QDRANT_API_KEY
 
 # Nyalakan kembali API & WAJIB verifikasi integritas hash-chain audit (infra/HARDWARE-SIZING.md)
-sudo systemctl start ykztir-triage-api
+systemctl start ykztir-triage-api
 # Jalankan onprem-uat-smoke.sh (mencakup GET /api/v1/admin/audit/verify -> pastikan first_broken_seq == null)
 ```
 

@@ -25,7 +25,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 LockPersonality=true
 RestrictSUIDSGID=true
-ReadOnlyPaths=/opt/ykztir-ncx-ai /var/lib/ykztir-ncx-ai/assets
+ReadOnlyPaths=/opt/ykztir-ncx-ai
 
 [Install]
 WantedBy=multi-user.target

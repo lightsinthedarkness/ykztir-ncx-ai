@@ -8,7 +8,13 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+  # Unreachable: rmcp = "=1.4.0" is compiled with default-features = false,
+  # features = ["server", "transport-io"] (stdio server only; Streamable HTTP client is disabled).
+  { id = "RUSTSEC-2026-0462", reason = "rmcp runs stdio-only (server + transport-io); Streamable HTTP client feature is not compiled" },
+  # Upstream unmaintained notice with no drop-in patched version yet (tracked post-UAT):
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (no vulnerability; required by sqlx/schemars)" },
+]
 
 [licenses]
 version = 2
@@ -20,7 +26,6 @@ allow = [
   "BSD-2-Clause",
   "BSD-3-Clause",
   "ISC",
-  "MPL-2.0",
   "Zlib",
   "Unicode-3.0",
   "BSL-1.0",
@@ -31,6 +36,7 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
   # Zero OpenSSL (CONSTRAINTS.md / pure rustls-tls)
   { name = "openssl-sys", reason = "CONSTRAINTS.md mandates 100% pure-Rust TLS (rustls), zero OpenSSL" },
@@ -44,7 +50,8 @@ deny = [
   { name = "ssh2", reason = "ADR-002 forbids SSH execution crates" },
   { name = "russh", reason = "ADR-002 forbids SSH execution crates" },
   { name = "openssh", reason = "ADR-002 forbids SSH execution crates" },
-  { name = "thrush", reason = "ADR-002 forbids SSH execution crates" },
+  { name = "thrussh", reason = "ADR-002 forbids SSH execution crates" },
+  { name = "libssh-rs", reason = "ADR-002 forbids SSH execution crates" },
   { name = "async-ssh2-tokio", reason = "ADR-002 forbids SSH execution crates" },
 ]
 

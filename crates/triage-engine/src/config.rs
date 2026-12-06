@@ -655,6 +655,11 @@ impl TriageConfig {
                 return Err(invalid_config("portal_static_dir must be an absolute path"));
             }
         }
+        if self.soul_path.is_none() && (self.soul_sha256.is_some() || self.skills_dir.is_some()) {
+            return Err(invalid_config(
+                "TRIAGE_SOUL_PATH is required when TRIAGE_SOUL_SHA256 or TRIAGE_SKILLS_DIR is set",
+            ));
+        }
         if let Some(soul) = &self.soul_path {
             if !soul.is_absolute() {
                 return Err(invalid_config("soul_path must be an absolute path"));

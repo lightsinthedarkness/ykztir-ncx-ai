@@ -286,6 +286,7 @@ pub trait WorkflowResumer: Send + Sync {
     async fn resume_from_kanban(
         &self,
         run_id: Uuid,
+        expected_node_id: Option<&str>,
         decision: WorkflowResumeDecision,
         actor_user_id: Uuid,
         review_note: Option<String>,

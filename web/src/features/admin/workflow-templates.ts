@@ -111,6 +111,32 @@ export function templateAuditApprovalKanban(): {
   };
 }
 
+export function nextUniqueNodeId(
+  kind: WorkflowNodeKind,
+  existingIds: ReadonlySet<string>,
+  seqRef: { current: number },
+): string {
+  const prefix = "n_" + kind.slice(0, 6) + "_";
+  let candidate = "";
+  do {
+    seqRef.current += 1;
+    candidate = prefix + String(seqRef.current);
+  } while (existingIds.has(candidate));
+  return candidate;
+}
+
+export function nextUniqueEdgeId(
+  existingIds: ReadonlySet<string>,
+  seqRef: { current: number },
+): string {
+  let candidate = "";
+  do {
+    seqRef.current += 1;
+    candidate = "e_" + String(seqRef.current);
+  } while (existingIds.has(candidate));
+  return candidate;
+}
+
 export function templateReportKanban(): {
   name: string;
   description: string;

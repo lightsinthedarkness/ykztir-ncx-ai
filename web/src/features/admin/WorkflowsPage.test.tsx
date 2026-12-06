@@ -1,14 +1,22 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../lib/api/client";
+import { ApiError } from "../../lib/api/types";
 import type { WorkflowDto, WorkflowRunDetailDto } from "../../lib/api/types";
 import { defaultConfigFor, templateAuditApprovalKanban } from "./workflow-templates";
 import { WorkflowsPage } from "./WorkflowsPage";
 
 vi.mock("@xyflow/react", () => ({
+  useNodesState: <T,>(initial: T[]) => {
+    const [nodes, setNodes] = useState<T[]>(initial);
+    const onNodesChange = () => {};
+    return [nodes, setNodes, onNodesChange] as const;
+  },
   ReactFlow: ({
     nodes,
     edges,
+    onNodesChange,
     onNodeClick,
     onNodeDragStop,
     onNodesDelete,
@@ -19,6 +27,7 @@ vi.mock("@xyflow/react", () => ({
   }: {
     nodes: Array<{ id: string; position: { x: number; y: number }; data: { label: React.ReactNode } }>;
     edges: Array<{ id: string }>;
+    onNodesChange?: (changes: unknown) => void;
     onNodeClick?: (e: unknown, node: { id: string }) => void;
     onNodeDragStop?: (e: unknown, node: { id: string; position: { x: number; y: number } }) => void;
     onNodesDelete?: (deleted: Array<{ id: string }>) => void;
@@ -35,7 +44,10 @@ vi.mock("@xyflow/react", () => ({
       ))}
       <button
         type="button"
-        onClick={() => onNodeDragStop?.({}, { id: "n_trig", position: { x: 120, y: 90 } })}
+        onClick={() => {
+          onNodesChange?.([{ type: "position", id: "n_trig", position: { x: 120, y: 90 } }]);
+          onNodeDragStop?.({}, { id: "n_trig", position: { x: 120, y: 90 } });
+        }}
       >
         Simulasi Drag
       </button>
@@ -255,6 +267,21 @@ describe("WorkflowsPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Arsipkan" }));
     expect(await screen.findByText("Workflow diarsipkan.")).toBeTruthy();
+
+    // Cursor pagination & 409 conflict reload paths
+    mockedApi.listWorkflowRuns
+      .mockResolvedValueOnce({ items: [waitingRun.run], next_cursor: "cur-1" })
+      .mockResolvedValueOnce({
+        items: [{ ...waitingRun.run, run_id: "run-2000-0000", status: "completed" }],
+        next_cursor: null,
+      });
+    mockedApi.resumeWorkflowRun.mockRejectedValueOnce(
+      new ApiError({ status: 409, code: "REVIEW_CONFLICT", message: "stale" }),
+    );
+    fireEvent.click(savedBtn);
+    const moreBtn = await screen.findByRole("button", { name: "Muat Lebih Banyak Riwayat" });
+    fireEvent.click(moreBtn);
+    expect(await screen.findByText("run-2000")).toBeTruthy();
 
     expect(defaultConfigFor("manual_trigger", null)).toEqual({});
     expect(defaultConfigFor("condition_branch", null)).toMatchObject({ source_node_id: "n_trig" });

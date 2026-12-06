@@ -93,6 +93,13 @@ describe("KanbanBoardPage", () => {
       });
     });
 
+    // Reset filters so newly created manual card is visible under active filter
+    fireEvent.change(screen.getByLabelText("Jenis Kartu"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Prioritas"), { target: { value: "" } });
+    await waitFor(() => {
+      expect(mockedApi.listKanbanCards).toHaveBeenLastCalledWith({ limit: 150 });
+    });
+
     // Create manual card
     fireEvent.click(screen.getByRole("button", { name: "+ Kartu Baru" }));
     fireEvent.change(screen.getByLabelText("Judul Kartu"), {
@@ -145,7 +152,7 @@ describe("KanbanBoardPage", () => {
 
     // Switch to table view and archive a card
     fireEvent.click(screen.getByRole("button", { name: "Tabel" }));
-    const archiveButtons = screen.getAllByRole("button", { name: "Arsipkan" });
+    const archiveButtons = screen.getAllByRole("button", { name: /^Arsipkan / });
     fireEvent.click(archiveButtons[0]!);
     await waitFor(() => {
       expect(mockedApi.archiveKanbanCard).toHaveBeenCalled();
@@ -190,12 +197,23 @@ describe("KanbanBoardPage", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("INTERNAL");
 
-    mockedApi.listKanbanCards.mockResolvedValueOnce({ items: [makeCard()], next_cursor: null });
+    mockedApi.listKanbanCards
+      .mockResolvedValueOnce({ items: [makeCard()], next_cursor: "cur-kb-1" })
+      .mockResolvedValueOnce({
+        items: [makeCard({ card_id: "card-page-2", title: "Kartu Halaman 2" })],
+        next_cursor: null,
+      })
+      .mockResolvedValueOnce({ items: [], next_cursor: null });
     fireEvent.click(screen.getByRole("button", { name: "Muat Ulang" }));
     expect(await screen.findByText("Tindak Lanjut SOP EBIS")).toBeTruthy();
 
-    mockedApi.archiveKanbanCard.mockRejectedValueOnce(new Error("archive err"));
+    fireEvent.click(screen.getByRole("button", { name: "Muat Lebih Banyak Kartu" }));
+    expect(await screen.findByText("Kartu Halaman 2")).toBeTruthy();
+
+    mockedApi.archiveKanbanCard.mockRejectedValueOnce(
+      new ApiError({ status: 404, code: "KANBAN_CARD_NOT_FOUND", message: "gone" }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Arsipkan Tindak Lanjut SOP EBIS" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("INTERNAL");
+    expect((await screen.findByRole("alert")).textContent).toContain("KANBAN_CARD_NOT_FOUND");
   });
 });

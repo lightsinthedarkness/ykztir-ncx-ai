@@ -134,7 +134,7 @@ pub async fn list_cards(
         None => None,
     };
 
-    let (_, kanban) = state.workflow_and_kanban_services();
+    let (_wf, kanban) = state.workflow_and_kanban_services();
     let page = kanban
         .list_cards(KanbanCardFilter {
             column_status,
@@ -154,7 +154,7 @@ pub async fn create_card(
     headers: HeaderMap,
     Json(body): Json<CreateKanbanCardRequest>,
 ) -> Result<(StatusCode, Json<KanbanCardRecord>), TriageError> {
-    let (_, kanban) = state.workflow_and_kanban_services();
+    let (_wf, kanban) = state.workflow_and_kanban_services();
     let card = kanban
         .create_card(CreateKanbanCardInput {
             title: body.title,
@@ -185,7 +185,7 @@ pub async fn update_card(
     Json(body): Json<UpdateKanbanCardRequest>,
 ) -> Result<Json<KanbanCardRecord>, TriageError> {
     let card_id = parse_uuid(&raw_id, "card_id")?;
-    let (_, kanban) = state.workflow_and_kanban_services();
+    let (_wf, kanban) = state.workflow_and_kanban_services();
     let card = kanban
         .update_card(UpdateCardInput {
             card_id,
@@ -209,7 +209,7 @@ pub async fn move_card(
     Json(body): Json<MoveKanbanCardRequest>,
 ) -> Result<Json<KanbanCardRecord>, TriageError> {
     let card_id = parse_uuid(&raw_id, "card_id")?;
-    let (_, kanban) = state.workflow_and_kanban_services();
+    let (_wf, kanban) = state.workflow_and_kanban_services();
     let card = kanban
         .move_card(MoveCardInput {
             card_id,
@@ -231,7 +231,7 @@ pub async fn archive_card(
     Path(raw_id): Path<String>,
 ) -> Result<Json<KanbanCardRecord>, TriageError> {
     let card_id = parse_uuid(&raw_id, "card_id")?;
-    let (_, kanban) = state.workflow_and_kanban_services();
+    let (_wf, kanban) = state.workflow_and_kanban_services();
     let card = kanban
         .archive_card(
             card_id,

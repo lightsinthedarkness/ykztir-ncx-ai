@@ -118,6 +118,14 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
       ).toBeVisible();
       await expectNoHorizontalOverflow(page, `/app/admin/automation @ ${String(width)}px`);
 
+      await page.getByRole("link", { name: "Papan Kanban" }).click();
+      await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
+      await expectNoHorizontalOverflow(page, `/app/admin/board @ ${String(width)}px`);
+
+      await page.getByRole("link", { name: "Workflow Visual" }).click();
+      await expect(page.getByRole("heading", { name: "Workflow Visual" })).toBeVisible();
+      await expectNoHorizontalOverflow(page, `/app/admin/workflows @ ${String(width)}px`);
+
       await page.getByRole("button", { name: "Keluar" }).click();
       await expect(page).toHaveURL(/\/app\/login/);
     }

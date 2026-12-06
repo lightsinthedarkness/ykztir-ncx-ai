@@ -1,5 +1,5 @@
-import { useCallback, useMemo } from "react";
-import { Background, Controls, MiniMap, ReactFlow } from "@xyflow/react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
+import { Background, Controls, MiniMap, ReactFlow, useNodesState } from "@xyflow/react";
 import type { Connection, Edge, Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import type {
@@ -8,7 +8,7 @@ import type {
   WorkflowNodeDto,
   WorkflowNodeStatus,
 } from "../../lib/api/types";
-import { NODE_KIND_LABEL } from "./workflow-templates";
+import { nextUniqueEdgeId, NODE_KIND_LABEL } from "./workflow-templates";
 import styles from "./WorkflowsPage.module.css";
 
 interface WorkflowCanvasProps {
@@ -80,10 +80,14 @@ export function WorkflowCanvas({
   onSelectNode,
   onChangeGraph,
 }: WorkflowCanvasProps) {
-  const flowNodes = useMemo(
-    () => toFlowNodes(graph.nodes, selectedNodeId, nodeStatuses),
-    [graph.nodes, nodeStatuses, selectedNodeId],
+  const edgeSeqRef = useRef(0);
+  const [flowNodes, setFlowNodes, handleNodesChange] = useNodesState<Node>(
+    toFlowNodes(graph.nodes, selectedNodeId, nodeStatuses),
   );
+  useEffect(() => {
+    setFlowNodes(toFlowNodes(graph.nodes, selectedNodeId, nodeStatuses));
+  }, [graph.nodes, nodeStatuses, selectedNodeId, setFlowNodes]);
+
   const flowEdges = useMemo(() => toFlowEdges(graph.edges), [graph.edges]);
 
   const handleNodeDragStop = useCallback(
@@ -139,8 +143,9 @@ export function WorkflowCanvas({
       if (exists) {
         return;
       }
+      const existingEdgeIds = new Set(graph.edges.map((e) => e.id));
       const nextEdge: WorkflowEdgeDto = {
-        id: "e_" + connection.source + "_" + connection.target + "_" + (graph.edges.length + 1),
+        id: nextUniqueEdgeId(existingEdgeIds, edgeSeqRef),
         source: connection.source,
         target: connection.target,
         condition_branch: "always",
@@ -151,10 +156,11 @@ export function WorkflowCanvas({
   );
 
   return (
-    <div className={styles.canvasWrap} aria-label="Canvas Visual Workflow">
+    <div className={styles.canvasWrap} role="region" aria-label="Canvas Visual Workflow">
       <ReactFlow
         nodes={flowNodes}
         edges={flowEdges}
+        onNodesChange={handleNodesChange}
         onNodeDragStop={handleNodeDragStop}
         onNodesDelete={handleNodesDelete}
         onEdgesDelete={handleEdgesDelete}

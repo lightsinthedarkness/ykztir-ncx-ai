@@ -856,3 +856,940 @@ async fn kanban_manual_crud_archive_and_reject_workflow_flow() {
     .await;
     assert_eq!(runs.items.len(), 1);
 }
+
+#[test]
+fn dag_validation_conditions_allowlist_and_secret_key_scrubbing_comprehensive() {
+    use triage_engine::{
+        evaluate_condition, is_url_origin_allowed, parse_webhook_allowlist, ConditionOperator,
+        EdgeBranch,
+    };
+
+    let trig = |id: &str| WorkflowNode {
+        id: id.into(),
+        kind: WorkflowNodeKind::ManualTrigger,
+        label: "Start".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({}),
+    };
+    let edge = |id: &str, src: &str, tgt: &str, branch: EdgeBranch| WorkflowEdge {
+        id: id.into(),
+        source: src.into(),
+        target: tgt.into(),
+        condition_branch: branch,
+    };
+
+    // Empty graph
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![],
+            edges: vec![],
+        })
+        .expect_err("empty")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+
+    // Bad node id, NaN pos, non-object config, duplicate node id
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![WorkflowNode {
+                id: "bad id!".into(),
+                ..trig("t1")
+            }],
+            edges: vec![],
+        })
+        .expect_err("bad id")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![WorkflowNode {
+                position: WorkflowNodePosition {
+                    x: f64::NAN,
+                    y: 0.0
+                },
+                ..trig("t1")
+            }],
+            edges: vec![],
+        })
+        .expect_err("nan pos")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![WorkflowNode {
+                config: json!("not-an-object"),
+                ..trig("t1")
+            }],
+            edges: vec![],
+        })
+        .expect_err("non-object config")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![trig("t1"), trig("t1")],
+            edges: vec![],
+        })
+        .expect_err("dup node")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+
+    // Edge errors: bad edge id, dup edge id, self-loop, missing src/tgt, conditional on non-condition, dup tuple
+    let base_nodes = vec![
+        trig("t1"),
+        WorkflowNode {
+            id: "a1".into(),
+            kind: WorkflowNodeKind::KnowledgeConsistencySync,
+            label: "".into(),
+            position: WorkflowNodePosition { x: 100.0, y: 0.0 },
+            config: json!({}),
+        },
+    ];
+    for bad_edges in [
+        vec![edge("bad edge", "t1", "a1", EdgeBranch::Always)],
+        vec![
+            edge("e1", "t1", "a1", EdgeBranch::Always),
+            edge("e1", "t1", "a1", EdgeBranch::Always),
+        ],
+        vec![edge("e1", "t1", "t1", EdgeBranch::Always)],
+        vec![edge("e1", "missing", "a1", EdgeBranch::Always)],
+        vec![edge("e1", "t1", "missing", EdgeBranch::Always)],
+        vec![edge("e1", "t1", "a1", EdgeBranch::True)],
+        vec![
+            edge("e1", "t1", "a1", EdgeBranch::Always),
+            edge("e2", "t1", "a1", EdgeBranch::Always),
+        ],
+    ] {
+        assert_eq!(
+            validate_and_scrub_graph(WorkflowGraph {
+                nodes: base_nodes.clone(),
+                edges: bad_edges,
+            })
+            .expect_err("bad edges")
+            .code,
+            TriageErrorCode::InvalidArgument
+        );
+    }
+
+    // Multiple triggers, 0 triggers, trigger with incoming edge, orphan non-trigger
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![trig("t1"), trig("t2")],
+            edges: vec![],
+        })
+        .expect_err("two triggers")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![base_nodes[1].clone()],
+            edges: vec![],
+        })
+        .expect_err("no trigger")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: base_nodes.clone(),
+            edges: vec![edge("e1", "a1", "t1", EdgeBranch::Always)],
+        })
+        .expect_err("trigger incoming")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+
+    // >5 approval gates
+    let mut gate_nodes = vec![trig("t1")];
+    let mut gate_edges = vec![];
+    for i in 1..=6 {
+        gate_nodes.push(WorkflowNode {
+            id: format!("g{i}"),
+            kind: WorkflowNodeKind::HumanApprovalGate,
+            label: format!("Gate {i}"),
+            position: WorkflowNodePosition {
+                x: (i * 50) as f64,
+                y: 0.0,
+            },
+            config: json!({ "title": "Approve" }),
+        });
+        gate_edges.push(edge(
+            &format!("eg{i}"),
+            "t1",
+            &format!("g{i}"),
+            EdgeBranch::Always,
+        ));
+    }
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: gate_nodes,
+            edges: gate_edges,
+        })
+        .expect_err("too many gates")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+
+    // Node config validations (bad schedule interval, wrong type, stale_days, field_path, operator, ai instruction/max_tokens, approval title/desc/priority, kanban done/approval/dead_letter, webhook bad url/scheme/creds)
+    let check_node_err = |node: WorkflowNode| {
+        let g = WorkflowGraph {
+            nodes: vec![trig("t1"), node],
+            edges: vec![edge("e1", "t1", "n1", EdgeBranch::Always)],
+        };
+        assert_eq!(
+            validate_and_scrub_graph(g).expect_err("config err").code,
+            TriageErrorCode::InvalidArgument
+        );
+    };
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![WorkflowNode {
+                id: "t1".into(),
+                kind: WorkflowNodeKind::ScheduleTrigger,
+                label: "S".into(),
+                position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+                config: json!({ "interval_secs": 10 }),
+            }],
+            edges: vec![],
+        })
+        .expect_err("low interval")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        validate_and_scrub_graph(WorkflowGraph {
+            nodes: vec![WorkflowNode {
+                id: "t1".into(),
+                kind: WorkflowNodeKind::ScheduleTrigger,
+                label: "S".into(),
+                position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+                config: json!({ "interval_secs": "bad" }),
+            }],
+            edges: vec![],
+        })
+        .expect_err("string interval")
+        .code,
+        TriageErrorCode::InvalidArgument
+    );
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::SopFreshnessAudit,
+        label: "A".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "stale_days": 0 }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::ConditionBranch,
+        label: "C".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "source_node_id": "t1", "field_path": "a..b", "operator": "eq" }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::ConditionBranch,
+        label: "C".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "source_node_id": "t1", "field_path": "x", "operator": "eval" }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::LocalAiSummarize,
+        label: "AI".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "source_node_id": "t1", "instruction": "", "max_tokens": 256 }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::LocalAiSummarize,
+        label: "AI".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "source_node_id": "t1", "instruction": "ok", "max_tokens": 9999 }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::HumanApprovalGate,
+        label: "G".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "title": "" }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::HumanApprovalGate,
+        label: "G".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "title": "Ok", "description": "x".repeat(2001) }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::CreateKanbanCard,
+        label: "K".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "title": "Ok", "column_status": "done" }),
+    });
+    // R3: create_kanban_card must reject reserved approval and dead_letter kinds
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::CreateKanbanCard,
+        label: "K".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "title": "Spoof", "card_kind": "approval" }),
+    });
+    check_node_err(WorkflowNode {
+        id: "n1".into(),
+        kind: WorkflowNodeKind::CreateKanbanCard,
+        label: "K".into(),
+        position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+        config: json!({ "title": "Spoof", "card_kind": "dead_letter" }),
+    });
+    for bad_url in [
+        "not-a-url",
+        "ftp://127.0.0.1/hook",
+        "http://user:pass@127.0.0.1:8080/hook",
+    ] {
+        check_node_err(WorkflowNode {
+            id: "n1".into(),
+            kind: WorkflowNodeKind::InternalWebhook,
+            label: "W".into(),
+            position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+            config: json!({ "url": bad_url }),
+        });
+    }
+
+    // M3: Key-name-aware secret scrubbing on free-form config
+    let scrubbed = validate_and_scrub_graph(WorkflowGraph {
+        nodes: vec![WorkflowNode {
+            config: json!({ "api_key": "raw-unprefixed-secret", "token": "tok123", "safe": "ok" }),
+            ..trig("t1")
+        }],
+        edges: vec![],
+    })
+    .expect("valid");
+    assert_eq!(scrubbed.graph.nodes[0].config["api_key"], "[REDACTED]");
+    assert_eq!(scrubbed.graph.nodes[0].config["token"], "[REDACTED]");
+    assert_eq!(scrubbed.graph.nodes[0].config["safe"], "ok");
+
+    // All ConditionOperator branches
+    let payload = json!({
+        "n": 10,
+        "f": 10.0,
+        "s": "Siebel Order Stuck",
+        "empty_s": "   ",
+        "b_true": true,
+        "b_false": false,
+        "arr": ["EBIS", "DGS"],
+        "empty_arr": [],
+        "obj": { "k": 1 },
+        "empty_obj": {},
+        "nil": null
+    });
+    assert!(evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "s",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(!evaluate_condition(
+        &payload,
+        "empty_s",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "b_true",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(!evaluate_condition(
+        &payload,
+        "b_false",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "arr",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(!evaluate_condition(
+        &payload,
+        "empty_arr",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "obj",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(!evaluate_condition(
+        &payload,
+        "empty_obj",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(!evaluate_condition(
+        &payload,
+        "nil",
+        ConditionOperator::NonEmpty,
+        None
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::Eq,
+        Some(&json!(10.0))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::Neq,
+        Some(&json!(9))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "missing",
+        ConditionOperator::Neq,
+        Some(&json!(1))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::Gt,
+        Some(&json!(5))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::Gte,
+        Some(&json!(10))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::Lt,
+        Some(&json!(11))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::Lte,
+        Some(&json!(10))
+    ));
+    assert!(!evaluate_condition(
+        &payload,
+        "s",
+        ConditionOperator::Gt,
+        Some(&json!(5))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "s",
+        ConditionOperator::Contains,
+        Some(&json!("order"))
+    ));
+    assert!(evaluate_condition(
+        &payload,
+        "arr",
+        ConditionOperator::Contains,
+        Some(&json!("ebis"))
+    ));
+    assert!(!evaluate_condition(
+        &payload,
+        "n",
+        ConditionOperator::Contains,
+        Some(&json!("10"))
+    ));
+
+    // Webhook allowlist parser & matcher
+    let origins = parse_webhook_allowlist("http://127.0.0.1:8080, https://hook.local").expect("ok");
+    assert_eq!(origins.len(), 2);
+    assert!(is_url_origin_allowed(
+        &reqwest::Url::parse("http://127.0.0.1:8080/notify").expect("u"),
+        &origins
+    ));
+    assert!(!is_url_origin_allowed(
+        &reqwest::Url::parse("http://127.0.0.1:8081/notify").expect("u"),
+        &origins
+    ));
+    assert!(!is_url_origin_allowed(
+        &reqwest::Url::parse("http://u:p@127.0.0.1:8080/notify").expect("u"),
+        &origins
+    ));
+    assert!(parse_webhook_allowlist("ftp://127.0.0.1").is_err());
+    assert!(parse_webhook_allowlist("http://u:p@127.0.0.1:8080").is_err());
+    assert!(parse_webhook_allowlist("not a url").is_err());
+}
+
+#[tokio::test]
+async fn c1_arc_drop_zero_leak_and_full_api_crud_pagination_and_edge_cases() {
+    // C1 regression test: verify ApiState::workflow_and_kanban_services() creates zero Arc cycle
+    let pw = Argon2Config::fast();
+    let admin = UserRecord::new(
+        Uuid::new_v4(),
+        "admin.c1",
+        pw.hash_password("Pass123456!").expect("hash"),
+        Role::AdminSop,
+    );
+    let users = Arc::new(InMemoryUserRepository::new(vec![admin.clone()]));
+    let jwt = Arc::new(
+        JwtSigner::new(JwtConfig {
+            secret: "w".repeat(32),
+            issuer: "ykztir-ncx-ai".to_string(),
+            audience: "triage-api".to_string(),
+            access_token_ttl_secs: 900,
+        })
+        .expect("jwt"),
+    );
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+    let audit = Arc::new(ChainedAuditSink::new(audit_store.clone()));
+    let app_state = AppState::new(
+        jwt.clone(),
+        users,
+        Arc::new(RateLimiter::new()),
+        RateLimitConfig::default(),
+        audit,
+    );
+    let tmp = tempfile::tempdir().expect("tmp");
+    let state = ApiState::new(app_state, tmp.path().to_path_buf())
+        .with_audit_store(audit_store)
+        .with_kanban(Arc::new(InMemoryKanbanRepository::new()))
+        .with_workflows(Arc::new(InMemoryWorkflowRepository::new()));
+
+    let (wf_weak, kb_weak) = {
+        let (wf, kb) = state.workflow_and_kanban_services();
+        // Exercise escalate_dead_letter_job idempotency directly
+        let job_id = Uuid::new_v4();
+        wf.escalate_dead_letter_job(job_id, "workflow_run", "TIMEOUT", Utc::now())
+            .await
+            .expect("escalate 1");
+        wf.escalate_dead_letter_job(job_id, "workflow_run", "TIMEOUT", Utc::now())
+            .await
+            .expect("escalate 2 idempotent");
+        (Arc::downgrade(&wf), Arc::downgrade(&kb))
+    };
+    assert_eq!(wf_weak.strong_count(), 0, "WorkflowService must not leak");
+    assert_eq!(kb_weak.strong_count(), 0, "KanbanService must not leak");
+
+    // Full API CRUD: KnowledgeConsistencySync + PeriodicTriageReportDraft + PUT + DELETE + 404 + cursor
+    let (app, _audit_store, _kanban, _wf, _office_tok, admin_tok) = build_app(None, vec![]);
+    let graph_sync = json!({
+        "nodes": [
+            { "id": "t1", "kind": "manual_trigger", "label": "Start", "position": { "x": 0, "y": 0 }, "config": {} },
+            { "id": "s1", "kind": "knowledge_consistency_sync", "label": "Sync", "position": { "x": 150, "y": 0 }, "config": {} },
+            { "id": "r1", "kind": "periodic_triage_report_draft", "label": "Report", "position": { "x": 300, "y": 0 }, "config": {} }
+        ],
+        "edges": [
+            { "id": "e1", "source": "t1", "target": "s1", "condition_branch": "always" },
+            { "id": "e2", "source": "s1", "target": "r1", "condition_branch": "always" }
+        ]
+    });
+
+    let created: WorkflowRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/workflows")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "Sync + Report",
+                            "description": "d",
+                            "is_active": true,
+                            "graph": graph_sync
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+
+    // GET single workflow + 404 on unknown
+    let got: WorkflowRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/admin/workflows/{}", created.workflow_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(got.workflow_id, created.workflow_id);
+
+    let not_found = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/admin/workflows/{}", Uuid::new_v4()))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+    // PUT update success + stale 409
+    let updated: WorkflowRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/admin/workflows/{}", created.workflow_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "expected_version": 1,
+                            "name": "Sync + Report v2",
+                            "description": "updated",
+                            "is_active": true,
+                            "graph": graph_sync
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(updated.version, 2);
+
+    let stale_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/admin/workflows/{}", created.workflow_id))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "expected_version": 1,
+                        "name": "Stale",
+                        "description": "",
+                        "is_active": true,
+                        "graph": graph_sync
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
+
+    // Trigger run executing KnowledgeConsistencySync & PeriodicTriageReportDraft
+    let run_detail: WorkflowRunDetail = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/workflows/{}/runs",
+                        created.workflow_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(run_detail.run.status, WorkflowRunStatus::Completed);
+    assert_eq!(run_detail.node_runs.len(), 3);
+
+    // Trigger a second run and exercise cursor pagination on GET /workflow-runs
+    let _run2: WorkflowRunDetail = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/workflows/{}/runs",
+                        created.workflow_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    let rp1: WorkflowRunPage = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/admin/workflow-runs?workflow_id={}&status=completed&limit=1",
+                        created.workflow_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(rp1.items.len(), 1);
+    let r_cur = rp1.next_cursor.expect("run cursor");
+    let rp2: WorkflowRunPage = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/admin/workflow-runs?limit=5&cursor={r_cur}"
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(rp2.items.len(), 1);
+
+    // DELETE archive workflow + verify running archived workflow returns 409
+    let arch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/admin/workflows/{}", created.workflow_id))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(arch_resp.status(), StatusCode::OK);
+
+    let run_arch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/workflows/{}/runs",
+                    created.workflow_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(run_arch.status(), StatusCode::CONFLICT);
+
+    // LocalAiSummarize without configured model fails gracefully with Failed run status
+    let ai_wf: WorkflowRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/workflows")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "No Model AI",
+                            "description": "",
+                            "is_active": true,
+                            "graph": {
+                                "nodes": [
+                                    { "id": "t1", "kind": "manual_trigger", "label": "Start", "position": { "x": 0, "y": 0 }, "config": {} },
+                                    { "id": "ai1", "kind": "local_ai_summarize", "label": "AI", "position": { "x": 150, "y": 0 }, "config": { "source_node_id": "t1", "instruction": "Ringkas" } }
+                                ],
+                                "edges": [
+                                    { "id": "e1", "source": "t1", "target": "ai1", "condition_branch": "always" }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    let ai_fail: WorkflowRunDetail = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/workflows/{}/runs",
+                        ai_wf.workflow_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(ai_fail.run.status, WorkflowRunStatus::Failed);
+    assert_eq!(
+        ai_fail.run.error_code.as_deref(),
+        Some("DEPENDENCY_UNAVAILABLE")
+    );
+
+    // Kanban PATCH + cursor pagination + archived PATCH 409 + 404
+    let mut card_ids = Vec::new();
+    for i in 1..=2 {
+        let c: KanbanCardRecord = json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/admin/kanban/cards")
+                        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "title": format!("Card {i}"),
+                                "description": "desc",
+                                "priority": "high",
+                                "card_kind": "manual"
+                            })
+                            .to_string(),
+                        ))
+                        .expect("req"),
+                )
+                .await
+                .expect("resp"),
+        )
+        .await;
+        card_ids.push(c.card_id);
+    }
+
+    let patched: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/admin/kanban/cards/{}", card_ids[0]))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Card 1 Updated",
+                            "description": "new desc",
+                            "priority": "urgent"
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(patched.title, "Card 1 Updated");
+    assert_eq!(patched.priority, KanbanPriority::Urgent);
+
+    let kb_p1: KanbanCardPage = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/kanban/cards?column_status=backlog&limit=1")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(kb_p1.items.len(), 1);
+    let kb_cur = kb_p1.next_cursor.expect("kb cursor");
+    let kb_p2: KanbanCardPage = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards?column_status=backlog&limit=5&cursor={kb_cur}"
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(kb_p2.items.len(), 1);
+
+    let del_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/admin/kanban/cards/{}", card_ids[0]))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(del_ok.status(), StatusCode::OK);
+
+    let patch_arch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/admin/kanban/cards/{}", card_ids[0]))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "title": "After Archive" }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(patch_arch.status(), StatusCode::CONFLICT);
+
+    let del_404 = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/admin/kanban/cards/{}", Uuid::new_v4()))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(del_404.status(), StatusCode::NOT_FOUND);
+}

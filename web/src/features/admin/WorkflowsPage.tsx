@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
+import { ApiError } from "../../lib/api/types";
 import { WORKFLOW_EDGE_BRANCHES, WORKFLOW_NODE_KINDS } from "../../lib/api/wire";
 import type {
   JsonValue,
@@ -19,6 +20,8 @@ import adminStyles from "./admin.module.css";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 import {
   defaultConfigFor,
+  nextUniqueEdgeId,
+  nextUniqueNodeId,
   NODE_KIND_LABEL,
   templateAuditApprovalKanban,
   templateReportKanban,
@@ -43,6 +46,7 @@ export function WorkflowsPage() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [configDraft, setConfigDraft] = useState<string>("{}");
   const [runs, setRuns] = useState<WorkflowRunDto[]>([]);
+  const [runsNextCursor, setRunsNextCursor] = useState<string | null>(null);
   const [activeRunDetail, setActiveRunDetail] = useState<WorkflowRunDetailDto | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -50,6 +54,9 @@ export function WorkflowsPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const busyRef = useRef(false);
+  const generationRef = useRef(0);
+  const inspectGenRef = useRef(0);
+  const idSeqRef = useRef(0);
 
   const selectWorkflowRecord = useCallback((wf: WorkflowDto) => {
     setSelectedWorkflowId(wf.workflow_id);
@@ -63,6 +70,7 @@ export function WorkflowsPage() {
   }, []);
 
   const loadAll = useCallback(async (focusWorkflowId?: string | null) => {
+    const reqGen = ++generationRef.current;
     setLoading(true);
     setFailure(null);
     try {
@@ -72,14 +80,57 @@ export function WorkflowsPage() {
           focusWorkflowId ? { workflowId: focusWorkflowId, limit: 20 } : { limit: 20 },
         ),
       ]);
+      if (generationRef.current !== reqGen) {
+        return;
+      }
       setWorkflows(wfPage.items);
       setRuns(runPage.items);
+      setRunsNextCursor(runPage.next_cursor);
     } catch (caught) {
-      setFailure(toFailure(caught));
+      if (generationRef.current === reqGen) {
+        setFailure(toFailure(caught));
+      }
     } finally {
-      setLoading(false);
+      if (generationRef.current === reqGen) {
+        setLoading(false);
+      }
     }
   }, []);
+
+  const loadMoreRuns = async () => {
+    if (runsNextCursor === null || loading) {
+      return;
+    }
+    const reqGen = ++generationRef.current;
+    setLoading(true);
+    setFailure(null);
+    try {
+      const params: { workflowId?: string; limit: number; cursor: string } = {
+        limit: 20,
+        cursor: runsNextCursor,
+      };
+      if (selectedWorkflowId !== null) {
+        params.workflowId = selectedWorkflowId;
+      }
+      const page = await api.listWorkflowRuns(params);
+      if (generationRef.current !== reqGen) {
+        return;
+      }
+      setRuns((prev) => {
+        const seen = new Set(prev.map((r) => r.run_id));
+        return [...prev, ...page.items.filter((r) => !seen.has(r.run_id))];
+      });
+      setRunsNextCursor(page.next_cursor);
+    } catch (caught) {
+      if (generationRef.current === reqGen) {
+        setFailure(toFailure(caught));
+      }
+    } finally {
+      if (generationRef.current === reqGen) {
+        setLoading(false);
+      }
+    }
+  };
 
   useEffect(() => {
     void loadAll();
@@ -119,8 +170,10 @@ export function WorkflowsPage() {
   };
 
   const addNode = (kind: WorkflowNodeKind) => {
+    const existingNodeIds = new Set(graph.nodes.map((n) => n.id));
+    const existingEdgeIds = new Set(graph.edges.map((e) => e.id));
     const idx = graph.nodes.length + 1;
-    const id = "n_" + kind.slice(0, 6) + "_" + idx;
+    const id = nextUniqueNodeId(kind, existingNodeIds, idSeqRef);
     const lastNode = graph.nodes[graph.nodes.length - 1] ?? null;
     const newNode: WorkflowNodeDto = {
       id,
@@ -134,7 +187,7 @@ export function WorkflowsPage() {
         ? [
             ...graph.edges,
             {
-              id: "e_" + lastNode.id + "_" + id,
+              id: nextUniqueEdgeId(existingEdgeIds, idSeqRef),
               source: lastNode.id,
               target: id,
               condition_branch: "always" as WorkflowEdgeBranch,
@@ -200,6 +253,26 @@ export function WorkflowsPage() {
     if (busyRef.current) {
       return;
     }
+    let graphToSave = graph;
+    if (selectedNodeId !== null) {
+      try {
+        const parsed: unknown = JSON.parse(configDraft);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setFailure({ code: "INVALID_ARGUMENT", message: "Config node harus berupa objek JSON." });
+          return;
+        }
+        graphToSave = {
+          ...graph,
+          nodes: graph.nodes.map((n) =>
+            n.id === selectedNodeId ? { ...n, config: parsed as Record<string, JsonValue> } : n,
+          ),
+        };
+        setGraph(graphToSave);
+      } catch {
+        setFailure({ code: "INVALID_ARGUMENT", message: "Format JSON config node tidak valid." });
+        return;
+      }
+    }
     busyRef.current = true;
     setBusy(true);
     setFailure(null);
@@ -207,18 +280,21 @@ export function WorkflowsPage() {
     try {
       const saved =
         selectedWorkflowId === null
-          ? await api.createWorkflow({ name, description, is_active: isActive, graph })
+          ? await api.createWorkflow({ name, description, is_active: isActive, graph: graphToSave })
           : await api.updateWorkflow(selectedWorkflowId, {
               expected_version: version,
               name,
               description,
               is_active: isActive,
-              graph,
+              graph: graphToSave,
             });
       selectWorkflowRecord(saved);
       setNotice("Workflow '" + saved.name + "' (v" + saved.version + ") berhasil disimpan.");
       await loadAll(saved.workflow_id);
     } catch (caught) {
+      if (caught instanceof ApiError && caught.code === "REVIEW_CONFLICT") {
+        await loadAll(selectedWorkflowId);
+      }
       setFailure(toFailure(caught));
     } finally {
       busyRef.current = false;
@@ -269,12 +345,17 @@ export function WorkflowsPage() {
   };
 
   const inspectRun = async (runId: string) => {
+    const reqGen = ++inspectGenRef.current;
     setFailure(null);
     try {
       const detail = await api.getWorkflowRun(runId);
-      setActiveRunDetail(detail);
+      if (inspectGenRef.current === reqGen) {
+        setActiveRunDetail(detail);
+      }
     } catch (caught) {
-      setFailure(toFailure(caught));
+      if (inspectGenRef.current === reqGen) {
+        setFailure(toFailure(caught));
+      }
     }
   };
 
@@ -296,6 +377,9 @@ export function WorkflowsPage() {
       );
       await loadAll(selectedWorkflowId);
     } catch (caught) {
+      if (caught instanceof ApiError && caught.code === "REVIEW_CONFLICT") {
+        await loadAll(selectedWorkflowId);
+      }
       setFailure(toFailure(caught));
     } finally {
       busyRef.current = false;
@@ -376,7 +460,10 @@ export function WorkflowsPage() {
                       ? styles.listItem + " " + styles.listItemActive
                       : styles.listItem
                   }
-                  onClick={() => selectWorkflowRecord(wf)}
+                  onClick={() => {
+                    selectWorkflowRecord(wf);
+                    void loadAll(wf.workflow_id);
+                  }}
                 >
                   <strong>{wf.name}</strong>
                   <span className={styles.muted}>
@@ -576,6 +663,18 @@ export function WorkflowsPage() {
           </tbody>
         </table>
       </div>
+      {runsNextCursor !== null ? (
+        <div className={adminStyles.actions}>
+          <button
+            type="button"
+            className={adminStyles.button}
+            disabled={loading}
+            onClick={() => void loadMoreRuns()}
+          >
+            Muat Lebih Banyak Riwayat
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }

@@ -20,10 +20,11 @@ use triage_engine::memory::{
 };
 use triage_engine::{
     AuditSink, AutomationConfig, ChainedAuditSink, Database, DurableJobKind, DurableJobRepository,
-    EnqueueJobInput, KanbanService, PostgresAuditStore, SqlxDocumentRepository,
-    SqlxDurableJobRepository, SqlxGapRepository, SqlxHermesRepository, SqlxKanbanRepository,
-    SqlxWorkflowRepository, TriageError, TriageErrorCode, TriggerWorkflowRunInput, WorkflowService,
-    WorkflowTriggerSource, DEFAULT_JOB_LEASE_SECS, DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
+    DurableJobStatus, EnqueueJobInput, KanbanService, OutboundClientConfig, PostgresAuditStore,
+    SqlxDocumentRepository, SqlxDurableJobRepository, SqlxGapRepository, SqlxHermesRepository,
+    SqlxKanbanRepository, SqlxWorkflowRepository, TriageError, TriageErrorCode,
+    TriggerWorkflowRunInput, WorkflowRunStatus, WorkflowService, WorkflowTriggerSource,
+    DEFAULT_JOB_LEASE_SECS, DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
 };
 
 #[derive(Debug, Parser)]
@@ -160,16 +161,21 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         temporal_memory,
         audit.clone(),
     ));
+    let optional_model = triage_engine::api::build_model_with_http(
+        &triage_engine::api::ModelEnv::from_process_env(),
+        &OutboundClientConfig::default(),
+        audit.clone(),
+    )?;
     let kanban_service = Arc::new(KanbanService::new(kanban_repo, audit.clone()));
     let workflow_service = Arc::new(WorkflowService::new(
         workflow_repo,
         service.clone(),
         kanban_service.clone(),
-        None,
+        optional_model,
         webhook_allowlist,
         audit,
     ));
-    kanban_service.set_workflow_resumer(workflow_service.clone());
+    kanban_service.set_workflow_resumer(Arc::downgrade(&workflow_service));
 
     let worker_id = format!(
         "triage-automation:{}:{}",
@@ -282,6 +288,39 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                     Err(err) => Err(err),
                 };
                 match run_res {
+                    Ok(detail) if detail.run.status == WorkflowRunStatus::Failed => {
+                        let code = detail
+                            .run
+                            .error_code
+                            .as_deref()
+                            .unwrap_or("WORKFLOW_FAILED");
+                        let failed_row = job_repo
+                            .fail(
+                                claimed.job_id,
+                                &worker_id,
+                                claimed.attempts,
+                                code,
+                                Utc::now(),
+                            )
+                            .await;
+                        if matches!(failed_row, Ok(Some(ref r)) if r.status == DurableJobStatus::DeadLetter)
+                        {
+                            let _ = workflow_service
+                                .escalate_dead_letter_job(
+                                    claimed.job_id,
+                                    claimed.job_kind.as_str(),
+                                    code,
+                                    Utc::now(),
+                                )
+                                .await;
+                        }
+                        if cli.once {
+                            return Err(TriageError::new(
+                                TriageErrorCode::DependencyUnavailable,
+                                format!("visual workflow run failed ({code})"),
+                            ));
+                        }
+                    }
                     Ok(detail) => {
                         let _ = job_repo
                             .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
@@ -294,7 +333,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                         );
                     }
                     Err(err) => {
-                        let _ = job_repo
+                        let failed_row = job_repo
                             .fail(
                                 claimed.job_id,
                                 &worker_id,
@@ -303,7 +342,8 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                                 Utc::now(),
                             )
                             .await;
-                        if claimed.attempts >= claimed.max_attempts {
+                        if matches!(failed_row, Ok(Some(ref r)) if r.status == DurableJobStatus::DeadLetter)
+                        {
                             let _ = workflow_service
                                 .escalate_dead_letter_job(
                                     claimed.job_id,
@@ -368,7 +408,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                     }
                 }
                 Err(err) => {
-                    let _ = job_repo
+                    let failed_row = job_repo
                         .fail(
                             claimed.job_id,
                             &worker_id,
@@ -377,7 +417,8 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                             Utc::now(),
                         )
                         .await;
-                    if claimed.attempts >= claimed.max_attempts {
+                    if matches!(failed_row, Ok(Some(ref r)) if r.status == DurableJobStatus::DeadLetter)
+                    {
                         let _ = workflow_service
                             .escalate_dead_letter_job(
                                 claimed.job_id,

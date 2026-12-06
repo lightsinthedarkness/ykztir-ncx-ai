@@ -1933,17 +1933,142 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
         .await
         .expect("upsert node run");
 
+    // Mismatched expected_node_id must conflict without mutating status (R3)
+    let wrong_node = wf_repo
+        .claim_waiting_run_for_resume(
+            run_id,
+            Some("wrong_gate"),
+            WorkflowResumeDecision::Approve,
+            Utc::now(),
+        )
+        .await
+        .expect_err("wrong node must conflict");
+    assert_eq!(wrong_node.code, TriageErrorCode::ReviewConflict);
+
     let (claimed, paused_node) = wf_repo
-        .claim_waiting_run_for_resume(run_id, WorkflowResumeDecision::Approve, Utc::now())
+        .claim_waiting_run_for_resume(
+            run_id,
+            Some("g1"),
+            WorkflowResumeDecision::Approve,
+            Utc::now(),
+        )
         .await
         .expect("claim waiting run");
     assert_eq!(claimed.status, WorkflowRunStatus::Running);
     assert_eq!(paused_node, "g1");
     let second_claim = wf_repo
-        .claim_waiting_run_for_resume(run_id, WorkflowResumeDecision::Approve, Utc::now())
+        .claim_waiting_run_for_resume(
+            run_id,
+            Some("g1"),
+            WorkflowResumeDecision::Approve,
+            Utc::now(),
+        )
         .await
         .expect_err("second claim must conflict");
     assert_eq!(second_claim.code, TriageErrorCode::ReviewConflict);
+
+    // Update run state & list_node_runs + list_runs with status filter & cursor
+    let updated_run = wf_repo
+        .update_run(triage_engine::UpdateRunState {
+            run_id,
+            status: WorkflowRunStatus::Completed,
+            paused_node_id: None,
+            summary: "selesai pg".into(),
+            error_code: None,
+            finished_at: Some(Utc::now()),
+            now: Utc::now(),
+        })
+        .await
+        .expect("update run");
+    assert_eq!(updated_run.status, WorkflowRunStatus::Completed);
+    let node_runs = wf_repo
+        .list_node_runs(run_id)
+        .await
+        .expect("list node runs");
+    assert_eq!(node_runs.len(), 1);
+    let found_run = wf_repo
+        .find_run(run_id)
+        .await
+        .expect("find run")
+        .expect("some");
+    assert_eq!(found_run.run_id, run_id);
+
+    // Create a second run and exercise Reject path + cursor pagination on list_runs
+    let run2_id = Uuid::new_v4();
+    let _run2 = wf_repo
+        .create_run(WorkflowRunRecord {
+            run_id: run2_id,
+            workflow_id: wf_id,
+            workflow_version: 1,
+            graph_snapshot: created_wf.graph.clone(),
+            trigger_source: WorkflowTriggerSource::ScheduledDaemon,
+            status: WorkflowRunStatus::WaitingApproval,
+            triggered_by: None,
+            durable_job_id: None,
+            paused_node_id: Some("g1".into()),
+            summary: "waiting 2".into(),
+            error_code: None,
+            started_at: Some(now),
+            finished_at: None,
+            created_at: now + chrono::Duration::seconds(1),
+            updated_at: now + chrono::Duration::seconds(1),
+        })
+        .await
+        .expect("create run 2");
+    let (rejected_run, _) = wf_repo
+        .claim_waiting_run_for_resume(run2_id, None, WorkflowResumeDecision::Reject, Utc::now())
+        .await
+        .expect("reject claim");
+    assert_eq!(rejected_run.status, WorkflowRunStatus::Rejected);
+
+    let runs_page1 = wf_repo
+        .list_runs(triage_engine::WorkflowRunFilter {
+            workflow_id: Some(wf_id),
+            status: None,
+            limit: 1,
+            cursor: None,
+        })
+        .await
+        .expect("runs page 1");
+    assert_eq!(runs_page1.items.len(), 1);
+    let cur = triage_engine::db::PageCursor::decode(
+        runs_page1.next_cursor.as_deref().expect("next cursor"),
+    )
+    .expect("decode cursor");
+    let runs_page2 = wf_repo
+        .list_runs(triage_engine::WorkflowRunFilter {
+            workflow_id: Some(wf_id),
+            status: Some(WorkflowRunStatus::Completed),
+            limit: 5,
+            cursor: Some(cur),
+        })
+        .await
+        .expect("runs page 2");
+    assert!(runs_page2.items.iter().any(|r| r.run_id == run_id));
+
+    // Update workflow (version 1 -> 2), archive it, and verify cursor listing
+    let updated_wf = wf_repo
+        .update_workflow(UpdateWorkflowRow {
+            workflow_id: wf_id,
+            expected_version: 1,
+            name: "PG WF Updated".into(),
+            description: "updated desc".into(),
+            is_active: false,
+            trigger_kind: WorkflowNodeKind::ScheduleTrigger,
+            schedule_interval_secs: Some(3600),
+            graph: created_wf.graph.clone(),
+            updated_by: Uuid::new_v4(),
+            now: Utc::now(),
+        })
+        .await
+        .expect("update workflow");
+    assert_eq!(updated_wf.version, 2);
+    let found_wf = wf_repo
+        .find_workflow(wf_id)
+        .await
+        .expect("find wf")
+        .expect("some");
+    assert_eq!(found_wf.name, "PG WF Updated");
 
     // 4. Kanban idempotent partial unique index on (workflow_run_id, workflow_node_id)
     let (card1, inserted1) = kb_repo
@@ -1990,6 +2115,75 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
     assert!(!inserted2);
     assert_eq!(card1.card_id, card2.card_id);
 
+    // Dead-letter idempotency index on linked_job_id
+    let (dl1, dl_ins1) = kb_repo
+        .create_or_get_idempotent(NewKanbanCard {
+            card_id: Uuid::new_v4(),
+            title: "Dead Letter 1".into(),
+            description: "err".into(),
+            column_status: KanbanColumn::BlockedFailed,
+            position: 0,
+            priority: KanbanPriority::Urgent,
+            card_kind: KanbanCardKind::DeadLetter,
+            workflow_id: None,
+            workflow_run_id: None,
+            workflow_node_id: None,
+            linked_gap_id: None,
+            linked_job_id: Some(enq.job.job_id),
+            assignee_user_id: None,
+            created_by: None,
+            now: now + chrono::Duration::seconds(2),
+        })
+        .await
+        .expect("dl1");
+    assert!(dl_ins1);
+    let (dl2, dl_ins2) = kb_repo
+        .create_or_get_idempotent(NewKanbanCard {
+            card_id: Uuid::new_v4(),
+            title: "Dead Letter Dup".into(),
+            description: "err".into(),
+            column_status: KanbanColumn::BlockedFailed,
+            position: 0,
+            priority: KanbanPriority::Urgent,
+            card_kind: KanbanCardKind::DeadLetter,
+            workflow_id: None,
+            workflow_run_id: None,
+            workflow_node_id: None,
+            linked_gap_id: None,
+            linked_job_id: Some(enq.job.job_id),
+            assignee_user_id: None,
+            created_by: None,
+            now: now + chrono::Duration::seconds(3),
+        })
+        .await
+        .expect("dl2");
+    assert!(!dl_ins2);
+    assert_eq!(dl1.card_id, dl2.card_id);
+
+    // find_by_workflow_node + update_fields + move_column + archive
+    let found_card = kb_repo
+        .find_by_workflow_node(run_id, "g1")
+        .await
+        .expect("find by wf node")
+        .expect("card");
+    assert_eq!(found_card.card_id, card1.card_id);
+    let patched = kb_repo
+        .update_fields(
+            card1.card_id,
+            triage_engine::KanbanCardPatch {
+                title: Some("Approval Card Edited".into()),
+                description: Some("new desc".into()),
+                priority: Some(KanbanPriority::Urgent),
+                assignee_user_id: Some(None),
+                now: Utc::now(),
+            },
+        )
+        .await
+        .expect("patch card")
+        .expect("some");
+    assert_eq!(patched.title, "Approval Card Edited");
+    assert_eq!(patched.priority, KanbanPriority::Urgent);
+
     let moved = kb_repo
         .move_column(
             card1.card_id,
@@ -2004,22 +2198,51 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
     assert_eq!(moved.column_status, KanbanColumn::Done);
     assert_eq!(moved.position, 2);
 
-    let list = kb_repo
+    let list_p1 = kb_repo
         .list(KanbanCardFilter {
-            column_status: Some(KanbanColumn::Done),
-            card_kind: Some(KanbanCardKind::Approval),
-            priority: None,
+            column_status: None,
+            card_kind: None,
+            priority: Some(KanbanPriority::Urgent),
             include_archived: false,
-            limit: 20,
+            limit: 1,
             cursor: None,
         })
         .await
-        .expect("list cards");
-    assert!(list.items.iter().any(|c| c.card_id == card1.card_id));
+        .expect("list page 1");
+    assert_eq!(list_p1.items.len(), 1);
+    if let Some(kb_cur_raw) = list_p1.next_cursor.as_deref() {
+        let kb_cur = triage_engine::db::PageCursor::decode(kb_cur_raw).expect("decode kb cursor");
+        let list_p2 = kb_repo
+            .list(KanbanCardFilter {
+                column_status: None,
+                card_kind: None,
+                priority: Some(KanbanPriority::Urgent),
+                include_archived: false,
+                limit: 10,
+                cursor: Some(kb_cur),
+            })
+            .await
+            .expect("list page 2");
+        assert!(!list_p2.items.is_empty());
+    }
+
+    let archived_card = kb_repo
+        .archive(card1.card_id, Utc::now())
+        .await
+        .expect("archive card")
+        .expect("some");
+    assert!(archived_card.archived_at.is_some());
+
+    let archived_wf = wf_repo
+        .archive_workflow(wf_id, Uuid::new_v4(), Utc::now())
+        .await
+        .expect("archive wf")
+        .expect("some");
+    assert!(archived_wf.archived_at.is_some());
 
     let wfs = wf_repo
         .list_workflows(WorkflowFilter {
-            include_archived: false,
+            include_archived: true,
             limit: 20,
             cursor: None,
         })

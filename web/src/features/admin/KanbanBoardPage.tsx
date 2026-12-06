@@ -74,6 +74,7 @@ export function KanbanBoardPage() {
   const [kindFilter, setKindFilter] = useState<KanbanCardKind | "">("");
   const [priorityFilter, setPriorityFilter] = useState<KanbanPriority | "">("");
   const [cards, setCards] = useState<KanbanCardDto[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [failure, setFailure] = useState<StreamFailure | null>(null);
@@ -111,6 +112,7 @@ export function KanbanBoardPage() {
         return;
       }
       setCards(page.items);
+      setNextCursor(page.next_cursor);
     } catch (caught) {
       if (generation.current === reqGen) {
         setFailure(toFailure(caught));
@@ -121,6 +123,46 @@ export function KanbanBoardPage() {
       }
     }
   }, [kindFilter, priorityFilter]);
+
+  const loadMore = async () => {
+    if (nextCursor === null || loading) {
+      return;
+    }
+    const reqGen = ++generation.current;
+    setLoading(true);
+    setFailure(null);
+    try {
+      const params: {
+        cardKind?: KanbanCardKind;
+        priority?: KanbanPriority;
+        limit: number;
+        cursor: string;
+      } = { limit: 150, cursor: nextCursor };
+      if (kindFilter !== "") {
+        params.cardKind = kindFilter;
+      }
+      if (priorityFilter !== "") {
+        params.priority = priorityFilter;
+      }
+      const page = await api.listKanbanCards(params);
+      if (generation.current !== reqGen) {
+        return;
+      }
+      setCards((prev) => {
+        const seen = new Set(prev.map((c) => c.card_id));
+        return [...prev, ...page.items.filter((c) => !seen.has(c.card_id))];
+      });
+      setNextCursor(page.next_cursor);
+    } catch (caught) {
+      if (generation.current === reqGen) {
+        setFailure(toFailure(caught));
+      }
+    } finally {
+      if (generation.current === reqGen) {
+        setLoading(false);
+      }
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -172,6 +214,9 @@ export function KanbanBoardPage() {
       setCards((prev) => prev.filter((c) => c.card_id !== card.card_id));
       setNotice("Kartu diarsipkan.");
     } catch (caught) {
+      if (caught instanceof ApiError && caught.code === "KANBAN_CARD_NOT_FOUND") {
+        await load();
+      }
       setFailure(toFailure(caught));
     } finally {
       mutatingRef.current = null;
@@ -196,11 +241,20 @@ export function KanbanBoardPage() {
         card_kind: newKind,
         column_status: "backlog",
       });
-      setCards((prev) => [created, ...prev]);
+      const matchesFilters =
+        (kindFilter === "" || created.card_kind === kindFilter) &&
+        (priorityFilter === "" || created.priority === priorityFilter);
+      if (matchesFilters) {
+        setCards((prev) => [created, ...prev]);
+      }
       setNewTitle("");
       setNewDesc("");
       setShowCreate(false);
-      setNotice("Kartu Kanban berhasil dibuat.");
+      setNotice(
+        matchesFilters
+          ? "Kartu Kanban berhasil dibuat."
+          : "Kartu Kanban dibuat (tidak ditampilkan karena filter aktif).",
+      );
     } catch (caught) {
       setFailure(toFailure(caught));
     } finally {
@@ -376,7 +430,7 @@ export function KanbanBoardPage() {
       ) : null}
 
       {viewMode === "board" ? (
-        <div className={styles.board} aria-label="Kolom Papan Kanban">
+        <div className={styles.board} role="region" aria-label="Kolom Papan Kanban">
           {KANBAN_COLUMNS.map((column) => {
             const colCards = cards
               .filter((c) => c.column_status === column)
@@ -530,29 +584,72 @@ export function KanbanBoardPage() {
                   <td colSpan={5}>Belum ada kartu Kanban.</td>
                 </tr>
               ) : (
-                cards.map((card) => (
-                  <tr key={card.card_id}>
-                    <td>{card.title}</td>
-                    <td>{COLUMN_LABEL[card.column_status]}</td>
-                    <td>{KIND_LABEL[card.card_kind]}</td>
-                    <td>{PRIORITY_LABEL[card.priority]}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className={adminStyles.button}
-                        disabled={mutatingId !== null}
-                        onClick={() => void archiveCard(card)}
-                      >
-                        Arsipkan
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                cards.map((card) => {
+                  const isWorkflowApproval =
+                    card.card_kind === "approval" &&
+                    card.column_status === "awaiting_approval" &&
+                    card.workflow_run_id !== null;
+                  const { next } = adjacentColumns(card.column_status);
+                  return (
+                    <tr key={card.card_id}>
+                      <td>{card.title}</td>
+                      <td>{COLUMN_LABEL[card.column_status]}</td>
+                      <td>{KIND_LABEL[card.card_kind]}</td>
+                      <td>{PRIORITY_LABEL[card.priority]}</td>
+                      <td>
+                        <div className={adminStyles.actions}>
+                          {isWorkflowApproval ? (
+                            <button
+                              type="button"
+                              className={adminStyles.buttonPrimary}
+                              disabled={mutatingId !== null}
+                              aria-label={"Setujui dan lanjutkan " + card.title}
+                              onClick={() => void moveCard(card, "done")}
+                            >
+                              Setujui &amp; Lanjutkan
+                            </button>
+                          ) : next !== null ? (
+                            <button
+                              type="button"
+                              className={adminStyles.button}
+                              disabled={mutatingId !== null}
+                              aria-label={"Pindah ke " + COLUMN_LABEL[next] + " untuk " + card.title}
+                              onClick={() => void moveCard(card, next)}
+                            >
+                              {COLUMN_LABEL[next]} →
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className={adminStyles.button}
+                            disabled={mutatingId !== null}
+                            aria-label={"Arsipkan " + card.title}
+                            onClick={() => void archiveCard(card)}
+                          >
+                            Arsipkan
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
       )}
+      {nextCursor !== null ? (
+        <div className={adminStyles.actions}>
+          <button
+            type="button"
+            className={adminStyles.button}
+            disabled={loading}
+            onClick={() => void loadMore()}
+          >
+            Muat Lebih Banyak Kartu
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }

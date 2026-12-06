@@ -47,11 +47,35 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
 
-    // 1. Open Visual Workflow Builder
+    // 1. Open Visual Workflow Builder & verify live @xyflow/react drag/zoom/select under PORTAL_CSP
     await page.getByRole("link", { name: "Workflow Visual" }).click();
     await expect(page).toHaveURL(/\/app\/admin\/workflows$/);
     await expect(page.getByRole("heading", { name: "Workflow Visual" })).toBeVisible();
     await expectZeroSevereAxe(page, "/app/admin/workflows");
+
+    const canvasNode = page.locator(".react-flow__node").first();
+    await expect(canvasNode).toBeVisible();
+    const beforeBox = await canvasNode.boundingBox();
+    expect(beforeBox).not.toBeNull();
+    if (beforeBox) {
+      await page.mouse.move(beforeBox.x + beforeBox.width / 2, beforeBox.y + beforeBox.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(
+        beforeBox.x + beforeBox.width / 2 + 80,
+        beforeBox.y + beforeBox.height / 2 + 40,
+        { steps: 6 },
+      );
+      await page.mouse.up();
+      const afterBox = await canvasNode.boundingBox();
+      expect(afterBox).not.toBeNull();
+      if (afterBox) {
+        expect(Math.abs(afterBox.x - beforeBox.x)).toBeGreaterThan(10);
+      }
+    }
+    const zoomInBtn = page.locator(".react-flow__controls-zoomin");
+    if ((await zoomInBtn.count()) > 0) {
+      await zoomInBtn.click();
+    }
 
     // 2. Save default Audit + Approval + Kanban template
     const uniqueName = "E2E Audit Approval " + String(Date.now());
@@ -62,7 +86,7 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     await page.getByRole("button", { name: "Simpan Workflow" }).click();
     const saveResp = await saveRespPromise;
     expect(saveResp.status()).toBe(201);
-    await expect(page.getByRole("status")).toContainText(/Workflow baru tersimpan/i);
+    await expect(page.getByRole("status")).toContainText(/berhasil disimpan/i);
 
     // 3. Trigger workflow run — pauses at human_approval_gate and creates Kanban approval card
     const runRespPromise = page.waitForResponse(
@@ -73,7 +97,7 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     await page.getByRole("button", { name: "Jalankan Workflow" }).click();
     const runResp = await runRespPromise;
     expect(runResp.status()).toBe(201);
-    await expect(page.getByRole("status")).toContainText(/paused_approval/i);
+    await expect(page.getByRole("status")).toContainText(/waiting_approval/i);
 
     // 4. Open Kanban Board, verify card in Awaiting Approval, and approve to resume workflow
     await page.getByRole("link", { name: "Papan Kanban" }).click();
@@ -109,7 +133,7 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     await page.getByRole("button", { name: "Simpan Kartu" }).click();
     expect((await createCardPromise).status()).toBe(201);
 
-    await page.getByRole("button", { name: "Table" }).click();
+    await page.getByRole("button", { name: "Tabel" }).click();
     await expect(page.locator("table")).toBeVisible();
 
     // 6. Verify audit hash-chain remains intact

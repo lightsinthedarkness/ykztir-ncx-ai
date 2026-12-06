@@ -289,6 +289,16 @@ pub fn build_model_from(
     config: &TriageConfig,
     audit: Arc<dyn AuditSink>,
 ) -> Result<Option<Arc<dyn TriageModelClient>>, TriageError> {
+    build_model_with_http(env, &config.http, audit)
+}
+
+/// Builds the local-only prose model or [ProviderChain] from [ModelEnv] using only an
+/// [crate::http_client::OutboundClientConfig] (usable by daemons without `TRIAGE_JWT_SECRET`).
+pub fn build_model_with_http(
+    env: &ModelEnv,
+    http: &crate::http_client::OutboundClientConfig,
+    audit: Arc<dyn AuditSink>,
+) -> Result<Option<Arc<dyn TriageModelClient>>, TriageError> {
     let Some(primary_url) = env.primary_base_url.as_deref() else {
         if env.primary_model.is_some()
             || env.primary_api_key.is_some()
@@ -310,10 +320,8 @@ pub fn build_model_from(
     if let Some(key) = &env.primary_api_key {
         primary_cfg = primary_cfg.with_api_key(key.clone());
     }
-    let primary: Arc<dyn TriageModelClient> = Arc::new(RigAdapter::new(LocalModelClient::new(
-        primary_cfg,
-        &config.http,
-    )?));
+    let primary: Arc<dyn TriageModelClient> =
+        Arc::new(RigAdapter::new(LocalModelClient::new(primary_cfg, http)?));
 
     if let Some(fallback_url) = env.fallback_base_url.as_deref() {
         let fallback_model = env.fallback_model.clone().unwrap_or(primary_model);
@@ -322,7 +330,7 @@ pub fn build_model_from(
             fallback_cfg = fallback_cfg.with_api_key(key.clone());
         }
         let secondary: Arc<dyn TriageModelClient> =
-            Arc::new(LocalModelClient::new(fallback_cfg, &config.http)?);
+            Arc::new(LocalModelClient::new(fallback_cfg, http)?);
         let chain = ProviderChain::new(vec![primary, secondary]).with_audit(audit);
         Ok(Some(Arc::new(chain)))
     } else {

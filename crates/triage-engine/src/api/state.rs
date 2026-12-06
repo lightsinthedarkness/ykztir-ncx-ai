@@ -194,7 +194,7 @@ impl ApiState {
             self.workflow_webhook_allowlist.clone(),
             self.auth.audit.clone(),
         ));
-        kanban.set_workflow_resumer(workflow.clone());
+        kanban.set_workflow_resumer(Arc::downgrade(&workflow));
         (workflow, kanban)
     }
 

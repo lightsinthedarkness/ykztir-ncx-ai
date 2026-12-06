@@ -1,6 +1,6 @@
 //! Business rules & audit logging for Unified Operations Kanban (`F15`).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -60,7 +60,7 @@ pub struct MoveCardInput {
 pub struct KanbanService {
     repo: Arc<dyn KanbanRepository>,
     audit: Arc<dyn AuditSink>,
-    resumer: OnceLock<Arc<dyn WorkflowResumer>>,
+    resumer: OnceLock<Weak<dyn WorkflowResumer>>,
 }
 
 impl KanbanService {
@@ -72,9 +72,10 @@ impl KanbanService {
         }
     }
 
-    /// Attaches the workflow resumer once during application wiring so approval-gated Kanban
-    /// moves delegate cleanly in strict global lock order (`workflow_runs` -> `kanban_cards`).
-    pub fn set_workflow_resumer(&self, resumer: Arc<dyn WorkflowResumer>) {
+    /// Attaches a weak reference to the workflow resumer once during application wiring so
+    /// approval-gated Kanban moves delegate cleanly in strict global lock order
+    /// (`workflow_runs` -> `kanban_cards`) without creating an `Arc` reference cycle.
+    pub fn set_workflow_resumer(&self, resumer: Weak<dyn WorkflowResumer>) {
         let _ = self.resumer.set(resumer);
     }
 
@@ -265,7 +266,7 @@ impl KanbanService {
                         ));
                     }
                 };
-                let resumer = self.resumer.get().ok_or_else(|| {
+                let resumer = self.resumer.get().and_then(Weak::upgrade).ok_or_else(|| {
                     TriageError::new(
                         TriageErrorCode::DependencyUnavailable,
                         "workflow resumer is not configured",
@@ -274,6 +275,7 @@ impl KanbanService {
                 resumer
                     .resume_from_kanban(
                         run_id,
+                        existing.workflow_node_id.as_deref(),
                         decision,
                         input.actor_user_id,
                         scrubbed_note.clone(),
@@ -281,7 +283,7 @@ impl KanbanService {
                         input.now,
                     )
                     .await?;
-                let refreshed = self.get_card(input.card_id).await?;
+                let mut refreshed = self.get_card(input.card_id).await?;
                 if let Some(pos_val) = pos {
                     if refreshed.position != pos_val {
                         if let Some(repositioned) = self
@@ -295,10 +297,26 @@ impl KanbanService {
                             )
                             .await?
                         {
-                            return Ok(repositioned);
+                            refreshed = repositioned;
                         }
                     }
                 }
+                let mut ev = AuditEvent::new(
+                    AuditEventKind::KanbanCardMoved,
+                    Some(input.actor_user_id),
+                    json!({
+                        "card_id": refreshed.card_id,
+                        "from_column": existing.column_status.as_str(),
+                        "to_column": refreshed.column_status.as_str(),
+                        "position": refreshed.position,
+                        "workflow_run_id": run_id,
+                        "decision": decision.as_str(),
+                    }),
+                );
+                if let Some(req_id) = input.request_id {
+                    ev = ev.with_request_id(req_id);
+                }
+                self.audit.append(ev).await?;
                 return Ok(refreshed);
             }
         }

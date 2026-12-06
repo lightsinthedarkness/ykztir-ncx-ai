@@ -530,6 +530,7 @@ impl WorkflowRepository for SqlxWorkflowRepository {
     async fn claim_waiting_run_for_resume(
         &self,
         run_id: Uuid,
+        expected_node_id: Option<&str>,
         decision: WorkflowResumeDecision,
         now: DateTime<Utc>,
     ) -> Result<(WorkflowRunRecord, String), TriageError> {
@@ -569,6 +570,16 @@ impl WorkflowRepository for SqlxWorkflowRepository {
                 "workflow run has no paused_node_id",
             ));
         };
+        if let Some(expected) = expected_node_id {
+            if paused_node_id != expected {
+                return Err(TriageError::new(
+                    TriageErrorCode::ReviewConflict,
+                    format!(
+                        "approval card node '{expected}' does not match paused node '{paused_node_id}'"
+                    ),
+                ));
+            }
+        }
 
         let (next_status, err_code, finished_at) = match decision {
             WorkflowResumeDecision::Approve => (WorkflowRunStatus::Running, None, None),

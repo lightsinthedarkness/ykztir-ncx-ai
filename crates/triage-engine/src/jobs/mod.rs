@@ -162,7 +162,26 @@ pub fn retry_backoff_secs(attempts: i32) -> i64 {
     secs.min(3_600)
 }
 
-/// Recursively scrubs string values inside a JSON payload before persistence.
+fn is_secret_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "passphrase",
+        "private_key",
+        "authorization",
+        "cookie",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Recursively scrubs string values (and values under secret-like key names) inside a JSON payload before persistence.
 pub fn scrub_json_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) => serde_json::Value::String(scrub_secrets(s)),
@@ -172,7 +191,17 @@ pub fn scrub_json_value(value: &serde_json::Value) -> serde_json::Value {
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                out.insert(k.clone(), scrub_json_value(v));
+                let cleaned = if is_secret_json_key(k) {
+                    match v {
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            serde_json::Value::String("[REDACTED]".to_string())
+                        }
+                        _ => scrub_json_value(v),
+                    }
+                } else {
+                    scrub_json_value(v)
+                };
+                out.insert(k.clone(), cleaned);
             }
             serde_json::Value::Object(out)
         }

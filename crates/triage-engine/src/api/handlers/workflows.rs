@@ -284,6 +284,7 @@ pub async fn resume_workflow_run(
     let detail = wf
         .resume_run(ResumeWorkflowRunInput {
             run_id,
+            expected_node_id: None,
             decision: body.decision,
             review_note: body.review_note,
             actor_user_id: admin.user_id,

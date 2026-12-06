@@ -65,6 +65,7 @@ pub struct TriggerWorkflowRunInput {
 #[derive(Debug, Clone)]
 pub struct ResumeWorkflowRunInput {
     pub run_id: Uuid,
+    pub expected_node_id: Option<String>,
     pub decision: WorkflowResumeDecision,
     pub review_note: Option<String>,
     pub actor_user_id: Uuid,
@@ -357,7 +358,12 @@ impl WorkflowService {
         let (claimed_run, paused_node_id) = self
             .deps
             .workflows
-            .claim_waiting_run_for_resume(input.run_id, input.decision, input.now)
+            .claim_waiting_run_for_resume(
+                input.run_id,
+                input.expected_node_id.as_deref(),
+                input.decision,
+                input.now,
+            )
             .await?;
 
         // Update linked Kanban card second (strict lock order: workflow_runs -> kanban_cards).
@@ -553,6 +559,7 @@ impl WorkflowResumer for WorkflowService {
     async fn resume_from_kanban(
         &self,
         run_id: Uuid,
+        expected_node_id: Option<&str>,
         decision: WorkflowResumeDecision,
         actor_user_id: Uuid,
         review_note: Option<String>,
@@ -562,6 +569,7 @@ impl WorkflowResumer for WorkflowService {
         let _ = self
             .resume_run(ResumeWorkflowRunInput {
                 run_id,
+                expected_node_id: expected_node_id.map(str::to_string),
                 decision,
                 review_note,
                 actor_user_id,

@@ -232,6 +232,7 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
     async fn claim_waiting_run_for_resume(
         &self,
         run_id: Uuid,
+        expected_node_id: Option<&str>,
         decision: WorkflowResumeDecision,
         now: DateTime<Utc>,
     ) -> Result<(WorkflowRunRecord, String), TriageError> {
@@ -257,6 +258,16 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
                 "workflow run has no paused_node_id",
             ));
         };
+        if let Some(expected) = expected_node_id {
+            if paused_node != expected {
+                return Err(TriageError::new(
+                    TriageErrorCode::ReviewConflict,
+                    format!(
+                        "approval card node '{expected}' does not match paused node '{paused_node}'"
+                    ),
+                ));
+            }
+        }
         match decision {
             WorkflowResumeDecision::Approve => {
                 run.status = WorkflowRunStatus::Running;

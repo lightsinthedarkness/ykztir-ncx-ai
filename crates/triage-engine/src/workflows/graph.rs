@@ -424,6 +424,24 @@ fn require_ancestor(
     }
 }
 
+fn validate_optional_description(node: &WorkflowNode) -> Result<(), TriageError> {
+    if let Some(raw) = node.config.get("description") {
+        let Some(desc) = raw.as_str() else {
+            return Err(invalid(format!(
+                "node '{}' description must be a string",
+                node.id
+            )));
+        };
+        if desc.chars().count() > 2_000 {
+            return Err(invalid(format!(
+                "node '{}' description must be at most 2000 chars",
+                node.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_node_config(
     node: &WorkflowNode,
     ancestors: Option<&HashSet<String>>,
@@ -434,12 +452,13 @@ fn validate_node_config(
         | WorkflowNodeKind::KnowledgeConsistencySync
         | WorkflowNodeKind::PeriodicTriageReportDraft => Ok(()),
         WorkflowNodeKind::ScheduleTrigger => {
-            let interval = node
-                .config
-                .get("interval_secs")
-                .and_then(|v| v.as_i64())
-                .map(|v| i32::try_from(v).unwrap_or(-1))
-                .unwrap_or(DEFAULT_SCHEDULE_INTERVAL_SECS);
+            let interval = match node.config.get("interval_secs") {
+                None => DEFAULT_SCHEDULE_INTERVAL_SECS,
+                Some(v) => v
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| invalid("schedule_trigger interval_secs must be an integer"))?,
+            };
             if !(MIN_SCHEDULE_INTERVAL_SECS..=MAX_SCHEDULE_INTERVAL_SECS).contains(&interval) {
                 return Err(invalid(format!(
                     "schedule_trigger interval_secs must be within {MIN_SCHEDULE_INTERVAL_SECS}..={MAX_SCHEDULE_INTERVAL_SECS}"
@@ -449,12 +468,15 @@ fn validate_node_config(
             Ok(())
         }
         WorkflowNodeKind::SopFreshnessAudit => {
-            let stale_days = node
-                .config
-                .get("stale_days")
-                .and_then(|v| v.as_u64())
-                .map(|v| u32::try_from(v).unwrap_or(0))
-                .unwrap_or(DEFAULT_STALE_DAYS);
+            let stale_days = match node.config.get("stale_days") {
+                None => DEFAULT_STALE_DAYS,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        invalid("sop_freshness_audit stale_days must be a positive integer")
+                    })?,
+            };
             if !(MIN_STALE_DAYS..=MAX_STALE_DAYS).contains(&stale_days) {
                 return Err(invalid(format!(
                     "sop_freshness_audit stale_days must be within {MIN_STALE_DAYS}..={MAX_STALE_DAYS}"
@@ -501,12 +523,18 @@ fn validate_node_config(
                     node.id
                 )));
             }
-            let max_tokens = node
-                .config
-                .get("max_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| u32::try_from(v).unwrap_or(0))
-                .unwrap_or(DEFAULT_AI_MAX_TOKENS);
+            let max_tokens = match node.config.get("max_tokens") {
+                None => DEFAULT_AI_MAX_TOKENS,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "local_ai_summarize '{}' max_tokens must be a positive integer",
+                            node.id
+                        ))
+                    })?,
+            };
             if !(MIN_AI_MAX_TOKENS..=MAX_AI_MAX_TOKENS).contains(&max_tokens) {
                 return Err(invalid(format!(
                     "local_ai_summarize '{}' max_tokens must be within {MIN_AI_MAX_TOKENS}..={MAX_AI_MAX_TOKENS}",
@@ -516,6 +544,7 @@ fn validate_node_config(
             Ok(())
         }
         WorkflowNodeKind::HumanApprovalGate => {
+            require_ancestor(node, ancestors, false)?;
             let title = node
                 .config
                 .get("title")
@@ -528,7 +557,11 @@ fn validate_node_config(
                     node.id
                 )));
             }
-            if let Some(p) = node.config.get("priority").and_then(|v| v.as_str()) {
+            validate_optional_description(node)?;
+            if let Some(p_val) = node.config.get("priority") {
+                let p = p_val
+                    .as_str()
+                    .ok_or_else(|| invalid("human_approval_gate priority must be a string"))?;
                 let _ = KanbanPriority::parse_str(p)?;
             }
             Ok(())
@@ -547,7 +580,11 @@ fn validate_node_config(
                     node.id
                 )));
             }
-            if let Some(col_raw) = node.config.get("column_status").and_then(|v| v.as_str()) {
+            validate_optional_description(node)?;
+            if let Some(col_val) = node.config.get("column_status") {
+                let col_raw = col_val
+                    .as_str()
+                    .ok_or_else(|| invalid("create_kanban_card column_status must be a string"))?;
                 let col = KanbanColumn::parse_str(col_raw)?;
                 if col == KanbanColumn::Done {
                     return Err(invalid(
@@ -555,11 +592,25 @@ fn validate_node_config(
                     ));
                 }
             }
-            if let Some(p) = node.config.get("priority").and_then(|v| v.as_str()) {
+            if let Some(p_val) = node.config.get("priority") {
+                let p = p_val
+                    .as_str()
+                    .ok_or_else(|| invalid("create_kanban_card priority must be a string"))?;
                 let _ = KanbanPriority::parse_str(p)?;
             }
-            if let Some(k) = node.config.get("card_kind").and_then(|v| v.as_str()) {
-                let _ = KanbanCardKind::parse_str(k)?;
+            if let Some(k_val) = node.config.get("card_kind") {
+                let k = k_val
+                    .as_str()
+                    .ok_or_else(|| invalid("create_kanban_card card_kind must be a string"))?;
+                let parsed = KanbanCardKind::parse_str(k)?;
+                if matches!(
+                    parsed,
+                    KanbanCardKind::Approval | KanbanCardKind::DeadLetter
+                ) {
+                    return Err(invalid(
+                        "create_kanban_card cannot create reserved approval or dead_letter cards",
+                    ));
+                }
             }
             Ok(())
         }

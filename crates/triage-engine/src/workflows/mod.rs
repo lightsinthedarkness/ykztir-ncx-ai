@@ -291,10 +291,11 @@ pub trait WorkflowRepository: Send + Sync {
 
     /// Atomically locks a `waiting_approval` run (`SELECT ... FOR UPDATE`) and transitions it
     /// to `running` (on Approve) or `rejected` (on Reject), returning `409 REVIEW_CONFLICT`
-    /// if already claimed or not waiting for approval.
+    /// if already claimed, not waiting for approval, or if `expected_node_id` mismatches.
     async fn claim_waiting_run_for_resume(
         &self,
         run_id: Uuid,
+        expected_node_id: Option<&str>,
         decision: WorkflowResumeDecision,
         now: DateTime<Utc>,
     ) -> Result<(WorkflowRunRecord, String), TriageError>;

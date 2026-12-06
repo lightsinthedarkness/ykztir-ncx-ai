@@ -10,7 +10,10 @@
 
 Rujuk spesifikasi kapasitas penuh di [infra/HARDWARE-SIZING.md](../../infra/HARDWARE-SIZING.md). Komponen inti pada host intranet Linux (Ubuntu 24.04 LTS / RHEL 9):
 
-- **PostgreSQL 16** (pin digest SHA-256 pada [infra/docker-compose.onprem.yml](../../infra/docker-compose.onprem.yml), bind `127.0.0.1:5432`) — menyimpan auth, sesi, audit hash-chain, bi-temporal memory (`0008`), automation approvals (`0009`), user feedback (`0010`), durable job queue (`0011`), dan indeks operasional (`0012`–`0013`).
+- **PostgreSQL 16** (pin digest SHA-256 pada [infra/docker-compose.onprem.yml](../../infra/docker-compose.onprem.yml), bind `127.0.0.1:5432`) — menyimpan auth, sesi, audit hash-chain, bi-temporal memory (`0008`), automation approvals (`0009`), user feedback (`0010`), durable job queue (`0011`), indeks operasional (`0012`–`0013`), serta visual workflows & unified Kanban board (`0014`).
+- **Opsi Container Runtime (Dev vs Server UAT/Prod):**
+  - *Server UAT / Produksi Linux:* Gunakan **Docker Engine CE** atau **Podman** rootless (dukungan penuh NVIDIA Container Toolkit jika LLM memakai container GPU dan tanpa fitur tunnel keluar).
+  - *Workstation Developer Lokal (macOS / Windows WSL2 / Linux Dev non-GPU):* Dapat memakai **[`libracoder/kiri`](https://github.com/libracoder/kiri)** (`Apache-2.0`, Rust) sebagai pengganti ringan Docker Desktop (`docker context use kiri` lalu `docker compose -f infra/docker-compose.onprem.yml up -d`). *Catatan:* Kiri belum mendukung `--gpus` / NVIDIA GPU, sehingga tidak dipakai untuk container GPU di server UAT/produksi.
 - **Qdrant `v1.20.2`** (pin digest SHA-256, dilindungi `QDRANT__SERVICE__API_KEY`, bind `127.0.0.1:6333` HTTP snapshots/readiness + `127.0.0.1:6334` gRPC) — menyimpan hybrid dense + BM25 + strict-token SOP vectors. Koleksi `sop_chunks_v1` dan payload index dibootstrap otomatis secara idempoten oleh `triage-api` saat startup.
 - **Inference LLM Lokal (`mistral.rs` / `vLLM`)** pada jaringan privat/loopback (mis. `http://127.0.0.1:8000`, `Qwen3-14B/32B` + opsional `Qwen2.5-VL-7B`).
 - **4 Binary 100% Pure Rust** (0 Python runtime, 0 `openssl-sys`) + bundle statis OpenDesign `web/dist` (0 host eksternal):

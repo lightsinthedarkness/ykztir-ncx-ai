@@ -99,6 +99,9 @@ pub async fn run_api() -> Result<(), TriageError> {
     ));
     let feedback = Arc::new(SqlxFeedbackRepository::new(pool.clone()));
     let jobs = Arc::new(crate::jobs::SqlxDurableJobRepository::new(pool.clone()));
+    let kanban = Arc::new(crate::kanban::SqlxKanbanRepository::new(pool.clone()));
+    let workflows = Arc::new(crate::workflows::SqlxWorkflowRepository::new(pool.clone()));
+    let webhook_allowlist = crate::workflows::WorkflowService::webhook_allowlist_from_env()?;
     let audit_store = Arc::new(PostgresAuditStore::new(pool));
     let audit: Arc<dyn AuditSink> = Arc::new(ChainedAuditSink::new(audit_store.clone()));
     let sidecar = match config.graphiti.to_sidecar_config() {
@@ -147,6 +150,9 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_temporal_memory(temporal_memory)
         .with_feedback(feedback)
         .with_jobs(jobs)
+        .with_kanban(kanban)
+        .with_workflows(workflows)
+        .with_workflow_webhook_allowlist(webhook_allowlist)
         .with_sessions(sessions)
         .with_retrieval(retriever, vector_store)
         .with_auth_service(auth_service)

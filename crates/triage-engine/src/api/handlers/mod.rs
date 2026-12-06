@@ -10,8 +10,10 @@ pub mod gaps;
 pub mod health;
 pub mod hermes;
 pub mod jobs;
+pub mod kanban;
 pub mod memory;
 pub mod sessions;
+pub mod workflows;
 
 use axum::http::HeaderMap;
 

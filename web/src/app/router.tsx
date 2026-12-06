@@ -45,6 +45,12 @@ const FeedbackPage = lazyPage(async () => ({
 const JobsPage = lazyPage(async () => ({
   default: (await import("../features/admin/JobsPage")).JobsPage,
 }));
+const KanbanBoardPage = lazyPage(async () => ({
+  default: (await import("../features/admin/KanbanBoardPage")).KanbanBoardPage,
+}));
+const WorkflowsPage = lazyPage(async () => ({
+  default: (await import("../features/admin/WorkflowsPage")).WorkflowsPage,
+}));
 
 /** The single route table; tests build a memory router from it. */
 export const routes: RouteObject[] = [
@@ -71,6 +77,8 @@ export const routes: RouteObject[] = [
               { path: "automation", element: AutomationPage },
               { path: "feedback", element: FeedbackPage },
               { path: "jobs", element: JobsPage },
+              { path: "board", element: KanbanBoardPage },
+              { path: "workflows", element: WorkflowsPage },
             ],
           },
         ],

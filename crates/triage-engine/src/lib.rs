@@ -18,12 +18,14 @@ pub mod error;
 pub mod http_client;
 pub mod jev;
 pub mod jobs;
+pub mod kanban;
 pub mod mcp;
 pub mod memory;
 pub mod models;
 pub mod retrieval;
 pub mod state;
 pub mod telemetry;
+pub mod workflows;
 
 pub use agent::{
     claims_direct_execution, estimate_tokens, format_system_prompt_prefix, frame_sop_chunk,
@@ -130,9 +132,26 @@ pub use state::{
 
 pub use telemetry::init_logging;
 
+pub use kanban::{
+    CreateKanbanCardInput, InMemoryKanbanRepository, KanbanCardFilter, KanbanCardKind,
+    KanbanCardPage, KanbanCardRecord, KanbanColumn, KanbanPriority, KanbanRepository,
+    KanbanService, MoveCardInput, SqlxKanbanRepository, UpdateCardInput, WorkflowResumeDecision,
+    WorkflowResumer,
+};
+pub use workflows::{
+    validate_and_scrub_graph, AllowedOrigin, ConditionOperator, CreateWorkflowInput, EdgeBranch,
+    InMemoryWorkflowRepository, ResumeWorkflowRunInput, SqlxWorkflowRepository,
+    TriggerWorkflowRunInput, UpdateWorkflowInput, WorkflowEdge, WorkflowFilter, WorkflowGraph,
+    WorkflowNode, WorkflowNodeKind, WorkflowNodePosition, WorkflowNodeRunRecord,
+    WorkflowNodeStatus, WorkflowPage, WorkflowRecord, WorkflowRepository, WorkflowRunDetail,
+    WorkflowRunFilter, WorkflowRunPage, WorkflowRunRecord, WorkflowRunStatus, WorkflowService,
+    WorkflowTriggerSource,
+};
+
 /// Crate/binary identity used in logs, traces and the health payload.
 pub const APP_NAME: &str = "triage-engine";
 
-/// Embedded additive migrations (`0001`–`0013`): auth, triage, registry, audit chain,
-/// confirmation counters, Hermes eval, bi-temporal memory, automation, feedback, durable jobs, and indexes.
+/// Embedded additive migrations (`0001`–`0014`): auth, triage, registry, audit chain,
+/// confirmation counters, Hermes eval, bi-temporal memory, automation, feedback, durable jobs,
+/// indexes, and visual workflows + unified Kanban board.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

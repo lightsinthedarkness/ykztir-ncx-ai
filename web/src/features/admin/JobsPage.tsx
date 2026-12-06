@@ -17,6 +17,7 @@ const KIND_LABEL: Record<DurableJobKind, string> = {
   knowledge_consistency_sync: "Cek Konsistensi PG/Qdrant",
   periodic_triage_report_draft: "Draft Laporan Periodik",
   hermes_eval_cycle: "Siklus Hermes Eval",
+  workflow_run: "Workflow Visual",
 };
 
 const STATUS_LABEL: Record<DurableJobStatus, string> = {

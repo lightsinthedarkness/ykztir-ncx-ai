@@ -10,12 +10,20 @@ import type {
   FeedbackRating,
   FeedbackReasonCode,
   GapStatus,
+  KanbanCardKind,
+  KanbanColumn,
+  KanbanPriority,
   Role,
   SkillProposalStatus,
   SopSegment,
   SourceType,
   TriageStage,
   VerdictKind,
+  WorkflowEdgeBranch,
+  WorkflowNodeKind,
+  WorkflowNodeStatus,
+  WorkflowResumeDecision,
+  WorkflowRunStatus,
 } from "./wire";
 
 export type {
@@ -30,12 +38,20 @@ export type {
   FeedbackRating,
   FeedbackReasonCode,
   GapStatus,
+  KanbanCardKind,
+  KanbanColumn,
+  KanbanPriority,
   Role,
   SkillProposalStatus,
   SopSegment,
   SourceType,
   TriageStage,
   VerdictKind,
+  WorkflowEdgeBranch,
+  WorkflowNodeKind,
+  WorkflowNodeStatus,
+  WorkflowResumeDecision,
+  WorkflowRunStatus,
 };
 
 export type JsonValue =
@@ -513,4 +529,141 @@ export interface DurableJobDto {
 export interface DurableJobListResponse {
   items: DurableJobDto[];
   next_cursor: string | null;
+}
+
+export interface WorkflowNodePositionDto {
+  x: number;
+  y: number;
+}
+
+export interface WorkflowNodeDto {
+  id: string;
+  kind: WorkflowNodeKind;
+  label: string;
+  position: WorkflowNodePositionDto;
+  config: Record<string, JsonValue>;
+}
+
+export interface WorkflowEdgeDto {
+  id: string;
+  source: string;
+  target: string;
+  condition_branch: WorkflowEdgeBranch;
+}
+
+export interface WorkflowGraphDto {
+  nodes: WorkflowNodeDto[];
+  edges: WorkflowEdgeDto[];
+}
+
+export interface WorkflowDto {
+  workflow_id: string;
+  name: string;
+  description: string;
+  is_active: boolean;
+  trigger_kind: WorkflowNodeKind;
+  schedule_interval_secs: number | null;
+  graph: WorkflowGraphDto;
+  version: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
+}
+
+export interface WorkflowListResponse {
+  items: WorkflowDto[];
+  next_cursor: string | null;
+}
+
+export interface WorkflowRunDto {
+  run_id: string;
+  workflow_id: string;
+  workflow_version: number;
+  graph_snapshot: WorkflowGraphDto;
+  trigger_source: "manual_admin" | "scheduled_daemon" | "kanban_resume";
+  status: WorkflowRunStatus;
+  triggered_by: string | null;
+  durable_job_id: string | null;
+  paused_node_id: string | null;
+  summary: string;
+  error_code: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkflowNodeRunDto {
+  node_run_id: string;
+  run_id: string;
+  node_id: string;
+  node_kind: WorkflowNodeKind;
+  status: WorkflowNodeStatus;
+  output_json: JsonValue;
+  error_code: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface WorkflowRunDetailDto {
+  run: WorkflowRunDto;
+  node_runs: WorkflowNodeRunDto[];
+}
+
+export interface WorkflowRunListResponse {
+  items: WorkflowRunDto[];
+  next_cursor: string | null;
+}
+
+export interface SaveWorkflowRequest {
+  name: string;
+  description: string;
+  is_active: boolean;
+  graph: WorkflowGraphDto;
+}
+
+export interface UpdateWorkflowRequest extends SaveWorkflowRequest {
+  expected_version: number;
+}
+
+export interface KanbanCardDto {
+  card_id: string;
+  title: string;
+  description: string;
+  column_status: KanbanColumn;
+  position: number;
+  priority: KanbanPriority;
+  card_kind: KanbanCardKind;
+  workflow_id: string | null;
+  workflow_run_id: string | null;
+  workflow_node_id: string | null;
+  linked_gap_id: string | null;
+  linked_job_id: string | null;
+  assignee_user_id: string | null;
+  created_by: string | null;
+  review_note: string | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KanbanCardListResponse {
+  items: KanbanCardDto[];
+  next_cursor: string | null;
+}
+
+export interface CreateKanbanCardRequest {
+  title: string;
+  description?: string;
+  column_status?: KanbanColumn;
+  priority?: KanbanPriority;
+  card_kind?: KanbanCardKind;
+}
+
+export interface MoveKanbanCardRequest {
+  target_column: KanbanColumn;
+  position?: number;
+  review_note?: string;
 }

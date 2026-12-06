@@ -55,12 +55,15 @@ pub enum TriageErrorCode {
     ProposalTargetForbidden,
     ApprovalNotFound,
     JobNotFound,
+    WorkflowNotFound,
+    WorkflowRunNotFound,
+    KanbanCardNotFound,
     Internal,
 }
 
 impl TriageErrorCode {
     /// Every code, in declaration order, for exhaustive mapping tests.
-    pub const ALL: [TriageErrorCode; 40] = [
+    pub const ALL: [TriageErrorCode; 43] = [
         TriageErrorCode::InvalidArgument,
         TriageErrorCode::InvalidCredentials,
         TriageErrorCode::Unauthorized,
@@ -100,6 +103,9 @@ impl TriageErrorCode {
         TriageErrorCode::ProposalTargetForbidden,
         TriageErrorCode::ApprovalNotFound,
         TriageErrorCode::JobNotFound,
+        TriageErrorCode::WorkflowNotFound,
+        TriageErrorCode::WorkflowRunNotFound,
+        TriageErrorCode::KanbanCardNotFound,
         TriageErrorCode::Internal,
     ];
 
@@ -144,6 +150,9 @@ impl TriageErrorCode {
             TriageErrorCode::ProposalTargetForbidden => "PROPOSAL_TARGET_FORBIDDEN",
             TriageErrorCode::ApprovalNotFound => "APPROVAL_NOT_FOUND",
             TriageErrorCode::JobNotFound => "JOB_NOT_FOUND",
+            TriageErrorCode::WorkflowNotFound => "WORKFLOW_NOT_FOUND",
+            TriageErrorCode::WorkflowRunNotFound => "WORKFLOW_RUN_NOT_FOUND",
+            TriageErrorCode::KanbanCardNotFound => "KANBAN_CARD_NOT_FOUND",
             TriageErrorCode::Internal => "INTERNAL",
         }
     }
@@ -166,6 +175,9 @@ impl TriageErrorCode {
             | TriageErrorCode::ProposalNotFound
             | TriageErrorCode::ApprovalNotFound
             | TriageErrorCode::JobNotFound
+            | TriageErrorCode::WorkflowNotFound
+            | TriageErrorCode::WorkflowRunNotFound
+            | TriageErrorCode::KanbanCardNotFound
             | TriageErrorCode::AssetStorageUnsupported => StatusCode::NOT_FOUND,
             TriageErrorCode::StageConflict
             | TriageErrorCode::StaleVersionRejected

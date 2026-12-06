@@ -30,6 +30,7 @@ export default defineConfig({
         // two go to their own chunk to keep the landing chunk <= 500,000 bytes (spec 7.2).
         manualChunks: {
           markdown: ["react-markdown", "remark-gfm"],
+          xyflow: ["@xyflow/react"],
         },
       },
     },

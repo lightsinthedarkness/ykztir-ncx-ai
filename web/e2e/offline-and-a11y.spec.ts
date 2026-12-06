@@ -33,7 +33,7 @@ async function expectNoHorizontalOverflow(page: import("@playwright/test").Page,
 }
 
 test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & keyboard-only", () => {
-  test("passes axe-core (0 serious/critical) across 7 pages with 0 cross-origin requests", async ({
+  test("passes axe-core (0 serious/critical) across 9 pages with 0 cross-origin requests", async ({
     page,
   }) => {
     const guard = await attachSecurityGuard(page);
@@ -76,6 +76,16 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
       }),
     ).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/automation");
+
+    // 8. Admin Kanban Board (F15)
+    await page.getByRole("link", { name: "Papan Kanban" }).click();
+    await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
+    await expectZeroSeriousAxeViolations(page, "/app/admin/board");
+
+    // 9. Admin Visual Workflows (F15)
+    await page.getByRole("link", { name: "Workflow Visual" }).click();
+    await expect(page.getByRole("heading", { name: "Workflow Visual" })).toBeVisible();
+    await expectZeroSeriousAxeViolations(page, "/app/admin/workflows");
 
     guard.assertClean();
   });

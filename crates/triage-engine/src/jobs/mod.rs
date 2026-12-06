@@ -41,6 +41,7 @@ pub enum DurableJobKind {
     KnowledgeConsistencySync,
     PeriodicTriageReportDraft,
     HermesEvalCycle,
+    WorkflowRun,
 }
 
 impl DurableJobKind {
@@ -50,6 +51,7 @@ impl DurableJobKind {
             DurableJobKind::KnowledgeConsistencySync => "knowledge_consistency_sync",
             DurableJobKind::PeriodicTriageReportDraft => "periodic_triage_report_draft",
             DurableJobKind::HermesEvalCycle => "hermes_eval_cycle",
+            DurableJobKind::WorkflowRun => "workflow_run",
         }
     }
 
@@ -59,9 +61,10 @@ impl DurableJobKind {
             "knowledge_consistency_sync" => Ok(DurableJobKind::KnowledgeConsistencySync),
             "periodic_triage_report_draft" => Ok(DurableJobKind::PeriodicTriageReportDraft),
             "hermes_eval_cycle" => Ok(DurableJobKind::HermesEvalCycle),
+            "workflow_run" => Ok(DurableJobKind::WorkflowRun),
             _ => Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
-                "job_kind must be sop_freshness_audit, knowledge_consistency_sync, periodic_triage_report_draft, or hermes_eval_cycle",
+                "job_kind must be sop_freshness_audit, knowledge_consistency_sync, periodic_triage_report_draft, hermes_eval_cycle, or workflow_run",
             )),
         }
     }

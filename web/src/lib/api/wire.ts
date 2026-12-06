@@ -38,6 +38,7 @@ export const DURABLE_JOB_KINDS = [
   "knowledge_consistency_sync",
   "periodic_triage_report_draft",
   "hermes_eval_cycle",
+  "workflow_run",
 ] as const;
 export const DURABLE_JOB_STATUSES = [
   "queued",
@@ -46,7 +47,53 @@ export const DURABLE_JOB_STATUSES = [
   "dead_letter",
 ] as const;
 
-/** All 40 error codes from the backend taxonomy (error.rs). */
+export const KANBAN_COLUMNS = [
+  "backlog",
+  "in_progress",
+  "awaiting_approval",
+  "blocked_failed",
+  "done",
+] as const;
+export const KANBAN_PRIORITIES = ["low", "medium", "high", "urgent"] as const;
+export const KANBAN_CARD_KINDS = [
+  "workflow_task",
+  "sop_gap",
+  "approval",
+  "dead_letter",
+  "manual",
+] as const;
+export const WORKFLOW_NODE_KINDS = [
+  "manual_trigger",
+  "schedule_trigger",
+  "sop_freshness_audit",
+  "knowledge_consistency_sync",
+  "periodic_triage_report_draft",
+  "condition_branch",
+  "local_ai_summarize",
+  "human_approval_gate",
+  "create_kanban_card",
+  "internal_webhook",
+] as const;
+export const WORKFLOW_EDGE_BRANCHES = ["always", "true", "false"] as const;
+export const WORKFLOW_RUN_STATUSES = [
+  "queued",
+  "running",
+  "waiting_approval",
+  "completed",
+  "failed",
+  "rejected",
+] as const;
+export const WORKFLOW_NODE_STATUSES = [
+  "pending",
+  "running",
+  "waiting_approval",
+  "completed",
+  "skipped",
+  "failed",
+] as const;
+export const WORKFLOW_RESUME_DECISIONS = ["approve", "reject"] as const;
+
+/** All 43 error codes from the backend taxonomy (error.rs). */
 export const ERROR_CODES = [
   "INVALID_ARGUMENT",
   "INVALID_CREDENTIALS",
@@ -87,6 +134,9 @@ export const ERROR_CODES = [
   "PROPOSAL_TARGET_FORBIDDEN",
   "APPROVAL_NOT_FOUND",
   "JOB_NOT_FOUND",
+  "WORKFLOW_NOT_FOUND",
+  "WORKFLOW_RUN_NOT_FOUND",
+  "KANBAN_CARD_NOT_FOUND",
   "INTERNAL",
 ] as const;
 
@@ -106,6 +156,14 @@ export type FeedbackRating = (typeof FEEDBACK_RATINGS)[number];
 export type FeedbackReasonCode = (typeof FEEDBACK_REASON_CODES)[number];
 export type DurableJobKind = (typeof DURABLE_JOB_KINDS)[number];
 export type DurableJobStatus = (typeof DURABLE_JOB_STATUSES)[number];
+export type KanbanColumn = (typeof KANBAN_COLUMNS)[number];
+export type KanbanPriority = (typeof KANBAN_PRIORITIES)[number];
+export type KanbanCardKind = (typeof KANBAN_CARD_KINDS)[number];
+export type WorkflowNodeKind = (typeof WORKFLOW_NODE_KINDS)[number];
+export type WorkflowEdgeBranch = (typeof WORKFLOW_EDGE_BRANCHES)[number];
+export type WorkflowRunStatus = (typeof WORKFLOW_RUN_STATUSES)[number];
+export type WorkflowNodeStatus = (typeof WORKFLOW_NODE_STATUSES)[number];
+export type WorkflowResumeDecision = (typeof WORKFLOW_RESUME_DECISIONS)[number];
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
 /** Narrows an arbitrary backend string to a known code without widening the union. */

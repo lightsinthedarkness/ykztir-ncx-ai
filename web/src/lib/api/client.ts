@@ -14,6 +14,7 @@ import type {
   AutomationWorkflowKind,
   CloseSessionResponse,
   ConsistencyResponse,
+  CreateKanbanCardRequest,
   DocumentListResponse,
   DurableJobDto,
   DurableJobKind,
@@ -25,10 +26,17 @@ import type {
   GapPatchResponse,
   GapStatus,
   HandoverResponse,
+  KanbanCardDto,
+  KanbanCardKind,
+  KanbanCardListResponse,
+  KanbanColumn,
+  KanbanPriority,
   MeResponse,
   MemoryHealthReportDto,
+  MoveKanbanCardRequest,
   ReviewAssetDecisionInput,
   ReviewAssetResponse,
+  SaveWorkflowRequest,
   SessionCreatedResponse,
   SessionDetailResponse,
   SessionFeedbackResponse,
@@ -43,6 +51,13 @@ import type {
   TemporalEpisodeListResponse,
   TokenResponse,
   TriggerAutomationRunResponse,
+  UpdateWorkflowRequest,
+  WorkflowDto,
+  WorkflowListResponse,
+  WorkflowResumeDecision,
+  WorkflowRunDetailDto,
+  WorkflowRunListResponse,
+  WorkflowRunStatus,
 } from "./types";
 
 type QueryValue = string | number | boolean | undefined;
@@ -453,6 +468,123 @@ export const api = {
   requeueDurableJob(jobId: string): Promise<DurableJobDto> {
     return requestJson<DurableJobDto>(
       "/api/v1/admin/jobs/" + encodeURIComponent(jobId) + "/requeue",
+      { method: "POST", headers: { Accept: "application/json" } },
+    );
+  },
+
+  listWorkflows(params: {
+    includeArchived?: boolean;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<WorkflowListResponse> {
+    return requestJson<WorkflowListResponse>(
+      withQuery("/api/v1/admin/workflows", {
+        include_archived: params.includeArchived,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  createWorkflow(payload: SaveWorkflowRequest): Promise<WorkflowDto> {
+    return requestJson<WorkflowDto>("/api/v1/admin/workflows", jsonInit("POST", payload));
+  },
+
+  updateWorkflow(workflowId: string, payload: UpdateWorkflowRequest): Promise<WorkflowDto> {
+    return requestJson<WorkflowDto>(
+      "/api/v1/admin/workflows/" + encodeURIComponent(workflowId),
+      jsonInit("PUT", payload),
+    );
+  },
+
+  archiveWorkflow(workflowId: string): Promise<WorkflowDto> {
+    return requestJson<WorkflowDto>(
+      "/api/v1/admin/workflows/" + encodeURIComponent(workflowId) + "/archive",
+      { method: "POST", headers: { Accept: "application/json" } },
+    );
+  },
+
+  triggerWorkflowRun(workflowId: string): Promise<WorkflowRunDetailDto> {
+    return requestJson<WorkflowRunDetailDto>(
+      "/api/v1/admin/workflows/" + encodeURIComponent(workflowId) + "/runs",
+      { method: "POST", headers: { Accept: "application/json" } },
+    );
+  },
+
+  listWorkflowRuns(params: {
+    workflowId?: string;
+    status?: WorkflowRunStatus;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<WorkflowRunListResponse> {
+    return requestJson<WorkflowRunListResponse>(
+      withQuery("/api/v1/admin/workflow-runs", {
+        workflow_id: params.workflowId,
+        status: params.status,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  getWorkflowRun(runId: string): Promise<WorkflowRunDetailDto> {
+    return requestJson<WorkflowRunDetailDto>(
+      "/api/v1/admin/workflow-runs/" + encodeURIComponent(runId),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  resumeWorkflowRun(
+    runId: string,
+    decision: WorkflowResumeDecision,
+    reviewNote?: string,
+  ): Promise<WorkflowRunDetailDto> {
+    const trimmed = reviewNote?.trim() ?? "";
+    const payload =
+      trimmed.length === 0 ? { decision } : { decision, review_note: trimmed };
+    return requestJson<WorkflowRunDetailDto>(
+      "/api/v1/admin/workflow-runs/" + encodeURIComponent(runId) + "/resume",
+      jsonInit("POST", payload),
+    );
+  },
+
+  listKanbanCards(params: {
+    columnStatus?: KanbanColumn;
+    cardKind?: KanbanCardKind;
+    priority?: KanbanPriority;
+    includeArchived?: boolean;
+    limit?: number;
+    cursor?: string;
+  } = {}): Promise<KanbanCardListResponse> {
+    return requestJson<KanbanCardListResponse>(
+      withQuery("/api/v1/admin/kanban/cards", {
+        column_status: params.columnStatus,
+        card_kind: params.cardKind,
+        priority: params.priority,
+        include_archived: params.includeArchived,
+        limit: params.limit,
+        cursor: params.cursor,
+      }),
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  createKanbanCard(payload: CreateKanbanCardRequest): Promise<KanbanCardDto> {
+    return requestJson<KanbanCardDto>("/api/v1/admin/kanban/cards", jsonInit("POST", payload));
+  },
+
+  moveKanbanCard(cardId: string, payload: MoveKanbanCardRequest): Promise<KanbanCardDto> {
+    return requestJson<KanbanCardDto>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/move",
+      jsonInit("POST", payload),
+    );
+  },
+
+  archiveKanbanCard(cardId: string): Promise<KanbanCardDto> {
+    return requestJson<KanbanCardDto>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/archive",
       { method: "POST", headers: { Accept: "application/json" } },
     );
   },

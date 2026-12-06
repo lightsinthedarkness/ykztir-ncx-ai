@@ -30,6 +30,7 @@ const PROTOCOL_RELATIVE = /(?:src|href)\s*=\s*["']\s*\/\/|url\(\s*["']?\/\//i;
  */
 const NAMESPACE_PATHS = new Set([
   "/2000/svg",
+  "/2000/xmlns/",
   "/1999/xhtml",
   "/1999/xlink",
   "/XML/1998/namespace",
@@ -76,6 +77,19 @@ const INERT_SCRIPT_URLS = [
     host: "localhost",
     matches: (url) =>
       url.port === "" && url.pathname === "/" && url.search === "" && url.hash === "",
+  },
+  // @xyflow/react attribution href (inert; component disabled via proOptions.hideAttribution).
+  {
+    protocol: "https:",
+    host: "reactflow.dev",
+    matches: (url) =>
+      url.port === "" && url.pathname === "/" && url.search === "?utm_source=attribution",
+  },
+  // @xyflow/system console error documentation template string (inert; never fetched).
+  {
+    protocol: "https:",
+    host: "${t}flow.dev",
+    matches: (url) => url.port === "" && url.pathname === "/error",
   },
 ];
 

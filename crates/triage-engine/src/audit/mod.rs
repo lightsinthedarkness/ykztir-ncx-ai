@@ -51,6 +51,13 @@ pub enum AuditEventKind {
     GroundingVerified,
     FeedbackSubmitted,
     DurableJobRequeued,
+    WorkflowSaved,
+    WorkflowArchived,
+    WorkflowRunTriggered,
+    WorkflowRunResumed,
+    KanbanCardCreated,
+    KanbanCardMoved,
+    KanbanCardArchived,
 }
 
 impl AuditEventKind {
@@ -87,6 +94,13 @@ impl AuditEventKind {
             AuditEventKind::GroundingVerified => "GROUNDING_VERIFIED",
             AuditEventKind::FeedbackSubmitted => "FEEDBACK_SUBMITTED",
             AuditEventKind::DurableJobRequeued => "DURABLE_JOB_REQUEUED",
+            AuditEventKind::WorkflowSaved => "WORKFLOW_SAVED",
+            AuditEventKind::WorkflowArchived => "WORKFLOW_ARCHIVED",
+            AuditEventKind::WorkflowRunTriggered => "WORKFLOW_RUN_TRIGGERED",
+            AuditEventKind::WorkflowRunResumed => "WORKFLOW_RUN_RESUMED",
+            AuditEventKind::KanbanCardCreated => "KANBAN_CARD_CREATED",
+            AuditEventKind::KanbanCardMoved => "KANBAN_CARD_MOVED",
+            AuditEventKind::KanbanCardArchived => "KANBAN_CARD_ARCHIVED",
         }
     }
 }

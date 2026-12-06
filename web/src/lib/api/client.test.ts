@@ -342,5 +342,74 @@ describe("api client hardening", () => {
     expect(reqCalls[0]?.url).toBe("/api/v1/admin/jobs/job%2F1/requeue");
     expect(reqCalls[0]?.init.method).toBe("POST");
   });
+
+  it("calls F15 visual workflow and kanban admin endpoints", async () => {
+    const emptyGraph = { nodes: [], edges: [] };
+    const listWfCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listWorkflows({ includeArchived: true, limit: 10, cursor: "c1" });
+    expect(listWfCalls[0]?.url).toBe("/api/v1/admin/workflows?include_archived=true&limit=10&cursor=c1");
+
+    const createWfCalls = stubFetch(jsonOk({ workflow_id: "wf-1" }));
+    await api.createWorkflow({ name: "W", description: "", is_active: true, graph: emptyGraph });
+    expect(createWfCalls[0]?.url).toBe("/api/v1/admin/workflows");
+    expect(createWfCalls[0]?.init.method).toBe("POST");
+
+    const updateWfCalls = stubFetch(jsonOk({ workflow_id: "wf-1" }));
+    await api.updateWorkflow("wf/1", {
+      expected_version: 1,
+      name: "W2",
+      description: "",
+      is_active: false,
+      graph: emptyGraph,
+    });
+    expect(updateWfCalls[0]?.url).toBe("/api/v1/admin/workflows/wf%2F1");
+    expect(updateWfCalls[0]?.init.method).toBe("PUT");
+
+    const archWfCalls = stubFetch(jsonOk({ workflow_id: "wf-1" }));
+    await api.archiveWorkflow("wf-1");
+    expect(archWfCalls[0]?.url).toBe("/api/v1/admin/workflows/wf-1/archive");
+
+    const trigCalls = stubFetch(jsonOk({ run: { run_id: "r1" }, node_runs: [] }));
+    await api.triggerWorkflowRun("wf-1");
+    expect(trigCalls[0]?.url).toBe("/api/v1/admin/workflows/wf-1/runs");
+
+    const listRunsCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listWorkflowRuns({ workflowId: "wf-1", status: "waiting_approval", limit: 5 });
+    expect(listRunsCalls[0]?.url).toBe(
+      "/api/v1/admin/workflow-runs?workflow_id=wf-1&status=waiting_approval&limit=5",
+    );
+
+    const getRunCalls = stubFetch(jsonOk({ run: { run_id: "r1" }, node_runs: [] }));
+    await api.getWorkflowRun("r1");
+    expect(getRunCalls[0]?.url).toBe("/api/v1/admin/workflow-runs/r1");
+
+    const resumeCalls = stubFetch(jsonOk({ run: { run_id: "r1" }, node_runs: [] }));
+    await api.resumeWorkflowRun("r1", "approve", "ok");
+    expect(resumeCalls[0]?.url).toBe("/api/v1/admin/workflow-runs/r1/resume");
+    expect(resumeCalls[0]?.init.body).toContain("review_note");
+
+    const listCardsCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
+    await api.listKanbanCards({
+      columnStatus: "backlog",
+      cardKind: "workflow_task",
+      priority: "high",
+      limit: 50,
+    });
+    expect(listCardsCalls[0]?.url).toBe(
+      "/api/v1/admin/kanban/cards?column_status=backlog&card_kind=workflow_task&priority=high&limit=50",
+    );
+
+    const createCardCalls = stubFetch(jsonOk({ card_id: "c1" }));
+    await api.createKanbanCard({ title: "T" });
+    expect(createCardCalls[0]?.url).toBe("/api/v1/admin/kanban/cards");
+
+    const moveCardCalls = stubFetch(jsonOk({ card_id: "c1" }));
+    await api.moveKanbanCard("c1", { target_column: "done" });
+    expect(moveCardCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c1/move");
+
+    const archCardCalls = stubFetch(jsonOk({ card_id: "c1" }));
+    await api.archiveKanbanCard("c1");
+    expect(archCardCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c1/archive");
+  });
 });
 

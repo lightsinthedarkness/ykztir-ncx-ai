@@ -30,9 +30,13 @@ use crate::db::repositories::sessions::SessionRepository;
 use crate::db::UserRepository;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::jobs::{DurableJobRepository, InMemoryDurableJobRepository};
+use crate::kanban::{InMemoryKanbanRepository, KanbanRepository, KanbanService};
 use crate::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
 use crate::retrieval::RetrievalService;
 use crate::state::{HeuristicRouter, StructuredRouter};
+use crate::workflows::{
+    AllowedOrigin, InMemoryWorkflowRepository, WorkflowRepository, WorkflowService,
+};
 
 /// Default per-turn wall clock; the agent loop has the same budget.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -50,6 +54,9 @@ pub struct ApiState {
     pub temporal_memory: Arc<TemporalMemoryService>,
     pub feedback: Arc<dyn FeedbackRepository>,
     pub jobs: Arc<dyn DurableJobRepository>,
+    pub kanban: Arc<dyn KanbanRepository>,
+    pub workflows: Arc<dyn WorkflowRepository>,
+    pub workflow_webhook_allowlist: Vec<AllowedOrigin>,
     pub sessions: Arc<dyn SessionRepository>,
     pub retriever: Arc<dyn SopRetriever>,
     pub vector_store: Arc<dyn SopVectorStore>,
@@ -101,6 +108,9 @@ impl ApiState {
             temporal_memory,
             feedback: Arc::new(InMemoryFeedbackRepository::new()),
             jobs: Arc::new(InMemoryDurableJobRepository::new()),
+            kanban: Arc::new(InMemoryKanbanRepository::new()),
+            workflows: Arc::new(InMemoryWorkflowRepository::new()),
+            workflow_webhook_allowlist: Vec::new(),
             sessions: Arc::new(crate::db::repositories::sessions::InMemorySessionRepository::new()),
             retriever: Arc::new(crate::retrieval::StaticRetriever::default()),
             vector_store: Arc::new(crate::api::state::NoopVectorStore),
@@ -154,6 +164,38 @@ impl ApiState {
             self.temporal_memory.clone(),
             self.auth.audit.clone(),
         )
+    }
+
+    pub fn with_kanban(mut self, kanban: Arc<dyn KanbanRepository>) -> Self {
+        self.kanban = kanban;
+        self
+    }
+
+    pub fn with_workflows(mut self, workflows: Arc<dyn WorkflowRepository>) -> Self {
+        self.workflows = workflows;
+        self
+    }
+
+    pub fn with_workflow_webhook_allowlist(mut self, allowlist: Vec<AllowedOrigin>) -> Self {
+        self.workflow_webhook_allowlist = allowlist;
+        self
+    }
+
+    pub fn workflow_and_kanban_services(&self) -> (Arc<WorkflowService>, Arc<KanbanService>) {
+        let kanban = Arc::new(KanbanService::new(
+            self.kanban.clone(),
+            self.auth.audit.clone(),
+        ));
+        let workflow = Arc::new(WorkflowService::new(
+            self.workflows.clone(),
+            Arc::new(self.automation_service()),
+            kanban.clone(),
+            self.model.clone(),
+            self.workflow_webhook_allowlist.clone(),
+            self.auth.audit.clone(),
+        ));
+        kanban.set_workflow_resumer(workflow.clone());
+        (workflow, kanban)
     }
 
     pub fn with_temporal_memory(mut self, temporal_memory: Arc<TemporalMemoryService>) -> Self {

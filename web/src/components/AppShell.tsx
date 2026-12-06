@@ -20,6 +20,8 @@ const ADMIN_LINKS = [
   { to: "/admin/automation", label: "Otomasi & Approval" },
   { to: "/admin/feedback", label: "Feedback User" },
   { to: "/admin/jobs", label: "Antrean Job" },
+  { to: "/admin/board", label: "Papan Kanban" },
+  { to: "/admin/workflows", label: "Workflow Visual" },
 ] as const;
 
 function cssClass(name: string): string {

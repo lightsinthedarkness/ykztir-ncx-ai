@@ -1787,3 +1787,243 @@ async fn durable_jobs_skip_locked_fencing_backoff_requeue_conflict_and_cursor_wo
     assert_eq!(expired_pg.last_error_code.as_deref(), Some("LEASE_EXPIRED"));
     assert!(expired_pg.finished_at.is_some());
 }
+
+#[tokio::test]
+async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
+    use triage_engine::kanban::{
+        KanbanCardFilter, KanbanCardKind, KanbanColumn, KanbanPriority, KanbanRepository,
+        NewKanbanCard, SqlxKanbanRepository, WorkflowResumeDecision,
+    };
+    use triage_engine::workflows::{
+        EdgeBranch, SqlxWorkflowRepository, UpdateWorkflowRow, WorkflowEdge, WorkflowFilter,
+        WorkflowGraph, WorkflowNode, WorkflowNodeKind, WorkflowNodePosition, WorkflowNodeRunRecord,
+        WorkflowNodeStatus, WorkflowRecord, WorkflowRepository, WorkflowRunRecord,
+        WorkflowRunStatus, WorkflowTriggerSource,
+    };
+    use triage_engine::DurableJobRepository;
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let pool = database.pool().clone();
+    let wf_repo = SqlxWorkflowRepository::new(pool.clone());
+    let kb_repo = SqlxKanbanRepository::new(pool.clone());
+    let job_repo = triage_engine::SqlxDurableJobRepository::new(pool);
+
+    let now = Utc::now();
+    // 1. durable_jobs accepts 'workflow_run' after migration 0014
+    let wf_id = Uuid::new_v4();
+    let enq = job_repo
+        .enqueue(triage_engine::EnqueueJobInput {
+            job_kind: triage_engine::DurableJobKind::WorkflowRun,
+            idempotency_key: format!("wf-pg-{}", Uuid::new_v4().simple()),
+            payload: serde_json::json!({ "workflow_id": wf_id }),
+            priority: 0,
+            max_attempts: 2,
+            run_after: now,
+            now,
+        })
+        .await
+        .expect("workflow_run durable job enqueue");
+    assert!(enq.inserted);
+
+    // 2. Workflow CRUD + optimistic version conflict + archive
+    let graph = WorkflowGraph {
+        nodes: vec![
+            WorkflowNode {
+                id: "t1".into(),
+                kind: WorkflowNodeKind::ScheduleTrigger,
+                label: "Hourly".into(),
+                position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+                config: serde_json::json!({ "interval_secs": 3600 }),
+            },
+            WorkflowNode {
+                id: "g1".into(),
+                kind: WorkflowNodeKind::HumanApprovalGate,
+                label: "Approve".into(),
+                position: WorkflowNodePosition { x: 200.0, y: 0.0 },
+                config: serde_json::json!({ "title": "Review" }),
+            },
+        ],
+        edges: vec![WorkflowEdge {
+            id: "e1".into(),
+            source: "t1".into(),
+            target: "g1".into(),
+            condition_branch: EdgeBranch::Always,
+        }],
+    };
+    let created_wf = wf_repo
+        .create_workflow(WorkflowRecord {
+            workflow_id: wf_id,
+            name: format!("PG WF {}", &wf_id.simple().to_string()[..6]),
+            description: "live pg test".into(),
+            is_active: true,
+            trigger_kind: WorkflowNodeKind::ScheduleTrigger,
+            schedule_interval_secs: Some(3600),
+            graph: graph.clone(),
+            version: 1,
+            created_by: None,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+        })
+        .await
+        .expect("create workflow");
+    assert_eq!(created_wf.version, 1);
+
+    let active_sched = wf_repo
+        .list_active_scheduled_workflows()
+        .await
+        .expect("list active scheduled");
+    assert!(active_sched.iter().any(|w| w.workflow_id == wf_id));
+
+    let stale = wf_repo
+        .update_workflow(UpdateWorkflowRow {
+            workflow_id: wf_id,
+            expected_version: 9,
+            name: "stale".into(),
+            description: "".into(),
+            is_active: true,
+            trigger_kind: WorkflowNodeKind::ScheduleTrigger,
+            schedule_interval_secs: Some(3600),
+            graph: graph.clone(),
+            updated_by: Uuid::new_v4(),
+            now,
+        })
+        .await
+        .expect_err("stale version must conflict");
+    assert_eq!(stale.code, TriageErrorCode::ReviewConflict);
+
+    // 3. Workflow run + node_run upsert + atomic SELECT FOR UPDATE claim-resume
+    let run_id = Uuid::new_v4();
+    let _run = wf_repo
+        .create_run(WorkflowRunRecord {
+            run_id,
+            workflow_id: wf_id,
+            workflow_version: 1,
+            graph_snapshot: graph,
+            trigger_source: WorkflowTriggerSource::ManualAdmin,
+            status: WorkflowRunStatus::WaitingApproval,
+            triggered_by: None,
+            durable_job_id: Some(enq.job.job_id),
+            paused_node_id: Some("g1".into()),
+            summary: "waiting".into(),
+            error_code: None,
+            started_at: Some(now),
+            finished_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .expect("create run");
+    let _nr = wf_repo
+        .upsert_node_run(WorkflowNodeRunRecord {
+            node_run_id: Uuid::new_v4(),
+            run_id,
+            node_id: "g1".into(),
+            node_kind: WorkflowNodeKind::HumanApprovalGate,
+            status: WorkflowNodeStatus::WaitingApproval,
+            output_json: serde_json::json!({ "waiting": true }),
+            error_code: None,
+            started_at: Some(now),
+            finished_at: None,
+        })
+        .await
+        .expect("upsert node run");
+
+    let (claimed, paused_node) = wf_repo
+        .claim_waiting_run_for_resume(run_id, WorkflowResumeDecision::Approve, Utc::now())
+        .await
+        .expect("claim waiting run");
+    assert_eq!(claimed.status, WorkflowRunStatus::Running);
+    assert_eq!(paused_node, "g1");
+    let second_claim = wf_repo
+        .claim_waiting_run_for_resume(run_id, WorkflowResumeDecision::Approve, Utc::now())
+        .await
+        .expect_err("second claim must conflict");
+    assert_eq!(second_claim.code, TriageErrorCode::ReviewConflict);
+
+    // 4. Kanban idempotent partial unique index on (workflow_run_id, workflow_node_id)
+    let (card1, inserted1) = kb_repo
+        .create_or_get_idempotent(NewKanbanCard {
+            card_id: Uuid::new_v4(),
+            title: "Approval Card".into(),
+            description: "desc".into(),
+            column_status: KanbanColumn::AwaitingApproval,
+            position: 0,
+            priority: KanbanPriority::High,
+            card_kind: KanbanCardKind::Approval,
+            workflow_id: Some(wf_id),
+            workflow_run_id: Some(run_id),
+            workflow_node_id: Some("g1".into()),
+            linked_gap_id: None,
+            linked_job_id: Some(enq.job.job_id),
+            assignee_user_id: None,
+            created_by: None,
+            now,
+        })
+        .await
+        .expect("create card 1");
+    assert!(inserted1);
+    let (card2, inserted2) = kb_repo
+        .create_or_get_idempotent(NewKanbanCard {
+            card_id: Uuid::new_v4(),
+            title: "Duplicate Approval Card".into(),
+            description: "desc".into(),
+            column_status: KanbanColumn::AwaitingApproval,
+            position: 0,
+            priority: KanbanPriority::High,
+            card_kind: KanbanCardKind::Approval,
+            workflow_id: Some(wf_id),
+            workflow_run_id: Some(run_id),
+            workflow_node_id: Some("g1".into()),
+            linked_gap_id: None,
+            linked_job_id: Some(enq.job.job_id),
+            assignee_user_id: None,
+            created_by: None,
+            now,
+        })
+        .await
+        .expect("idempotent dup");
+    assert!(!inserted2);
+    assert_eq!(card1.card_id, card2.card_id);
+
+    let moved = kb_repo
+        .move_column(
+            card1.card_id,
+            KanbanColumn::Done,
+            Some(2),
+            Some("ok".into()),
+            Utc::now(),
+        )
+        .await
+        .expect("move")
+        .expect("card");
+    assert_eq!(moved.column_status, KanbanColumn::Done);
+    assert_eq!(moved.position, 2);
+
+    let list = kb_repo
+        .list(KanbanCardFilter {
+            column_status: Some(KanbanColumn::Done),
+            card_kind: Some(KanbanCardKind::Approval),
+            priority: None,
+            include_archived: false,
+            limit: 20,
+            cursor: None,
+        })
+        .await
+        .expect("list cards");
+    assert!(list.items.iter().any(|c| c.card_id == card1.card_id));
+
+    let wfs = wf_repo
+        .list_workflows(WorkflowFilter {
+            include_archived: false,
+            limit: 20,
+            cursor: None,
+        })
+        .await
+        .expect("list workflows");
+    assert!(wfs.items.iter().any(|w| w.workflow_id == wf_id));
+}

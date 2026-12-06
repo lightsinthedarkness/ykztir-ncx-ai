@@ -9,7 +9,8 @@ use axum::Router;
 use uuid::Uuid;
 
 use crate::api::handlers::{
-    admin, assets, audit, auth, automation, feedback, gaps, health, hermes, jobs, memory, sessions,
+    admin, assets, audit, auth, automation, feedback, gaps, health, hermes, jobs, kanban, memory,
+    sessions, workflows,
 };
 use crate::api::state::ApiState;
 use crate::api::static_portal;
@@ -119,6 +120,51 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/jobs/{job_id}/requeue",
             post(jobs::requeue_dead_letter_job),
+        )
+        // F15 Visual Workflow Builder & Unified Operations Kanban Board.
+        .route(
+            "/api/v1/admin/workflows",
+            get(workflows::list_workflows).post(workflows::create_workflow),
+        )
+        .route(
+            "/api/v1/admin/workflows/{workflow_id}",
+            get(workflows::get_workflow).put(workflows::update_workflow),
+        )
+        .route(
+            "/api/v1/admin/workflows/{workflow_id}/archive",
+            post(workflows::archive_workflow),
+        )
+        .route(
+            "/api/v1/admin/workflows/{workflow_id}/runs",
+            post(workflows::trigger_workflow_run),
+        )
+        .route(
+            "/api/v1/admin/workflow-runs",
+            get(workflows::list_workflow_runs),
+        )
+        .route(
+            "/api/v1/admin/workflow-runs/{run_id}",
+            get(workflows::get_workflow_run),
+        )
+        .route(
+            "/api/v1/admin/workflow-runs/{run_id}/resume",
+            post(workflows::resume_workflow_run),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards",
+            get(kanban::list_cards).post(kanban::create_card),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards/{card_id}",
+            patch(kanban::update_card),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards/{card_id}/move",
+            post(kanban::move_card),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards/{card_id}/archive",
+            post(kanban::archive_card),
         );
     // Module #4 portal: mounted only when the operator points `TRIAGE_PORTAL_STATIC_DIR`
     // at an absolute `web/dist` (spec S1–S5). API routes above are untouched.

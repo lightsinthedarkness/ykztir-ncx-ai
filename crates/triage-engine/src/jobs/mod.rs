@@ -302,9 +302,10 @@ pub trait DurableJobRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<DurableJobRecord, TriageError>;
 
-    /// Returns `true` if a `completed` job already exists for `(job_kind, idempotency_key)`,
-    /// preventing daemon restarts within the same schedule bucket from re-running work.
-    async fn has_completed_key(
+    /// Returns `true` if a terminal (`completed` or `dead_letter`) job already exists for
+    /// `(job_kind, idempotency_key)`, preventing daemon restarts or poll ticks within the same
+    /// schedule bucket from re-running finished work or causing an infinite dead-letter storm.
+    async fn has_terminal_key(
         &self,
         job_kind: DurableJobKind,
         idempotency_key: &str,

@@ -226,9 +226,12 @@ unset UAT_HASH UAT_USER UAT_ROLE
        --data-binary "@${INGEST_WORK}/register_payload.json" \
        http://127.0.0.1:8080/api/v1/admin/ingest-results | jq .
 
-   jq -n --arg r "${REFRESH_TOKEN}" '{refresh_token:$r}' | \
-     curl --silent --noproxy '*' -X POST -H 'Content-Type: application/json' \
-       --data-binary @- http://127.0.0.1:8080/api/v1/auth/logout >/dev/null || true
+   {
+     printf 'header = "Authorization: Bearer %s"\n' "${ACCESS_TOKEN}"
+     printf 'header = "Content-Type: application/json"\n'
+     printf 'data = %s\n' "$(jq -n --arg r "${REFRESH_TOKEN}" '{refresh_token:$r}' | jq -R .)"
+   } | curl --fail --silent --noproxy '*' --config - -X POST \
+     http://127.0.0.1:8080/api/v1/auth/logout >/dev/null
    unset ACCESS_TOKEN REFRESH_TOKEN LOGIN_RESP
    ```
 

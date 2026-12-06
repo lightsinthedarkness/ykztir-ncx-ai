@@ -845,7 +845,8 @@ impl AgentLoop {
         if self.tools_disabled || matches!(stage, TriageStage::Interview | TriageStage::Verdict) {
             return Vec::new();
         }
-        let hide_admin_tools = self.caller_role == Some(crate::auth::rbac::Role::UserKantor);
+        // Fail closed: advertise admin-only `document_list` only when explicitly AdminSop.
+        let hide_admin_tools = self.caller_role != Some(crate::auth::rbac::Role::AdminSop);
         self.parser
             .specs()
             .iter()
@@ -903,9 +904,12 @@ impl AgentLoop {
                 self.token_counter.count_tokens(&serialized)
             })
             .sum();
+        // Reserve completion tokens alongside system/meta/tool overhead so prompt + completion
+        // never overflows `context_window_tokens` (F13 P0-5).
         let overhead_tokens = self.token_counter.count_tokens(&system)
             + self.token_counter.count_tokens(&meta)
-            + tools_tokens;
+            + tools_tokens
+            + usize::try_from(self.max_completion_tokens).unwrap_or(0);
         let outcome = self
             .compactor
             .compact_with_overhead(
@@ -1125,13 +1129,13 @@ impl AgentLoop {
                 }
                 ParseOutcome::ToolCall(parsed) => {
                     let call = parsed.call;
-                    // Execution-time guard (R3): tools are prohibited during INTERVIEW even if
-                    // a model ignores omitted OpenAI tool definitions and emits XML/JSON syntax.
-                    if input.stage == TriageStage::Interview {
+                    // Execution-time guard (R3 / P1-10): tools are prohibited during INTERVIEW
+                    // and VERDICT even if a model ignores empty tool definitions and emits XML/JSON.
+                    if matches!(input.stage, TriageStage::Interview | TriageStage::Verdict) {
                         let observation = ToolObservation::failure(
                             &call.name,
                             TriageErrorCode::ToolNotAllowed,
-                            "tools are disabled during INTERVIEW stage",
+                            "tools are disabled for this triage stage",
                             false,
                         );
                         self.push_turn(

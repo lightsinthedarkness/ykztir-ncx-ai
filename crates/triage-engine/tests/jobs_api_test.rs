@@ -495,11 +495,12 @@ async fn f13_has_completed_key_automation_config_and_16mib_ingest_body_limit() {
     .expect("automation config must not require JWT secret");
     assert!(!format!("{cfg:?}").contains("secret"));
 
-    // 2. has_completed_key detects completed schedule bucket jobs.
+    // 2. has_terminal_key detects both completed AND dead_letter schedule bucket jobs
+    //    (preventing daemon restarts or poll ticks from triggering a dead-letter storm).
     let repo = InMemoryDurableJobRepository::new();
     let now = Utc::now();
     assert!(!repo
-        .has_completed_key(DurableJobKind::SopFreshnessAudit, "sop_freshness_audit:42")
+        .has_terminal_key(DurableJobKind::SopFreshnessAudit, "sop_freshness_audit:42")
         .await
         .expect("check before"));
     let job = repo
@@ -526,9 +527,44 @@ async fn f13_has_completed_key_automation_config_and_16mib_ingest_body_limit() {
         .await
         .expect("complete"));
     assert!(repo
-        .has_completed_key(DurableJobKind::SopFreshnessAudit, "sop_freshness_audit:42")
+        .has_terminal_key(DurableJobKind::SopFreshnessAudit, "sop_freshness_audit:42")
         .await
-        .expect("check after"));
+        .expect("check after complete"));
+
+    // Dead-lettered bucket job must ALSO return true for has_terminal_key!
+    let dead_job = repo
+        .enqueue(EnqueueJobInput {
+            job_kind: DurableJobKind::HermesEvalCycle,
+            idempotency_key: "hermes_eval_cycle:99".to_string(),
+            payload: serde_json::json!({}),
+            priority: 0,
+            max_attempts: 1,
+            run_after: now,
+            now,
+        })
+        .await
+        .expect("enqueue dead")
+        .job;
+    let dead_claimed = repo
+        .claim_next("w1", &[DurableJobKind::HermesEvalCycle], 60, now)
+        .await
+        .expect("claim dead")
+        .expect("job");
+    let _ = repo
+        .fail(
+            dead_claimed.job_id,
+            "w1",
+            dead_claimed.attempts,
+            "MODEL_UNAVAILABLE",
+            now,
+        )
+        .await
+        .expect("fail to dead_letter");
+    assert_eq!(dead_claimed.job_id, dead_job.job_id);
+    assert!(repo
+        .has_terminal_key(DurableJobKind::HermesEvalCycle, "hermes_eval_cycle:99")
+        .await
+        .expect("dead_letter must be terminal"));
 
     // 3. Route-scoped 16 MiB body cap on /api/v1/admin/ingest-results vs 1 MiB global cap.
     let (app, _jobs, _audit, _office_tok, admin_tok) = build_app();

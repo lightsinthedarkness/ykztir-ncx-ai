@@ -49,14 +49,14 @@ fn rules() -> Option<&'static ScrubberRules> {
                     r#"(?i)(-(?:(?:src|dest)?(?:storepass|keypass)|-?password)(?:\s+|=))(?:'([^']*)'|"([^"]*)"|(\S+))"#,
                 )
                 .ok()?,
-                // Siebel 16 `srvrmgr /g gw /e ent /u SADMIN /p <PASS>`
+                // Siebel 16 `srvrmgr /g gw /e ent /u SADMIN /p <PASS>` (or continuation line `/u SADMIN /p <PASS>`)
                 srvrmgr_pass: Regex::new(
-                    r#"(?i)(\bsrvrmgr\b[^\n]*?\s/p\s+)(?:'([^']*)'|"([^"]*)"|(\S+))"#,
+                    r#"(?i)((?:\bsrvrmgr\b[^\n]*?|/u\s+\S+[^\n]*?)\s/p\s+)(?:'([^']*)'|"([^"]*)"|(\S+))"#,
                 )
                 .ok()?,
-                // `curl -u user:pass` / `curl --user "user:pass"`
+                // `curl -u user:pass` / `curl --user "user:pass with spaces"` / `curl -u 'user:pass'`
                 curl_user: Regex::new(
-                    r#"(?i)(\bcurl\b[^\n]*?\s(?:-u|--user)(?:\s+|=)(?:["']?)[^:\s"']+:)(?:'([^']*)'|"([^"]*)"|([^\s"']+))"#,
+                    r#"(?i)(\bcurl\b[^\n]*?\s(?:-u|--user)(?:\s+|=))(?:"([^":\s]+):([^"]*)"|'([^':\s]+):([^']*)'|([^:\s"']+):([^\s"']+))"#,
                 )
                 .ok()?,
                 // RFC 3986 URI embedded credentials (`postgres://user:pass@host`, `https://user:pass@host`)
@@ -75,9 +75,9 @@ fn rules() -> Option<&'static ScrubberRules> {
                     r#"(?i)(^|[\s"'(=;])((?:jdbc:[a-z0-9:]+:)?[a-z][a-z0-9_.$#-]*)/([^\s/@;'"()]+)(@[a-z0-9_./:()-]+)"#,
                 )
                 .ok()?,
-                // JSON & YAML colon-delimited secrets (`"password": "..."`, `api_key: ...`, `client_secret: ...`)
+                // JSON & YAML colon-delimited secrets (`"password": "..."`, `jwt_secret: ...`, `"secret": "..."`, `api_key: ...`)
                 colon_secret: Regex::new(
-                    r#"(?i)(["']?[a-z0-9_.-]*(?:password|passwd|pwd|client_secret|api_?secret|api_?key|access_?token|refresh_?token|private_?key|passphrase)["']?\s*:\s*)(?:"([^"]*)"|'([^']*)'|([^\s,"'{}\[\]]+))"#,
+                    r#"(?i)(["']?[a-z0-9_.-]*(?:password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|private_?key|passphrase)["']?\s*:\s*)(?:"([^"]*)"|'([^']*)'|([^\s,"'{}\[\]]+))"#,
                 )
                 .ok()?,
                 // Matches `password=`, `db_password=`, `-Djavax.net.ssl.keyStorePassword=`
@@ -183,11 +183,27 @@ pub fn scrub_secrets(input: &str) -> String {
     let s = r
         .curl_user
         .replace_all(&s, |caps: &Captures<'_>| {
-            let val = captured_value(caps, &[2, 3, 4]);
-            if val == REDACTED_SECRET {
-                caps[0].to_string()
+            let prefix = &caps[1];
+            if let (Some(u), Some(p)) = (caps.get(2), caps.get(3)) {
+                if p.as_str() == REDACTED_SECRET {
+                    caps[0].to_string()
+                } else {
+                    format!("{prefix}\"{}:{REDACTED_SECRET}\"", u.as_str())
+                }
+            } else if let (Some(u), Some(p)) = (caps.get(4), caps.get(5)) {
+                if p.as_str() == REDACTED_SECRET {
+                    caps[0].to_string()
+                } else {
+                    format!("{prefix}'{}:{REDACTED_SECRET}'", u.as_str())
+                }
+            } else if let (Some(u), Some(p)) = (caps.get(6), caps.get(7)) {
+                if p.as_str() == REDACTED_SECRET {
+                    caps[0].to_string()
+                } else {
+                    format!("{prefix}{}:{REDACTED_SECRET}", u.as_str())
+                }
             } else {
-                format!("{}{REDACTED_SECRET}", &caps[1])
+                caps[0].to_string()
             }
         })
         .into_owned();

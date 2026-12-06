@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{TriageError, TriageErrorCode};
 
 pub const MIN_OUTBOUND_TIMEOUT_MS: u64 = 1_000;
-pub const MAX_OUTBOUND_TIMEOUT_MS: u64 = 120_000;
+pub const MAX_OUTBOUND_TIMEOUT_MS: u64 = 180_000;
 pub const DEFAULT_OUTBOUND_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_USER_AGENT: &str = "ykztir-triage-engine/0.1";
 pub const MAX_USER_AGENT_LEN: usize = 200;

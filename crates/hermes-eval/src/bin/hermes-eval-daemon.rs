@@ -152,7 +152,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         let bucket = cycle_now.timestamp() / bucket_secs;
         let idempotency_key = format!("hermes_eval_cycle:{bucket}");
         if !job_repo
-            .has_completed_key(DurableJobKind::HermesEvalCycle, &idempotency_key)
+            .has_terminal_key(DurableJobKind::HermesEvalCycle, &idempotency_key)
             .await?
         {
             let _ = job_repo

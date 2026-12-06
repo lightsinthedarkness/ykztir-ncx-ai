@@ -236,8 +236,10 @@ mod tests {
     #[test]
     fn config_from_env_parses_valid_and_redacts_debug() {
         let tmp = TempDir::new().expect("tmp");
-        let env = base_env(&tmp.path().to_string_lossy());
-        let cfg = HermesConfig::from_env(|k| env.get(k).cloned()).expect("valid cfg");
+        let mut env = base_env(&tmp.path().to_string_lossy());
+        env.insert("HERMES_OUTBOUND_TIMEOUT_MS", "180000".to_string());
+        let cfg = HermesConfig::from_env(|k| env.get(k).cloned()).expect("valid cfg at 180s");
+        assert_eq!(cfg.http.timeout_ms, 180_000);
         assert_eq!(cfg.pass_sample_rate_bps, 1500);
         assert_eq!(cfg.min_cluster_size, 2);
         assert_eq!(cfg.batch_limit, 50);

@@ -383,7 +383,7 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         row_to_record(&updated)
     }
 
-    async fn has_completed_key(
+    async fn has_terminal_key(
         &self,
         job_kind: DurableJobKind,
         idempotency_key: &str,
@@ -391,7 +391,7 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         let key = idempotency_key.trim();
         let found: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM durable_jobs \
-             WHERE job_kind = $1 AND idempotency_key = $2 AND status = 'completed' \
+             WHERE job_kind = $1 AND idempotency_key = $2 AND status IN ('completed', 'dead_letter') \
              LIMIT 1",
         )
         .bind(job_kind.as_str())

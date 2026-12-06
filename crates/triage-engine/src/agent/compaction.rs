@@ -298,9 +298,38 @@ impl ContextCompactor {
         }
         let digest = SessionDigest { bullets };
         turns.extend_from_slice(recent);
-        let after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
-            + digest_tokens(&digest, counter)
+        let digest_cost = digest_tokens(&digest, counter);
+        let mut after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
+            + digest_cost
             + overhead_tokens;
+        // P0-5: When called with real prompt/completion overhead (`compact_with_overhead`),
+        // trim oversized recent turn bodies if they would still overflow `context_window_tokens`.
+        let hard_window = usize::try_from(self.config.context_window_tokens).unwrap_or(usize::MAX);
+        if overhead_tokens > 0 && after >= hard_window && !turns.is_empty() {
+            let budget_for_turns = hard_window
+                .saturating_sub(overhead_tokens.saturating_add(digest_cost))
+                .max(64);
+            let per_turn_tokens = (budget_for_turns / turns.len()).max(32);
+            let max_chars = per_turn_tokens.saturating_mul(3).max(160);
+            for turn in &mut turns {
+                let char_len = turn.content.chars().count();
+                if char_len > max_chars {
+                    let head_len = max_chars / 2;
+                    let tail_len = max_chars.saturating_sub(head_len).saturating_sub(32);
+                    let head: String = turn.content.chars().take(head_len).collect();
+                    let tail: String = turn
+                        .content
+                        .chars()
+                        .skip(char_len.saturating_sub(tail_len))
+                        .collect();
+                    turn.content =
+                        format!("{head}\n... [truncated for context budget] ...\n{tail}");
+                }
+            }
+            after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
+                + digest_cost
+                + overhead_tokens;
+        }
 
         self.audit
             .append(

@@ -303,7 +303,7 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
         Ok(job.clone())
     }
 
-    async fn has_completed_key(
+    async fn has_terminal_key(
         &self,
         job_kind: DurableJobKind,
         idempotency_key: &str,
@@ -316,7 +316,10 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
         Ok(guard.iter().any(|j| {
             j.job_kind == job_kind
                 && j.idempotency_key == key
-                && j.status == DurableJobStatus::Completed
+                && matches!(
+                    j.status,
+                    DurableJobStatus::Completed | DurableJobStatus::DeadLetter
+                )
         }))
     }
 }

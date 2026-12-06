@@ -173,7 +173,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             let job_kind = workflow_to_job_kind(kind);
             let idempotency_key = format!("{}:{bucket}", job_kind.as_str());
             if job_repo
-                .has_completed_key(job_kind, &idempotency_key)
+                .has_terminal_key(job_kind, &idempotency_key)
                 .await?
             {
                 continue;

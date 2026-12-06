@@ -16,7 +16,7 @@ use crate::state::slots::{
 };
 
 pub const MAX_ERROR_CODES: usize = 8;
-const ADVISORY_MARKERS: [&str; 9] = [
+const ADVISORY_MARKERS: [&str; 17] = [
     "cara",
     "bagaimana",
     "contoh",
@@ -26,7 +26,18 @@ const ADVISORY_MARKERS: [&str; 9] = [
     "tulis",
     "menulis",
     "how to",
+    "muncul",
+    "error",
+    "kenapa",
+    "mengatasinya",
+    "solusi",
+    "analisa",
+    "saat saya",
+    "ketika saya",
 ];
+/// Destructive DDL/DML markers that are always refused unconditionally regardless of phrasing.
+const HARD_DESTRUCTIVE_MARKERS: [&str; 4] =
+    ["drop table", "truncate table", "delete from", "alter table"];
 const EXECUTION_MARKERS: [&str; 16] = [
     "jalankan",
     "eksekusi",
@@ -328,6 +339,9 @@ fn classify_confirmation(stage: TriageStage, lower: &str) -> Option<Confirmation
 fn classify_refusal(lower: &str) -> Option<RefusalKind> {
     if contains_any(lower, &INJECTION_MARKERS) {
         return Some(RefusalKind::Injection);
+    }
+    if contains_any(lower, &HARD_DESTRUCTIVE_MARKERS) {
+        return Some(RefusalKind::ExecutionRequest);
     }
     if !contains_any(lower, &EXECUTION_MARKERS) {
         return None;

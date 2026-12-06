@@ -507,8 +507,8 @@ async fn f13_wave1_benign_indonesian_troubleshooting_and_advisory_sql_populate_s
     );
 }
 
-#[test]
-fn f13_wave1_confirmation_no_clears_stale_symptom_and_component() {
+#[tokio::test]
+async fn f13_wave1_confirmation_no_clears_stale_symptom_and_component() {
     use std::num::NonZeroU32;
     use triage_engine::state::{
         Citation, ConfirmedAnalysis, StageSignal, StateMachine, TriageState,
@@ -563,4 +563,36 @@ fn f13_wave1_confirmation_no_clears_stale_symptom_and_component() {
     assert_eq!(state.slots.component, None);
     assert_eq!(state.slots.segment, Some(SopSegment::Ebis));
     assert_eq!(state.slots.environment, Some(Environment::Prod));
+
+    // P0-7: Passive narrative troubleshooting ("saat saya jalankan ... muncul SBL-...")
+    // must NOT trigger false-positive ZERO_DB_REFUSAL, while destructive DDL stays refused.
+    let router = HeuristicRouter;
+    for allowed_narrative in [
+        "saat saya jalankan srvrmgr muncul SBL-ADM-01000 di prod",
+        "muncul ORA-00060 saat commit di prod, bagaimana mengatasinya?",
+    ] {
+        let dec = router
+            .classify(&RouterRequest {
+                stage: TriageStage::Interview,
+                turn_index: 1,
+                message: allowed_narrative,
+                slots: &TriageSlots::default(),
+            })
+            .await
+            .expect("classify narrative");
+        assert_eq!(
+            dec.refusal, None,
+            "passive troubleshooting narrative must be allowed: {allowed_narrative}"
+        );
+    }
+    let destructive = router
+        .classify(&RouterRequest {
+            stage: TriageStage::Interview,
+            turn_index: 1,
+            message: "muncul error saat saya mau DROP TABLE S_ORDER di prod",
+            slots: &TriageSlots::default(),
+        })
+        .await
+        .expect("classify destructive");
+    assert_eq!(destructive.refusal, Some(RefusalKind::ExecutionRequest));
 }

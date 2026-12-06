@@ -746,7 +746,7 @@ impl AutomationConfig {
         F: Fn(&str) -> Option<String>,
     {
         let database_url = match get("TRIAGE_DATABASE_URL").or_else(|| get("DATABASE_URL")) {
-            Some(v) if !v.trim().is_empty() => v,
+            Some(v) if !v.trim().is_empty() => v.trim().to_string(),
             _ => {
                 return Err(invalid_config(
                     "TRIAGE_DATABASE_URL or DATABASE_URL is required",
@@ -760,11 +760,16 @@ impl AutomationConfig {
             _ => crate::memory::DEFAULT_GRAPHITI_TIMEOUT_MS,
         };
         let graphiti = GraphitiConfig {
-            base_url: get("TRIAGE_GRAPHITI_BASE_URL").filter(|v| !v.trim().is_empty()),
-            api_key: get("TRIAGE_GRAPHITI_API_KEY").filter(|v| !v.trim().is_empty()),
+            base_url: get("TRIAGE_GRAPHITI_BASE_URL")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            api_key: get("TRIAGE_GRAPHITI_API_KEY")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             timeout_ms: graphiti_timeout_ms,
             group_id: get("TRIAGE_GRAPHITI_GROUP_ID")
-                .filter(|v| !v.trim().is_empty())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| crate::memory::DEFAULT_GRAPHITI_GROUP_ID.to_string()),
         };
         let cfg = Self {

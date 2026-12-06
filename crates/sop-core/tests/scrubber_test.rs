@@ -128,7 +128,10 @@ fn f13_wave2_scrubber_redacts_siebel_srvrmgr_uri_basic_apikey_curl_and_json_yaml
         "Authorization: Basic dXNlcjpzZWNyZXQ=\n",
         "X-Api-Key: MyHeaderKey88\n",
         "curl -u admin:CurlPass44 http://127.0.0.1:8080/healthz\n",
-        "{\"client_secret\": \"JsonSec55\", \"api_key\": \"JsonApi66\", \"token_count\": 42}\n",
+        "curl --user \"admin:my secret pass 2\" http://127.0.0.1:8080/readyz\n",
+        "  /u SADMIN /p MultilinePass88\n",
+        "{\"client_secret\": \"JsonSec55\", \"jwt_secret\": \"JwtSec99\", \"secret\": \"BareSec11\", \"api_key\": \"JsonApi66\", \"token_count\": 42}\n",
+        "webhook_secret: HookSec22\n",
         "passphrase: YamlPhrase33\n"
     );
     let clean = scrub_secrets(raw);
@@ -140,8 +143,13 @@ fn f13_wave2_scrubber_redacts_siebel_srvrmgr_uri_basic_apikey_curl_and_json_yaml
         "dXNlcjpzZWNyZXQ=",
         "MyHeaderKey88",
         "CurlPass44",
+        "my secret pass 2",
+        "MultilinePass88",
         "JsonSec55",
+        "JwtSec99",
+        "BareSec11",
         "JsonApi66",
+        "HookSec22",
         "YamlPhrase33",
     ] {
         assert!(!clean.contains(leaked), "leaked '{leaked}' in:\n{clean}");

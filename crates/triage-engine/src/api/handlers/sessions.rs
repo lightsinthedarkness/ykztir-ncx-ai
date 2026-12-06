@@ -978,7 +978,60 @@ async fn run_turn(
                     } else if triage.stage == TriageStage::Interview
                         && decision_value == Confirmation::No
                     {
-                        "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
+                        // P0-6: Preserve any inline correction clause sent with `Confirmation::No`
+                        // (e.g. "Belum sesuai, errornya SBL-EAI-04117 di EAIObjMgr_enu").
+                        let mut remainder = scrubbed_request.trim().to_string();
+                        for prefix in [
+                            "belum sesuai",
+                            "tidak sesuai",
+                            "tidak cocok",
+                            "belum cocok",
+                            "kurang tepat",
+                            "bukan itu",
+                            "salah",
+                            "tidak",
+                            "belum",
+                            "no",
+                        ] {
+                            let lower_rem = remainder.to_ascii_lowercase();
+                            if lower_rem.starts_with(prefix) {
+                                remainder = remainder[prefix.len()..]
+                                    .trim_start_matches(|c: char| {
+                                        c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '-' | '!')
+                                    })
+                                    .to_string();
+                                break;
+                            }
+                        }
+                        if !remainder.is_empty() {
+                            let correction = crate::state::StructuredRouter::classify(
+                                &crate::state::HeuristicRouter,
+                                &RouterRequest {
+                                    stage: TriageStage::Interview,
+                                    turn_index,
+                                    message: &remainder,
+                                    slots: &triage.slots,
+                                },
+                            )
+                            .await?;
+                            if correction.refusal.is_none() {
+                                let mut updated_slots = triage.slots.clone();
+                                updated_slots.apply(&correction.patch);
+                                if updated_slots != triage.slots {
+                                    machine.apply(
+                                        &mut triage,
+                                        StageSignal::SlotUpdate {
+                                            slots: updated_slots,
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
+                        if triage.stage == TriageStage::Analyze {
+                            "Baik, analisa sebelumnya dibatalkan dan koreksi gejala sudah dicatat. Silakan lanjutkan untuk analisa SOP yang relevan.".to_string()
+                        } else {
+                            "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
+                        }
                     } else {
                         "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
                     };

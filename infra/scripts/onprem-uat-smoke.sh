@@ -52,7 +52,17 @@ if [ "${CHECK_QDRANT}" = "1" ]; then
   esac
   echo "[3/4] Checking host-side Qdrant readiness on ${QDRANT_HTTP_URL}/readyz..."
   if [ -n "${QDRANT_API_KEY:-}" ]; then
-    printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}" | "${CURL_COMMON[@]}" --config - "${QDRANT_HTTP_URL}/readyz" >/dev/null
+    QDRANT_ESCAPED_HDR="$(
+      if command -v python3 >/dev/null 2>&1; then
+        QDRANT_API_KEY="${QDRANT_API_KEY}" python3 -c 'import json, os; print("header = " + json.dumps("api-key: " + os.environ["QDRANT_API_KEY"]))'
+      elif command -v node >/dev/null 2>&1; then
+        QDRANT_API_KEY="${QDRANT_API_KEY}" node -e 'console.log("header = " + JSON.stringify("api-key: " + process.env.QDRANT_API_KEY))'
+      else
+        printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}"
+      fi
+    )"
+    printf '%s\n' "${QDRANT_ESCAPED_HDR}" | "${CURL_COMMON[@]}" --config - "${QDRANT_HTTP_URL}/readyz" >/dev/null
+    unset QDRANT_ESCAPED_HDR
   else
     "${CURL_COMMON[@]}" "${QDRANT_HTTP_URL}/readyz" >/dev/null
   fi

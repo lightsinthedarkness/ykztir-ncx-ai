@@ -52,7 +52,8 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
 
-    // 1. Open Visual Workflow Builder & verify live @xyflow/react drag/zoom/select under PORTAL_CSP
+    // 1. Open Automation -> Visual Workflow Builder & verify live @xyflow/react drag/zoom/select under PORTAL_CSP
+    await page.getByRole("link", { name: "Automation" }).click();
     await page.getByRole("link", { name: "Workflow Visual" }).click();
     await expect(page).toHaveURL(/\/app\/admin\/workflows$/);
     await expect(page.getByRole("heading", { name: "Workflow Visual" })).toBeVisible();

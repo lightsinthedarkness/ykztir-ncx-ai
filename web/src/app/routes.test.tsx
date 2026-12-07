@@ -123,11 +123,11 @@ describe("routes", () => {
     renderAt("/triage");
 
     await screen.findByRole("heading", { name: "Mulai Triage SOP" });
-    expect(screen.getByRole("link", { name: "Triage SOP" })).toBeTruthy();
-    expect(screen.queryByRole("link", { name: "Dokumen SOP" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Chat" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Automation" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Basis SOP" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Audit Log" })).toBeNull();
-    expect(screen.queryByRole("link", { name: "Feedback User" })).toBeNull();
-    expect(screen.queryByRole("link", { name: "Antrean Job" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Dokumen SOP" })).toBeNull();
     expect(screen.getByText("user_kantor")).toBeTruthy();
     expect(screen.getByText("engineer")).toBeTruthy();
   });
@@ -155,21 +155,25 @@ describe("routes", () => {
     expect(api.listAdminJobs).not.toHaveBeenCalled();
   });
 
-  it("renders all admin links and the documents page for admin_sop", async () => {
+  it("renders streamlined primary admin tabs and contextual sub-tabs for admin_sop", async () => {
     setSession(admin, 0);
-    renderAt("/admin/documents");
+    const router = renderAt("/admin/documents");
 
     await screen.findByRole("heading", { name: "Dokumen SOP" });
-    for (const label of [
-      "Dokumen SOP",
-      "Review Aset",
-      "SOP-Gap",
-      "Audit Log",
-      "Otomasi & Approval",
-      "Feedback User",
-      "Antrean Job",
-    ]) {
+    for (const label of ["Chat", "Automation", "Basis SOP", "Audit Log"]) {
       expect(screen.getByRole("link", { name: label })).toBeTruthy();
+    }
+    for (const subLabel of ["Dokumen SOP", "Review Aset", "SOP-Gap", "Feedback User"]) {
+      expect(screen.getByRole("link", { name: subLabel })).toBeTruthy();
+    }
+    expect(screen.queryByRole("link", { name: "Antrean Job" })).toBeNull();
+
+    await act(async () => {
+      await router.navigate("/admin/board");
+    });
+    await screen.findByRole("heading", { name: "Papan Kanban" });
+    for (const subLabel of ["Papan Kanban", "Workflow Visual", "Otomasi & Memori", "Antrean Job"]) {
+      expect(screen.getByRole("link", { name: subLabel })).toBeTruthy();
     }
     expect(screen.getByText("admin_sop")).toBeTruthy();
   });

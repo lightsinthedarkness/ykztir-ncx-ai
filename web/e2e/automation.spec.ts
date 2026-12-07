@@ -11,7 +11,7 @@ test.describe("Phase 3 Admin Automation, Approvals Queue, Hermes Skills & Bi-Tem
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, USER_CREDS);
 
-    await expect(page.getByRole("link", { name: "Otomasi & Approval" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Automation" })).toHaveCount(0);
 
     await loginViaUi(
       page,
@@ -30,7 +30,8 @@ test.describe("Phase 3 Admin Automation, Approvals Queue, Hermes Skills & Bi-Tem
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
 
-    await page.getByRole("link", { name: "Otomasi & Approval" }).click();
+    await page.getByRole("link", { name: "Automation" }).click();
+    await page.getByRole("link", { name: "Otomasi & Memori" }).click();
     await expect(page).toHaveURL(/\/app\/admin\/automation$/);
     await expect(
       page.getByRole("heading", {

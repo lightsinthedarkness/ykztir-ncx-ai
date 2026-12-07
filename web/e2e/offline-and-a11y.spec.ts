@@ -48,17 +48,17 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
     await expect(page.getByRole("heading", { name: "Mulai Triage SOP" })).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/triage");
 
-    // 3. Admin Documents
-    await page.getByRole("link", { name: "Dokumen SOP" }).click();
+    // 3. Basis SOP -> Admin Documents
+    await page.getByRole("link", { name: "Basis SOP" }).click();
     await expect(page.getByRole("heading", { name: "Dokumen SOP" })).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/documents");
 
-    // 4. Admin Assets
+    // 4. Basis SOP -> Admin Assets
     await page.getByRole("link", { name: "Review Aset" }).click();
     await expect(page.getByRole("heading", { name: "Review Aset" })).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/assets");
 
-    // 5. Admin Gaps
+    // 5. Basis SOP -> Admin Gaps
     await page.getByRole("link", { name: "SOP-Gap" }).click();
     await expect(page.getByRole("heading", { name: "Gap SOP" })).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/gaps");
@@ -68,24 +68,24 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
     await expect(page.getByRole("heading", { name: "Audit Log" })).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/audit");
 
-    // 7. Admin Automation, Approvals & Bi-Temporal Memory (F8 + F6 + F7)
-    await page.getByRole("link", { name: "Otomasi & Approval" }).click();
+    // 7. Automation -> Admin Kanban Board (F15)
+    await page.getByRole("link", { name: "Automation" }).click();
+    await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
+    await expectZeroSeriousAxeViolations(page, "/app/admin/board");
+
+    // 8. Automation -> Admin Visual Workflows (F15)
+    await page.getByRole("link", { name: "Workflow Visual" }).click();
+    await expect(page.getByRole("heading", { name: "Workflow Visual" })).toBeVisible();
+    await expectZeroSeriousAxeViolations(page, "/app/admin/workflows");
+
+    // 9. Automation -> Admin Automation, Approvals & Bi-Temporal Memory (F8 + F6 + F7)
+    await page.getByRole("link", { name: "Otomasi & Memori" }).click();
     await expect(
       page.getByRole("heading", {
         name: "Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal",
       }),
     ).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/automation");
-
-    // 8. Admin Kanban Board (F15)
-    await page.getByRole("link", { name: "Papan Kanban" }).click();
-    await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
-    await expectZeroSeriousAxeViolations(page, "/app/admin/board");
-
-    // 9. Admin Visual Workflows (F15)
-    await page.getByRole("link", { name: "Workflow Visual" }).click();
-    await expect(page.getByRole("heading", { name: "Workflow Visual" })).toBeVisible();
-    await expectZeroSeriousAxeViolations(page, "/app/admin/workflows");
 
     guard.assertClean();
   });
@@ -102,7 +102,7 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
       await loginViaUi(page, ADMIN_CREDS);
       await expectNoHorizontalOverflow(page, `/app/triage @ ${String(width)}px`);
 
-      await page.getByRole("link", { name: "Dokumen SOP" }).click();
+      await page.getByRole("link", { name: "Basis SOP" }).click();
       await expect(page.getByRole("heading", { name: "Dokumen SOP" })).toBeVisible();
       await expectNoHorizontalOverflow(page, `/app/admin/documents @ ${String(width)}px`);
 
@@ -110,21 +110,21 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
       await expect(page.getByRole("heading", { name: "Audit Log" })).toBeVisible();
       await expectNoHorizontalOverflow(page, `/app/admin/audit @ ${String(width)}px`);
 
-      await page.getByRole("link", { name: "Otomasi & Approval" }).click();
-      await expect(
-        page.getByRole("heading", {
-          name: "Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal",
-        }),
-      ).toBeVisible();
-      await expectNoHorizontalOverflow(page, `/app/admin/automation @ ${String(width)}px`);
-
-      await page.getByRole("link", { name: "Papan Kanban" }).click();
+      await page.getByRole("link", { name: "Automation" }).click();
       await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
       await expectNoHorizontalOverflow(page, `/app/admin/board @ ${String(width)}px`);
 
       await page.getByRole("link", { name: "Workflow Visual" }).click();
       await expect(page.getByRole("heading", { name: "Workflow Visual" })).toBeVisible();
       await expectNoHorizontalOverflow(page, `/app/admin/workflows @ ${String(width)}px`);
+
+      await page.getByRole("link", { name: "Otomasi & Memori" }).click();
+      await expect(
+        page.getByRole("heading", {
+          name: "Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal",
+        }),
+      ).toBeVisible();
+      await expectNoHorizontalOverflow(page, `/app/admin/automation @ ${String(width)}px`);
 
       await page.getByRole("button", { name: "Keluar" }).click();
       await expect(page).toHaveURL(/\/app\/login/);

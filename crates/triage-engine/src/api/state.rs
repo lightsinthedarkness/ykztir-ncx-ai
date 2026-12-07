@@ -84,6 +84,8 @@ pub struct ApiState {
     pub agent: AgentLoopConfig,
     /// Per-completion output token budget (`TRIAGE_MAX_COMPLETION_TOKENS`, default 2048).
     pub max_completion_tokens: u32,
+    /// Optional thinking-mode toggle (`TRIAGE_MODEL_ENABLE_THINKING`).
+    pub model_enable_thinking: Option<bool>,
     in_flight: Arc<Mutex<HashMap<Uuid, (Uuid, Instant)>>>,
     turn_timeout: Duration,
 }
@@ -127,6 +129,7 @@ impl ApiState {
             telemetry_active: false,
             agent: AgentLoopConfig::default(),
             max_completion_tokens: crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
+            model_enable_thinking: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
         }
@@ -261,6 +264,15 @@ impl ApiState {
 
     pub fn max_completion_tokens(&self) -> u32 {
         self.max_completion_tokens
+    }
+
+    pub fn with_model_enable_thinking(mut self, enabled: Option<bool>) -> Self {
+        self.model_enable_thinking = enabled;
+        self
+    }
+
+    pub fn model_enable_thinking(&self) -> Option<bool> {
+        self.model_enable_thinking
     }
 
     /// Enables the same-origin portal mount; `None` (the default) leaves `/app` absent.

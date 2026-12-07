@@ -596,3 +596,36 @@ async fn f13_wave1_confirmation_no_clears_stale_symptom_and_component() {
         .expect("classify destructive");
     assert_eq!(destructive.refusal, Some(RefusalKind::ExecutionRequest));
 }
+
+#[tokio::test]
+async fn error_symptoms_mentioning_update_are_not_refused() {
+    for symptom in [
+        "cannot update sblprd.s_inv_prof",
+        "cannot update s_inv_prof",
+        "ORA-01407: cannot update (\"SBLPRD\".\"S_INV_PROF\".\"BILL_PROFILE_ID\") to NULL",
+        "gagal update s_inv_prof saat submit order di prod",
+        "tidak bisa update s_order karena lock",
+    ] {
+        let dec = classify(TriageStage::Interview, symptom).await;
+        assert_eq!(
+            dec.refusal, None,
+            "error symptom must NOT trigger Zero-DB refusal: {symptom}"
+        );
+        assert!(
+            dec.patch.symptom.is_some(),
+            "error symptom should populate patch.symptom: {symptom}"
+        );
+    }
+
+    for direct_exec in [
+        "tolong update s_inv_prof langsung ke oracle prod sekarang",
+        "drop table s_inv_prof",
+    ] {
+        let dec = classify(TriageStage::Interview, direct_exec).await;
+        assert_eq!(
+            dec.refusal,
+            Some(RefusalKind::ExecutionRequest),
+            "direct execution or destructive DDL must remain refused: {direct_exec}"
+        );
+    }
+}

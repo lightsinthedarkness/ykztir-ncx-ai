@@ -560,6 +560,7 @@ async fn run_agent_turn(
     .with_role(principal.role)
     .with_tools_disabled(ctx.tools_disabled)
     .with_max_completion_tokens(state.max_completion_tokens())
+    .with_enable_thinking(state.model_enable_thinking())
     .with_token_counter(state.token_counter());
     if let Some(loader) = &state.skill_loader {
         let seg = ctx

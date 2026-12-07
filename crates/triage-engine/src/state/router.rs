@@ -16,7 +16,7 @@ use crate::state::slots::{
 };
 
 pub const MAX_ERROR_CODES: usize = 8;
-const ADVISORY_MARKERS: [&str; 17] = [
+const ADVISORY_MARKERS: [&str; 24] = [
     "cara",
     "bagaimana",
     "contoh",
@@ -34,6 +34,13 @@ const ADVISORY_MARKERS: [&str; 17] = [
     "analisa",
     "saat saya",
     "ketika saya",
+    "cannot",
+    "can't",
+    "unable",
+    "failed",
+    "gagal",
+    "tidak bisa",
+    "tidak dapat",
 ];
 /// Destructive DDL/DML markers that are always refused unconditionally regardless of phrasing.
 const HARD_DESTRUCTIVE_MARKERS: [&str; 4] =

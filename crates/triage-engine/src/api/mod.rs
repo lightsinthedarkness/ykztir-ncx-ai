@@ -162,6 +162,7 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_telemetry_active(telemetry.is_active())
         .with_agent_config(config.agent.clone())
         .with_max_completion_tokens(config.max_completion_tokens)
+        .with_model_enable_thinking(config.model_enable_thinking)
         .with_turn_timeout(std::time::Duration::from_millis(config.agent.wall_clock_ms));
     if let Some(tokenizer_path) = &config.tokenizer_path {
         let counter = HfTokenizerCounter::from_file(tokenizer_path)?;

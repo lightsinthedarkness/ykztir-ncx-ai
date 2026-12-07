@@ -290,6 +290,7 @@ pub struct TriageConfig {
     pub self_rag_verifier_enabled: bool,
     pub verifier_timeout_ms: u64,
     pub max_completion_tokens: u32,
+    pub model_enable_thinking: Option<bool>,
     pub sample_ratio: f32,
     pub otlp_endpoint: Option<String>,
     pub langfuse_host: Option<String>,
@@ -323,6 +324,7 @@ impl fmt::Debug for TriageConfig {
             .field("self_rag_verifier_enabled", &self.self_rag_verifier_enabled)
             .field("verifier_timeout_ms", &self.verifier_timeout_ms)
             .field("max_completion_tokens", &self.max_completion_tokens)
+            .field("model_enable_thinking", &self.model_enable_thinking)
             .field("sample_ratio", &self.sample_ratio)
             .field(
                 "otlp_endpoint",
@@ -580,6 +582,10 @@ impl TriageConfig {
                 "TRIAGE_MAX_COMPLETION_TOKENS",
                 DEFAULT_MAX_COMPLETION_TOKENS,
             )?,
+            model_enable_thinking: match raw_value(lk, "TRIAGE_MODEL_ENABLE_THINKING") {
+                Some(_) => Some(bool_value(lk, "TRIAGE_MODEL_ENABLE_THINKING", true)?),
+                None => None,
+            },
             sample_ratio: f32_value(lk, "TRIAGE_SAMPLE_RATIO", DEFAULT_SAMPLE_RATIO)?,
             otlp_endpoint: raw_value(lk, "TRIAGE_OTLP_ENDPOINT"),
             langfuse_host: raw_value(lk, "TRIAGE_LANGFUSE_HOST"),

@@ -665,6 +665,7 @@ pub fn bound_log_paste_for_prompt(raw: &str, max_chars: usize) -> String {
 pub struct AgentLoop {
     config: AgentLoopConfig,
     max_completion_tokens: u32,
+    enable_thinking: Option<bool>,
     model: Arc<dyn TriageModelClient>,
     tools: Arc<dyn LoopToolExecutor>,
     parser: ToolCallParser,
@@ -704,6 +705,7 @@ impl AgentLoop {
             token_counter,
             config,
             max_completion_tokens: super::provider::DEFAULT_MAX_TOKENS,
+            enable_thinking: None,
             model,
             tools,
             parser,
@@ -740,6 +742,12 @@ impl AgentLoop {
     /// Overrides the per-completion `max_tokens` sent to the provider (default 2048).
     pub fn with_max_completion_tokens(mut self, max_completion_tokens: u32) -> Self {
         self.max_completion_tokens = max_completion_tokens;
+        self
+    }
+
+    /// Optional thinking-mode toggle for Qwen3/vLLM (`chat_template_kwargs.enable_thinking`).
+    pub fn with_enable_thinking(mut self, enable_thinking: Option<bool>) -> Self {
+        self.enable_thinking = enable_thinking;
         self
     }
 
@@ -1032,7 +1040,7 @@ impl AgentLoop {
                 temperature: 0.0,
                 tools: self.openai_tools_for_stage(input.stage),
                 response_format: None,
-                enable_thinking: None,
+                enable_thinking: self.enable_thinking,
             };
             let (reply, estimated_tokens, provider_id, parsed) = match sink.as_deref_mut() {
                 Some(sink) => {

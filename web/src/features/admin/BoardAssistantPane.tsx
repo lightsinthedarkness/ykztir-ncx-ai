@@ -163,31 +163,33 @@ export function BoardAssistantPane({
         </p>
       )}
 
-      <ol className={styles.assistantLog} role="log" aria-live="polite" aria-label="Percakapan AI Kanban">
-        {triage.messages.length === 0 ? (
-          <li className={styles.assistantEmpty}>
-            Pilih kartu Kanban lalu klik <strong>Tanya AI</strong>, atau ketik pertanyaan
-            operasional langsung di bawah.
-          </li>
-        ) : (
-          triage.messages.map((msg) => {
-            const isAssistant = msg.role !== "user";
-            return (
-              <li
-                key={String(msg.turn_index) + "-" + msg.role}
-                className={isAssistant ? styles.chatBubbleAi : styles.chatBubbleUser}
-              >
-                <span className={styles.chatRole}>{isAssistant ? "Asisten" : "Anda"}</span>
-                {isAssistant ? (
-                  <SafeMarkdown markdown={msg.content} />
-                ) : (
-                  <p className={styles.chatUserText}>{msg.content}</p>
-                )}
-              </li>
-            );
-          })
-        )}
-      </ol>
+      <div role="log" aria-live="polite" aria-label="Percakapan AI Kanban" className={styles.assistantLogWrap}>
+        <ol className={styles.assistantLog}>
+          {triage.messages.length === 0 ? (
+            <li className={styles.assistantEmpty}>
+              Pilih kartu Kanban lalu klik <strong>Tanya AI</strong>, atau ketik pertanyaan
+              operasional langsung di bawah.
+            </li>
+          ) : (
+            triage.messages.map((msg) => {
+              const isAssistant = msg.role !== "user";
+              return (
+                <li
+                  key={String(msg.turn_index) + "-" + msg.role}
+                  className={isAssistant ? styles.chatBubbleAi : styles.chatBubbleUser}
+                >
+                  <span className={styles.chatRole}>{isAssistant ? "Asisten" : "Anda"}</span>
+                  {isAssistant ? (
+                    <SafeMarkdown markdown={msg.content} />
+                  ) : (
+                    <p className={styles.chatUserText}>{msg.content}</p>
+                  )}
+                </li>
+              );
+            })
+          )}
+        </ol>
+      </div>
 
       {triage.streaming ? (
         <p role="status" className={styles.assistantStatus}>

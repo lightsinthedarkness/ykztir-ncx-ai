@@ -153,10 +153,10 @@
 
 | Track | Phase | Status | Evidence Link / Commit |
 | :--- | :--- | :---: | :--- |
-| `T1` | Baseline & Supply-Chain | `PENDING` | — |
-| `T2` | Cloudflare White-Box Audit | `PENDING` | — |
-| `T3` | Extended Playwright E2E & A11y | `PENDING` | — |
-| `T4` | Live Pentest & LLM/Agentic Red-Team | `PENDING` | — |
+| `T1` | Baseline & Supply-Chain | `DONE` | `f101aa3` — `serde_json` `1.0.157` (`RUSTSEC-2026-0649/0650` patched), `cargo clippy -D warnings`, `cargo test --workspace`, `gitleaks 0`, `cargo deny ok`, `cargo audit 0`, `web/` 7/7 (`27/27` / `299/299`, `pnpm audit --prod 0`) |
+| `T2` | Cloudflare White-Box Audit | `DONE` | `f101aa3` — `0` Critical / `0` High; fixed `MEDIUM-2` (`MAX_CONCURRENT_TURNS_PER_USER=3` LLM10), `MEDIUM-3` (`router.rs` `ERROR_SYMPTOM_MARKERS` split), `LOW-4` (`BoardAssistantPane` `log_paste` framing); `MEDIUM-1` (`linked_feedback_id` DB unique index) logged as follow-up |
+| `T3` | Extended Playwright E2E & A11y | `DONE` | `web/e2e/sessions-and-hermes-escalation.spec.ts` + 4 WCAG 2.2 AA fixes deployed to UAT → `7/7` live Playwright PASS (`1.1m`, 21 open sessions, `0` axe serious/critical, `0` CSP, `0` cross-origin) |
+| `T4` | Live Pentest & LLM/Agentic Red-Team | `DONE` | Live UAT `http://100.76.73.71:8080` `7/7` PASS (CSP/headers, RBAC `401/403`, Session IDOR `404`, Path Traversal `404`, SSRF IMDS fail-closed `failed`, LLM01 & Zero-DB `T2-M3` refused, Audit chain `checked=404, first_broken_seq=null`) |
 | `T5` | k6 Load, Concurrency, Soak & LLM10 | `PENDING` | — |
 | `T6` | Toxiproxy Chaos & PG/Qdrant DR | `PENDING` | — |
 | `T7` | Observability, Replay & Kill-Switch | `PENDING` | — |

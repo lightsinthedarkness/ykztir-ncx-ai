@@ -218,16 +218,17 @@ export function SessionSidebar({
             ].filter((part): part is string => part !== null && part.length > 0);
             return (
               <li key={session.session_id} className={itemClass}>
-                <button
-                  type="button"
-                  className={styles.sessionCardButton}
-                  aria-label={"Sesi " + shortId(session.session_id)}
-                  aria-current={selected ? "true" : undefined}
-                  onClick={() => onSelect(session.session_id)}
-                >
-                  <span className={styles.sessionLink}>Sesi {shortId(session.session_id)}</span>
+                <div className={styles.sessionCardBody}>
+                  <button
+                    type="button"
+                    className={styles.sessionLink}
+                    aria-current={selected ? "true" : undefined}
+                    onClick={() => onSelect(session.session_id)}
+                  >
+                    Sesi {shortId(session.session_id)}
+                  </button>
                   <span className={styles.sessionMeta}>{metaParts.join(" · ")}</span>
-                </button>
+                </div>
                 <button
                   type="button"
                   className={styles.sessionCloseBtn}

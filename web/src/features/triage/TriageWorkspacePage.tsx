@@ -32,7 +32,7 @@ function mergeSessions(
 }
 
 const SESSION_LIMIT_NOTICE =
-  "Batas 3 sesi aktif tercapai. Tutup salah satu sesi di sidebar lalu coba lagi.";
+  "Batas sesi aktif tercapai. Tutup salah satu sesi atau klik Tutup Semua di sidebar lalu coba lagi.";
 
 function firstMessageFromState(state: unknown): string | undefined {
   if (state === null || typeof state !== "object") {
@@ -163,6 +163,26 @@ export function TriageWorkspacePage() {
     }
   };
 
+  const closeAllOpenSessions = async () => {
+    const openIds = sessions.filter((s) => s.closed_at === null).map((s) => s.session_id);
+    if (openIds.length === 0) {
+      return;
+    }
+    setSidebarFailure(null);
+    try {
+      for (const id of openIds) {
+        await api.closeSession(id);
+      }
+    } catch (caught) {
+      setSidebarFailure(toFailure(caught));
+    }
+    setLimitNotice(null);
+    await loadSessions(null, includeClosed);
+    if (sessionId !== undefined && openIds.includes(sessionId)) {
+      triage.reload();
+    }
+  };
+
   const send = (content: string) => {
     if (logOverLimit) {
       return;
@@ -187,6 +207,7 @@ export function TriageWorkspacePage() {
         onSelect={(id) => navigate("/triage/" + id)}
         onNewSession={() => navigate("/triage")}
         onCloseSession={(id) => void closeSession(id)}
+        onCloseAllOpen={() => void closeAllOpenSessions()}
       />
       <section className={styles.workspace} aria-label="Workspace triage">
         {sidebarFailure === null ? null : (

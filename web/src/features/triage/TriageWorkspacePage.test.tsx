@@ -170,7 +170,7 @@ describe("TriageWorkspacePage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Mulai sesi" }));
 
     const alerts = await screen.findAllByRole("alert");
-    expect(alerts.some((alert) => (alert.textContent ?? "").includes("Batas 3 sesi aktif"))).toBe(true);
+    expect(alerts.some((alert) => (alert.textContent ?? "").includes("Batas sesi aktif"))).toBe(true);
   });
 
   it("renders a live turn: stage, slots, tokens, citations and notices", async () => {

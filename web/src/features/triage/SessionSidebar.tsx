@@ -13,13 +13,14 @@ interface SessionSidebarProps {
   onSelect: (sessionId: string) => void;
   onNewSession: () => void;
   onCloseSession: (sessionId: string) => void;
+  onCloseAllOpen?: () => void;
 }
 
 function shortId(value: string): string {
   return value.slice(0, 8);
 }
 
-/** Session history with cursor pagination, open/closed filter and close action. */
+/** Session history with cursor pagination, open/closed filter, active counter and quick close. */
 export function SessionSidebar({
   sessions,
   nextCursor,
@@ -32,48 +33,68 @@ export function SessionSidebar({
   onSelect,
   onNewSession,
   onCloseSession,
+  onCloseAllOpen,
 }: SessionSidebarProps) {
+  const openCount = sessions.filter((s) => s.closed_at === null).length;
+
   return (
     <aside className={styles.sidebar} aria-label="Riwayat sesi">
       <div className={styles.sidebarHeader}>
-        <h2>Riwayat Sesi</h2>
+        <div className={styles.sidebarTitleGroup}>
+          <h2 className={styles.sidebarTitle}>Riwayat Sesi</h2>
+          <span className={styles.sessionCountBadge} aria-label={String(openCount) + " sesi aktif"}>
+            {String(openCount)} aktif
+          </span>
+        </div>
         <button type="button" className={styles.primaryButton} onClick={onNewSession}>
           Sesi Baru
         </button>
       </div>
-      <div className={styles.filters}>
-        <button
-          type="button"
-          className={
-            includeClosed
-              ? styles.filterButton
-              : styles.filterButton + " " + styles.filterActive
-          }
-          aria-pressed={!includeClosed}
-          onClick={() => {
-            if (includeClosed) {
-              onToggleIncludeClosed();
+      <div className={styles.sidebarToolbar}>
+        <div className={styles.filters}>
+          <button
+            type="button"
+            className={
+              includeClosed
+                ? styles.filterButton
+                : styles.filterButton + " " + styles.filterActive
             }
-          }}
-        >
-          Aktif
-        </button>
-        <button
-          type="button"
-          className={
-            includeClosed
-              ? styles.filterButton + " " + styles.filterActive
-              : styles.filterButton
-          }
-          aria-pressed={includeClosed}
-          onClick={() => {
-            if (!includeClosed) {
-              onToggleIncludeClosed();
+            aria-pressed={!includeClosed}
+            onClick={() => {
+              if (includeClosed) {
+                onToggleIncludeClosed();
+              }
+            }}
+          >
+            Aktif
+          </button>
+          <button
+            type="button"
+            className={
+              includeClosed
+                ? styles.filterButton + " " + styles.filterActive
+                : styles.filterButton
             }
-          }}
-        >
-          Semua
-        </button>
+            aria-pressed={includeClosed}
+            onClick={() => {
+              if (!includeClosed) {
+                onToggleIncludeClosed();
+              }
+            }}
+          >
+            Semua
+          </button>
+        </div>
+        {onCloseAllOpen !== undefined && openCount >= 2 ? (
+          <button
+            type="button"
+            className={styles.closeAllButton}
+            disabled={loading}
+            onClick={onCloseAllOpen}
+          >
+            Tutup Semua
+          </button>
+        ) : null}
       </div>
       {limitNotice === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerWarn}>
@@ -88,38 +109,44 @@ export function SessionSidebar({
           {sessions.map((session) => {
             const closed = session.closed_at !== null;
             const selected = session.session_id === selectedSessionId;
+            const itemClass = [
+              styles.sessionItem,
+              selected ? styles.sessionSelected : "",
+              closed ? styles.sessionClosed : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
             return (
-              <li
-                key={session.session_id}
-                className={
-                  selected ? styles.sessionItem + " " + styles.sessionSelected : styles.sessionItem
-                }
-              >
-                <button
-                  type="button"
-                  className={styles.sessionLink}
-                  aria-current={selected ? "true" : undefined}
-                  onClick={() => onSelect(session.session_id)}
-                >
-                  Sesi {shortId(session.session_id)}
-                </button>
+              <li key={session.session_id} className={itemClass}>
+                <div className={styles.sessionTopRow}>
+                  <button
+                    type="button"
+                    className={styles.sessionLink}
+                    aria-current={selected ? "true" : undefined}
+                    onClick={() => onSelect(session.session_id)}
+                  >
+                    Sesi {shortId(session.session_id)}
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.sessionCloseBtn}
+                    aria-label={"Tutup sesi " + shortId(session.session_id)}
+                    disabled={closed}
+                    onClick={() => onCloseSession(session.session_id)}
+                  >
+                    {closed ? "Tertutup" : "Tutup"}
+                  </button>
+                </div>
                 <div className={styles.sessionMeta}>
                   <span className={styles.badge}>{session.stage}</span>
-                  {session.segment === null ? null : <span>{session.segment}</span>}
+                  {session.segment === null ? null : (
+                    <span className={styles.segmentTag}>{session.segment}</span>
+                  )}
                   <span>{String(session.turn_count)} turn</span>
                   {closed ? (
                     <span className={styles.badge + " " + styles.badgeClosed}>tertutup</span>
                   ) : null}
                 </div>
-                <button
-                  type="button"
-                  className={styles.linkButton}
-                  aria-label={"Tutup sesi " + shortId(session.session_id)}
-                  disabled={closed}
-                  onClick={() => onCloseSession(session.session_id)}
-                >
-                  {closed ? "Sudah tertutup" : "Tutup sesi"}
-                </button>
               </li>
             );
           })}

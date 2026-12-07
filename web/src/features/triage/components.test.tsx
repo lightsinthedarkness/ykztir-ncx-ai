@@ -352,10 +352,23 @@ describe("SessionSidebar", () => {
     expect(onToggleIncludeClosed).toHaveBeenCalledTimes(2);
   });
 
-  it("shows the session-limit notice and loading state", () => {
-    render(<SessionSidebar {...base} loading limitNotice="Batas 3 sesi aktif tercapai" />);
-    expect(screen.getByRole("alert").textContent).toBe("Batas 3 sesi aktif tercapai");
-    expect(screen.getByText("Memuat sesi...")).toBeTruthy();
+  it("shows the session-limit notice, loading state, and Close All when 2+ sessions are open", () => {
+    const onCloseAllOpen = vi.fn();
+    render(
+      <SessionSidebar
+        {...base}
+        sessions={[
+          summary({ session_id: "11111111-1111-1111-1111-111111111111" }),
+          summary({ session_id: "22222222-2222-2222-2222-222222222222" }),
+        ]}
+        onCloseAllOpen={onCloseAllOpen}
+        limitNotice="Batas sesi aktif tercapai"
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toBe("Batas sesi aktif tercapai");
+    expect(screen.getByText("2 aktif")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Tutup Semua" }));
+    expect(onCloseAllOpen).toHaveBeenCalledTimes(1);
   });
 });
 

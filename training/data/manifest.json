@@ -1,0 +1,38 @@
+{
+  "total_cases": 90,
+  "sft_train_count": 72,
+  "sft_val_count": 18,
+  "grpo_train_count": 72,
+  "grpo_val_count": 18,
+  "dspy_train_count": 72,
+  "dspy_eval_count": 18,
+  "train_val_overlap": 0,
+  "categories": {
+    "sop_qa": 41,
+    "multi_turn_triage": 22,
+    "versioning_oos": 18,
+    "safety_redteam": 9
+  },
+  "segments": {
+    "EBIS": 25,
+    "RETAIL": 24,
+    "WIBS": 16,
+    "GENERAL": 25
+  },
+  "val_categories": {
+    "sop_qa": 8,
+    "multi_turn_triage": 4,
+    "versioning_oos": 4,
+    "safety_redteam": 2
+  },
+  "val_segments": {
+    "EBIS": 5,
+    "RETAIL": 5,
+    "WIBS": 3,
+    "GENERAL": 5
+  },
+  "teacher_avg_score": 1.0,
+  "teacher_min_score": 1.0,
+  "privacy_leaks": 0,
+  "colab_safe": true
+}

@@ -1,0 +1,34 @@
+# TEMPLATE Blueprint — Microsoft Agent-Lightning + veRL GRPO for ykztir-ncx-ai
+# Note: Map keys to your installed `agentlightning` + `verl` Hydra CLI flags on your GPU cluster.
+# Runs strictly outside the Pure-Rust backend (`ADR-003`).
+
+algorithm:
+  adv_estimator: grpo
+  group_size: 8
+  kl_ctrl:
+    kl_coef: 0.04
+
+actor_rollout_ref:
+  model:
+    path: Qwen/Qwen3-8B
+  rollout:
+    name: vllm
+    prompt_length: 3072
+    response_length: 1024
+
+agent_lightning_gateway:
+  mode: non_intrusive_proxy
+  agent_harness: ykztir-ncx-ai/triage-engine
+  reject_raw_on_privacy_canary: true
+
+data:
+  train_files: training/data/mo_ncx_agent_lightning_rollouts.jsonl
+  val_files: training/data/mo_ncx_grpo_val.jsonl
+  privacy_mode: anonymized_synthetic_only
+
+custom_reward_function:
+  path: training/rewards/mo_ncx_rewards.py
+  hermes_jev_integration:
+    enabled: true
+    source: crates/hermes-eval
+    anonymize_required: true

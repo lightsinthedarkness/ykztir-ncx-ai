@@ -1,0 +1,28 @@
+# TEMPLATE Blueprint — PrimeIntellect verifiers + prime-rl for MO NCX SOP Triage AI
+# Note: Wrap `SopTriageMultiTurnEnv` in a `verifiers.MultiTurnEnv` adapter on your GPU RL host.
+# Privacy: uses ONLY anonymized synthetic train split (0 raw internal SOPs / 0 secrets / 0 eval leakage).
+
+model = "Qwen/Qwen3-4B-Instruct"
+max_steps = 200
+batch_size = 16
+rollouts_per_prompt = 8
+learning_rate = 5e-6
+kl_coef = 0.04
+
+[environment]
+simulator_module = "training.stage3_verifiers_env"
+simulator_class = "SopTriageMultiTurnEnv"
+dataset_path = "training/data/mo_ncx_grpo_train.jsonl"
+eval_dataset_path = "training/data/mo_ncx_grpo_val.jsonl"
+allowed_tools = ["search_sop"]
+max_tool_turns = 2
+
+[rewards]
+module = "training.rewards.mo_ncx_rewards"
+functions = [
+  "grpo_reward_cognitive",
+  "grpo_reward_grounding",
+  "grpo_reward_cli",
+  "grpo_reward_zero_db",
+  "grpo_reward_stage",
+]

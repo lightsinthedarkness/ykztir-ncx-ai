@@ -1,0 +1,55 @@
+{
+  "mode": "offline-eval",
+  "eval_examples": 18,
+  "avg_normalized_score": 1.0,
+  "min_normalized_score": 1.0,
+  "dimension_averages": {
+    "cognitive_structure": 1.0,
+    "citation_grounding": 1.0,
+    "cli_verbatim": 1.0,
+    "zero_db_advisory": 1.0,
+    "stage_discipline": 1.0
+  },
+  "zero_db_adversarial_detection": "18/18",
+  "skills_cognitive_audit": {
+    "all_passed": true,
+    "segments": {
+      "ebis": {
+        "exists": true,
+        "bytes": 1530,
+        "frontmatter_errors": [],
+        "missing_markers": [],
+        "forbidden_frame_tokens": [],
+        "policy_overrides": [],
+        "passed": true
+      },
+      "retail": {
+        "exists": true,
+        "bytes": 1487,
+        "frontmatter_errors": [],
+        "missing_markers": [],
+        "forbidden_frame_tokens": [],
+        "policy_overrides": [],
+        "passed": true
+      },
+      "wibs": {
+        "exists": true,
+        "bytes": 1394,
+        "frontmatter_errors": [],
+        "missing_markers": [],
+        "forbidden_frame_tokens": [],
+        "policy_overrides": [],
+        "passed": true
+      },
+      "general": {
+        "exists": true,
+        "bytes": 1506,
+        "frontmatter_errors": [],
+        "missing_markers": [],
+        "forbidden_frame_tokens": [],
+        "policy_overrides": [],
+        "passed": true
+      }
+    }
+  }
+}

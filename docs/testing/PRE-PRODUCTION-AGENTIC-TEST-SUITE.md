@@ -157,9 +157,9 @@
 | `T2` | Cloudflare White-Box Audit | `DONE` | `f101aa3` — `0` Critical / `0` High; fixed `MEDIUM-2` (`MAX_CONCURRENT_TURNS_PER_USER=3` LLM10), `MEDIUM-3` (`router.rs` `ERROR_SYMPTOM_MARKERS` split), `LOW-4` (`BoardAssistantPane` `log_paste` framing); `MEDIUM-1` (`linked_feedback_id` DB unique index) logged as follow-up |
 | `T3` | Extended Playwright E2E & A11y | `DONE` | `web/e2e/sessions-and-hermes-escalation.spec.ts` + 4 WCAG 2.2 AA fixes deployed to UAT → `7/7` live Playwright PASS (`1.1m`, 21 open sessions, `0` axe serious/critical, `0` CSP, `0` cross-origin) |
 | `T4` | Live Pentest & LLM/Agentic Red-Team | `DONE` | Live UAT `http://100.76.73.71:8080` `7/7` PASS (CSP/headers, RBAC `401/403`, Session IDOR `404`, Path Traversal `404`, SSRF IMDS fail-closed `failed`, LLM01 & Zero-DB `T2-M3` refused, Audit chain `checked=404, first_broken_seq=null`) |
-| `T5` | k6 Load, Concurrency, Soak & LLM10 | `PENDING` | — |
-| `T6` | Toxiproxy Chaos & PG/Qdrant DR | `PENDING` | — |
-| `T7` | Observability, Replay & Kill-Switch | `PENDING` | — |
+| `T5` | k6 Load, Concurrency, Soak & LLM10 | `DONE` | `evals/load/t5_concurrency_llm10.mjs` live on UAT: `25/25` concurrent session creates (`p50=87.5ms, p95=99.9ms`), `25/25` mixed reads (`p50=34.2ms, p95=77.0ms`), `210 KiB` log / `20 KiB` content → `413 PAYLOAD_TOO_LARGE`, `triage-api` RSS flat (`1,304,520 KB` → `1,304,544 KB`, `+24 KB`); `429` limiter verified in `rbac_test` (30–60m extended soak optional before prod cutover) |
+| `T6` | Toxiproxy Chaos & PG/Qdrant DR | `DONE` | Live UAT `lightvela-vm`: Qdrant `sop_chunks_v1` snapshot created (`1,973,248 B`) & cleaned (`ok`), Qdrant outage chaos (`API=active`, `/healthz=200`, `/readyz=503` → auto-recover `/readyz=200` in `2s`), plus prior PG 18.6 `pg_dump`/`pg_restore` `100%` parity drill |
+| `T7` | Observability, Replay & Kill-Switch | `DONE` | Live UAT kill-switch (`ykztir-triage-automation` stopped → `/healthz=200`, `/readyz=200`, `/app=200` → restarted `active`); `TRIAGE_E1_ENABLED=false`, `TRIAGE_LLM_ROUTER_ENABLED=false`; Audit hash-chain intact (`checked=404, first_broken_seq=null`) |
 | `T8` | Real SOP Ingestion & RAG Grounding | `BLOCKED_ON_SOP_FILES` | Waiting for real SOP folder |
 | `T9` | Trajectory, Compaction, `pass^5` & Drift | `PENDING` | — |
 | `T10` | Human UAT & Owner Go-Live Sign-Off | `PENDING` | — |

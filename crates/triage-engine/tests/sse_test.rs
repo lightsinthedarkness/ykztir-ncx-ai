@@ -711,12 +711,13 @@ async fn session_limit_and_payload_limits_are_enforced() {
 async fn in_flight_guard_rejects_a_second_turn() {
     let harness = harness().await;
     let session_id = create_session(&harness).await;
+    let user_id = Uuid::new_v4();
     let first = harness
         .state
-        .try_begin_turn(session_id)
+        .try_begin_turn(session_id, user_id)
         .await
         .expect("first turn");
-    let second = harness.state.try_begin_turn(session_id).await;
+    let second = harness.state.try_begin_turn(session_id, user_id).await;
     let error = second.err().expect("second turn");
     assert_eq!(error.code, triage_engine::TriageErrorCode::StageConflict);
     assert_eq!(
@@ -724,7 +725,46 @@ async fn in_flight_guard_rejects_a_second_turn() {
         "TURN_IN_FLIGHT"
     );
     drop(first);
-    assert!(harness.state.try_begin_turn(session_id).await.is_ok());
+    assert!(harness
+        .state
+        .try_begin_turn(session_id, user_id)
+        .await
+        .is_ok());
+
+    // OWASP LLM10: at most 3 concurrent turns per user across distinct sessions.
+    let g1 = harness
+        .state
+        .try_begin_turn(Uuid::new_v4(), user_id)
+        .await
+        .expect("user turn 1");
+    let g2 = harness
+        .state
+        .try_begin_turn(Uuid::new_v4(), user_id)
+        .await
+        .expect("user turn 2");
+    let g3 = harness
+        .state
+        .try_begin_turn(Uuid::new_v4(), user_id)
+        .await
+        .expect("user turn 3");
+    let fourth = harness
+        .state
+        .try_begin_turn(Uuid::new_v4(), user_id)
+        .await
+        .err()
+        .expect("4th concurrent turn for same user must be rate-limited");
+    assert_eq!(fourth.code, triage_engine::TriageErrorCode::RateLimited);
+    assert_eq!(
+        fourth.details.as_ref().unwrap_or(&Value::Null)["reason"],
+        "USER_TURNS_IN_FLIGHT"
+    );
+    // Another user is unaffected.
+    assert!(harness
+        .state
+        .try_begin_turn(Uuid::new_v4(), Uuid::new_v4())
+        .await
+        .is_ok());
+    drop((g1, g2, g3));
 }
 
 #[tokio::test]

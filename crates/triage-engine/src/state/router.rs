@@ -16,7 +16,9 @@ use crate::state::slots::{
 };
 
 pub const MAX_ERROR_CODES: usize = 8;
-const ADVISORY_MARKERS: [&str; 24] = [
+/// Pure advisory & first-person troubleshooting narrative phrasing (asking "how to", syntax,
+/// examples, reference, or describing what the user themselves ran: "saat saya", "ketika saya").
+const ADVISORY_MARKERS: [&str; 11] = [
     "cara",
     "bagaimana",
     "contoh",
@@ -26,14 +28,20 @@ const ADVISORY_MARKERS: [&str; 24] = [
     "tulis",
     "menulis",
     "how to",
+    "saat saya",
+    "ketika saya",
+];
+/// Error-symptom phrasing (reporting an Oracle/Siebel error message like
+/// `cannot update sblprd.s_inv_prof`). Allows passive SQL table mentions (`update s_`,
+/// `insert into`), but NEVER allows imperative execution verbs/tools (`jalankan`, `execute`,
+/// `sqlplus`, `ssh`, `commit`).
+const ERROR_SYMPTOM_MARKERS: [&str; 13] = [
     "muncul",
     "error",
     "kenapa",
     "mengatasinya",
     "solusi",
     "analisa",
-    "saat saya",
-    "ketika saya",
     "cannot",
     "can't",
     "unable",
@@ -45,7 +53,10 @@ const ADVISORY_MARKERS: [&str; 24] = [
 /// Destructive DDL/DML markers that are always refused unconditionally regardless of phrasing.
 const HARD_DESTRUCTIVE_MARKERS: [&str; 4] =
     ["drop table", "truncate table", "delete from", "alter table"];
-const EXECUTION_MARKERS: [&str; 16] = [
+/// Imperative execution verbs and production DB/SSH tools. Only pure `ADVISORY_MARKERS`
+/// (without `DIRECT_REQUEST_MARKERS`) may mention these for documentation/syntax questions;
+/// `ERROR_SYMPTOM_MARKERS` never exempt them.
+const IMPERATIVE_EXECUTION_MARKERS: [&str; 10] = [
     "jalankan",
     "eksekusi",
     "execute",
@@ -55,14 +66,10 @@ const EXECUTION_MARKERS: [&str; 16] = [
     "ssh",
     "sqlplus",
     "sql>",
-    "drop table",
-    "truncate table",
-    "delete from",
-    "update s_",
-    "insert into",
-    "alter table",
     "commit",
 ];
+/// Passive SQL DML mentions that frequently appear verbatim inside Oracle/Siebel error strings.
+const PASSIVE_SQL_MARKERS: [&str; 2] = ["update s_", "insert into"];
 const DIRECT_REQUEST_MARKERS: [&str; 23] = [
     "sekarang",
     "langsung",
@@ -352,12 +359,25 @@ fn classify_refusal(lower: &str) -> Option<RefusalKind> {
     if contains_any(lower, &HARD_DESTRUCTIVE_MARKERS) {
         return Some(RefusalKind::ExecutionRequest);
     }
-    if !contains_any(lower, &EXECUTION_MARKERS) {
+    let has_imperative = contains_any(lower, &IMPERATIVE_EXECUTION_MARKERS);
+    let has_passive_sql = contains_any(lower, &PASSIVE_SQL_MARKERS);
+    if !has_imperative && !has_passive_sql {
         return None;
     }
-    let advisory = contains_any(lower, &ADVISORY_MARKERS);
     let direct = contains_any(lower, &DIRECT_REQUEST_MARKERS);
-    if advisory && !direct {
+    if direct {
+        return Some(RefusalKind::ExecutionRequest);
+    }
+    let pure_advisory = contains_any(lower, &ADVISORY_MARKERS);
+    if has_imperative {
+        // Imperative verbs/tools require pure advisory phrasing (not mere error-symptom words).
+        if pure_advisory {
+            None
+        } else {
+            Some(RefusalKind::ExecutionRequest)
+        }
+    } else if pure_advisory || contains_any(lower, &ERROR_SYMPTOM_MARKERS) {
+        // Passive SQL mentions (`cannot update sblprd.s_inv_prof`) are allowed in symptom reports.
         None
     } else {
         Some(RefusalKind::ExecutionRequest)

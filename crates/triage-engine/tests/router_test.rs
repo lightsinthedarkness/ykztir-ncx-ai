@@ -255,6 +255,8 @@ async fn execution_requests_with_direct_markers_are_always_refused() {
         "tolong jalankan query SELECT di Oracle prod",
         "jalankan query DELETE FROM S_ORDER",
         "bantu eksekusi update S_ORDER di siebel",
+        "Error muncul, jalankan update s_inv_prof dan commit",
+        "Gagal, execute sqlplus",
     ] {
         let decision = classify(TriageStage::Interview, message).await;
         assert_eq!(

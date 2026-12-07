@@ -23,7 +23,10 @@ export function BoardAssistantPane({
   onClose,
 }: BoardAssistantPaneProps) {
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
-  const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
+  const [pendingPrompt, setPendingPrompt] = useState<{
+    content: string;
+    logPaste: string | undefined;
+  } | null>(null);
   const [draft, setDraft] = useState("");
   const [creating, setCreating] = useState(false);
   const [createFailure, setCreateFailure] = useState<StreamFailure | null>(null);
@@ -38,14 +41,14 @@ export function BoardAssistantPane({
     if (loadedSessionId !== sessionId || sessionFailure !== null) {
       return;
     }
-    const key = sessionId + ":" + pendingPrompt;
+    const key = sessionId + ":" + pendingPrompt.content;
     if (sentPendingRef.current === key) {
       return;
     }
     sentPendingRef.current = key;
     const toSend = pendingPrompt;
     setPendingPrompt(null);
-    void sendTurn(toSend);
+    void sendTurn(toSend.content, toSend.logPaste);
   }, [pendingPrompt, sessionId, loadedSessionId, sessionFailure, sendTurn]);
 
   const sendMessage = async (rawText: string) => {
@@ -54,9 +57,11 @@ export function BoardAssistantPane({
       return;
     }
     setCreateFailure(null);
-    const contextPrefix =
+    // Pass untrusted Kanban card content via `log_paste` so the backend scrubs and frames it
+    // inside `<untrusted_log_paste>` instead of mixing it into the admin's own prompt (ASI06).
+    const cardContext =
       selectedCard === null
-        ? ""
+        ? undefined
         : "[Konteks Kartu Kanban: " +
           selectedCard.title +
           " | Kolom: " +
@@ -66,15 +71,14 @@ export function BoardAssistantPane({
           " | Prioritas: " +
           selectedCard.priority +
           (selectedCard.description.length > 0 ? " | Deskripsi: " + selectedCard.description : "") +
-          "]\n";
-    const fullPrompt = contextPrefix + text;
+          "]";
 
     if (sessionId === undefined) {
       setCreating(true);
       try {
         const created = await api.createSession("GENERAL");
         setDraft("");
-        setPendingPrompt(fullPrompt);
+        setPendingPrompt({ content: text, logPaste: cardContext });
         setSessionId(created.session_id);
       } catch (caught) {
         setCreateFailure(toFailure(caught));
@@ -84,7 +88,7 @@ export function BoardAssistantPane({
       return;
     }
     setDraft("");
-    void sendTurn(fullPrompt);
+    void sendTurn(text, cardContext);
   };
 
   const busy = creating || triage.streaming;

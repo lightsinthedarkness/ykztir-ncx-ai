@@ -42,6 +42,18 @@ use crate::workflows::{
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(60);
 /// A guard entry older than this is considered abandoned and may be reclaimed.
 pub const TURN_GUARD_TTL: Duration = Duration::from_secs(90);
+/// Maximum simultaneous in-flight LLM turns per authenticated user (OWASP LLM10 guard
+/// when `TRIAGE_MAX_OPEN_SESSIONS=0` allows unlimited idle sessions).
+pub const MAX_CONCURRENT_TURNS_PER_USER: usize = 3;
+
+#[derive(Clone, Copy)]
+struct InFlightEntry {
+    guard_id: Uuid,
+    user_id: Uuid,
+    started: Instant,
+}
+
+type InFlightMap = Arc<Mutex<HashMap<Uuid, InFlightEntry>>>;
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -86,7 +98,7 @@ pub struct ApiState {
     pub max_completion_tokens: u32,
     /// Optional thinking-mode toggle (`TRIAGE_MODEL_ENABLE_THINKING`).
     pub model_enable_thinking: Option<bool>,
-    in_flight: Arc<Mutex<HashMap<Uuid, (Uuid, Instant)>>>,
+    in_flight: InFlightMap,
     turn_timeout: Duration,
 }
 
@@ -345,10 +357,15 @@ impl ApiState {
         })
     }
 
-    /// Reserves the single in-flight turn slot for one session. The returned guard frees only
-    /// its own reservation on drop, including error and panic paths; stale entries expire after
+    /// Reserves one in-flight turn slot for a session and enforces the per-user concurrent
+    /// turn cap (`MAX_CONCURRENT_TURNS_PER_USER`). The returned guard frees only its own
+    /// reservation on drop, including error and panic paths; stale entries expire after
     /// `turn_timeout + 30s` (at least `TURN_GUARD_TTL`).
-    pub async fn try_begin_turn(&self, session_id: Uuid) -> Result<InFlightTurnGuard, TriageError> {
+    pub async fn try_begin_turn(
+        &self,
+        session_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<InFlightTurnGuard, TriageError> {
         let ttl = self
             .turn_timeout
             .saturating_add(Duration::from_secs(30))
@@ -359,7 +376,7 @@ impl ApiState {
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        in_flight.retain(|_, (_, started)| started.elapsed() < ttl);
+        in_flight.retain(|_, entry| entry.started.elapsed() < ttl);
         if in_flight.contains_key(&session_id) {
             return Err(TriageError::new(
                 TriageErrorCode::StageConflict,
@@ -367,7 +384,27 @@ impl ApiState {
             )
             .with_details(serde_json::json!({ "reason": "TURN_IN_FLIGHT" })));
         }
-        in_flight.insert(session_id, (guard_id, Instant::now()));
+        let user_in_flight = in_flight
+            .values()
+            .filter(|entry| entry.user_id == user_id)
+            .count();
+        if user_in_flight >= MAX_CONCURRENT_TURNS_PER_USER {
+            return Err(TriageError::new(
+                TriageErrorCode::RateLimited,
+                format!(
+                    "at most {MAX_CONCURRENT_TURNS_PER_USER} concurrent turns may run per user"
+                ),
+            )
+            .with_details(serde_json::json!({ "reason": "USER_TURNS_IN_FLIGHT" })));
+        }
+        in_flight.insert(
+            session_id,
+            InFlightEntry {
+                guard_id,
+                user_id,
+                started: Instant::now(),
+            },
+        );
         drop(in_flight);
         Ok(InFlightTurnGuard {
             in_flight: self.in_flight.clone(),
@@ -395,7 +432,7 @@ impl ApiState {
 
 /// RAII guard for one in-flight turn.
 pub struct InFlightTurnGuard {
-    in_flight: Arc<Mutex<HashMap<Uuid, (Uuid, Instant)>>>,
+    in_flight: InFlightMap,
     session_id: Uuid,
     guard_id: Uuid,
 }
@@ -408,7 +445,7 @@ impl Drop for InFlightTurnGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if in_flight
             .get(&self.session_id)
-            .is_some_and(|(id, _)| *id == self.guard_id)
+            .is_some_and(|entry| entry.guard_id == self.guard_id)
         {
             in_flight.remove(&self.session_id);
         }

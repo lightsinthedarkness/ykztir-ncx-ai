@@ -1483,7 +1483,7 @@ pub async fn post_message(
     if session.is_closed() {
         return Err(closed());
     }
-    let guard = state.try_begin_turn(session_id).await?;
+    let guard = state.try_begin_turn(session_id, principal.user_id).await?;
     if let (Some(original), Some(scrubbed)) = (request.log_paste.as_deref(), log_paste.as_deref()) {
         if original != scrubbed {
             state

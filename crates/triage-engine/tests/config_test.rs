@@ -184,7 +184,7 @@ fn remaining_agent_and_rate_limit_ranges_are_enforced() {
         ("TRIAGE_MAX_TOOL_RESULT_BYTES", "70000"),
         ("TRIAGE_CONTEXT_WINDOW_TOKENS", "1024"),
         ("TRIAGE_LOGIN_PER_MINUTE", "61"),
-        ("TRIAGE_MAX_OPEN_SESSIONS", "21"),
+        ("TRIAGE_MAX_OPEN_SESSIONS", "1001"),
         ("TRIAGE_MAX_FAILED_LOGINS", "0"),
         ("TRIAGE_LOCKOUT_SECS", "30"),
         ("TRIAGE_OUTBOUND_TIMEOUT_MS", "500"),
@@ -275,12 +275,18 @@ fn nested_sections_reject_out_of_range_values_directly() {
         TriageErrorCode::ConfigInvalid
     );
 
-    let rate = RateLimitConfig {
+    let rate_unlimited = RateLimitConfig {
         max_open_sessions: 0,
         ..RateLimitConfig::default()
     };
+    assert!(rate_unlimited.validate().is_ok());
+
+    let rate = RateLimitConfig {
+        max_open_sessions: 1001,
+        ..RateLimitConfig::default()
+    };
     assert_eq!(
-        rate.validate().expect_err("sessions must be >= 1").code,
+        rate.validate().expect_err("sessions must be <= 1000").code,
         TriageErrorCode::ConfigInvalid
     );
 

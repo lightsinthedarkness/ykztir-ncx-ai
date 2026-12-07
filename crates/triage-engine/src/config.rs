@@ -157,7 +157,8 @@ impl Default for RateLimitConfig {
         Self {
             requests_per_minute: 30,
             login_per_minute: 10,
-            max_open_sessions: 3,
+            // 0 = unlimited open sessions (no hard cap blocking multi-user teams).
+            max_open_sessions: 0,
         }
     }
 }
@@ -170,8 +171,10 @@ impl RateLimitConfig {
         if !(1..=60).contains(&self.login_per_minute) {
             return Err(invalid_config("login_per_minute must be within 1..=60"));
         }
-        if !(1..=20).contains(&self.max_open_sessions) {
-            return Err(invalid_config("max_open_sessions must be within 1..=20"));
+        if self.max_open_sessions > 1000 {
+            return Err(invalid_config(
+                "max_open_sessions must be 0 (unlimited) or within 1..=1000",
+            ));
         }
         Ok(())
     }

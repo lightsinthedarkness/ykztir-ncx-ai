@@ -96,12 +96,14 @@ pub async fn create_session(
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionCreatedResponse>), TriageError> {
     let max_open = i64::from(state.auth.rate_limit.max_open_sessions);
-    let open = state.sessions.count_open(principal.user_id).await?;
-    if open >= max_open {
-        return Err(TriageError::new(
-            TriageErrorCode::SessionLimit,
-            format!("at most {max_open} sessions may stay open"),
-        ));
+    if max_open > 0 {
+        let open = state.sessions.count_open(principal.user_id).await?;
+        if open >= max_open {
+            return Err(TriageError::new(
+                TriageErrorCode::SessionLimit,
+                format!("at most {max_open} sessions may stay open"),
+            ));
+        }
     }
     let session_id = Uuid::new_v4();
     let now = Utc::now();

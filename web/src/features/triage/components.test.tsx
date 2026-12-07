@@ -374,6 +374,25 @@ describe("SessionSidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Yakin (2)" }));
     expect(onCloseAllOpen).toHaveBeenCalledTimes(1);
   });
+
+  it("collapses into icon rail and reveals quick search when 6+ sessions exist", () => {
+    const many = Array.from({ length: 6 }, (_, i) =>
+      summary({
+        session_id: `${String(i + 1).repeat(8)}-0000-0000-0000-000000000000`,
+        segment: i === 0 ? "EBIS" : "WIBS",
+      }),
+    );
+    render(<SessionSidebar {...base} sessions={many} />);
+    const search = screen.getByRole("searchbox", { name: "Cari sesi" });
+    fireEvent.change(search, { target: { value: "EBIS" } });
+    expect(screen.getByText("Sesi 11111111")).toBeTruthy();
+    expect(screen.queryByText("Sesi 22222222")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Lipat riwayat sesi" }));
+    expect(screen.queryByRole("searchbox", { name: "Cari sesi" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Buka riwayat sesi" }));
+    expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
+  });
 });
 
 describe("GuidedEmptyState", () => {

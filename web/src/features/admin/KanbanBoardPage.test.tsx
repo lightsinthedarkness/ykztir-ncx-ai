@@ -1,9 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../lib/api/client";
+import { streamMessage } from "../../lib/api/sse";
 import { ApiError } from "../../lib/api/types";
 import type { KanbanCardDto } from "../../lib/api/types";
 import { KanbanBoardPage } from "./KanbanBoardPage";
+
+vi.mock("../../lib/api/sse", () => ({ streamMessage: vi.fn() }));
+const streamMock = vi.mocked(streamMessage);
 
 vi.mock("../../lib/api/client", () => ({
   api: {
@@ -11,6 +15,10 @@ vi.mock("../../lib/api/client", () => ({
     createKanbanCard: vi.fn(),
     moveKanbanCard: vi.fn(),
     archiveKanbanCard: vi.fn(),
+    triggerAutomationRun: vi.fn(),
+    createSession: vi.fn(),
+    getSession: vi.fn(),
+    listSessionFeedback: vi.fn(),
   },
 }));
 
@@ -215,5 +223,106 @@ describe("KanbanBoardPage", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Arsipkan Tindak Lanjut SOP EBIS" }));
     expect((await screen.findByRole("alert")).textContent).toContain("KANBAN_CARD_NOT_FOUND");
+  });
+
+  it("triggers quick automation, supports column quick-add, and opens Vibe-Kanban AI split pane", async () => {
+    const c1 = makeCard({ card_id: "card-ai-1", title: "Audit SOP EBIS", priority: "low" });
+    mockedApi.listKanbanCards.mockResolvedValue({ items: [c1], next_cursor: null });
+    mockedApi.triggerAutomationRun.mockResolvedValue({
+      run: {
+        run_id: "run-auto-1",
+        workflow_kind: "sop_freshness_audit",
+        trigger_source: "manual_admin",
+        triggered_by: "admin-1",
+        status: "completed",
+        summary: "ok",
+        items_scanned: 4,
+        findings_count: 1,
+        started_at: "2026-12-07T00:00:00Z",
+        finished_at: "2026-12-07T00:00:01Z",
+      },
+      approval: null,
+    });
+    mockedApi.createKanbanCard.mockResolvedValue(
+      makeCard({
+        card_id: "card-inprog",
+        title: "Kartu Cepat",
+        column_status: "in_progress",
+        card_kind: "manual",
+      }),
+    );
+    mockedApi.createSession.mockResolvedValue({
+      session_id: "sess-board-1",
+      stage: "INTERVIEW",
+      slots: {},
+      created_at: "2026-12-07T00:00:00Z",
+    });
+    mockedApi.getSession.mockResolvedValue({
+      session_id: "sess-board-1",
+      stage: "INTERVIEW",
+      segment: "GENERAL",
+      slots: {},
+      fast_path: false,
+      verdict_kind: null,
+      closed_at: null,
+      messages: [],
+    });
+    mockedApi.listSessionFeedback.mockResolvedValue({ items: [] });
+    streamMock.mockImplementation(async (_id, _body, handlers) => {
+      handlers.onToken?.({ delta: "Ringkasan SOP siap." });
+      handlers.onDone?.({
+        stage: "INTERVIEW",
+        verdict_kind: null,
+        audit_seq: 1,
+        trace_id: null,
+        request_id: "req-1",
+        partial: false,
+      });
+      return { sawDone: true };
+    });
+
+    render(<KanbanBoardPage />);
+    expect(await screen.findByText("Audit SOP EBIS")).toBeTruthy();
+
+    // Quick-trigger automation
+    fireEvent.click(screen.getByRole("button", { name: "▶ Audit SOP" }));
+    expect(await screen.findByText(/Otomasi Audit SOP dipicu/)).toBeTruthy();
+    expect(mockedApi.triggerAutomationRun).toHaveBeenCalledWith("sop_freshness_audit");
+
+    // Inline column quick-add into In Progress
+    fireEvent.click(screen.getByRole("button", { name: "Tambah kartu di In Progress" }));
+    fireEvent.change(screen.getByLabelText("Judul Kartu"), { target: { value: "Kartu Cepat" } });
+    fireEvent.click(screen.getByRole("button", { name: "Simpan Kartu" }));
+    await waitFor(() => {
+      expect(mockedApi.createKanbanCard).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Kartu Cepat", column_status: "in_progress" }),
+      );
+    });
+
+    // Open Vibe-Kanban AI assistant pane from card
+    fireEvent.click(screen.getByRole("button", { name: "Tanya AI untuk Audit SOP EBIS" }));
+    expect(screen.getByText("Asisten Operasi AI")).toBeTruthy();
+    expect(screen.getByText("Konteks Kartu Aktif")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Ringkas & Saran Tindakan" }));
+    expect(await screen.findByText("Ringkasan SOP siap.")).toBeTruthy();
+
+    // Send follow-up via Checklist Review chip + textarea Kirim button, then detach and close
+    fireEvent.click(screen.getByRole("button", { name: "Checklist Review" }));
+    await waitFor(() => {
+      expect(streamMock).toHaveBeenCalledTimes(2);
+    });
+
+    const prompt = screen.getByLabelText("Tanya AI tentang kartu atau otomasi");
+    fireEvent.change(prompt, { target: { value: "Cek detail lanjutan" } });
+    fireEvent.click(screen.getByRole("button", { name: "Kirim" }));
+    await waitFor(() => {
+      expect(streamMock).toHaveBeenCalledTimes(3);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Lepas" }));
+    expect(screen.queryByText("Konteks Kartu Aktif")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Tutup asisten AI" }));
+    expect(screen.queryByText("Asisten Operasi AI")).toBeNull();
   });
 });

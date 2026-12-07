@@ -8,6 +8,7 @@ import {
 } from "../../lib/api/wire";
 import { ApiError } from "../../lib/api/types";
 import type {
+  AutomationWorkflowKind,
   KanbanCardDto,
   KanbanCardKind,
   KanbanColumn,
@@ -15,8 +16,15 @@ import type {
 } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
+import { BoardAssistantPane } from "./BoardAssistantPane";
 import adminStyles from "./admin.module.css";
 import styles from "./KanbanBoardPage.module.css";
+
+const AUTOMATION_TRIGGERS: ReadonlyArray<{ kind: AutomationWorkflowKind; label: string }> = [
+  { kind: "sop_freshness_audit", label: "Audit SOP" },
+  { kind: "knowledge_consistency_sync", label: "Cek Konsistensi" },
+  { kind: "periodic_triage_report_draft", label: "Draft Laporan" },
+];
 
 const COLUMN_LABEL: Record<KanbanColumn, string> = {
   backlog: "Backlog",
@@ -58,6 +66,29 @@ function priorityBadgeClass(priority: KanbanPriority): string {
   return base;
 }
 
+function cardPriorityClass(priority: KanbanPriority): string {
+  if (priority === "urgent") return styles.cardPrioUrgent ?? "";
+  if (priority === "high") return styles.cardPrioHigh ?? "";
+  if (priority === "medium") return styles.cardPrioMedium ?? "";
+  return styles.cardPrioLow ?? "";
+}
+
+function columnDotClass(column: KanbanColumn): string {
+  const base = styles.colDot ?? "";
+  switch (column) {
+    case "in_progress":
+      return base + " " + (styles.colDotInProgress ?? "");
+    case "awaiting_approval":
+      return base + " " + (styles.colDotApproval ?? "");
+    case "blocked_failed":
+      return base + " " + (styles.colDotBlocked ?? "");
+    case "done":
+      return base + " " + (styles.colDotDone ?? "");
+    default:
+      return base + " " + (styles.colDotBacklog ?? "");
+  }
+}
+
 function adjacentColumns(column: KanbanColumn): {
   prev: KanbanColumn | null;
   next: KanbanColumn | null;
@@ -83,10 +114,14 @@ export function KanbanBoardPage() {
   const [dropColumn, setDropColumn] = useState<KanbanColumn | null>(null);
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [showCreate, setShowCreate] = useState(false);
+  const [newColumn, setNewColumn] = useState<KanbanColumn>("backlog");
   const [newTitle, setNewTitle] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newPriority, setNewPriority] = useState<KanbanPriority>("medium");
   const [newKind, setNewKind] = useState<KanbanCardKind>("manual");
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [runningAuto, setRunningAuto] = useState<AutomationWorkflowKind | null>(null);
 
   const generation = useRef(0);
   const mutatingRef = useRef<string | null>(null);
@@ -239,7 +274,7 @@ export function KanbanBoardPage() {
         description: newDesc.trim(),
         priority: newPriority,
         card_kind: newKind,
-        column_status: "backlog",
+        column_status: newColumn,
       });
       const matchesFilters =
         (kindFilter === "" || created.card_kind === kindFilter) &&
@@ -277,10 +312,41 @@ export function KanbanBoardPage() {
     }
   };
 
+  const handleTriggerAutomation = async (kind: AutomationWorkflowKind, label: string) => {
+    if (runningAuto !== null) {
+      return;
+    }
+    setRunningAuto(kind);
+    setFailure(null);
+    setNotice(null);
+    try {
+      const result = await api.triggerAutomationRun(kind);
+      setNotice("Otomasi " + label + " dipicu (status: " + result.run.status + ").");
+      await load();
+    } catch (caught) {
+      setFailure(toFailure(caught));
+    } finally {
+      setRunningAuto(null);
+    }
+  };
+
+  const openAssistantForCard = (card: KanbanCardDto) => {
+    setSelectedCardId(card.card_id);
+    setAssistantOpen(true);
+  };
+
+  const selectedCard =
+    selectedCardId === null ? null : (cards.find((c) => c.card_id === selectedCardId) ?? null);
+
   return (
     <section className={adminStyles.page}>
       <div className={styles.headerRow}>
-        <h1>Papan Kanban</h1>
+        <div>
+          <h1>Papan Kanban</h1>
+          <p className={styles.subtitle}>
+            Workspace operasi &amp; otomasi bergaya Vibe-Kanban (advisory-only).
+          </p>
+        </div>
         <div className={styles.viewToggle}>
           <button
             type="button"
@@ -299,10 +365,38 @@ export function KanbanBoardPage() {
           <button
             type="button"
             className={adminStyles.buttonPrimary}
-            onClick={() => setShowCreate((prev) => !prev)}
+            onClick={() => {
+              setNewColumn("backlog");
+              setShowCreate((prev) => !prev);
+            }}
           >
             {showCreate ? "Tutup Form" : "+ Kartu Baru"}
           </button>
+          <button
+            type="button"
+            className={assistantOpen ? adminStyles.buttonPrimary : adminStyles.button}
+            aria-pressed={assistantOpen}
+            onClick={() => setAssistantOpen((prev) => !prev)}
+          >
+            {assistantOpen ? "Tutup Panel AI" : "Panel AI"}
+          </button>
+        </div>
+      </div>
+
+      <div className={styles.automationBar} role="region" aria-label="Pemicu Cepat Otomasi">
+        <span className={styles.automationLabel}>Otomasi Cepat:</span>
+        <div className={styles.automationActions}>
+          {AUTOMATION_TRIGGERS.map((item) => (
+            <button
+              key={item.kind}
+              type="button"
+              className={styles.autoTriggerButton}
+              disabled={runningAuto !== null}
+              onClick={() => void handleTriggerAutomation(item.kind, item.label)}
+            >
+              {runningAuto === item.kind ? "Menjalankan..." : "▶ " + item.label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -431,56 +525,94 @@ export function KanbanBoardPage() {
         </div>
       ) : null}
 
-      {viewMode === "board" ? (
-        <div className={styles.board} role="region" aria-label="Kolom Papan Kanban">
-          {KANBAN_COLUMNS.map((column) => {
-            const colCards = cards
-              .filter((c) => c.column_status === column)
-              .sort((a, b) => a.position - b.position || b.updated_at.localeCompare(a.updated_at));
-            const colClass =
-              dropColumn === column
-                ? styles.column + " " + styles.columnDropActive
-                : styles.column;
-            return (
-              <div
-                key={column}
-                className={colClass}
-                data-column={column}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDropColumn(column);
-                }}
-                onDragLeave={() => setDropColumn(null)}
-                onDrop={(e) => handleDrop(column, e)}
-              >
-                <div className={styles.columnHeader}>
-                  <h2 className={styles.columnTitle}>{COLUMN_LABEL[column]}</h2>
-                  <span className={styles.countBadge}>{colCards.length}</span>
-                </div>
-                {colCards.length === 0 ? (
-                  <p className={styles.emptyCol}>Belum ada kartu.</p>
-                ) : (
-                  colCards.map((card) => {
-                    const isWorkflowApproval =
-                      card.card_kind === "approval" &&
-                      card.column_status === "awaiting_approval" &&
-                      card.workflow_run_id !== null;
-                    const { prev, next } = adjacentColumns(card.column_status);
-                    return (
-                      <article
-                        key={card.card_id}
-                        className={styles.card}
-                        draggable={mutatingId === null}
-                        onDragStart={(e) => {
-                          e.dataTransfer.setData("text/plain", card.card_id);
-                          setDragCardId(card.card_id);
-                        }}
-                        onDragEnd={() => {
-                          setDragCardId(null);
-                          setDropColumn(null);
+      <div
+        className={
+          assistantOpen ? styles.splitWorkspace + " " + styles.splitWithAssistant : styles.splitWorkspace
+        }
+      >
+        <div className={styles.boardPane}>
+          {viewMode === "board" ? (
+            <div className={styles.board} role="region" aria-label="Kolom Papan Kanban">
+              {KANBAN_COLUMNS.map((column) => {
+                const colCards = cards
+                  .filter((c) => c.column_status === column)
+                  .sort((a, b) => a.position - b.position || b.updated_at.localeCompare(a.updated_at));
+                const colClass =
+                  dropColumn === column
+                    ? styles.column + " " + styles.columnDropActive
+                    : styles.column;
+                return (
+                  <div
+                    key={column}
+                    className={colClass}
+                    data-column={column}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDropColumn(column);
+                    }}
+                    onDragLeave={() => setDropColumn(null)}
+                    onDrop={(e) => handleDrop(column, e)}
+                  >
+                    <div className={styles.columnHeader}>
+                      <div className={styles.columnTitleRow}>
+                        <span className={columnDotClass(column)} aria-hidden="true" />
+                        <h2 className={styles.columnTitle}>{COLUMN_LABEL[column]}</h2>
+                        <span className={styles.countBadge}>{colCards.length}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className={styles.colQuickAdd}
+                        aria-label={"Tambah kartu di " + COLUMN_LABEL[column]}
+                        onClick={() => {
+                          setNewColumn(column);
+                          setShowCreate(true);
                         }}
                       >
-                        <h3 className={styles.cardTitle}>{card.title}</h3>
+                        +
+                      </button>
+                    </div>
+                    {colCards.length === 0 ? (
+                      <p className={styles.emptyCol}>Belum ada kartu.</p>
+                    ) : (
+                      colCards.map((card) => {
+                        const isWorkflowApproval =
+                          card.card_kind === "approval" &&
+                          card.column_status === "awaiting_approval" &&
+                          card.workflow_run_id !== null;
+                        const { prev, next } = adjacentColumns(card.column_status);
+                        const isSelected = selectedCardId === card.card_id && assistantOpen;
+                        const cardClassName = [
+                          styles.card,
+                          cardPriorityClass(card.priority),
+                          isSelected ? styles.cardSelected : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ");
+                        return (
+                          <article
+                            key={card.card_id}
+                            className={cardClassName}
+                            draggable={mutatingId === null}
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData("text/plain", card.card_id);
+                              setDragCardId(card.card_id);
+                            }}
+                            onDragEnd={() => {
+                              setDragCardId(null);
+                              setDropColumn(null);
+                            }}
+                          >
+                            <div className={styles.cardTopRow}>
+                              <h3 className={styles.cardTitle}>{card.title}</h3>
+                              <button
+                                type="button"
+                                className={styles.askAiButton}
+                                aria-label={"Tanya AI untuk " + card.title}
+                                onClick={() => openAssistantForCard(card)}
+                              >
+                                Tanya AI
+                              </button>
+                            </div>
                         {card.description.length > 0 ? (
                           <p className={styles.cardDesc}>{card.description}</p>
                         ) : null}
@@ -640,18 +772,27 @@ export function KanbanBoardPage() {
           </table>
         </div>
       )}
-      {nextCursor !== null ? (
-        <div className={adminStyles.actions}>
-          <button
-            type="button"
-            className={adminStyles.button}
-            disabled={loading}
-            onClick={() => void loadMore()}
-          >
-            Muat Lebih Banyak Kartu
-          </button>
+          {nextCursor !== null ? (
+            <div className={adminStyles.actions}>
+              <button
+                type="button"
+                className={adminStyles.button}
+                disabled={loading}
+                onClick={() => void loadMore()}
+              >
+                Muat Lebih Banyak Kartu
+              </button>
+            </div>
+          ) : null}
         </div>
-      ) : null}
+        {assistantOpen ? (
+          <BoardAssistantPane
+            selectedCard={selectedCard}
+            onClearCard={() => setSelectedCardId(null)}
+            onClose={() => setAssistantOpen(false)}
+          />
+        ) : null}
+      </div>
     </section>
   );
 }

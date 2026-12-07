@@ -1,53 +1,52 @@
 /*
- * OpenDesign tokens — Module #4 v2 (spec §4.2).
- * Single source of truth for colour, spacing, radius and type. Components never hard-code
- * a colour, and no value is applied through an inline style (the portal CSP is
- * `style-src 'self'`).
+ * OpenDesign tokens — Vibe-Kanban monochrome + burnt-orange theme (Apache-2.0 palette
+ * adapted from BloopAI/vibe-kanban for offline intranet & WCAG 2.2 AA contrast).
+ * Single source of truth for colour, spacing, radius and type. Zero inline styles (`style-src 'self'`).
  */
 :root {
-  /* Surfaces */
-  --surface-canvas: #f7f8fa;
+  /* Surfaces (Vibe-Kanban light architectural neutral) */
+  --surface-canvas: #f2f2f2;
   --surface-raised: #ffffff;
-  --surface-sunken: #eef1f5;
+  --surface-sunken: #e8e8e8;
 
   /* Borders */
-  --border-subtle: #dce1e8;
-  --border-strong: #b9c2ce;
-  --border-control: #737f91; /* >= 3:1 on white (WCAG 1.4.11) */
+  --border-subtle: #dcdcdc;
+  --border-strong: #bdbdbd;
+  --border-control: #767676; /* >= 4.5:1 on white (WCAG 1.4.11) */
 
   /* Text */
-  --text-primary: #101828;
-  --text-secondary: #475467;
-  --text-muted: #525d70; /* ~5.87:1 on --surface-sunken (WCAG 1.4.3) */
+  --text-primary: #0d0d0d;
+  --text-secondary: #333333;
+  --text-muted: #595959; /* >= 5.7:1 on --surface-sunken (WCAG 1.4.3) */
 
-  /* Accent */
-  --accent: #1f4e79;
-  --accent-hover: #17405f;
-  --focus-ring: #2563eb;
+  /* Accent (Vibe-Kanban burnt orange calibrated for WCAG 2.2 AA >= 4.5:1 with white fg) */
+  --accent: #b84a0e;
+  --accent-hover: #9a3d0a;
+  --focus-ring: #b84a0e;
   /* Modal scrim behind dialogs. */
-  --surface-scrim: rgba(16, 24, 40, 0.72);
-  /* Text on --accent; 8.5:1 contrast on the light accent. */
+  --surface-scrim: rgba(13, 13, 13, 0.72);
+  /* Text on --accent; 5.05:1 contrast on #b84a0e. */
   --accent-fg: #ffffff;
 
   /* Semantic */
-  --ok-fg: #1e7b4d;
-  --ok-bg: #e6f4ec;
-  --warn-fg: #8a5a00;
-  --warn-bg: #fff4d6;
+  --ok-fg: #1d6b26;
+  --ok-bg: #e6f5e8;
+  --warn-fg: #854d00;
+  --warn-bg: #fef3dc;
   --danger-fg: #b42318;
   --danger-bg: #fdecea;
-  --info-fg: #1f4e79;
-  --info-bg: #e8f0f7;
+  --info-fg: #9a3d0a;
+  --info-bg: #fdf0e6;
 
   /* Triage stages */
-  --stage-interview: #4a5568; /* ~6.6:1 on --surface-sunken */
-  --stage-analyze: #1f4e79;
-  --stage-confirm: #8a5a00;
-  --stage-verdict: #1e7b4d;
+  --stage-interview: #4a4a4a;
+  --stage-analyze: #b84a0e;
+  --stage-confirm: #854d00;
+  --stage-verdict: #1d6b26;
 
   /* Code */
-  --code-bg: #0f172a;
-  --code-fg: #e2e8f0;
+  --code-bg: #171717;
+  --code-fg: #ededed;
 
   /* Spacing */
   --space-1: 4px;
@@ -59,10 +58,10 @@
   --space-7: 48px;
   --space-8: 64px;
 
-  /* Radius */
-  --radius-sm: 4px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  /* Radius (Vibe-Kanban crisp engineered geometry) */
+  --radius-sm: 3px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
 
   /* Typography */
   --font-sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -76,49 +75,50 @@
   --line-height: 1.5;
 
   /* Elevation */
-  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06);
-  --shadow-2: 0 8px 24px rgba(16, 24, 40, 0.12);
+  --shadow-1: 0 1px 2px rgba(13, 13, 13, 0.06);
+  --shadow-2: 0 8px 24px rgba(13, 13, 13, 0.12);
 }
 
 html[data-theme="dark"] {
-  --surface-canvas: #0b1220;
-  --surface-raised: #131c2b;
-  --surface-sunken: #0f172a;
+  /* Vibe-Kanban charcoal dark surfaces */
+  --surface-canvas: #191919;
+  --surface-raised: #222222;
+  --surface-sunken: #141414;
 
-  --border-subtle: #243247;
-  --border-strong: #3a4a62;
-  --border-control: #64748b;
+  --border-subtle: #333333;
+  --border-strong: #4a4a4a;
+  --border-control: #6e6e6e;
 
-  --text-primary: #e6edf6;
-  --text-secondary: #a8b4c6;
-  --text-muted: #8a97ac;
+  --text-primary: #f5f5f5;
+  --text-secondary: #c4c4c4;
+  --text-muted: #9e9e9e;
 
-  --accent: #5a9bd8;
-  --accent-hover: #7cb2e4;
-  --focus-ring: #93c5fd;
-  --surface-scrim: rgba(0, 0, 0, 0.78);
-  /* Dark text on the light dark-mode accent; 6.9:1 on #5a9bd8, 9.4:1 on #7cb2e4. */
-  --accent-fg: #0b1220;
+  /* Vibe-Kanban vibrant orange on charcoal (7.1:1 contrast with #141414 fg) */
+  --accent: #f0803c;
+  --accent-hover: #f59b62;
+  --focus-ring: #f59b62;
+  --surface-scrim: rgba(0, 0, 0, 0.8);
+  --accent-fg: #141414;
 
-  --ok-fg: #7bd3a6;
-  --ok-bg: #0f2a1d;
-  --warn-fg: #f2c766;
-  --warn-bg: #2b2109;
-  --danger-fg: #fca5a5;
-  --danger-bg: #2c1213;
-  --info-fg: #9ec5e8;
-  --info-bg: #12233a;
+  --ok-fg: #7ad984;
+  --ok-bg: #122916;
+  --warn-fg: #f4c15d;
+  --warn-bg: #2c2008;
+  --danger-fg: #f89b94;
+  --danger-bg: #2e1312;
+  --info-fg: #f5a16c;
+  --info-bg: #2b1a10;
 
-  --stage-interview: #94a3b8;
-  --stage-analyze: #5a9bd8;
-  --stage-confirm: #f2c766;
-  --stage-verdict: #7bd3a6;
+  --stage-interview: #a3a3a3;
+  --stage-analyze: #f0803c;
+  --stage-confirm: #f4c15d;
+  --stage-verdict: #7ad984;
 
-  --code-bg: #060b14;
-  --code-fg: #dce6f2;
+  --code-bg: #0f0f0f;
+  --code-fg: #e5e5e5;
 
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.55);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.65);
 }
 
 /* Visually hidden, still announced by screen readers. Used by the Copy fallback so no

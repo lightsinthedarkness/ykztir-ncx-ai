@@ -358,4 +358,27 @@ async fn feedback_upsert_scrub_ownership_validation_and_admin_pagination_work() 
         assert!(ev.detail.get("has_note").is_some());
     }
     assert!(events.iter().any(|e| e.kind == AuditEventKind::AuthzDenied));
+
+    // Unhelpful feedback automatically escalated to Kanban (Awaiting Approval) with Hermes draft & scrubbed secrets.
+    let (st, board) = req_json(
+        &h.app,
+        "GET",
+        "/api/v1/admin/kanban/cards?column_status=awaiting_approval",
+        &h.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{board}");
+    let kb_items = board["items"].as_array().expect("kanban items");
+    assert_eq!(
+        kb_items.len(),
+        2,
+        "two distinct unhelpful feedback records (turn 0 & turn 1) should escalate to Kanban: {board}"
+    );
+    let rendered_cards = board.to_string();
+    assert!(
+        !rendered_cards.contains("TopSecretFb99"),
+        "kanban card must never leak scrubbed feedback secret"
+    );
+    assert!(rendered_cards.contains("Draft Tindak Lanjut (Hermes):"));
 }

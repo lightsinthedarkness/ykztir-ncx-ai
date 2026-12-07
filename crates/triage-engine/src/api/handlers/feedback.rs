@@ -17,8 +17,13 @@ use crate::db::repositories::feedback::{
     FeedbackAdminFilter, FeedbackPage, FeedbackRating, FeedbackReasonCode, FeedbackRecord,
     UpsertFeedback, DEFAULT_FEEDBACK_PAGE_LIMIT, MAX_FEEDBACK_NOTE_CHARS,
 };
+use crate::db::repositories::sessions::StoredMessage;
 use crate::db::{PageCursor, MAX_PAGE_LIMIT};
 use crate::error::{TriageError, TriageErrorCode};
+use crate::kanban::{
+    scrub_and_bound_text, KanbanCardFilter, KanbanCardKind, KanbanColumn, KanbanPriority,
+    NewKanbanCard, MAX_KANBAN_DESC_CHARS, MAX_KANBAN_TITLE_CHARS,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,11 +164,149 @@ pub async fn submit_session_feedback(
                     "has_note": has_note,
                 }),
             )
-            .with_request_id(request_id),
+            .with_request_id(request_id.clone()),
         )
         .await?;
 
+    if rating == FeedbackRating::Unhelpful {
+        escalate_unhelpful_feedback_to_kanban(
+            &state,
+            principal.user_id,
+            &record,
+            &messages,
+            request_id,
+        )
+        .await;
+    }
+
     Ok(Json(record))
+}
+
+fn hermes_draft_recommendation(reason: Option<FeedbackReasonCode>) -> &'static str {
+    match reason {
+        Some(FeedbackReasonCode::Inaccurate) => {
+            "Evaluasi ketepatan jawaban & perbaiki instruksi skill/prompt segmen terkait (Automation -> Otomasi & Memori)."
+        }
+        Some(FeedbackReasonCode::Incomplete) => {
+            "Lengkapi langkah SOP atau ingest dokumen SOP tambahan yang lebih rinci (Basis SOP -> Dokumen SOP)."
+        }
+        Some(FeedbackReasonCode::WrongSop) => {
+            "Periksa kualitas retrieval/sitasi SOP dan arsipkan dokumen SOP yang usang (Basis SOP -> Dokumen SOP)."
+        }
+        Some(FeedbackReasonCode::UnsafeOrOffTopic) => {
+            "Audit kepatuhan Zero-DB / guardrail router & tambahkan kasus regresi golden eval."
+        }
+        Some(FeedbackReasonCode::Other) | None => {
+            "Review percakapan & catatan user lalu tentukan apakah perlu update SOP atau skill prompt."
+        }
+    }
+}
+
+async fn escalate_unhelpful_feedback_to_kanban(
+    state: &ApiState,
+    actor_user_id: Uuid,
+    record: &FeedbackRecord,
+    messages: &[StoredMessage],
+    request_id: String,
+) {
+    let marker = format!("[feedback:{}]", record.feedback_id);
+    if let Ok(existing) = state
+        .kanban
+        .list(KanbanCardFilter {
+            column_status: None,
+            card_kind: Some(KanbanCardKind::SopGap),
+            priority: None,
+            include_archived: false,
+            limit: 100,
+            cursor: None,
+        })
+        .await
+    {
+        if existing
+            .items
+            .iter()
+            .any(|card| card.description.contains(&marker))
+        {
+            return;
+        }
+    }
+
+    let user_msg = messages
+        .iter()
+        .find(|m| m.role == "user" && m.turn_index == record.turn_index)
+        .map(|m| scrub_and_bound_text(&m.content, 240))
+        .unwrap_or_else(|| "(tidak tersedia)".to_string());
+    let assistant_msg = messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.turn_index == record.turn_index)
+        .map(|m| scrub_and_bound_text(&m.content, 300))
+        .unwrap_or_else(|| "(tidak tersedia)".to_string());
+    let reason_label = record
+        .reason_code
+        .map(FeedbackReasonCode::as_str)
+        .unwrap_or("unspecified");
+    let note_label = record.note.as_deref().unwrap_or("(tanpa catatan)");
+    let recommendation = hermes_draft_recommendation(record.reason_code);
+
+    let title = scrub_and_bound_text(
+        &format!("Feedback Perlu Perbaikan ({reason_label}): {user_msg}"),
+        MAX_KANBAN_TITLE_CHARS,
+    );
+    let description = scrub_and_bound_text(
+        &format!(
+            "{marker}\nAlasan: {reason_label}\nSaran User: {note_label}\nPertanyaan User: {user_msg}\nJawaban Asisten: {assistant_msg}\nDraft Tindak Lanjut (Hermes): {recommendation}"
+        ),
+        MAX_KANBAN_DESC_CHARS,
+    );
+
+    let new_card = NewKanbanCard {
+        card_id: Uuid::new_v4(),
+        title,
+        description,
+        column_status: KanbanColumn::AwaitingApproval,
+        position: 0,
+        priority: KanbanPriority::High,
+        card_kind: KanbanCardKind::SopGap,
+        workflow_id: None,
+        workflow_run_id: None,
+        workflow_node_id: None,
+        linked_gap_id: None,
+        linked_job_id: None,
+        assignee_user_id: None,
+        created_by: Some(actor_user_id),
+        now: Utc::now(),
+    };
+
+    match state.kanban.create_or_get_idempotent(new_card).await {
+        Ok((card, true)) => {
+            let _ = state
+                .auth
+                .audit
+                .append(
+                    AuditEvent::new(
+                        AuditEventKind::KanbanCardCreated,
+                        Some(actor_user_id),
+                        json!({
+                            "card_id": card.card_id,
+                            "card_kind": card.card_kind.as_str(),
+                            "column_status": card.column_status.as_str(),
+                            "source": "user_feedback_unhelpful",
+                            "feedback_id": record.feedback_id,
+                        }),
+                    )
+                    .with_request_id(request_id),
+                )
+                .await;
+        }
+        Ok((_, false)) => {}
+        Err(err) => {
+            tracing::warn!(
+                feedback_id = %record.feedback_id,
+                code = ?err.code,
+                "failed to escalate unhelpful feedback to kanban"
+            );
+        }
+    }
 }
 
 pub async fn list_session_feedback(

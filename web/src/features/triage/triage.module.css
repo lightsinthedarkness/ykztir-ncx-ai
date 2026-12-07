@@ -43,10 +43,17 @@
   padding: 2px var(--space-2);
   font-size: 11px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--info-fg);
   background: var(--info-bg);
   border-radius: 999px;
   white-space: nowrap;
+}
+
+.confirmGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .sidebarToolbar {
@@ -66,6 +73,15 @@
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   cursor: pointer;
+  transition: border-color 140ms ease, transform 120ms ease;
+}
+
+.closeAllButton:hover:not(:disabled) {
+  border-color: var(--danger-fg);
+}
+
+.closeAllButton:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 .closeAllButton:disabled {
@@ -103,6 +119,7 @@
   list-style: none;
   max-height: calc(100vh - 290px);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .sessionItem {
@@ -224,6 +241,16 @@
   border: 1px solid var(--accent);
   border-radius: var(--radius-sm);
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.primaryButton:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.primaryButton:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 .ghostButton {
@@ -234,6 +261,16 @@
   border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.ghostButton:hover:not(:disabled) {
+  background: var(--surface-sunken);
+  border-color: var(--accent);
+}
+
+.ghostButton:active:not(:disabled) {
+  transform: translateY(1px);
 }
 
 .ghostButton:disabled,
@@ -512,6 +549,7 @@
 
 .composer:focus-within {
   border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--focus-ring), var(--shadow-2);
 }
 
 .textarea {
@@ -537,6 +575,7 @@
 
 .counter {
   font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
 }
 
@@ -602,6 +641,7 @@
 
 .heroComposer:focus-within {
   border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--focus-ring), var(--shadow-2);
 }
 
 .heroTextarea {
@@ -707,11 +747,17 @@
   border-radius: var(--radius-md);
   cursor: pointer;
   line-height: 1.45;
+  transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
 }
 
 .exampleCard:hover:not(:disabled) {
+  transform: translateY(-2px);
   border-color: var(--accent);
-  box-shadow: var(--shadow-1);
+  box-shadow: var(--shadow-2);
+}
+
+.exampleCard:active:not(:disabled) {
+  transform: translateY(0);
 }
 
 .segmentGrid {

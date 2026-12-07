@@ -7,6 +7,7 @@
 html,
 body {
   height: 100%;
+  scroll-padding-top: 72px;
 }
 
 body {
@@ -25,10 +26,20 @@ h2,
 h3 {
   margin: 0 0 var(--space-3);
   line-height: 1.25;
+  text-wrap: balance;
 }
 
 h1 {
   font-size: var(--text-xl);
+  letter-spacing: -0.02em;
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
 }
 
 p {

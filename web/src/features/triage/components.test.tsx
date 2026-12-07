@@ -368,6 +368,10 @@ describe("SessionSidebar", () => {
     expect(screen.getByRole("alert").textContent).toBe("Batas sesi aktif tercapai");
     expect(screen.getByText("2 aktif")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Tutup Semua" }));
+    expect(onCloseAllOpen).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Batal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Tutup Semua" }));
+    fireEvent.click(screen.getByRole("button", { name: "Yakin (2)" }));
     expect(onCloseAllOpen).toHaveBeenCalledTimes(1);
   });
 });

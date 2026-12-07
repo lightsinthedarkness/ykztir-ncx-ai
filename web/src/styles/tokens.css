@@ -4,6 +4,7 @@
  * Single source of truth for colour, spacing, radius and type. Zero inline styles (`style-src 'self'`).
  */
 :root {
+  color-scheme: light;
   /* Surfaces (Vibe-Kanban light architectural neutral) */
   --surface-canvas: #f2f2f2;
   --surface-raised: #ffffff;
@@ -80,6 +81,7 @@
 }
 
 html[data-theme="dark"] {
+  color-scheme: dark;
   /* Vibe-Kanban charcoal dark surfaces */
   --surface-canvas: #191919;
   --surface-raised: #222222;

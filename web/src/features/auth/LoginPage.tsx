@@ -105,6 +105,8 @@ export function LoginPage() {
               name="username"
               ref={usernameRef}
               autoComplete="username"
+              autoCapitalize="none"
+              spellCheck={false}
               value={username}
               onChange={(event) => setUsername(event.target.value)}
               required

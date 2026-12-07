@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { SessionSummaryDto } from "../../lib/api/types";
 import styles from "./triage.module.css";
 
@@ -35,6 +36,7 @@ export function SessionSidebar({
   onCloseSession,
   onCloseAllOpen,
 }: SessionSidebarProps) {
+  const [confirmCloseAll, setConfirmCloseAll] = useState(false);
   const openCount = sessions.filter((s) => s.closed_at === null).length;
 
   return (
@@ -86,14 +88,37 @@ export function SessionSidebar({
           </button>
         </div>
         {onCloseAllOpen !== undefined && openCount >= 2 ? (
-          <button
-            type="button"
-            className={styles.closeAllButton}
-            disabled={loading}
-            onClick={onCloseAllOpen}
-          >
-            Tutup Semua
-          </button>
+          confirmCloseAll ? (
+            <div className={styles.confirmGroup} role="group" aria-label="Konfirmasi tutup semua sesi">
+              <button
+                type="button"
+                className={styles.closeAllButton}
+                disabled={loading}
+                onClick={() => {
+                  setConfirmCloseAll(false);
+                  onCloseAllOpen();
+                }}
+              >
+                Yakin ({String(openCount)})
+              </button>
+              <button
+                type="button"
+                className={styles.filterButton}
+                onClick={() => setConfirmCloseAll(false)}
+              >
+                Batal
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={styles.closeAllButton}
+              disabled={loading}
+              onClick={() => setConfirmCloseAll(true)}
+            >
+              Tutup Semua
+            </button>
+          )
         ) : null}
       </div>
       {limitNotice === null ? null : (

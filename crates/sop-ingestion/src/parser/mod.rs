@@ -28,14 +28,14 @@ pub struct ResourceLimits {
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
-            max_file_bytes: 50 * 1024 * 1024,
-            max_zip_entries: 1_000,
-            max_uncompressed_entry_bytes: 25 * 1024 * 1024,
-            max_total_uncompressed_bytes: 100 * 1024 * 1024,
+            max_file_bytes: 100 * 1024 * 1024,
+            max_zip_entries: 3_000,
+            max_uncompressed_entry_bytes: 64 * 1024 * 1024,
+            max_total_uncompressed_bytes: 1024 * 1024 * 1024,
             max_xlsx_cells: 200_000,
-            max_images_per_doc: 100,
-            max_image_bytes: 10 * 1024 * 1024,
-            max_total_image_bytes: 50 * 1024 * 1024,
+            max_images_per_doc: 600,
+            max_image_bytes: 20 * 1024 * 1024,
+            max_total_image_bytes: 300 * 1024 * 1024,
         }
     }
 }

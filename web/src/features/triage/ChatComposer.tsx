@@ -40,6 +40,7 @@ export function ChatComposer({ disabled, streaming, blocked = false, onSend, onS
         className={styles.textarea}
         value={value}
         disabled={disabled || streaming}
+        placeholder="Tanya langkah SOP, tulis kode error ORA-/SBL-, atau jelaskan gejala... (Enter untuk kirim)"
         aria-invalid={overLimit}
         aria-describedby="composer-counter"
         onChange={(event) => setValue(event.target.value)}

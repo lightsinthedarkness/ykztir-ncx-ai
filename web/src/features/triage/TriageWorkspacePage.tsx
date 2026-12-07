@@ -213,62 +213,63 @@ export function TriageWorkspacePage() {
               : " (ID permintaan: " + triage.failure.requestId + ")"}
           </p>
         ) : (
-          <>
-            <StageProgressBar
-              stage={triage.stage}
-              fastPath={triage.fastPath}
-              verdictKind={triage.verdictKind}
-            />
-            <SlotTracker slots={triage.slots} missing={triage.missing} />
-            <div className={styles.composerRow}>
-              <span className={styles.counter}>
-                {triage.stage === "VERDICT"
-                  ? "Vonis sudah tersedia. Handover note siap dibuat."
-                  : "Handover note tersedia setelah tahap VERDICT."}
-              </span>
-              <button
-                type="button"
-                className={styles.ghostButton}
-                disabled={triage.stage !== "VERDICT" || triage.streaming}
-                onClick={() => setHandoverSessionId(sessionId)}
-              >
-                Buat Handover Note
-              </button>
-            </div>
+          <div className={styles.chatShell}>
+            <header className={styles.contextBar} aria-label="Ringkasan tahap dan slot">
+              <div className={styles.contextBarTop}>
+                <StageProgressBar
+                  stage={triage.stage}
+                  fastPath={triage.fastPath}
+                  verdictKind={triage.verdictKind}
+                />
+                <button
+                  type="button"
+                  className={styles.ghostButton}
+                  disabled={triage.stage !== "VERDICT" || triage.streaming}
+                  onClick={() => setHandoverSessionId(sessionId)}
+                >
+                  Buat Handover Note
+                </button>
+              </div>
+              <SlotTracker slots={triage.slots} missing={triage.missing} />
+            </header>
             {handoverSessionId === sessionId ? (
               <HandoverModal
                 sessionId={sessionId}
                 onClose={() => setHandoverSessionId(null)}
               />
             ) : null}
-            <MessageList
-              messages={triage.messages}
-              notices={triage.notices}
-              failure={triage.failure}
-              partial={triage.partial}
-              streaming={triage.streaming}
-              citations={triage.citations}
-              verdictKind={triage.verdictKind}
-              feedbackByTurn={triage.feedbackByTurn}
-              onSubmitFeedback={triage.submitFeedback}
-              onReload={triage.reload}
-            />
-            <PasteLogDrawer
-              open={pasteOpen}
-              value={logPaste}
-              disabled={triage.closedAt !== null || triage.streaming}
-              onToggle={() => setPasteOpen((previous) => !previous)}
-              onChange={setLogPaste}
-              onClear={() => setLogPaste("")}
-            />
-            <ChatComposer
-              disabled={triage.closedAt !== null}
-              streaming={triage.streaming}
-              blocked={logOverLimit}
-              onSend={send}
-              onStop={triage.stop}
-            />
-          </>
+            <div className={styles.conversationScroll}>
+              <MessageList
+                messages={triage.messages}
+                notices={triage.notices}
+                failure={triage.failure}
+                partial={triage.partial}
+                streaming={triage.streaming}
+                citations={triage.citations}
+                verdictKind={triage.verdictKind}
+                feedbackByTurn={triage.feedbackByTurn}
+                onSubmitFeedback={triage.submitFeedback}
+                onReload={triage.reload}
+              />
+            </div>
+            <div className={styles.composerDock}>
+              <PasteLogDrawer
+                open={pasteOpen}
+                value={logPaste}
+                disabled={triage.closedAt !== null || triage.streaming}
+                onToggle={() => setPasteOpen((previous) => !previous)}
+                onChange={setLogPaste}
+                onClear={() => setLogPaste("")}
+              />
+              <ChatComposer
+                disabled={triage.closedAt !== null}
+                streaming={triage.streaming}
+                blocked={logOverLimit}
+                onSend={send}
+                onStop={triage.stop}
+              />
+            </div>
+          </div>
         )}
       </section>
     </div>

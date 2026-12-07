@@ -39,65 +39,115 @@ interface GuidedEmptyStateProps {
   onCreate: (segment: SopSegment, firstMessage?: string) => void;
 }
 
-/** Guided start: pick a segment, or start from a sample symptom. */
+/** Guided start: Claude/ChatGPT-style SOP handbook hero with direct prompt box & segment pills. */
 export function GuidedEmptyState({ busy, limitNotice, onCreate }: GuidedEmptyStateProps) {
   const [segment, setSegment] = useState<SopSegment | null>(null);
+  const [draft, setDraft] = useState("");
+  const trimmedDraft = draft.trim();
+  const canQuickSend = !busy && trimmedDraft.length > 0;
+
+  const submitQuickPrompt = () => {
+    if (!canQuickSend) {
+      return;
+    }
+    onCreate(segment ?? "GENERAL", trimmedDraft);
+    setDraft("");
+  };
+
   return (
     <section className={styles.empty} aria-label="Mulai triage">
-      <h2>Mulai Triage SOP</h2>
-      <p className={styles.counter}>
-        Pilih segmen, lalu tulis gejala atau pakai contoh cepat di bawah.
-      </p>
+      <div className={styles.heroHeader}>
+        <span className={styles.heroEyebrow}>Buku Panduan SOP AI · Advisory-Only</span>
+        <h2 className={styles.heroTitle}>Mulai Triage SOP</h2>
+        <p className={styles.heroSubtitle}>
+          Tanyakan prosedur NCX, kode error ORA-/SBL-, atau gejala kendala — AI membantu belajar
+          dan menelusuri SOP resmi yang disetujui.
+        </p>
+      </div>
       {limitNotice === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerWarn}>
           {limitNotice}
         </p>
       )}
-      <div className={styles.segmentGrid}>
-        {SOP_SEGMENTS.map((item) => {
-          const active = item === segment;
-          return (
+      <div className={styles.heroComposer}>
+        <label className="sr-only" htmlFor="welcome-sop-prompt">
+          Tanya SOP atau tulis gejala
+        </label>
+        <textarea
+          id="welcome-sop-prompt"
+          className={styles.heroTextarea}
+          value={draft}
+          disabled={busy}
+          placeholder="Tanyakan SOP atau tulis gejala error (misal: cannot update sblprd.s_inv_prof di prod)..."
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              submitQuickPrompt();
+            }
+          }}
+        />
+        <div className={styles.heroComposerFooter}>
+          <div className={styles.segmentRow} role="group" aria-label="Pilih segmen SOP">
+            {SOP_SEGMENTS.map((item) => {
+              const active = item === segment;
+              return (
+                <button
+                  key={item}
+                  type="button"
+                  className={active ? styles.segmentPillActive : styles.segmentPill}
+                  aria-pressed={active}
+                  disabled={busy}
+                  onClick={() => setSegment(item)}
+                >
+                  {SEGMENT_LABEL[item]}
+                </button>
+              );
+            })}
+          </div>
+          <div className={styles.heroActions}>
             <button
-              key={item}
               type="button"
-              className={active ? styles.primaryButton : styles.filterButton}
-              aria-pressed={active}
-              disabled={busy}
-              onClick={() => setSegment(item)}
+              className={styles.ghostButton}
+              disabled={busy || segment === null}
+              onClick={() => {
+                if (segment !== null) {
+                  onCreate(segment);
+                }
+              }}
             >
-              {SEGMENT_LABEL[item]}
+              Mulai sesi
             </button>
-          );
-        })}
+            <button
+              type="button"
+              className={styles.primaryButton}
+              disabled={!canQuickSend}
+              onClick={submitQuickPrompt}
+            >
+              Tanya AI
+            </button>
+          </div>
+        </div>
       </div>
       {segment === null ? null : (
-        <ul className={styles.examples} aria-label="Contoh gejala">
-          {EXAMPLES[segment].map((example) => (
-            <li key={example}>
-              <button
-                type="button"
-                className={styles.exampleButton}
-                disabled={busy}
-                onClick={() => onCreate(segment, example)}
-              >
-                {example}
-              </button>
-            </li>
-          ))}
-        </ul>
+        <div className={styles.examplesSection}>
+          <p className={styles.examplesHeading}>Contoh pertanyaan cepat ({SEGMENT_LABEL[segment]})</p>
+          <ul className={styles.examplesGrid} aria-label="Contoh gejala">
+            {EXAMPLES[segment].map((example) => (
+              <li key={example}>
+                <button
+                  type="button"
+                  className={styles.exampleCard}
+                  disabled={busy}
+                  onClick={() => onCreate(segment, example)}
+                >
+                  {example}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
-      <button
-        type="button"
-        className={styles.ghostButton}
-        disabled={busy || segment === null}
-        onClick={() => {
-          if (segment !== null) {
-            onCreate(segment);
-          }
-        }}
-      >
-        Mulai sesi
-      </button>
     </section>
   );
 }

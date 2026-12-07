@@ -1,18 +1,22 @@
 .layout {
   display: grid;
-  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  grid-template-columns: minmax(230px, 268px) minmax(0, 1fr);
   gap: var(--space-5);
   align-items: start;
+  min-height: calc(100vh - 112px);
 }
 
 .sidebar {
+  position: sticky;
+  top: var(--space-4);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
   padding: var(--space-4);
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
 }
 
 .sidebarHeader {
@@ -166,7 +170,53 @@
   flex-direction: column;
   gap: var(--space-4);
   min-width: 0;
-  max-width: 72ch;
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+}
+
+.chatShell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-height: calc(100vh - 136px);
+}
+
+.contextBar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
+}
+
+.contextBarTop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.conversationScroll {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-2) 0;
+}
+
+.composerDock {
+  position: sticky;
+  bottom: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  background: var(--surface-canvas);
 }
 
 .toolbar {
@@ -243,36 +293,104 @@
 .messages {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-4);
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
 .message {
-  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4);
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  line-height: 1.65;
+}
+
+.messageUser {
+  align-self: flex-end;
+  max-width: min(85%, 62ch);
+  background: var(--info-bg);
+  border-color: var(--border-subtle);
+  border-radius: var(--radius-lg) var(--radius-lg) var(--radius-sm) var(--radius-lg);
+  padding: var(--space-3) var(--space-4);
 }
 
 .messageAssistant {
-  background: var(--surface-sunken);
+  align-self: stretch;
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-1);
+}
+
+.messageHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.avatarAssistant {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--accent-fg);
+  background: var(--accent);
+  border-radius: 999px;
+  flex-shrink: 0;
 }
 
 .messageRole {
   display: block;
-  margin-bottom: var(--space-1);
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text-muted);
   text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.assistantBody {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 .messageText {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.streamingIndicator {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.streamingDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: pulseDot 1.2s ease-in-out infinite;
+}
+
+@keyframes pulseDot {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .citationSummary {
@@ -287,20 +405,26 @@
   gap: var(--space-2);
   padding: var(--space-3);
   background: var(--surface-raised);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-2);
+}
+
+.composer:focus-within {
+  border-color: var(--focus-ring);
 }
 
 .textarea {
   width: 100%;
-  min-height: 88px;
-  padding: var(--space-2);
+  min-height: 76px;
+  padding: var(--space-2) var(--space-3);
   font: inherit;
   color: var(--text-primary);
-  background: var(--surface-canvas);
-  border: 1px solid var(--border-control);
+  background: transparent;
+  border: none;
   border-radius: var(--radius-sm);
   resize: vertical;
+  outline: none;
 }
 
 .composerRow {
@@ -324,11 +448,170 @@
 .empty {
   display: flex;
   flex-direction: column;
+  gap: var(--space-5);
+  padding: var(--space-6) var(--space-4);
+  margin: var(--space-4) auto 0;
+  width: 100%;
+  max-width: 720px;
+}
+
+.heroHeader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-2);
+}
+
+.heroEyebrow {
+  display: inline-block;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--info-fg);
+  background: var(--info-bg);
+  border-radius: 999px;
+}
+
+.heroTitle {
+  margin: 0;
+  font-size: var(--text-xl);
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.heroSubtitle {
+  margin: 0;
+  max-width: 54ch;
+  font-size: var(--text-base);
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.heroComposer {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-5);
+  padding: var(--space-4);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-2);
+}
+
+.heroComposer:focus-within {
+  border-color: var(--focus-ring);
+}
+
+.heroTextarea {
+  width: 100%;
+  min-height: 88px;
+  padding: var(--space-1);
+  font: inherit;
+  font-size: var(--text-md);
+  color: var(--text-primary);
+  background: transparent;
+  border: none;
+  resize: vertical;
+  outline: none;
+}
+
+.heroComposerFooter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.segmentRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.segmentPill {
+  padding: var(--space-1) var(--space-3);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.segmentPillActive {
+  padding: var(--space-1) var(--space-3);
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--accent-fg);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.segmentPill:disabled,
+.segmentPillActive:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.heroActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.examplesSection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.examplesHeading {
+  margin: 0;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.examplesGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.exampleCard {
+  width: 100%;
+  height: 100%;
+  text-align: left;
+  padding: var(--space-3);
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
+  cursor: pointer;
+  line-height: 1.45;
+}
+
+.exampleCard:hover:not(:disabled) {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-1);
 }
 
 .segmentGrid {
@@ -461,8 +744,22 @@
   cursor: pointer;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 768px) {
   .layout {
     grid-template-columns: 1fr;
+    min-height: auto;
+  }
+
+  .sidebar {
+    position: static;
+  }
+
+  .empty {
+    padding: var(--space-4) 0;
+    margin-top: 0;
+  }
+
+  .messageUser {
+    max-width: 94%;
   }
 }

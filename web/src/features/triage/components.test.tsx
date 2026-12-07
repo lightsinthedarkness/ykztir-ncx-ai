@@ -381,4 +381,22 @@ describe("GuidedEmptyState", () => {
     expect(screen.getByRole("alert").textContent).toBe("Batas sesi");
     expect((screen.getByRole("button", { name: "EBIS" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("lets the user ask a question directly from the hero prompt box", () => {
+    const onCreate = vi.fn();
+    render(<GuidedEmptyState busy={false} limitNotice={null} onCreate={onCreate} />);
+
+    const prompt = screen.getByLabelText("Tanya SOP atau tulis gejala");
+    fireEvent.change(prompt, { target: { value: "cannot update sblprd.s_inv_prof" } });
+    fireEvent.keyDown(prompt, { key: "Enter", shiftKey: true });
+    expect(onCreate).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    expect(onCreate).toHaveBeenCalledWith("GENERAL", "cannot update sblprd.s_inv_prof");
+
+    fireEvent.click(screen.getByRole("button", { name: "EBIS" }));
+    fireEvent.change(prompt, { target: { value: "Error ORA-01407 di prod" } });
+    fireEvent.click(screen.getByRole("button", { name: "Tanya AI" }));
+    expect(onCreate).toHaveBeenCalledWith("EBIS", "Error ORA-01407 di prod");
+  });
 });

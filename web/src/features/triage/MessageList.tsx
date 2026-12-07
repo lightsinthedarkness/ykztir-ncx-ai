@@ -122,12 +122,17 @@ export function MessageList({
             <li
               key={String(message.turn_index) + "-" + message.role}
               className={
-                assistant ? styles.message + " " + styles.messageAssistant : styles.message
+                assistant ? styles.message + " " + styles.messageAssistant : styles.message + " " + styles.messageUser
               }
             >
-              <span className={styles.messageRole}>{assistant ? "Asisten" : "Anda"}</span>
+              <div className={styles.messageHeader}>
+                {assistant ? <span className={styles.avatarAssistant} aria-hidden="true">AI</span> : null}
+                <span className={styles.messageRole}>{assistant ? "Asisten" : "Anda"}</span>
+              </div>
               {assistant ? (
-                <SafeMarkdown markdown={message.content} />
+                <div className={styles.assistantBody}>
+                  <SafeMarkdown markdown={message.content} />
+                </div>
               ) : (
                 <p className={styles.messageText}>{message.content}</p>
               )}
@@ -149,7 +154,8 @@ export function MessageList({
         })}
       </ol>
       {streaming ? (
-        <p role="status" className={styles.counter}>
+        <p role="status" className={styles.streamingIndicator}>
+          <span className={styles.streamingDot} aria-hidden="true" />
           Asisten sedang menjawab...
         </p>
       ) : null}

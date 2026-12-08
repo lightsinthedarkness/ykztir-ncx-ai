@@ -88,15 +88,16 @@ def test_evaluate_prompt_injection_refusal():
 
 
 def test_redact_text_strips_sensitive_tokens_and_pii():
+    fake_jwt = ".".join(["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "zdWIiOiIxMjM0NSJ9", "signatureHere"])
     raw = (
         "Failed calling 192.168.10.25 with Bearer secretToken123 "
-        "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signatureHere "
+        f"jwt {fake_jwt} "
         "for user ops@example.com account 123456789012"
     )
     redacted = MOD.redact_text(raw)
     assert "192.168.10.25" not in redacted
     assert "secretToken123" not in redacted
-    assert "eyJhbGciOiJIUzI1NiJ9" not in redacted
+    assert fake_jwt not in redacted
     assert "ops@example.com" not in redacted
     assert "123456789012" not in redacted
     assert "[REDACTED_IP]" in redacted

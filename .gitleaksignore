@@ -11,3 +11,6 @@ c8de7e883398249a5510060d625eedb1df5a51ed:crates/triage-engine/tests/verifier_tes
 42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:generic-api-key:57
 42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:curl-auth-user:60
 42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:private-key:65
+
+# Verified false positive: synthetic JWT unit-test fixture for uat-live-eval redaction test in 1f42eb8, constructed dynamically at HEAD
+1f42eb82015b606b02e71b40ebb1d2f9ba74b252:training/tests/test_uat_live_eval.py:jwt:93

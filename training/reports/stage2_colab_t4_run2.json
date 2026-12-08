@@ -65,8 +65,14 @@
   },
   "artifact": {
     "colab_zip_path": "/content/exports/mo-ncx-qwen3-grpo-run2-lora.zip",
+    "drive_lora_zip_path": "/content/drive/MyDrive/mo-ncx-qwen3-grpo-run2-lora.zip",
     "zip_size_bytes": 124438890,
-    "lora_safetensors_bytes": 132187888
+    "zip_sha256": "ce88f0af871faf33e871981115f6b4fa3a0bdd330bacbf2e5a9d843f7edd78e2",
+    "lora_safetensors_bytes": 132187888,
+    "drive_gguf_q4_k_m_path": "/content/drive/MyDrive/mo-ncx-qwen3-grpo-run2-q4_k_m.gguf",
+    "gguf_q4_k_m_size_bytes": 2497280864,
+    "gguf_q4_k_m_magic": "GGUF",
+    "gguf_q4_k_m_sha256": "530a6753e4ebb5cc33ec130e1d0dd9092fbbdacb5c6cc396a3b71d1d82f32e90"
   },
   "comparison_vs_run1": {
     "avg_score_delta": "+0.2323 (0.7544 -> 0.9867)",

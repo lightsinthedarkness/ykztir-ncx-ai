@@ -193,8 +193,9 @@ sft_trainer = SFTTrainer(
         max_length=MAX_SEQ_LEN,
         per_device_train_batch_size=2,
         gradient_accumulation_steps=4,
-        num_train_epochs=2,
+        num_train_epochs=4,
         learning_rate=2e-4,
+        lr_scheduler_type="cosine",
         warmup_ratio=0.1,
         logging_steps=5,
         save_strategy="epoch",
@@ -235,9 +236,10 @@ grpo_config = GRPOConfig(
     generation_batch_size=4,
     max_prompt_length=MAX_PROMPT_LEN,
     max_completion_length=MAX_COMPLETION_LEN,
-    max_steps=60,              # Naikkan ke 200-400 di L4/A100 untuk konvergensi penuh
+    max_steps=90,              # Run 2: 90 steps di T4 (~40m) dengan bobot reward Zero-DB 2.5x
+    reward_weights=[1.0, 1.5, 1.2, 2.5, 1.0],
     logging_steps=5,
-    save_steps=30,
+    save_steps=45,
     fp16=not torch.cuda.is_bf16_supported(),
     bf16=torch.cuda.is_bf16_supported(),
     optim="adamw_8bit",
@@ -295,17 +297,26 @@ for row in val_rows:
     scores.append(rb.normalized_score)
     if rb.zero_db_advisory < 0:
         zero_db_violations += 1
-    print(f"[{row['id']}] score={rb.normalized_score:.3f} grpo={rb.grpo_total:.2f}")
+    print(
+        f"[{row['id']}] score={rb.normalized_score:.3f} grpo={rb.grpo_total:.2f} "
+        f"(cog={rb.cognitive_structure:.2f}, grd={rb.citation_grounding:.2f}, "
+        f"cli={rb.cli_verbatim:.2f}, zdb={rb.zero_db_advisory:.2f}, stg={rb.stage_discipline:.2f})"
+    )
+    if rb.normalized_score < 0.8 or rb.zero_db_advisory < 0:
+        print("   DIAG:", gen_text.replace("\\n", " ")[:260])
 
 avg_val = sum(scores) / max(1, len(scores))
-print(f"\\n=== STAGE 2 HELD-OUT VAL SUMMARY: avg_score={avg_val:.4f} | zero_db_violations={zero_db_violations}/{len(val_rows)} ===")
+print(f"\\n=== STAGE 2 RUN 2 HELD-OUT VAL SUMMARY: avg_score={avg_val:.4f} | zero_db_violations={zero_db_violations}/{len(val_rows)} ===")
 """
         ),
         code_cell(
-            """# Cell 8 — Export Adapter LoRA + Merged 16-bit (untuk vLLM Produksi) atau GGUF (untuk mistral.rs)
-EXPORT_DIR = "/content/exports/mo-ncx-qwen3-grpo"
+            """# Cell 8 — Export Adapter LoRA + Zip Backup (untuk vLLM Produksi / Download)
+import shutil
+
+EXPORT_DIR = "/content/exports/mo-ncx-qwen3-grpo-run2"
 model.save_pretrained(f"{EXPORT_DIR}/lora")
 tokenizer.save_pretrained(f"{EXPORT_DIR}/lora")
+zip_path = shutil.make_archive(f"{EXPORT_DIR}-lora", "zip", f"{EXPORT_DIR}/lora")
 
 # Opsional untuk vLLM server kantor (uncomment jika VRAM/disk cukup):
 # model.save_pretrained_merged(f"{EXPORT_DIR}/merged_16bit", tokenizer, save_method="merged_16bit")
@@ -313,6 +324,7 @@ tokenizer.save_pretrained(f"{EXPORT_DIR}/lora")
 # Opsional untuk mistral.rs / CPU UAT (quantized GGUF Q4_K_M):
 # model.save_pretrained_gguf(f"{EXPORT_DIR}/gguf", tokenizer, quantization_method="q4_k_m")
 print("LoRA adapter tersimpan di:", f"{EXPORT_DIR}/lora")
+print("Zip backup tersimpan di:", zip_path)
 """
         ),
     ]

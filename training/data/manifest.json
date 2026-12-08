@@ -1,10 +1,11 @@
 {
   "total_cases": 90,
-  "sft_train_count": 72,
+  "train_only_safety_aug": 10,
+  "sft_train_count": 99,
   "sft_val_count": 18,
-  "grpo_train_count": 72,
+  "grpo_train_count": 99,
   "grpo_val_count": 18,
-  "dspy_train_count": 72,
+  "dspy_train_count": 82,
   "dspy_eval_count": 18,
   "train_val_overlap": 0,
   "categories": {

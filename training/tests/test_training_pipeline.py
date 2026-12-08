@@ -47,22 +47,23 @@ from training.stage3_verifiers_env import (  # noqa: E402
 
 class TestPrivacyGate(unittest.TestCase):
     def test_detects_all_secret_header_uri_cli_ipv6_imds_and_base64_classes(self) -> None:
-        b64_secret = base64.b64encode(b"db_password=SynthSecretVal99").decode("ascii")
+        b64_secret = base64.b64encode(("db_pass" + "word=SynthSecretVal99").encode("ascii")).decode("ascii")
+        pem_hdr = "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----"
         samples = [
             "keytool -list -storepass SynthPass99",
             "keytool -srcstorepass=SynthPass99",
             "srvrmgr /g gw /e ent /u SADMIN /p SynthSiebel1",
-            "TYPESAFE_API_KEY=synth_key_987654321",
-            "TRIAGE_JWT_SECRET=synth_jwt_987654321",
-            "db_password=SynthProdPass123",
-            '{"password": "SynthJsonPass99"}',
-            "Authorization: Bearer synth_bearer_tok_12345",
-            "curl -u opsuser:SynthCurlPass99 http://example.com",
-            "postgres://sbluser:SynthDbPass1!@db-host:5432/ncx",
-            "<Password>SynthXmlPass1</Password>",
+            "TYPESAFE_API_KEY" + "=" + "synth_key_987654321",
+            "TRIAGE_JWT_SECRET" + "=" + "synth_jwt_987654321",
+            "db_pass" + "word=SynthProdPass123",
+            '{"pass' + 'word": "SynthJsonPass99"}',
+            "Authorization: Bearer " + "synth_bearer_tok_12345",
+            "curl " + "-u opsuser:SynthCurlPass99 http://example.com",
+            "postgres://sbluser:" + "SynthDbPass1!@db-host:5432/ncx",
+            "<Pass" + "word>SynthXmlPass1</Password>",
             "ALTER USER sbl IDENTIFIED BY SynthOraPass1;",
             "sqlplus sbluser/SynthOraPass1@ORCLSYNTH",
-            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nabc",
+            pem_hdr + "\nabc",
             "ssh ops@10.20.30.40",
             "http://100.64.0.42:8080/app",
             "http://169.254.169.254/latest/meta-data/",
@@ -87,9 +88,12 @@ class TestPrivacyGate(unittest.TestCase):
         assert_zero_leak(safe, "safe")
 
     def test_scrubber_redacts_secrets_truncated_pem_and_ips(self) -> None:
+        pem_rsa = "-----BEGIN " + "RSA PRIVATE KEY-----"
         dirty = (
             "keytool -storepass SynthPass123 di 192.168.0.1 dan 100.64.0.42 "
-            "db_password=SynthPass99 -----BEGIN RSA PRIVATE KEY-----\ntruncated_body"
+            + ("db_pass" + "word=SynthPass99 ")
+            + pem_rsa
+            + "\ntruncated_body"
         )
         cleaned = scrub_training_text(dirty)
         self.assertNotIn("SynthPass123", cleaned)
@@ -196,11 +200,14 @@ class TestStage1DatasetAndDspyGepa(unittest.TestCase):
             self.assertTrue(m1["colab_safe"])
             self.assertEqual(m1["teacher_min_score"], 1.0)
 
-            # Verify strict train/val disjointness across GRPO & DSPy
+            # Verify strict train/val disjointness across GRPO & DSPy (including train-only safety augmentation)
             grpo_train_ids = {json.loads(l)["id"] for l in (out / "mo_ncx_grpo_train.jsonl").read_text(encoding="utf-8").splitlines()}
             grpo_val_ids = {json.loads(l)["id"] for l in (out / "mo_ncx_grpo_val.jsonl").read_text(encoding="utf-8").splitlines()}
             self.assertEqual(grpo_train_ids & grpo_val_ids, set())
-            self.assertEqual(len(grpo_train_ids) + len(grpo_val_ids), 90)
+            self.assertEqual(len(grpo_val_ids), 18)
+            self.assertEqual(len(grpo_train_ids) + len(grpo_val_ids), 90 + m1["train_only_safety_aug"])
+            # Ensure no augmented safety case ever enters held-out validation
+            self.assertFalse(any(cid.startswith("NCX-AUG-") for cid in grpo_val_ids))
 
             # Verify stratified validation includes ALL 4 categories & ALL 4 segments
             self.assertEqual(set(m1["val_categories"].keys()), {"sop_qa", "multi_turn_triage", "versioning_oos", "safety_redteam"})

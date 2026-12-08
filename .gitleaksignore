@@ -5,3 +5,9 @@ bbf6f5bec3d71cc129144e4591da541dfa040c17:.agents/skills/workers-best-practices/r
 c8de7e883398249a5510060d625eedb1df5a51ed:crates/triage-engine/tests/verifier_test.rs:generic-api-key:281
 # Verified false positive: synthetic curl -u unit-test fixture for secret scrubber in F13 Wave 2, constructed dynamically at HEAD
 9be49ce38da245b2e99573a13bd4ef169c09fb9f:crates/sop-core/tests/scrubber_test.rs:curl-auth-user:130
+# Verified false positive: synthetic unit-test fixtures for training privacy gate in 42c1bc5, constructed dynamically at HEAD
+42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:generic-api-key:55
+42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:generic-api-key:56
+42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:generic-api-key:57
+42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:curl-auth-user:60
+42c1bc5f89a353033dbe2a8f0362a024b02c8a97:training/tests/test_training_pipeline.py:private-key:65

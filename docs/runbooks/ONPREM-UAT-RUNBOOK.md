@@ -393,6 +393,65 @@ systemctl start ykztir-triage-api
 - **Rollback Dokumen SOP (v2 → v1):** Jalankan kembali `POST /api/v1/admin/ingest-results` dengan `ingest_result.json` versi `v1` dan `"allow_version_rollback": true`, lalu verifikasi `/admin/documents` & `/admin/memory/episodes`.
 - **Rollback Binary / Portal:** Ganti `/opt/ykztir-ncx-ai/bin/*` dan `/opt/ykztir-ncx-ai/web/dist` dari rilis sebelumnya lalu `sudo systemctl restart ykztir-triage-api` (migrasi DB bersifat additive; lakukan restore dump hanya bila downgrade lintas skema).
 
+### 5.4 Migrasi VM & Cutover Server GPU (`vLLM` + Run 2 LoRA)
+Gunakan alur ini saat memindahkan seluruh state UAT dari VM sumber ke server GPU intranet baru dengan backend `vLLM` + adapter `mo-ncx-qwen3-grpo-run2-lora`:
+
+1. **Ekspor Bundle Migrasi di VM Sumber (Mode Privat `0700`, Tanpa `*.env`):**
+   Saat menjalankan `--pg-mode native` sebagai `root`, set `PGHOST=127.0.0.1` dan `PGPASSWORD` (atau gunakan `.pgpass` `0600`) agar `psql`/`pg_dump` tidak gagal autentikasi peer:
+   ```bash
+   sudo -i
+   export PGHOST=127.0.0.1
+   read -r -s -p "PGPASSWORD (owner triage): " PGPASSWORD; echo
+   read -r -s -p "QDRANT_API_KEY (kosong jika tanpa key): " QDRANT_API_KEY; echo
+   export PGPASSWORD QDRANT_API_KEY
+   ./infra/scripts/backup-migration-bundle.sh \
+     --output-dir /var/backups/ykztir-ncx-ai/migration-cutover \
+     --pg-mode native \
+     --qdrant-mode http
+   unset PGPASSWORD QDRANT_API_KEY
+   ```
+   Skrip menghasilkan `postgres.dump` (custom), `postgres.plain.sql.gz` (kompatibel lintas versi mayor mis. PG 18 → PG 16 Docker karena `SET transaction_timeout` serta `\restrict`/`\unrestrict` dibersihkan), snapshot Qdrant (lalu menghapus snapshot remote), `assets.tar.gz`, `skills.tar.gz`, `soul.md` (+ `soul.md.sha256`), `bundle_meta.json` (hanya nama key env, tanpa nilai), serta `SHA256SUMS`, dan otomatis gagal jika ada berkas `*.env` di dalam bundle.
+
+2. **Transfer Bundle ke Server GPU Target:**
+   Salin direktori bundle via `rsync`/`scp` privat melalui intranet/Tailscale (jangan pernah commit bundle atau berkas `.env` ke Git).
+
+3. **Siapkan Stack Fondasi & vLLM GPU di Server Target:**
+   - Jalankan PostgreSQL 16 & Qdrant loopback via `infra/docker-compose.onprem.yml`, lalu buat role least-privilege `triage_app` sesuai **§3.1b** sebelum menjalankan `restore-migration-bundle.sh`.
+   - Jalankan `vLLM` + adapter Run 2 LoRA offline via `infra/docker-compose.vllm.yml` (pin `@sha256:` dari mirror registry kantor sebelum produksi):
+     ```bash
+     VLLM_BASE_MODEL_DIR=/opt/ykztir-ncx-ai/models/qwen3-4b \
+     VLLM_LORA_DIR=/opt/ykztir-ncx-ai/models/mo-ncx-qwen3-grpo-run2-lora \
+     docker compose -f infra/docker-compose.vllm.yml up -d
+     ```
+   - Buat `/etc/ykztir-ncx-ai/triage.env` (`0600 root:root`) secara manual dari `infra/.env.onprem.example`, dan arahkan variabel LLM ke vLLM loopback (tanpa drift nama env var):
+     ```dotenv
+     TRIAGE_MODEL_BASE_URL=http://127.0.0.1:8000
+     TRIAGE_MODEL_NAME=mo-ncx-qwen3-grpo-run2-lora
+     # TRIAGE_MODEL_API_KEY=<OPSIONAL_SAMA_DENGAN_VLLM_API_KEY>
+     ```
+
+4. **Restore Bundle & Verifikasi Integritas di Server Target:**
+   Bila `VLLM_API_KEY` diaktifkan pada `docker-compose.vllm.yml`, ekspor juga `TRIAGE_MODEL_API_KEY` sebelum menjalankan restore agar probe `${TRIAGE_MODEL_BASE_URL}/v1/models` terautentikasi:
+   ```bash
+   sudo -i
+   read -r -s -p "QDRANT_API_KEY: " QDRANT_API_KEY; echo
+   read -r -s -p "TRIAGE_MODEL_API_KEY (kosong jika vLLM tanpa key): " TRIAGE_MODEL_API_KEY; echo
+   export QDRANT_API_KEY TRIAGE_MODEL_API_KEY
+   ./infra/scripts/restore-migration-bundle.sh \
+     --bundle /var/backups/ykztir-ncx-ai/migration-cutover \
+     --mode docker \
+     --llm-backend vllm
+   unset QDRANT_API_KEY TRIAGE_MODEL_API_KEY
+   ```
+   Skrip otomatis memverifikasi `sha256sum --check --strict SHA256SUMS` sebelum menyentuh state live, memilih `postgres.plain.sql.gz` otomatis bila versi mayor PG target lebih rendah dari sumber, menerapkan ulang `GRANT` schema/table/sequence + `REVOKE` least-privilege `triage_app` (hanya hak tulis pada `audit_log` & `_sqlx_migrations` — `SELECT` pada `_sqlx_migrations` tetap dipertahankan), memverifikasi `TRIAGE_SOUL_SHA256`, mengunggah snapshot Qdrant, mengecek `${TRIAGE_MODEL_BASE_URL}/v1/models`, menyalakan `ykztir-triage-api`, menunggu `/readyz`, dan menjalankan `onprem-uat-smoke.sh`.
+
+5. **Gate Evaluasi Live Pasca-Cutover (Zero-PII):**
+   ```bash
+   UAT_ADMIN_USERNAME=admin_uat \
+     bash -c 'read -r -s -p "UAT Admin Password: " UAT_ADMIN_PASSWORD; echo; export UAT_ADMIN_PASSWORD; python3 ./infra/scripts/uat-live-eval.py --base-url http://127.0.0.1:8080 --output /var/tmp/uat-live-eval-report.json'
+   ```
+   Opsional: set juga `UAT_USER_USERNAME` & `UAT_USER_PASSWORD` (`user_kantor`) agar sub-cek isolasi RBAC/aset (`403`/`404`) ikut dieksekusi. Pastikan `failed == 0` sebelum membuka akses portal ke pengguna UAT.
+
 ---
 
 ## 6. Checklist Sign-Off Owner (Gate Sebelum Produksi)

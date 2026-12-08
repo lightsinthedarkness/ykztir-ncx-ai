@@ -1,0 +1,69 @@
+# On-Premises GPU Inference Stack: vLLM OpenAI-Compatible Server + Run 2 LoRA Adapter
+#
+# Target mapping in `/etc/ykztir-ncx-ai/triage.env` (zero env-var drift):
+#   TRIAGE_MODEL_BASE_URL=http://127.0.0.1:8000
+#   TRIAGE_MODEL_NAME=mo-ncx-qwen3-grpo-run2-lora
+#   TRIAGE_MODEL_API_KEY=<OPTIONAL_SAME_VALUE_AS_VLLM_API_KEY>
+#
+# Hardening & Offline Rules:
+# - Strictly loopback-only (`127.0.0.1:8000:8000`); never expose vLLM directly to LAN/WAN.
+# - Explicit pinned image tag (zero `:latest`). Before production cutover on the office
+#   registry mirror, pin by immutable digest: `vllm/vllm-openai:v0.8.5@sha256:<OFFICE_MIRROR_DIGEST>`.
+# - Offline-only HuggingFace / Transformers flags (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`).
+# - Base model and LoRA adapter directories are mounted read-only (`:ro`).
+# - Zero hardcoded secrets or host IPs.
+#
+# Usage:
+#   VLLM_BASE_MODEL_DIR=/opt/ykztir-ncx-ai/models/qwen3-4b \
+#   VLLM_LORA_DIR=/opt/ykztir-ncx-ai/models/mo-ncx-qwen3-grpo-run2-lora \
+#   docker compose -f infra/docker-compose.vllm.yml up -d
+
+services:
+  vllm:
+    # Pin immutable @sha256:<digest> from your office container mirror before production cutover.
+    image: vllm/vllm-openai:v0.8.5
+    container_name: ykztir-vllm
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+      VLLM_API_KEY: "${VLLM_API_KEY:-}"
+    volumes:
+      - "${VLLM_BASE_MODEL_DIR:?set host path to offline Qwen3-4B base model}:/models/qwen3-4b:ro"
+      - "${VLLM_LORA_DIR:?set host path to offline Run 2 LoRA adapter}:/adapters/mo-ncx-qwen3-grpo-run2-lora:ro"
+    command:
+      - "--model"
+      - "/models/qwen3-4b"
+      - "--served-model-name"
+      - "${VLLM_BASE_MODEL_NAME:-Qwen3-4B}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--enable-lora"
+      - "--max-lora-rank"
+      - "${VLLM_MAX_LORA_RANK:-64}"
+      - "--lora-modules"
+      - "${VLLM_LORA_NAME:-mo-ncx-qwen3-grpo-run2-lora}=/adapters/mo-ncx-qwen3-grpo-run2-lora"
+      - "--max-model-len"
+      - "${VLLM_MAX_MODEL_LEN:-8192}"
+      - "--gpu-memory-utilization"
+      - "${VLLM_GPU_MEM_UTIL:-0.85}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${VLLM_GPU_COUNT:-1}
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/health\", timeout=5)'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s

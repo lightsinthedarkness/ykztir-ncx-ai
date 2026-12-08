@@ -318,3 +318,18 @@
 ## 4. Next Steps
 1. **Execute On-Premises UAT Pilot (On Intranet UAT Host Only — Zero Production Deploy Without Explicit Owner Approval):** Follow [docs/runbooks/ONPREM-UAT-RUNBOOK.md](docs/runbooks/ONPREM-UAT-RUNBOOK.md) using [infra/docker-compose.onprem.yml](infra/docker-compose.onprem.yml), [infra/systemd/](infra/systemd/), and [infra/scripts/onprem-uat-smoke.sh](infra/scripts/onprem-uat-smoke.sh), ingest 5–10 anonymized real MO NCX SOP documents, and complete the UI/audit/backup-restore checklist.
 2. **Production Deployment (Requires Explicit Owner Approval):** Strictly gated on UAT sign-off and explicit written Owner approval per `AGENTS.md`.
+
+
+### Gap-Closure Milestone (`2026-12-09` — Portable VM Migration, GPU `vLLM` Cutover & Live UAT Eval)
+- **Delivered via 3-Subagent Pipeline (`gap-orchestrator` -> `gap-coder` -> `code-reviewer`):**
+  - `infra/scripts/backup-migration-bundle.sh`: `umask 077`, PG 18 -> PG 16/18 dual dump (`postgres.dump` + `postgres.plain.sql.gz` stripping `SET transaction_timeout` & `\restrict`/`\unrestrict`), Qdrant HTTP snapshot + remote `DELETE` cleanup (`env.*` stdin API key), assets/skills/`soul.md` + `bundle_meta.json` (key names only, zero `*.env` guard) + `SHA256SUMS`.
+  - `infra/scripts/restore-migration-bundle.sh`: `SHA256SUMS` pre-check, version-aware PG restore (`pg_restore --exit-on-error` or PG 16 plain SQL), `triage_app` `GRANT` + least-privilege `REVOKE` (preserving `SELECT` on `_sqlx_migrations`), `TRIAGE_SOUL_SHA256` lock check, Qdrant restore, `vLLM`/`mistralrs` readiness probe, and `onprem-uat-smoke.sh`.
+  - `infra/docker-compose.vllm.yml`: pinned `vllm/vllm-openai:v0.8.5`, loopback `127.0.0.1:8000:8000`, air-gapped `:ro` model + Run 2 LoRA mounts, `HF_HUB_OFFLINE=1`, `VLLM_NO_USAGE_STATS=1`, `DO_NOT_TRACK=1`, `--max-lora-rank ${VLLM_MAX_LORA_RANK:-64}`.
+  - `infra/scripts/uat-live-eval.py` + `training/tests/test_uat_live_eval.py`: stdlib-only Python 3 live UAT evaluator (4 segments, Zero-DB/PI refusals, asset auth isolation, audit hash-chain, guaranteed session close & logout, zero-PII JSON report).
+  - `docs/runbooks/ONPREM-UAT-RUNBOOK.md`: added §5.4 Migrasi VM & Cutover Server GPU.
+- **Observed Verification Evidence:**
+  - `code-reviewer` adversarial re-audit after fixing 1 CRITICAL, 2 HIGH, 5 MEDIUM, 3 LOW: **PASS**.
+  - `py -3 -m pytest training/tests/ -v`: **PASS** (`29 passed, 22 subtests passed in 2.56s`).
+  - `bash -n infra/scripts/backup-migration-bundle.sh` & `restore-migration-bundle.sh`: **PASS** (`exit 0`, LF line endings).
+  - `gitleaks detect --source . --redact --no-banner`: **PASS** (`0 leaks`).
+  - Live `lightvela-vm` dry-run of `backup-migration-bundle.sh --pg-mode native --qdrant-mode http`: **PASS** (`PG 18.6`, `sha256sum --check --strict SHA256SUMS` 9/9 `OK`, `tx_timeout_hits=0`, `restrict_hits=0`, `ENV_FILES_IN_BUNDLE=0`, remote snapshot deleted, temp dir cleaned; duplicate `560 MB` `bge-m3-onnx-int8` removed, disk `/` `72%` / `14G` free).

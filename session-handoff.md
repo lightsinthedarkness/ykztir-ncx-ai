@@ -1,24 +1,31 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-07T11:34:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **LIVE UAT PILOT ACTIVE ON `lightvela-vm` (`http://100.76.73.71:8080/app`, Tailscale-only) with live UAT feedback fix (`b49987c`) and Owner-approved Clean Conversational Chat + `BloopAI/vibe-kanban` Automation UI (`3e358b6`..`e16f29e`). Ready for Office UAT & real sanitized SOP document ingestion.**
-- **Active Branch:** `main` (`e16f29e` + handoff doc commit, clean working tree)
-- **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only):**
-  - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `ok`, `/readyz` `ready`)
-  - **Deployed Backend:** Patched `triage-api` (`b49987c`, `TRIAGE_LLM_ROUTER_ENABLED=false`, `TRIAGE_MODEL_ENABLE_THINKING=false` for fast CPU-only `Qwen3-1.7B` responses)
-  - **Deployed Frontend (`web/dist`):** Clean Conversational `Chat` (`/triage`) + `BloopAI/vibe-kanban`-inspired `Automation` (`/admin/board` with Quick-Trigger bar & Split AI Chat Pane) + 4-tab primary navbar (`Chat`, `Automation`, `Basis SOP`, `Audit Log`) + Vibe-Kanban monochrome/burnt-orange WCAG 2.2 AA theme tokens (`e16f29e`)
+- **Last Updated:** `2026-12-09T02:11:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **LIVE UAT PILOT ACTIVE ON `lightvela-vm` (`http://100.76.73.71:8080/app`, Tailscale-only) with 41/41 real MO NCX SOPs ingested, Run 2 fine-tuned `Qwen3-4B` GGUF (`avg_score=0.9867`, `0/18` Zero-DB violations) deployed live, and portable VM Migration + GPU `vLLM` Cutover + Live UAT Grounding Eval tooling verified.**
+- **Active Branch:** `main` (clean working tree, synced with `origin/main`)
+- **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM / `14G` free `72%`):**
+  - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`)
+  - **Active LLM:** `mo-ncx-qwen3-grpo-run2-q4_k_m.gguf` (`Qwen3-4B` Run 2 SFT+GRPO) via `ykztir-mistralrs` (rollback backup `max-seqs.conf.bak-qwen3-1.7b` intact; Production GPU LoRA adapter `mo-ncx-qwen3-grpo-run2-lora.zip` preserved on Google Drive `prabukost2@gmail.com`)
+  - **Knowledge Base:** `45` active SOP docs (`4` Domain Pack + `41` real MO NCX SOPs), `1,561` Qdrant `sop_chunks_v1` points, `2,910` screenshot assets in `pending_review`, `0` secret leaks
   - **Systemd Services (all `active`):** `ykztir-triage-api`, `ykztir-triage-automation`, `ykztir-mistralrs`, `ykztir-qdrant`, `postgresql`
-  - **UAT Accounts (credentials ONLY in `0600 root:root` `/etc/ykztir-ncx-ai/uat-smoke-creds.env` on `lightvela-vm`):** `uat_admin` (`admin_sop`), `uat_user` (`user_kantor`)
-- **Verified Gates (2026-12-07):**
-  - Rust: `config_test` `16/16`, `router_test` `14/14`, `clippy -D warnings`, release `triage-api` live 2-turn SSE test (`cannot update sblprd.s_inv_prof` + `di environment prod`, `T2=7s`, zero false refusal).
-  - Web: `typecheck` `0` err, `lint` `0` warn, `vitest` **27/27 suites / 298/298 tests** (`>= 80%` per-file), `build` (`2.50s`), `check:bundle` `OK largest=368453B`, `check:offline` `OK (19 files, 0 external hosts)`.
-  - Live Playwright E2E on `http://100.76.73.71:8080`: **5/5 PASS** (`workflows-and-kanban.spec.ts` + `offline-and-a11y.spec.ts`) + post-theme `axe-core` `0` serious/critical across 9 pages (`11.3s`).
-- **Blockers:** None.
-- **Files Updated Today:** `crates/triage-engine/src/{config,agent/agent_loop,api/state,api/mod,api/handlers/sessions,state/router,state/llm_router}.rs`, `crates/triage-engine/tests/router_test.rs`, `web/src/styles/tokens.css`, `web/src/components/{AppShell.tsx,AppShell.module.css}`, `web/src/features/triage/{GuidedEmptyState.tsx,TriageWorkspacePage.tsx,MessageList.tsx,ChatComposer.tsx,triage.module.css,components.test.tsx}`, `web/src/features/admin/{BoardAssistantPane.tsx,KanbanBoardPage.tsx,KanbanBoardPage.module.css,KanbanBoardPage.test.tsx}`, `web/src/app/routes.test.tsx`, `web/e2e/{offline-and-a11y,workflows-and-kanban,automation}.spec.ts`, `progress.md`, `session-handoff.md`.
+  - **Model Dedup:** Removed unused `560 MB` duplicate `/home/agentuser/ykztir-services/models/bge-m3-onnx-int8` (canonical copy at `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8`).
+- **Verified Gap-Closure Gates (`2026-12-09`):**
+  - **Multi-Agent Pipeline:** `gap-orchestrator` → `gap-coder` → independent `code-reviewer` (`REQUEST_CHANGES` 1 CRITICAL / 2 HIGH / 5 MEDIUM / 3 LOW → all fixed → re-audit **`PASS`**).
+  - **Local Verification:** `py -3 -m pytest training/tests/ -v` (**29 passed, 22 subtests passed**), `bash -n` exit `0` on `backup-migration-bundle.sh` & `restore-migration-bundle.sh`, `gitleaks detect --source . --redact --no-banner` (`0 leaks`).
+  - **Live `lightvela-vm` Backup Dry-Run:** `backup-migration-bundle.sh --pg-mode native --qdrant-mode http` exported PG 18.6 (`postgres.dump` + PG 16-safe `postgres.plain.sql.gz` with `tx_timeout_hits=0`, `restrict_hits=0`), Qdrant `sop_chunks_v1` snapshot (downloaded & remote snapshot deleted), `assets.tar.gz`, `skills.tar.gz`, `soul.md`, `bundle_meta.json` (key names only, `ENV_FILES_IN_BUNDLE=0`), and passed `sha256sum --check --strict SHA256SUMS` (**9/9 OK**); temp dry-run directory cleaned up.
+- **Blockers:** None for UAT. Full GPU inference speed (`TTFT <= 3.0s`) and Stage 3 online GPU RL await office GPU server (`vLLM` + `mo-ncx-qwen3-grpo-run2-lora.zip`).
+- **Files Added/Updated Today:**
+  - `infra/scripts/backup-migration-bundle.sh`
+  - `infra/scripts/restore-migration-bundle.sh`
+  - `infra/docker-compose.vllm.yml`
+  - `infra/scripts/uat-live-eval.py`
+  - `training/tests/test_uat_live_eval.py`
+  - `docs/runbooks/ONPREM-UAT-RUNBOOK.md` (§5.4 Migrasi VM & Cutover Server GPU)
+  - `progress.md`, `session-handoff.md`
 
 ---
 
 ## Recommended Next Step
-1. **Ingest Real Sanitized Office SOP Docs into UAT:** Upload/ingest real sanitized office SOP documents (e.g., `S_INV_PROF`, EBIS/RETAIL/WIBS troubleshooting SOPs) via `/opt/ykztir-ncx-ai/bin/sop-ingestion` + `/app/admin/documents` so `Chat` answers real office cases with grounded SOP citations.
-2. **Cut Optional `v1.0.0-uat-rc5` Release Tarball** if packaging today's router fix + Vibe-Kanban UI redesign for air-gapped on-prem handoff.
-3. **Production Deployment:** Strictly gated on UAT sign-off and explicit written Owner approval per `AGENTS.md`.
+1. **Execute Gate `T10` (Human UAT & Asset Review):** Admin SOP MO NCX reviews & approves SOP screenshot assets at `http://100.76.73.71:8080/app/admin/assets` and validates live responses across `EBIS`/`RETAIL`/`WIBS`/`GENERAL`.
+2. **When Office GPU Server Is Ready:** Follow `docs/runbooks/ONPREM-UAT-RUNBOOK.md` §5.4 (`backup-migration-bundle.sh` → `docker-compose.vllm.yml` with `mo-ncx-qwen3-grpo-run2-lora.zip` → `restore-migration-bundle.sh` → `uat-live-eval.py`).
+3. **Production Go-Live:** Strictly gated on `T10` UAT sign-off and explicit written Owner approval per `AGENTS.md`.

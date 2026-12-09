@@ -490,6 +490,18 @@ impl TokenSink for EmitterTokenSink<'_> {
     }
 }
 
+fn is_deterministic_slot_handoff(role: &str, content: &str) -> bool {
+    if role != "assistant" {
+        return false;
+    }
+    let trimmed = content.trim_start();
+    trimmed.starts_with("Konteks lengkap (")
+        || trimmed.starts_with("Konteks sudah lengkap.")
+        || trimmed.starts_with("Slot lengkap.")
+        || trimmed.starts_with("Slot yang masih perlu dilengkapi:")
+        || (trimmed.starts_with("Baik, ") && trimmed.contains("sudah tercatat."))
+}
+
 async fn conversation_history(
     state: &ApiState,
     session_id: Uuid,
@@ -500,6 +512,7 @@ async fn conversation_history(
     Ok(messages[start..]
         .iter()
         .enumerate()
+        .filter(|(_, message)| !is_deterministic_slot_handoff(&message.role, &message.content))
         .map(|(offset, message)| ConversationTurn {
             turn_index: u32::try_from(start + offset + 1).unwrap_or(u32::MAX),
             stage,

@@ -343,3 +343,16 @@
 - **Hardware/Policy Blockers Remaining (Honestly Unverified Live):**
   - `infra/docker-compose.vllm.yml`: YAML parsed cleanly (`services=['vllm']`), awaiting NVIDIA GPU server for live GPU runtime & office registry `@sha256:` digest pin.
   - Gate `T10`: Human UAT & screenshot asset curation (`2,910` assets at `http://100.76.73.71:8080/app/admin/assets`) + written Owner Go-Live sign-off.
+
+### Chat Triage UX & CPU `llama.cpp` Stabilization Milestone (`2026-12-09`, `06e3b97`..`9cca81b`)
+- **CPU Inference Switch (`lightvela-vm`):** Replaced `ykztir-mistralrs` with `ykztir-llamacpp.service` (`ggml-org/llama.cpp` pure-CPU AVX-512 `b13097`, `--ctx-size 8192 --threads 2 --cache-reuse 256 --flash-attn auto --reasoning off --no-webui`) running `Qwen3-1.7B-Q8_0.gguf` for timeout-free 2-vCPU UAT (`mo-ncx-qwen3-grpo-run2-q4_k_m.gguf` preserved on disk & LoRA `.zip` on Google Drive for office GPU `vLLM`); `TRIAGE_SELF_RAG_VERIFIER_ENABLED=false` on CPU UAT so answers stream in 1 pass.
+- **Chat UX & Grounding Fixes (`crates/triage-engine/src/api/handlers/sessions.rs`, `agent/agent_loop.rs`, `tests/triage_live_test.rs`):**
+  - Instant (`0.01s`) context-aware `missing_prompt` during `INTERVIEW` (acknowledges filled slots, explicitly lists `Prod, Cons, atau SIT/UAT` and `EBIS, RETAIL, WIBS, atau GENERAL`, never re-asks answered slots).
+  - Removed redundant `"ketik lanjut"` turn: `INTERVIEW` transitions directly into Hybrid SOP retrieval & `CONFIRM` on the same turn once all 3 slots are complete.
+  - Bounded SOP chunk prompt framing (`900` chars/chunk, `2,200` chars/turn), disabled redundant tool-call loops on grounded `CONFIRM` turns, filtered deterministic slot handoffs from LLM `conversation_history` (zero echo), and forbade false `"Tidak ada SOP yang cocok"` when `<sop_chunk>` is present.
+- **Observed Verification Evidence:**
+  - `cargo fmt -p triage-engine -- --check --config newline_style=Auto`, `cargo clippy -p triage-engine --all-targets -- -D warnings`, `cargo test -p triage-engine --lib` (`29/29`), `cargo test -p triage-engine --test agent_loop_test` (`13/13`): **PASS**.
+  - Live 3/3 real MO NCX SOP chat verification on `lightvela-vm`: direct 1-turn `EBIS` `"kenapa change data di prod gagal ?"` (`31.5s`, `5` citations), 2-turn `"kenapa change data gagal ?"` -> `"prod"` (`0.01s` + `31.5s`, `5` citations), 1-turn `EBIS` `Total OTC not same with Termin Value` (`77.2s`, `5` citations) — **3/3 PASS** (`0` timeouts, `0` echoes, `0` false `NoSopMatch`).
+  - `gitleaks detect --source . --redact --no-banner`: **PASS** (`228 commits scanned — no leaks found`).
+- **UAT Content Finding:** `SOP USER (4) - Order Management (AO).pptx` (tagged `GENERAL`) outranked `EBIS` `01 Activation Agreement v1.pdf` / `SOP Account & QAO` on `"order ao di ebis prod"`; logged for Admin SOP curation & feedback -> Kanban evaluation workflow.
+- **Next Focus:** Kanban / Automation (`/app/admin/board`) testing & review.

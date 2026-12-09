@@ -556,7 +556,9 @@ When an active SOP chunk includes a command block, preserve any CLI or SQL code 
         }
         (TriageStage::Confirm, true, _) => {
             "<turn_guidance stage=\"CONFIRM\">\n\
-SOP chunks have now been retrieved. Answer the user's actual question directly in clear Bahasa Indonesia (under 180 words unless quoting a verbatim command block) by explaining the root causes, rules, and concrete troubleshooting steps from the content inside `<sop_chunk>`. \
+CRITICAL: Relevant active SOP chunks WERE matched and are provided above inside `<sop_chunk>`. \
+NEVER say \"Tidak ada SOP yang cocok\" or \"SOP Gap\" when `<sop_chunk>` is present! \
+Answer the user's actual question directly in clear Bahasa Indonesia (under 180 words unless quoting a verbatim command block) by explaining the root causes, restrictions, rules, and concrete troubleshooting steps from the content inside `<sop_chunk>`. \
 Do NOT merely list SOP filenames without explaining the answer from their content, and do NOT repeat slot-collection messages. \
 NEVER invent CLI commands, SQL queries, page numbers, or SOP version numbers (even if a tool name is mentioned generally in segment skills) that do not appear verbatim in the retrieved SOP chunks. \
 When an active SOP chunk includes a command block, preserve any CLI or SQL code block verbatim (keeping placeholders like <ALIAS_NAME> or <GATEWAY_ALIAS> unchanged) and explicitly state that it is a manual advisory reference only (AI does not execute it). \

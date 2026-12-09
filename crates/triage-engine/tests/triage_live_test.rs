@@ -621,25 +621,11 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
     let events = sse_events(&String::from_utf8(bytes).expect("sse"));
     assert_eq!(
         event_shape(&events),
-        vec!["stage", "slots", "token", "done"]
-    );
-    assert_turn_events(&events, "ANALYZE");
-    assert_eq!(event_data(&events, "stage")["previous_stage"], "INTERVIEW");
-
-    let bytes = post_turn(
-        &app,
-        &engineer_token,
-        grounded_session,
-        "error ORA-00942 masih muncul saat membuka workflow EBIS di production",
-    )
-    .await;
-    let events = sse_events(&String::from_utf8(bytes).expect("sse"));
-    assert_eq!(
-        event_shape(&events),
         vec!["stage", "slots", "token", "citations", "done"],
         "the grounded turn must not fail: {events:?}"
     );
     assert_turn_events(&events, "CONFIRM");
+    assert_eq!(event_data(&events, "stage")["previous_stage"], "INTERVIEW");
     let citations = event_data(&events, "citations");
     assert_eq!(citations["status"], "matched");
     let hits = citations["hits"].as_array().expect("citation hits");
@@ -677,19 +663,9 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
 
     // ---------------------------------------------------------------- NoSopMatch -> SOP gap
     let gap_session = create_session(&app, &engineer_token, "RETAIL").await;
-    let bytes = post_turn(
-        &app,
-        &engineer_token,
-        gap_session,
-        "di production retail, jadwal cuti tahunan karyawan dan pengajuan izin sakit",
-    )
-    .await;
-    assert_turn_events(
-        &sse_events(&String::from_utf8(bytes).expect("sse")),
-        "ANALYZE",
+    let gap_query = format!(
+        "di production retail, jadwal cuti tahunan karyawan dan pengajuan izin sakit ref {tag}"
     );
-
-    let gap_query = format!("lanjut analisis jadwal cuti tahunan karyawan ref {tag}");
     let bytes = post_turn(&app, &engineer_token, gap_session, &gap_query).await;
     let events = sse_events(&String::from_utf8(bytes).expect("sse"));
     assert_turn_events(&events, "CONFIRM");

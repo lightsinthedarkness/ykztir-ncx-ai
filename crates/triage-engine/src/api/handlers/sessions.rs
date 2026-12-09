@@ -910,109 +910,87 @@ async fn run_turn(
             reply = refusal_reply(refusal);
         } else {
             match triage.stage {
-                TriageStage::Interview => {
+                TriageStage::Interview | TriageStage::Analyze => {
                     let mut slots = triage.slots.clone();
                     slots.apply(&decision.patch);
                     machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
-                    reply = if triage.stage == TriageStage::Analyze {
-                        let seg_label = triage
-                            .slots
-                            .segment
-                            .map(|s| match s {
-                                sop_core::SopSegment::Ebis => "EBIS",
-                                sop_core::SopSegment::Retail => "RETAIL",
-                                sop_core::SopSegment::Wibs => "WIBS",
-                                sop_core::SopSegment::General => "GENERAL",
+                    if triage.stage == TriageStage::Interview {
+                        reply = missing_prompt(&triage);
+                    } else {
+                        // Slots are complete (either already in ANALYZE or just transitioned
+                        // from INTERVIEW -> ANALYZE): immediately run SOP retrieval on this
+                        // exact turn without forcing an extra "ketik lanjut" turn.
+                        let retrieval_query = build_retrieval_query(&triage.slots, &content);
+                        let retrieval_started = std::time::Instant::now();
+                        let mut retrieval_span = parent_cx.as_ref().map(|cx| {
+                            opentelemetry::global::tracer("triage-engine")
+                                .start_with_context("retrieval.hybrid", cx)
+                        });
+                        let outcome = match retrieval
+                            .for_turn(TurnQuery {
+                                principal,
+                                query: &retrieval_query,
+                                segment: triage.slots.segment,
+                                source_type: None,
+                                include_inactive: false,
+                                top_k: DEFAULT_TURN_TOP_K,
+                                session_id: Some(session.session_id),
+                                now,
                             })
-                            .unwrap_or("GENERAL");
-                        let env_label = triage
-                            .slots
-                            .environment
-                            .map(|e| e.as_str().to_uppercase())
-                            .unwrap_or_else(|| "PROD".to_string());
-                        format!(
-                            "Konteks lengkap (segmen **{seg_label}**, environment **{env_label}**). Silakan kirim detail pesan error atau ketik **lanjut** untuk langsung mencari langkah di SOP."
-                        )
-                    } else {
-                        missing_prompt(&triage)
-                    };
-                }
-                TriageStage::Analyze => {
-                    let mut slots = triage.slots.clone();
-                    slots.apply(&decision.patch);
-                    machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
-                    // Slot sudah diperbarui: gabungkan symptom/component yang terkumpul
-                    // dengan pesan turn ini sebelum retrieval.
-                    let retrieval_query = build_retrieval_query(&triage.slots, &content);
-                    let retrieval_started = std::time::Instant::now();
-                    let mut retrieval_span = parent_cx.as_ref().map(|cx| {
-                        opentelemetry::global::tracer("triage-engine")
-                            .start_with_context("retrieval.hybrid", cx)
-                    });
-                    let outcome = match retrieval
-                        .for_turn(TurnQuery {
-                            principal,
-                            query: &retrieval_query,
-                            segment: triage.slots.segment,
-                            source_type: None,
-                            include_inactive: false,
-                            top_k: DEFAULT_TURN_TOP_K,
-                            session_id: Some(session.session_id),
-                            now,
-                        })
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(err) => {
-                            let elapsed = u64::try_from(retrieval_started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX);
-                            finish_child_span_error(&mut retrieval_span, &err, elapsed);
-                            return Err(err);
-                        }
-                    };
-                    if let Some(mut span) = retrieval_span.take() {
-                        let status = if outcome.is_match() {
-                            "matched"
-                        } else {
-                            "no_sop_match"
+                            .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(err) => {
+                                let elapsed = u64::try_from(retrieval_started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                                finish_child_span_error(&mut retrieval_span, &err, elapsed);
+                                return Err(err);
+                            }
                         };
-                        attach_span_attributes(
-                            &mut span,
-                            crate::telemetry::retrieval_span_attributes(
-                                status,
-                                outcome.citations.len(),
-                                u64::try_from(retrieval_started.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX),
-                            ),
-                        );
-                        span.end();
-                    }
-                    machine.apply(
-                        &mut triage,
-                        StageSignal::RetrievalDone {
-                            matched: outcome.is_match(),
-                            citations: outcome.citations.clone(),
-                            gap: outcome.recorded_gap.clone(),
-                        },
-                    )?;
-                    citations = triage.citations.clone();
-                    prompt_chunks = outcome.prompt_chunks.clone();
-                    retrieval_status = Some(
-                        if outcome.is_match() {
-                            "matched"
-                        } else {
-                            "no_sop_match"
+                        if let Some(mut span) = retrieval_span.take() {
+                            let status = if outcome.is_match() {
+                                "matched"
+                            } else {
+                                "no_sop_match"
+                            };
+                            attach_span_attributes(
+                                &mut span,
+                                crate::telemetry::retrieval_span_attributes(
+                                    status,
+                                    outcome.citations.len(),
+                                    u64::try_from(retrieval_started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                ),
+                            );
+                            span.end();
                         }
-                        .to_string(),
-                    );
-                    reply = if outcome.is_match() {
-                        format!(
-                            "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
-                            citations.len()
-                        )
-                    } else {
-                        "Tidak ada SOP yang cocok; saya siapkan handover note.".to_string()
-                    };
+                        machine.apply(
+                            &mut triage,
+                            StageSignal::RetrievalDone {
+                                matched: outcome.is_match(),
+                                citations: outcome.citations.clone(),
+                                gap: outcome.recorded_gap.clone(),
+                            },
+                        )?;
+                        citations = triage.citations.clone();
+                        prompt_chunks = outcome.prompt_chunks.clone();
+                        retrieval_status = Some(
+                            if outcome.is_match() {
+                                "matched"
+                            } else {
+                                "no_sop_match"
+                            }
+                            .to_string(),
+                        );
+                        reply = if outcome.is_match() {
+                            format!(
+                                "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
+                                citations.len()
+                            )
+                        } else {
+                            "Tidak ada SOP yang cocok; saya siapkan handover note.".to_string()
+                        };
+                    }
                 }
                 TriageStage::Confirm => {
                     // Read the analysis stored on the last ANALYZE turn instead of querying
@@ -1138,7 +1116,7 @@ async fn run_turn(
         if decision.refusal.is_none() && !skip_llm && state.model().is_some() {
             let verifier = state.grounding_verifier();
             let should_verify = verifier.is_some()
-                && ((previous_stage == TriageStage::Analyze
+                && ((matches!(previous_stage, TriageStage::Interview | TriageStage::Analyze)
                     && triage.stage == TriageStage::Confirm
                     && !prompt_chunks.is_empty())
                     || (previous_stage == TriageStage::Confirm
@@ -1192,7 +1170,7 @@ async fn run_turn(
             // ANALYZE -> CONFIRM turn, disable redundant tool schemas so small local models
             // answer directly from the grounded SOP chunks in one pass instead of looping on
             // extra `search_sop` tool calls until wall-clock timeout.
-            let tools_disabled = previous_stage == TriageStage::Interview
+            let tools_disabled = triage.stage == TriageStage::Interview
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
                 || (triage.stage == TriageStage::Confirm && !input.chunks.is_empty());
             let (outcome, streamed) = match run_agent_turn(

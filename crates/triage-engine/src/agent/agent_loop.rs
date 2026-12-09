@@ -518,8 +518,12 @@ fn stage_guidance_for(stage: TriageStage, has_chunks: bool, has_citations: bool)
     match (stage, has_chunks, has_citations) {
         (TriageStage::Interview, _, _) => {
             "<turn_guidance stage=\"INTERVIEW\">\n\
-No SOP has been retrieved yet. Ask concisely in Bahasa Indonesia (1-3 short sentences) only for the missing context slots; \
-do NOT invent SOP steps, SOP versions, or CLI/SQL commands.\n\
+No SOP has been retrieved yet. Respond naturally in Bahasa Indonesia (1-3 short sentences) like a helpful senior MO NCX engineer: \
+briefly acknowledge what the user already shared, then ask clearly for only the missing context slots. \
+If `environment` is missing, explicitly mention the valid environment choices (Prod, Cons, atau SIT/UAT) — never ask a vague \"lingkungan\" without examples. \
+If `segment` is missing, mention EBIS, RETAIL, WIBS, atau GENERAL. \
+NEVER repeat the exact same sentence from your previous turn; if the user's last reply did not fill the missing slot (for example, they repeated the segment name), acknowledge it politely and clarify what specific detail is still needed. \
+Do NOT invent SOP steps, SOP versions, or CLI/SQL commands yet.\n\
 </turn_guidance>"
         }
         (TriageStage::Analyze, false, _) => {

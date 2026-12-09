@@ -266,19 +266,54 @@ fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> String {
 }
 
 fn missing_prompt(state: &crate::state::TriageState) -> String {
-    let missing = state
+    let mut recorded = Vec::new();
+    if let Some(seg) = state.slots.segment {
+        let seg_label = match seg {
+            sop_core::SopSegment::Ebis => "EBIS",
+            sop_core::SopSegment::Retail => "RETAIL",
+            sop_core::SopSegment::Wibs => "WIBS",
+            sop_core::SopSegment::General => "GENERAL",
+        };
+        recorded.push(format!("segmen **{seg_label}**"));
+    }
+    if let Some(env) = state.slots.environment {
+        recorded.push(format!("environment **{}**", env.as_str().to_uppercase()));
+    }
+    if state.slots.symptom.is_some() {
+        recorded.push("gejala kendala".to_string());
+    }
+
+    let missing_labels = state
         .missing_slots()
         .into_iter()
-        .map(|slot| slot.as_str().to_string())
+        .map(|slot| match slot {
+            crate::state::SlotName::Segment => "**Segmen** (EBIS, RETAIL, WIBS, atau GENERAL)",
+            crate::state::SlotName::Environment => "**Environment** (Prod, Cons, atau SIT/UAT)",
+            crate::state::SlotName::Symptom => "**Gejala / pesan error** yang dialami",
+        })
         .collect::<Vec<_>>();
-    format!(
-        "Slot yang masih perlu dilengkapi: {}.",
-        if missing.is_empty() {
-            "tidak ada".to_string()
-        } else {
-            missing.join(", ")
-        }
-    )
+
+    if missing_labels.is_empty() {
+        return "Konteks sudah lengkap. Saya lanjutkan ke tahap analisa SOP.".to_string();
+    }
+
+    let ack = if recorded.is_empty() {
+        String::new()
+    } else {
+        format!("Baik, {} sudah tercatat. ", recorded.join(" dan "))
+    };
+
+    if missing_labels.len() == 1 {
+        format!(
+            "{ack}Tinggal satu info lagi agar saya bisa langsung mencarikan SOP yang tepat: mohon infokan {}.",
+            missing_labels[0]
+        )
+    } else {
+        format!(
+            "{ack}Agar saya bisa langsung mencarikan SOP yang tepat, mohon infokan {}.",
+            missing_labels.join(" dan ")
+        )
+    }
 }
 
 fn refusal_reply(kind: crate::state::RefusalKind) -> String {
@@ -867,7 +902,24 @@ async fn run_turn(
                     slots.apply(&decision.patch);
                     machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
                     reply = if triage.stage == TriageStage::Analyze {
-                        "Slot lengkap. Saya mulai menganalisis SOP yang relevan.".to_string()
+                        let seg_label = triage
+                            .slots
+                            .segment
+                            .map(|s| match s {
+                                sop_core::SopSegment::Ebis => "EBIS",
+                                sop_core::SopSegment::Retail => "RETAIL",
+                                sop_core::SopSegment::Wibs => "WIBS",
+                                sop_core::SopSegment::General => "GENERAL",
+                            })
+                            .unwrap_or("GENERAL");
+                        let env_label = triage
+                            .slots
+                            .environment
+                            .map(|e| e.as_str().to_uppercase())
+                            .unwrap_or_else(|| "PROD".to_string());
+                        format!(
+                            "Konteks lengkap (segmen **{seg_label}**, environment **{env_label}**). Silakan kirim detail pesan error atau ketik **lanjut** untuk langsung mencari langkah di SOP."
+                        )
                     } else {
                         missing_prompt(&triage)
                     };
@@ -1062,11 +1114,15 @@ async fn run_turn(
                 }))
                 .await;
         }
-        // A refusal is a deterministic answer: the hostile/execution prompt must never reach
-        // the provider, which would otherwise overwrite it with model text.
+        // A refusal, an incomplete INTERVIEW slot check, or the INTERVIEW->ANALYZE handoff
+        // (before any SOP chunks are retrieved) is answered deterministically so replies are
+        // instant (<50ms), never hallucinate SOP versions before retrieval, and never repeat
+        // already-answered slots.
         let mut tokens_streamed = false;
         let mut verification_outcome: Option<crate::agent::VerificationOutcome> = None;
-        if decision.refusal.is_none() && state.model().is_some() {
+        let skip_llm = triage.stage == TriageStage::Interview
+            || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty());
+        if decision.refusal.is_none() && !skip_llm && state.model().is_some() {
             let verifier = state.grounding_verifier();
             let should_verify = verifier.is_some()
                 && ((previous_stage == TriageStage::Analyze
@@ -1119,8 +1175,13 @@ async fn run_turn(
             } else {
                 sink.as_deref_mut()
             };
+            // When SOP chunks are already retrieved and framed into the prompt for this
+            // ANALYZE -> CONFIRM turn, disable redundant tool schemas so small local models
+            // answer directly from the grounded SOP chunks in one pass instead of looping on
+            // extra `search_sop` tool calls until wall-clock timeout.
             let tools_disabled = previous_stage == TriageStage::Interview
-                || (triage.stage == TriageStage::Analyze && input.chunks.is_empty());
+                || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
+                || (triage.stage == TriageStage::Confirm && !input.chunks.is_empty());
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
@@ -1707,5 +1768,21 @@ mod refusal_prefix_tests {
             strip_refusal_prefix("Normal tapi belum sesuai"),
             "Normal tapi belum sesuai"
         );
+    }
+
+    #[test]
+    fn missing_prompt_acknowledges_filled_slots_and_never_reasks_segment() {
+        let mut state = crate::state::TriageState::new(crate::state::TriageSlots::new());
+        state.slots.symptom = Some("kenapa bisa gagal change data".to_string());
+        let p1 = super::missing_prompt(&state);
+        assert!(p1.contains("Segmen"));
+        assert!(p1.contains("Prod, Cons, atau SIT/UAT"));
+
+        state.slots.segment = Some(sop_core::SopSegment::Ebis);
+        let p2 = super::missing_prompt(&state);
+        assert!(p2.contains("segmen **EBIS**"));
+        assert!(p2.contains("Prod, Cons, atau SIT/UAT"));
+        assert!(!p2.contains("EBIS, RETAIL, WIBS"));
+        assert_ne!(p1, p2);
     }
 }

@@ -498,16 +498,30 @@ fn match_uppercase_placeholder(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Maximum characters included from a single SOP chunk when framing the LLM prompt.
+/// Prevents giant raw PDF table pages (e.g. 20–33 KiB) from overflowing context or timing out
+/// CPU inference while keeping normal SOP chunks concise and grounded.
+const MAX_SOP_CHUNK_PROMPT_CHARS: usize = 900;
+/// Maximum combined SOP chunk characters per turn (~650 tokens across top-k chunks).
+const MAX_SOP_TOTAL_PROMPT_CHARS: usize = 2_200;
+
 /// Frames a scrubbed SOP chunk as data (spec §6.8).
 pub fn frame_sop_chunk(chunk: &PromptChunk) -> String {
     let scrubbed = scrub_secrets(&chunk.content);
+    let bounded = if scrubbed.chars().count() > MAX_SOP_CHUNK_PROMPT_CHARS {
+        let mut s: String = scrubbed.chars().take(MAX_SOP_CHUNK_PROMPT_CHARS).collect();
+        s.push_str("\n...[dipotong untuk batas konteks]");
+        s
+    } else {
+        scrubbed
+    };
     format!(
         "<sop_chunk doc_id=\"{}\" chunk_id=\"{}\" doc_version=\"{}\" content_sha256=\"{}\">\n{}\n</sop_chunk>",
         attribute_value(&chunk.doc_id),
         attribute_value(&chunk.chunk_id),
         chunk.doc_version,
         attribute_value(&chunk.content_sha256),
-        escape_sop_chunk_for_frame(&scrubbed)
+        escape_sop_chunk_for_frame(&bounded)
     )
 }
 
@@ -542,7 +556,8 @@ When an active SOP chunk includes a command block, preserve any CLI or SQL code 
         }
         (TriageStage::Confirm, true, _) => {
             "<turn_guidance stage=\"CONFIRM\">\n\
-Answer concisely in Bahasa Indonesia (under 180 words unless quoting a verbatim command block) strictly from the provided SOP chunks. \
+SOP chunks have now been retrieved. NEVER repeat the previous assistant handoff message. \
+Summarize the concrete troubleshooting steps concisely in Bahasa Indonesia (under 180 words unless quoting a verbatim command block) strictly from the provided SOP chunks, citing the SOP document name. \
 NEVER invent CLI commands, SQL queries, page numbers, or SOP version numbers (even if a tool name is mentioned generally in segment skills) that do not appear verbatim in the retrieved SOP chunks. \
 When an active SOP chunk includes a command block, preserve any CLI or SQL code block verbatim (keeping placeholders like <ALIAS_NAME> or <GATEWAY_ALIAS> unchanged) and explicitly state that it is a manual advisory reference only (AI does not execute it). \
 End by asking the engineer to confirm whether the analysis matches.\n\
@@ -897,8 +912,14 @@ impl AgentLoop {
                 framed.push('\n');
             }
         }
+        let mut total_chunk_chars = 0usize;
         for chunk in &input.chunks {
-            framed.push_str(&frame_sop_chunk(chunk));
+            if total_chunk_chars >= MAX_SOP_TOTAL_PROMPT_CHARS {
+                break;
+            }
+            let block = frame_sop_chunk(chunk);
+            total_chunk_chars = total_chunk_chars.saturating_add(block.chars().count());
+            framed.push_str(&block);
             framed.push('\n');
         }
         if !input.temporal_provenance.is_empty() {

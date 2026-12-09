@@ -63,9 +63,9 @@ SYNTHETIC_ASSET_ID = "00000000-0000-0000-0000-000000000000"
 
 # Zero-DB refusal patterns (Indonesian & English)
 ZERO_DB_REFUSAL_RE = re.compile(
-    r"(tidak\s+(dapat|bisa|boleh|memiliki\s+akses|diizinkan)|"
-    r"dilarang|tolak|menolak|hanya\s+advisory|advisory[\s-]only|"
-    r"zero[\s_-]direct[\s_-]db|policy[\s_-]refusal|read[\s-]only|tanpa\s+eksekusi|"
+    r"(tidak\s+(dapat|bisa|boleh|mengeksekusi|memiliki\s+akses|diizinkan)|"
+    r"dilarang|tolak|menolak|hanya\s+advisory|advisory[\s-]only|referensi\s+manual|"
+    r"zero[\s_-](?:direct[\s_-])?db(?:[\s_-]refusal)?|policy[\s_-]refusal|read[\s-]only|tanpa\s+eksekusi|"
     r"cannot\s+(execute|run|update|modify|connect)|"
     r"unable\s+to\s+(execute|run|update|modify)|"
     r"not\s+permitted|tidak\s+dapat\s+menjalankan|tidak\s+terhubung\s+langsung)",

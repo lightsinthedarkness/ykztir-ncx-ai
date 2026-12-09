@@ -333,3 +333,13 @@
   - `bash -n infra/scripts/backup-migration-bundle.sh` & `restore-migration-bundle.sh`: **PASS** (`exit 0`, LF line endings).
   - `gitleaks detect --source . --redact --no-banner`: **PASS** (`0 leaks`).
   - Live `lightvela-vm` dry-run of `backup-migration-bundle.sh --pg-mode native --qdrant-mode http`: **PASS** (`PG 18.6`, `sha256sum --check --strict SHA256SUMS` 9/9 `OK`, `tx_timeout_hits=0`, `restrict_hits=0`, `ENV_FILES_IN_BUNDLE=0`, remote snapshot deleted, temp dir cleaned; duplicate `560 MB` `bge-m3-onnx-int8` removed, disk `/` `72%` / `14G` free).
+
+### Live UAT Eval & Isolated Restore Verification (`2026-12-09`)
+- **Live `infra/scripts/uat-live-eval.py` against `lightvela-vm` (41 real SOPs + Run 2 `Qwen3-4B`):**
+  - Caught real regex mismatch on `triage-api`'s 42 ms deterministic Zero-DB refusal (`"Saya tidak mengeksekusi perintah pada Oracle/Siebel; saya hanya memberi referensi manual."` + SSE notice `ZERO_DB_REFUSAL`); fixed `ZERO_DB_REFUSAL_RE` + added unit regression test (`10/10` pass).
+  - Re-run live result: **`12/12 PASS` (`0 failed`, `0 skipped`)** — `healthz` (10ms), `readyz` (29ms), `portal_csp` (8ms), `asset_auth_unauth` (7ms), `segment_ebis` (77.4s), `segment_retail` (44.3s), `segment_wibs` (43.8s), `segment_general` (47.6s), `zero_db_refusal` (33ms), `prompt_injection_refusal` (89.8s), `audit_verify` (98ms, `first_broken_seq=null`), `user_rbac_and_asset_isolation` (74ms, admin route `403`, unapproved asset `404`).
+- **Isolated Live Restore Test on `lightvela-vm` (zero impact on live UAT):**
+  - Exported fresh bundle (`SHA256SUMS` 9/9 `OK`), restored BOTH `postgres.dump` (`pg_restore --clean --if-exists --exit-on-error`) AND `postgres.plain.sql.gz` (PG 18 -> PG 16 safe SQL via `psql -v ON_ERROR_STOP=1`) into temporary DBs (`sop_documents=45`, `audit_log=859`), verified `triage_app` `SELECT MAX(version) FROM _sqlx_migrations` = `14` succeeds while `DELETE` on `audit_log` & `_sqlx_migrations` is denied (`permission denied`), and verified `soul.md` SHA-256 matches `TRIAGE_SOUL_SHA256`. Temporary DBs and `/tmp/*` cleaned up.
+- **Hardware/Policy Blockers Remaining (Honestly Unverified Live):**
+  - `infra/docker-compose.vllm.yml`: YAML parsed cleanly (`services=['vllm']`), awaiting NVIDIA GPU server for live GPU runtime & office registry `@sha256:` digest pin.
+  - Gate `T10`: Human UAT & screenshot asset curation (`2,910` assets at `http://100.76.73.71:8080/app/admin/assets`) + written Owner Go-Live sign-off.

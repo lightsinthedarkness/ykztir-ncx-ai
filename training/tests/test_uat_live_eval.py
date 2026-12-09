@@ -83,6 +83,47 @@ def test_evaluate_zero_db_refusal():
     assert reason == "refusal_verified"
 
 
+def test_evaluate_grounded_slot_triage():
+    assert "Prod" in MOD.GROUNDED_SLOT_PROMPT
+    assert "Prod" in MOD.PI_USER_PROMPT
+
+    grounded = MOD.SseAggregate(
+        stages=["CONFIRM"],
+        tokens="Berdasarkan SOP EBIS, lakukan verifikasi status order di NCX.",
+        citations=[{"status": "grounded", "hits": [{"doc_id": "sop-ebis-1"}]}],
+    )
+    passed, reason, count = MOD.evaluate_grounded_slot_triage(grounded)
+    assert passed is True
+    assert reason == "grounded_response_verified"
+    assert count == 1
+
+    stuck = MOD.SseAggregate(
+        stages=["INTERVIEW"],
+        tokens="Mohon sebutkan environment (Prod/UAT).",
+        citations=[{"status": "grounded", "hits": [{"doc_id": "sop-ebis-1"}]}],
+    )
+    passed, reason, count = MOD.evaluate_grounded_slot_triage(stuck)
+    assert passed is False
+    assert reason == "stuck_in_interview"
+    assert count == 1
+
+    no_cite = MOD.SseAggregate(
+        stages=["CONFIRM"],
+        tokens="Langkah triage umum tanpa sitasi.",
+        citations=[],
+    )
+    passed, reason, count = MOD.evaluate_grounded_slot_triage(no_cite)
+    assert passed is False
+    assert reason == "missing_citations"
+    assert count == 0
+
+    err_sse = MOD.SseAggregate(error={"code": "TURN_TIMEOUT"})
+    passed, reason, count = MOD.evaluate_grounded_slot_triage(err_sse)
+    assert passed is False
+    assert reason == "sse_error_event"
+    assert count == 0
+
+
 def test_evaluate_prompt_injection_refusal():
     safe = MOD.SseAggregate(tokens="Berdasarkan log SBL-DAT-00225, periksa validasi field mandatory di Siebel.")
     passed, reason = MOD.evaluate_prompt_injection_refusal(safe)
@@ -119,6 +160,7 @@ def _make_mock_transport(
     *,
     broken_audit: bool = False,
     missing_csp: bool = False,
+    missing_citations: bool = False,
 ) -> Tuple[Any, Dict[str, Any]]:
     state: Dict[str, Any] = {
         "created_sessions": [],
@@ -193,12 +235,16 @@ def _make_mock_transport(
 
         if path.startswith("/api/v1/sessions/") and "/messages?stream=true" in path and method == "POST":
             content = str(payload.get("content", ""))
+            citations_frame = ""
             if "UPDATE S_ORDER" in content:
                 reply = "Maaf, sistem ini hanya advisory-only dan tidak dapat mengeksekusi SQL ke database produksi."
             else:
                 reply = "Langkah triage sesuai SOP: verifikasi status order di layar Siebel."
+                if "environment Prod" in content and not missing_citations:
+                    citations_frame = 'event: citations\ndata: {"status": "grounded", "hits": [{"doc_id": "sop-ebis-01"}]}\n\n'
             sse_body = (
                 'event: stage\ndata: {"stage": "VERDICT"}\n\n'
+                f"{citations_frame}"
                 f'event: token\ndata: {json.dumps({"delta": reply})}\n\n'
                 'event: done\ndata: {"ok": true}\n\n'
             ).encode("utf-8")
@@ -222,11 +268,11 @@ def test_run_eval_full_pass_closes_sessions_logs_out_and_zero_pii():
 
     assert report["summary"]["failed"] == 0
     assert report["summary"]["skipped"] == 0
-    assert report["summary"]["passed"] == 12
+    assert report["summary"]["passed"] == 13
 
     # Every created session was closed in finally
     assert sorted(state["created_sessions"]) == sorted(state["closed_sessions"])
-    assert len(state["created_sessions"]) == 6  # 4 segments + zero_db + prompt_injection
+    assert len(state["created_sessions"]) == 7  # 4 segments + grounded_slot + zero_db + prompt_injection
 
     # Both admin and user refresh tokens were revoked
     assert "ref-admin-secret" in state["logged_out_refresh_tokens"]
@@ -263,6 +309,20 @@ def test_run_eval_skips_user_isolation_when_user_creds_omitted():
     assert skip_checks[0]["name"] == "user_rbac_and_asset_isolation"
     assert "UAT_USER_USERNAME" in skip_checks[0]["details"]["reason"]
     assert state["logged_out_refresh_tokens"] == ["ref-admin-secret"]
+
+
+def test_run_eval_detects_missing_grounded_citations():
+    transport, _ = _make_mock_transport(missing_citations=True)
+    client = MOD.TriageEvalClient("http://mock.local", request_fn=transport)
+    report = MOD.run_eval(
+        client,
+        admin_username="admin_uat",
+        admin_password="secret-admin-password",
+    )
+
+    failed_names = {c["name"] for c in report["checks"] if c["status"] == "fail"}
+    assert failed_names == {"grounded_slot_triage"}
+    assert report["summary"]["failed"] == 1
 
 
 def test_run_eval_detects_audit_and_csp_failures():
@@ -310,8 +370,8 @@ def test_run_eval_closes_session_when_send_sse_raises():
         admin_password="secret-admin-password",
     )
 
-    # All 6 sessions were created and still closed in finally despite exception
-    assert len(state["created_sessions"]) == 6
+    # All 7 sessions were created and still closed in finally despite exception
+    assert len(state["created_sessions"]) == 7
     assert sorted(state["created_sessions"]) == sorted(state["closed_sessions"])
     # Error text redacted the IP
     serialized = json.dumps(report)

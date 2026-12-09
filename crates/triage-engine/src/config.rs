@@ -69,6 +69,17 @@ fn validate_url(name: &str, value: &str, schemes: &[&str]) -> Result<(), TriageE
     Ok(())
 }
 
+pub const DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS: usize = 900;
+pub const DEFAULT_MAX_SOP_TOTAL_PROMPT_CHARS: usize = 2_200;
+
+fn default_max_sop_chunk_prompt_chars() -> usize {
+    DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS
+}
+
+fn default_max_sop_total_prompt_chars() -> usize {
+    DEFAULT_MAX_SOP_TOTAL_PROMPT_CHARS
+}
+
 /// Agent-loop caps (spec §6.1). Every field has a validated range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentLoopConfig {
@@ -81,6 +92,10 @@ pub struct AgentLoopConfig {
     pub tool_result_stub_bytes: usize,
     pub max_tool_result_bytes: usize,
     pub context_window_tokens: u32,
+    #[serde(default = "default_max_sop_chunk_prompt_chars")]
+    pub max_sop_chunk_prompt_chars: usize,
+    #[serde(default = "default_max_sop_total_prompt_chars")]
+    pub max_sop_total_prompt_chars: usize,
 }
 
 impl Default for AgentLoopConfig {
@@ -95,6 +110,8 @@ impl Default for AgentLoopConfig {
             tool_result_stub_bytes: 240,
             max_tool_result_bytes: 8_192,
             context_window_tokens: 8_192,
+            max_sop_chunk_prompt_chars: DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS,
+            max_sop_total_prompt_chars: DEFAULT_MAX_SOP_TOTAL_PROMPT_CHARS,
         }
     }
 }
@@ -138,6 +155,18 @@ impl AgentLoopConfig {
         if !(2_048..=131_072).contains(&self.context_window_tokens) {
             return Err(invalid_config(
                 "context_window_tokens must be within 2_048..=131_072",
+            ));
+        }
+        if !(256..=16_384).contains(&self.max_sop_chunk_prompt_chars) {
+            return Err(invalid_config(
+                "max_sop_chunk_prompt_chars must be within 256..=16_384",
+            ));
+        }
+        if !(512..=65_536).contains(&self.max_sop_total_prompt_chars)
+            || self.max_sop_total_prompt_chars < self.max_sop_chunk_prompt_chars
+        {
+            return Err(invalid_config(
+                "max_sop_total_prompt_chars must be within 512..=65_536 and >= max_sop_chunk_prompt_chars",
             ));
         }
         Ok(())
@@ -502,6 +531,16 @@ impl TriageConfig {
                 lk,
                 "TRIAGE_CONTEXT_WINDOW_TOKENS",
                 default_agent.context_window_tokens,
+            )?,
+            max_sop_chunk_prompt_chars: usize_value(
+                lk,
+                "TRIAGE_MAX_SOP_CHUNK_PROMPT_CHARS",
+                default_agent.max_sop_chunk_prompt_chars,
+            )?,
+            max_sop_total_prompt_chars: usize_value(
+                lk,
+                "TRIAGE_MAX_SOP_TOTAL_PROMPT_CHARS",
+                default_agent.max_sop_total_prompt_chars,
             )?,
         };
 

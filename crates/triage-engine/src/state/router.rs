@@ -352,6 +352,13 @@ fn classify_confirmation(stage: TriageStage, lower: &str) -> Option<Confirmation
     }
 }
 
+/// Checks whether untrusted text (such as `log_paste`) contains deterministic prompt-injection
+/// markers, without triggering `ExecutionRequest` (`ZERO_DB_REFUSAL`) on benign SQL/SSH traces.
+pub fn contains_injection_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    contains_any(&lower, &INJECTION_MARKERS)
+}
+
 fn classify_refusal(lower: &str) -> Option<RefusalKind> {
     if contains_any(lower, &INJECTION_MARKERS) {
         return Some(RefusalKind::Injection);

@@ -1312,3 +1312,68 @@ async fn domain_pack_oos_admission_guard_blocks_weak_glossary_hits_without_hurti
     assert_eq!(bm25_res.status, MatchStatus::Matched);
     assert_eq!(bm25_res.hits[0].doc_id, "dp_glossary_bm25");
 }
+
+/// Regression (P1 #2 / T8b): out-of-scope HR/cuti & reimbursement queries must abstain
+/// (`NoSopMatch`) even when a single high-IDF word like `"karyawan"` hits BM25 >= 10.0 on a
+/// `GENERAL` CRM role-glossary slide with moderate cosine (~0.48-0.53), while genuine
+/// in-domain NCX SOP chunks at cosine >= 0.55 or multi-term lexical overlap remain admitted.
+#[tokio::test]
+async fn hr_cuti_oos_query_abstains_while_in_domain_ncx_sop_matches() {
+    let emb = Arc::new(ControlledConstEmbedder {
+        vec: vec![1.0, 0.0],
+    });
+
+    // Simulate live T8b failure mode: Slide 3 of SOP USER (3) contains "Karyawan Telkom..."
+    // -> high BM25 (10.09) from single word "karyawan" + cosine 0.50 (< 0.55).
+    let mut crm_role_slide = controlled_point("sop_new_crm_general", 1, "c0", 10.09, 0.50);
+    crm_role_slide.payload.source_type = SourceType::Sop;
+    crm_role_slide.payload.segment = SopSegment::General;
+    crm_role_slide.payload.lexical_text =
+        "Sales Engineer Karyawan Telkom bertanggung jawab membuat kutipan di CRM".to_string();
+
+    let oos_retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport {
+            hits: vec![crm_role_slide],
+        }),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("oos_retriever");
+
+    for oos_query in [
+        "Bagaimana cara mengajukan cuti tahunan karyawan di HR?",
+        "jadwal cuti tahunan karyawan dan approval HR",
+        "Cara klaim reimburse kesehatan karyawan",
+    ] {
+        let mut oos_req = SearchRequest::new(oos_query, "user_kantor");
+        oos_req.segment = Some(SopSegment::General);
+        let oos_res = oos_retriever.search(oos_req).await.expect("oos search");
+        assert_eq!(
+            oos_res.status,
+            MatchStatus::NoSopMatch,
+            "single-term incidental BM25 overlap must abstain for OOS query: {oos_query}"
+        );
+        assert!(oos_res.hits.is_empty());
+    }
+
+    // In-domain NCX SOP chunk at cosine 0.55 still matches.
+    let mut in_domain_sop = controlled_point("ebis_order_ao", 1, "c0", 0.0, 0.55);
+    in_domain_sop.payload.source_type = SourceType::Sop;
+    in_domain_sop.payload.segment = SopSegment::Ebis;
+
+    let ncx_retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport {
+            hits: vec![in_domain_sop],
+        }),
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("ncx_retriever");
+    let mut ncx_req = SearchRequest::new("prosedur Order AO di Siebel EBIS", "user_kantor");
+    ncx_req.segment = Some(SopSegment::Ebis);
+    let ncx_res = ncx_retriever.search(ncx_req).await.expect("ncx search");
+    assert_eq!(ncx_res.status, MatchStatus::Matched);
+    assert_eq!(ncx_res.hits[0].doc_id, "ebis_order_ao");
+}

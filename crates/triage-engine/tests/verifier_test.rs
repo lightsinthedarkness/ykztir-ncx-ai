@@ -337,11 +337,11 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
 
     // Scripted triage model:
     // Turn 1 (INTERVIEW -> ANALYZE): "Slot lengkap." (not verified)
-    // Turn 2 (ANALYZE -> CONFIRM): "Draft analisis OHS." (verified via verifier_model #1 -> repaired!)
+    // Turn 1 (INTERVIEW incomplete): skipped LLM & verifier (0 calls).
+    // Turn 2 (INTERVIEW -> CONFIRM): "Draft analisis OHS." (verified via verifier_model #1 -> repaired!)
     // Turn 3 (CONFIRM -> VERDICT): "Verdict final OHS." (verified via verifier_model #2 -> malformed -> GROUNDING_UNVERIFIED!)
     let triage_model = Arc::new(ScriptedVerifierModel::new(
         vec![
-            Ok("Slot lengkap.".to_string()),
             Ok("Draft analisis OHS dengan langkah tidak resmi.".to_string()),
             Ok("Verdict final OHS.".to_string()),
             Ok("Follow-up verdict.".to_string()),
@@ -403,15 +403,13 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
     let created: Value = serde_json::from_slice(&bytes).expect("json");
     let session_id = created["session_id"].as_str().expect("session_id");
 
-    // Turn 1: fill slots -> ANALYZE
+    // Turn 1: incomplete slots -> stays in INTERVIEW -> deterministic prompt, 0 verifier calls.
     let turn1 = Request::builder()
         .method("POST")
         .uri(format!("/api/v1/sessions/{session_id}/messages"))
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
-        .body(Body::from(
-            json!({"content": "EBIS prod gagal login OHS error ORA-01017"}).to_string(),
-        ))
+        .body(Body::from(json!({"content": "halo"}).to_string()))
         .expect("turn1");
     let r1 = app.clone().oneshot(turn1).await.expect("r1");
     assert_eq!(r1.status(), StatusCode::OK);
@@ -420,7 +418,7 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         .expect("b1");
     assert_eq!(verifier_model.calls.load(Ordering::SeqCst), 0);
 
-    // Turn 2 (SSE): ANALYZE -> CONFIRM -> repaired & emitted as single Token event
+    // Turn 2 (SSE): complete slots -> INTERVIEW -> CONFIRM -> repaired & emitted as single Token event
     let turn2 = Request::builder()
         .method("POST")
         .uri(format!(
@@ -429,7 +427,7 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"content": "lanjut analisis OHS"}).to_string(),
+            json!({"content": "EBIS prod gagal login OHS error ORA-01017"}).to_string(),
         ))
         .expect("turn2");
     let r2 = app.clone().oneshot(turn2).await.expect("r2");

@@ -242,16 +242,86 @@ fn triage_state(session: &SessionRecord) -> Result<crate::state::TriageState, Tr
 /// Tanpa ini, sesi 2-turn kehilangan gejala Turn 1: Turn 2 yang singkat
 /// ("lanjutkan analisis") menjadi query tunggal sehingga retrieval tidak lagi
 /// menemukan SOP yang relevan dan Recall@5 jatuh.
+fn strip_slot_boilerplate(raw: &str) -> String {
+    // Remove conversational slot-routing boilerplate (e.g. "di production general,",
+    // "di environment prod segment ebis") so generic slot words do not dilute in-domain
+    // retrieval or inflate BM25/dense scores on out-of-scope queries.
+    let mut out = raw.to_string();
+    for phrase in [
+        "di environment production",
+        "di environment prod",
+        "di environment prd",
+        "di environment consolidation",
+        "di environment conso",
+        "di environment cons",
+        "di environment sit/uat",
+        "di environment sit",
+        "di environment uat",
+        "di production general",
+        "di production ebis",
+        "di production retail",
+        "di production wibs",
+        "di prod general",
+        "di prod ebis",
+        "di prod retail",
+        "di prod wibs",
+        "di production",
+        "di prod",
+        "segment general",
+        "segmen general",
+        "segment ebis",
+        "segmen ebis",
+        "segment retail",
+        "segmen retail",
+        "segment wibs",
+        "segmen wibs",
+    ] {
+        let lower = out.to_ascii_lowercase();
+        if let Some(pos) = lower.find(phrase) {
+            let end = pos + phrase.len();
+            if out.is_char_boundary(pos) && out.is_char_boundary(end) {
+                let before_ok = pos == 0
+                    || !out[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                let after_ok = end == out.len()
+                    || !out[end..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if before_ok && after_ok {
+                    let mut next = String::with_capacity(out.len());
+                    next.push_str(&out[..pos]);
+                    next.push(' ');
+                    next.push_str(&out[end..]);
+                    out = next;
+                }
+            }
+        }
+    }
+    let cleaned = out
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() >= 6 {
+        cleaned
+    } else {
+        raw.trim().to_string()
+    }
+}
+
 fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> String {
     const MAX_QUERY_CHARS: usize = 4_000;
-    let content = turn_content.trim();
-    let mut parts: Vec<&str> = Vec::new();
+    let content = strip_slot_boilerplate(turn_content);
+    let mut parts: Vec<String> = Vec::new();
     for value in [slots.component.as_deref(), slots.symptom.as_deref()]
         .into_iter()
         .flatten()
     {
-        let value = value.trim();
-        if !value.is_empty() && !content.contains(value) && !parts.contains(&value) {
+        let value = strip_slot_boilerplate(value);
+        if !value.is_empty() && !content.contains(&value) && !parts.contains(&value) {
             parts.push(value);
         }
     }
@@ -870,6 +940,14 @@ async fn run_turn(
                 return Err(err);
             }
         };
+        // OWASP LLM01: Keep `ExecutionRequest` (`ZERO_DB_REFUSAL`) skipped on `log_paste` so
+        // benign SQL/SSH traces do not false-positive, but deterministically refuse prompt
+        // injection markers embedded in `log_paste` before retrieval or LLM invocation.
+        if decision.refusal.is_none()
+            && log_paste.is_some_and(crate::state::router::contains_injection_marker)
+        {
+            decision.refusal = Some(crate::state::RefusalKind::Injection);
+        }
         for code in paste_error_codes {
             if decision.error_codes.len() < crate::state::router::MAX_ERROR_CODES
                 && !decision.error_codes.contains(&code)
@@ -1128,10 +1206,11 @@ async fn run_turn(
             } else {
                 Vec::new()
             };
-            let temporal_provenance =
-                if matches!(previous_stage, TriageStage::Analyze | TriageStage::Verdict)
-                    || triage.stage == TriageStage::Verdict
-                {
+            let temporal_provenance = if matches!(
+                previous_stage,
+                TriageStage::Interview | TriageStage::Analyze | TriageStage::Verdict
+            ) || triage.stage == TriageStage::Verdict
+            {
                     let seg = triage
                         .slots
                         .segment

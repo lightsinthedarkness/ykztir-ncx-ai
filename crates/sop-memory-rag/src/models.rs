@@ -45,7 +45,7 @@ impl Default for SopMemoryConfig {
             qdrant_url: "http://127.0.0.1:6334".to_string(),
             api_key: None,
             collection: "sop_chunks_v1".to_string(),
-            min_dense_cosine: 0.52,
+            min_dense_cosine: 0.55,
             min_lexical_floor_cosine: 0.45,
             min_bm25_solo_score: 3.0,
             min_domain_pack_dense_cosine: DEFAULT_MIN_DOMAIN_PACK_DENSE_COSINE,

@@ -196,9 +196,13 @@ fi
 echo "  OK: SHA256SUMS verified"
 
 echo "[2/6] Stopping active ykztir systemd services (if any)..."
+AUTOMATION_WAS_ACTIVE=0
 if command -v systemctl >/dev/null 2>&1; then
   for svc in ykztir-triage-api ykztir-triage-automation ykztir-hermes-eval; do
     if systemctl is-active --quiet "${svc}"; then
+      if [ "${svc}" = "ykztir-triage-automation" ]; then
+        AUTOMATION_WAS_ACTIVE=1
+      fi
       echo "  Stopping ${svc}..."
       systemctl stop "${svc}"
     fi
@@ -387,6 +391,11 @@ if [ "${READY_OK}" -ne 1 ]; then
   exit 1
 fi
 echo "  OK: ${BASE_URL}/readyz returned 200"
+
+if [ "${AUTOMATION_WAS_ACTIVE}" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
+  echo "  Restarting ykztir-triage-automation (was active before restore)..."
+  systemctl start ykztir-triage-automation
+fi
 
 if [ "${SKIP_SMOKE}" -eq 0 ]; then
   echo "  Running onprem-uat-smoke.sh..."

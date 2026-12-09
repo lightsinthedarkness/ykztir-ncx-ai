@@ -751,3 +751,104 @@ async fn f13_user_kantor_does_not_receive_admin_document_list_tool_schema() {
         .collect();
     assert_eq!(names, vec!["sop_search"]);
 }
+
+/// Regression (P2 #6): when `tools_disabled = true`, even a hallucinated tool call emitted
+/// during `Confirm` must be blocked at execution time with `ToolNotAllowed` (0 tool calls).
+#[tokio::test]
+async fn tools_disabled_blocks_hallucinated_tool_call_in_confirm_stage() {
+    let model = Arc::new(ScriptedModel::new(
+        vec![
+            r#"{"name":"sop_search","arguments":{"query":"ORA-00942"}}"#.to_string(),
+            "Jawaban tanpa memanggil alat.".to_string(),
+        ],
+        "Jawaban tanpa memanggil alat.",
+        2,
+    ));
+    let tool_calls = Arc::new(AtomicUsize::new(0));
+    let tool = Arc::new(FixedTool {
+        result: Ok(loop_result("must never execute")),
+        calls: tool_calls.clone(),
+    });
+    let mut engine = AgentLoop::new(
+        AgentLoopConfig::default(),
+        model,
+        tool,
+        ToolCallParser::new(vec![ToolSpec::new(
+            "sop_search",
+            json!({ "type": "object" }),
+        )]),
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(MonotonicClock::new()),
+    )
+    .expect("loop")
+    .with_tools_disabled(true);
+
+    let outcome = engine
+        .run_turn(&TurnInput::new("konfirmasi SOP", TriageStage::Confirm))
+        .await
+        .expect("turn");
+    assert_eq!(
+        tool_calls.load(Ordering::SeqCst),
+        0,
+        "tool executor must never run when tools_disabled=true"
+    );
+    assert_eq!(outcome.observations.len(), 1);
+    assert_eq!(
+        outcome.observations[0].error_code,
+        Some(triage_engine::TriageErrorCode::ToolNotAllowed)
+    );
+    assert_eq!(outcome.reply, "Jawaban tanpa memanggil alat.");
+}
+
+/// Regression (P2 #8): `AgentLoopConfig` controls SOP chunk prompt budgets so GPU deployments
+/// can expand beyond the 900/2200 CPU defaults without hardcoding.
+#[tokio::test]
+async fn agent_loop_config_controls_sop_chunk_prompt_char_caps() {
+    let long_text = "A".repeat(1_500);
+    let make_chunk = |id: &str| triage_engine::agent::PromptChunk {
+        doc_id: "doc-gpu".to_string(),
+        chunk_id: id.to_string(),
+        doc_version: 1,
+        content_sha256: "abc123".to_string(),
+        content: long_text.clone(),
+    };
+    let mut input = TurnInput::new("analisa", TriageStage::Confirm);
+    input.chunks = vec![make_chunk("c1"), make_chunk("c2")];
+
+    let model = Arc::new(ScriptedModel::new(vec!["ok".to_string()], "ok", 1));
+    let tool = Arc::new(FixedTool {
+        result: Ok(loop_result("unused")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let gpu_cfg = AgentLoopConfig {
+        max_sop_chunk_prompt_chars: 2_000,
+        max_sop_total_prompt_chars: 6_000,
+        ..AgentLoopConfig::default()
+    };
+    assert!(gpu_cfg.validate().is_ok());
+
+    let mut engine = AgentLoop::new(
+        gpu_cfg,
+        model.clone(),
+        tool,
+        ToolCallParser::new(vec![]),
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(MonotonicClock::new()),
+    )
+    .expect("loop");
+    engine.run_turn(&input).await.expect("turn");
+
+    let seen = model.seen.lock().await;
+    let prompt = seen[0]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prompt.contains("chunk_id=\"c1\""));
+    assert!(prompt.contains("chunk_id=\"c2\""));
+    assert!(
+        !prompt.contains("[dipotong untuk batas konteks]"),
+        "expanded GPU budget must not truncate 1500-char chunks"
+    );
+}

@@ -9,6 +9,13 @@ Push-Location $root
 try {
     & tar -czf $tmpTar Cargo.toml Cargo.lock crates init.sh CONSTRAINTS.md knowledge
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $cargoEnvLines = ""
+    if ($CargoCmd -notmatch '(^|\s)--release(\s|$)' -and $CargoCmd -notmatch '(^|\s|;)RUSTFLAGS=') {
+        $cargoEnvLines = @"
+export CARGO_INCREMENTAL="`${CARGO_INCREMENTAL:-0}"
+export RUSTFLAGS="`${RUSTFLAGS:--C debuginfo=0}"
+"@
+    }
     $remote = @"
 set -eo pipefail
 cd ~/ykztir-ncx-ai
@@ -17,6 +24,7 @@ tar -xzf -
 sed -i 's/\r$//' init.sh 2>/dev/null || true
 [ -f "`$HOME/.cargo/env" ] && source "`$HOME/.cargo/env"
 export PATH="`$HOME/.local/bin:`$PATH"
+$cargoEnvLines
 $CargoCmd
 "@ -replace "`r`n", "`n"
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($remote))

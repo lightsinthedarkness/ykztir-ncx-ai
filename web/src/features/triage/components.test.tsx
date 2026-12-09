@@ -185,6 +185,32 @@ describe("MessageList", () => {
     expect(document.querySelector("script")).toBeNull();
   });
 
+  it("wraps the semantic <ol> message list inside a role=log live region", () => {
+    render(
+      <MessageList
+        messages={[
+          message({ turn_index: 1, role: "user", content: "Halo" }),
+          message({ turn_index: 2, role: "assistant", content: "Siap membantu" }),
+        ]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={null}
+      />,
+    );
+    const logRegion = screen.getByRole("log");
+    expect(logRegion.tagName).toBe("DIV");
+    expect(logRegion.getAttribute("aria-live")).toBe("polite");
+    expect(logRegion.getAttribute("aria-atomic")).toBe("false");
+
+    const list = logRegion.querySelector("ol");
+    expect(list).not.toBeNull();
+    expect(list?.getAttribute("role")).toBeNull();
+    expect(list?.querySelectorAll(":scope > li")).toHaveLength(2);
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+  });
+
   it("describes citation envelopes", () => {
     const hit = {
       doc_id: "d",

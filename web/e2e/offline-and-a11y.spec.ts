@@ -163,6 +163,7 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
     await page.keyboard.press("Enter");
     await expect(page.getByRole("log")).toContainText("Test keyboard-only triage EBIS");
     await expect(composer).toBeEnabled({ timeout: 25_000 });
+    await expectZeroSeriousAxeViolations(page, "/app/triage (active session)");
 
     await closeOpenSessions(page);
     guard.assertClean();

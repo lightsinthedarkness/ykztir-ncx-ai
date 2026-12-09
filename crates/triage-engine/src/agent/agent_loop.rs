@@ -13,7 +13,7 @@ use sop_core::{scrub_secrets, sha256_bytes};
 use uuid::Uuid;
 
 use crate::audit::AuditSink;
-use crate::config::AgentLoopConfig;
+use crate::config::{AgentLoopConfig, DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS};
 use crate::error::{TriageError, TriageErrorCode};
 use crate::state::{Citation, TriageSlots, TriageStage};
 
@@ -498,18 +498,17 @@ fn match_uppercase_placeholder(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Maximum characters included from a single SOP chunk when framing the LLM prompt.
-/// Prevents giant raw PDF table pages (e.g. 20–33 KiB) from overflowing context or timing out
-/// CPU inference while keeping normal SOP chunks concise and grounded.
-const MAX_SOP_CHUNK_PROMPT_CHARS: usize = 900;
-/// Maximum combined SOP chunk characters per turn (~650 tokens across top-k chunks).
-const MAX_SOP_TOTAL_PROMPT_CHARS: usize = 2_200;
-
-/// Frames a scrubbed SOP chunk as data (spec §6.8).
+/// Frames a scrubbed SOP chunk as data (spec §6.8) using the default single-chunk char cap.
 pub fn frame_sop_chunk(chunk: &PromptChunk) -> String {
+    frame_sop_chunk_bounded(chunk, DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS)
+}
+
+/// Frames a scrubbed SOP chunk as data (spec §6.8), truncating at `max_chars` to stay within
+/// the configured prompt budget (`AgentLoopConfig::max_sop_chunk_prompt_chars`).
+pub fn frame_sop_chunk_bounded(chunk: &PromptChunk, max_chars: usize) -> String {
     let scrubbed = scrub_secrets(&chunk.content);
-    let bounded = if scrubbed.chars().count() > MAX_SOP_CHUNK_PROMPT_CHARS {
-        let mut s: String = scrubbed.chars().take(MAX_SOP_CHUNK_PROMPT_CHARS).collect();
+    let bounded = if scrubbed.chars().count() > max_chars {
+        let mut s: String = scrubbed.chars().take(max_chars).collect();
         s.push_str("\n...[dipotong untuk batas konteks]");
         s
     } else {
@@ -905,7 +904,7 @@ impl AgentLoop {
             .collect()
     }
 
-    fn frame_turn_input(input: &TurnInput) -> String {
+    fn frame_turn_input(&self, input: &TurnInput) -> String {
         let mut framed = String::new();
         if let Some(paste) = &input.log_paste {
             if !paste.trim().is_empty() {
@@ -916,10 +915,10 @@ impl AgentLoop {
         }
         let mut total_chunk_chars = 0usize;
         for chunk in &input.chunks {
-            if total_chunk_chars >= MAX_SOP_TOTAL_PROMPT_CHARS {
+            if total_chunk_chars >= self.config.max_sop_total_prompt_chars {
                 break;
             }
-            let block = frame_sop_chunk(chunk);
+            let block = frame_sop_chunk_bounded(chunk, self.config.max_sop_chunk_prompt_chars);
             total_chunk_chars = total_chunk_chars.saturating_add(block.chars().count());
             framed.push_str(&block);
             framed.push('\n');
@@ -1031,7 +1030,7 @@ impl AgentLoop {
         let mut last_usage: Option<TokenUsage> = None;
         let mut first_ttft_ms: Option<u64> = None;
 
-        let framed_user = Self::frame_turn_input(input);
+        let framed_user = self.frame_turn_input(input);
         self.push_turn(
             input.stage,
             TurnRole::User,
@@ -1177,9 +1176,12 @@ impl AgentLoop {
                 }
                 ParseOutcome::ToolCall(parsed) => {
                     let call = parsed.call;
-                    // Execution-time guard (R3 / P1-10): tools are prohibited during INTERVIEW
-                    // and VERDICT even if a model ignores empty tool definitions and emits XML/JSON.
-                    if matches!(input.stage, TriageStage::Interview | TriageStage::Verdict) {
+                    // Execution-time guard (R3 / P1-10 / P2-6): tools are prohibited whenever
+                    // `tools_disabled` is set or during INTERVIEW/VERDICT even if a model
+                    // ignores empty tool definitions and emits XML/JSON.
+                    if self.tools_disabled
+                        || matches!(input.stage, TriageStage::Interview | TriageStage::Verdict)
+                    {
                         let observation = ToolObservation::failure(
                             &call.name,
                             TriageErrorCode::ToolNotAllowed,

@@ -115,44 +115,46 @@ export function MessageList({
           )}
         </p>
       ) : null}
-      <ol className={styles.messages} role="log" aria-live="polite" aria-atomic="false">
-        {messages.map((message) => {
-          const assistant = message.role !== "user";
-          return (
-            <li
-              key={String(message.turn_index) + "-" + message.role}
-              className={
-                assistant ? styles.message + " " + styles.messageAssistant : styles.message + " " + styles.messageUser
-              }
-            >
-              <div className={styles.messageHeader}>
-                {assistant ? <span className={styles.avatarAssistant} aria-hidden="true">AI</span> : null}
-                <span className={styles.messageRole}>{assistant ? "Asisten" : "Anda"}</span>
-              </div>
-              {assistant ? (
-                <div className={styles.assistantBody}>
-                  <SafeMarkdown markdown={message.content} />
+      <div role="log" aria-live="polite" aria-atomic="false">
+        <ol className={styles.messages}>
+          {messages.map((message) => {
+            const assistant = message.role !== "user";
+            return (
+              <li
+                key={String(message.turn_index) + "-" + message.role}
+                className={
+                  assistant ? styles.message + " " + styles.messageAssistant : styles.message + " " + styles.messageUser
+                }
+              >
+                <div className={styles.messageHeader}>
+                  {assistant ? <span className={styles.avatarAssistant} aria-hidden="true">AI</span> : null}
+                  <span className={styles.messageRole}>{assistant ? "Asisten" : "Anda"}</span>
                 </div>
-              ) : (
-                <p className={styles.messageText}>{message.content}</p>
-              )}
-              {message.citations === null ? null : (
-                <CitationCardList citations={message.citations} />
-              )}
-              {message.role === "assistant" &&
-              message.persisted !== false &&
-              !streaming &&
-              onSubmitFeedback !== undefined ? (
-                <FeedbackControls
-                  turnIndex={message.turn_index}
-                  existing={feedbackByTurn?.[message.turn_index]}
-                  onSubmit={onSubmitFeedback}
-                />
-              ) : null}
-            </li>
-          );
-        })}
-      </ol>
+                {assistant ? (
+                  <div className={styles.assistantBody}>
+                    <SafeMarkdown markdown={message.content} />
+                  </div>
+                ) : (
+                  <p className={styles.messageText}>{message.content}</p>
+                )}
+                {message.citations === null ? null : (
+                  <CitationCardList citations={message.citations} />
+                )}
+                {message.role === "assistant" &&
+                message.persisted !== false &&
+                !streaming &&
+                onSubmitFeedback !== undefined ? (
+                  <FeedbackControls
+                    turnIndex={message.turn_index}
+                    existing={feedbackByTurn?.[message.turn_index]}
+                    onSubmit={onSubmitFeedback}
+                  />
+                ) : null}
+              </li>
+            );
+          })}
+        </ol>
+      </div>
       {streaming ? (
         <p role="status" className={styles.streamingIndicator}>
           <span className={styles.streamingDot} aria-hidden="true" />

@@ -5,7 +5,7 @@ use crate::models::{
     SopMemoryConfig,
 };
 use crate::reranker::Reranker;
-use crate::tokens::{cosine_similarity, extract_strict_tokens, StrictTokens};
+use crate::tokens::{cosine_similarity, custom_stopwords, extract_strict_tokens, StrictTokens};
 use crate::transport::{ChunkPayload, PointFilter, QdrantTransport, QueryLeg};
 use sop_core::{scrub_secrets, SopSegment, SourceType};
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,36 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const ADMIN_ROLE: &str = "admin_sop";
+
+fn extract_lexical_terms(text: &str, stopwords: &HashSet<&str>) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() >= 2 && !stopwords.contains(s.as_str()))
+        .collect()
+}
+
+/// Guards the BM25-only fallback clause (`dense_cos < min_dense_cosine`) against single-term
+/// high-IDF incidental overlap on out-of-scope queries (e.g. `"karyawan"` matching a CRM role
+/// glossary slide in an HR leave/reimbursement query).
+fn has_sufficient_bm25_lexical_coverage(
+    query_terms: &HashSet<String>,
+    lexical_text: &str,
+    stopwords: &HashSet<&str>,
+) -> bool {
+    if query_terms.is_empty() {
+        return false;
+    }
+    let doc_terms = extract_lexical_terms(lexical_text, stopwords);
+    let matched = query_terms
+        .iter()
+        .filter(|t| doc_terms.contains(*t))
+        .count();
+    if query_terms.len() == 1 {
+        matched == 1
+    } else {
+        matched >= 2 && (matched.saturating_mul(5) >= query_terms.len().saturating_mul(2))
+    }
+}
 
 #[async_trait::async_trait]
 pub trait SopRetriever: Send + Sync {
@@ -228,23 +258,35 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
             }
         }
 
-        // Admission gate §4.3 + U2 OOS DomainPack guard (ALWAYS runs before optional reranker!)
+        // Admission gate §4.3 + U2 OOS DomainPack guard + BM25 lexical-coverage guard
+        // (ALWAYS runs before optional reranker!).
+        let stopwords: HashSet<&str> = custom_stopwords().iter().copied().collect();
+        let query_terms = extract_lexical_terms(clean_query, &stopwords);
         let mut admitted: Vec<FusedCandidate> = acc
             .into_values()
             .filter(|c| {
                 let dense_cos = c.dense_cosine.unwrap_or(f32::NEG_INFINITY);
+                let bm25_covered = || {
+                    has_sufficient_bm25_lexical_coverage(
+                        &query_terms,
+                        &c.payload.lexical_text,
+                        &stopwords,
+                    )
+                };
                 match c.payload.source_type {
                     SourceType::Sop => {
                         dense_cos >= self.config.min_dense_cosine
                             || c.strict_domain_id_hit
                             || (c.bm25_score >= self.config.min_bm25_solo_score
-                                && dense_cos >= self.config.min_lexical_floor_cosine)
+                                && dense_cos >= self.config.min_lexical_floor_cosine
+                                && bm25_covered())
                     }
                     SourceType::DomainPack => {
                         dense_cos >= self.config.min_domain_pack_dense_cosine
                             || c.strict_domain_id_hit
                             || (c.bm25_score >= self.config.min_bm25_solo_score
-                                && dense_cos >= self.config.min_domain_pack_lexical_floor_cosine)
+                                && dense_cos >= self.config.min_domain_pack_lexical_floor_cosine
+                                && bm25_covered())
                     }
                 }
             })

@@ -259,6 +259,34 @@ describe("MessageList", () => {
     expect(screen.getByRole("list", { name: "Sitasi SOP" })).toBeTruthy();
   });
 
+  it("keeps semantic <li> children in the notice list and places role=status on inner spans (WCAG list)", () => {
+    const { container } = render(
+      <MessageList
+        messages={[]}
+        notices={[
+          { code: "ZERO_DB_REFUSAL", message: "advisory saja" },
+          { code: "INJECTION_REFUSED", message: "terdeteksi" },
+        ]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={null}
+      />,
+    );
+
+    const noticeList = container.querySelector("ul");
+    expect(noticeList).not.toBeNull();
+    const listItems = noticeList?.querySelectorAll(":scope > li") ?? [];
+    expect(listItems).toHaveLength(2);
+    for (const item of listItems) {
+      expect(item.getAttribute("role")).toBeNull();
+      const statusSpan = item.querySelector(':scope > span[role="status"]');
+      expect(statusSpan).not.toBeNull();
+    }
+    expect(screen.getAllByRole("status")).toHaveLength(2);
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+  });
+
   it("never renders two SOP-Gap banners for the same no-match", () => {
     render(
       <MessageList

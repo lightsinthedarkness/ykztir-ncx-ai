@@ -121,9 +121,9 @@ impl AgentLoopConfig {
         if !(1..=8).contains(&self.max_steps_per_turn) {
             return Err(invalid_config("max_steps_per_turn must be within 1..=8"));
         }
-        if !(1_000..=120_000).contains(&self.wall_clock_ms) {
+        if !(1_000..=180_000).contains(&self.wall_clock_ms) {
             return Err(invalid_config(
-                "wall_clock_ms must be within 1_000..=120_000",
+                "wall_clock_ms must be within 1_000..=180_000",
             ));
         }
         if !(1_024..=262_144).contains(&self.max_session_tokens) {

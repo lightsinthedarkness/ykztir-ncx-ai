@@ -278,3 +278,33 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_rejects_invalid_cli_flags_before_db_connect() {
+        let bad_interval = Cli {
+            once: false,
+            interval_secs: 10,
+            poll_secs: 15,
+            lookback_hours: 24,
+        };
+        assert_eq!(
+            run(bad_interval).await.unwrap_err().code,
+            TriageErrorCode::ConfigInvalid
+        );
+
+        let bad_poll = Cli {
+            once: true,
+            interval_secs: 300,
+            poll_secs: 2,
+            lookback_hours: 24,
+        };
+        assert_eq!(
+            run(bad_poll).await.unwrap_err().code,
+            TriageErrorCode::ConfigInvalid
+        );
+    }
+}

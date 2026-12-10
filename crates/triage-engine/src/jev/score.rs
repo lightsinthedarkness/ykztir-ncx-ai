@@ -133,3 +133,104 @@ impl JevClient {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::OutboundClientConfig;
+    use crate::jev::client::JevConfig;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sample_summary() -> RedactedEvalSummary {
+        RedactedEvalSummary {
+            schema_version: 1,
+            segment: SopSegment::Ebis,
+            message_count: 4,
+            had_error: false,
+            had_gap: false,
+            had_refusal: false,
+            had_post_confirm_correction: false,
+            citation_count: 2,
+            has_advisory_disclaimer: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn jev_score_handles_disabled_http_error_malformed_out_of_range_and_scrubbed_ok() {
+        let server = MockServer::start().await;
+        let outbound = OutboundClientConfig::default();
+        let summary = sample_summary();
+
+        let disabled =
+            JevClient::new(JevConfig::new(server.uri(), "", false), &outbound).expect("disabled");
+        assert_eq!(
+            disabled.score(&summary).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+
+        let client =
+            JevClient::new(JevConfig::new(server.uri(), "k", true), &outbound).expect("enabled");
+
+        // HTTP 503
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.score(&summary).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+        server.reset().await;
+
+        // Malformed JSON
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{bad"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.score(&summary).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+        server.reset().await;
+
+        // Out-of-range score (> 1.0)
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "faithfulness_score": 1.5,
+                "discipline_ok": true,
+                "advisory_only_ok": true,
+                "reason": "too high"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.score(&summary).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+        server.reset().await;
+
+        // Valid response with secret scrubbed in reason
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "faithfulness_score": 0.92,
+                "discipline_ok": true,
+                "advisory_only_ok": true,
+                "reason": "grounded password=supersecret"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let verdict = client.score(&summary).await.expect("score ok");
+        assert!((verdict.faithfulness_score - 0.92).abs() < 1e-6);
+        assert!(verdict.discipline_ok);
+        assert!(!verdict.reason.contains("supersecret"));
+    }
+}

@@ -30,6 +30,10 @@ export function AuthenticatedImage({
 }: AuthenticatedImageProps) {
   const [state, setState] = useState<ImageState>("loading");
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [shouldLoad, setShouldLoad] = useState<boolean>(
+    () => typeof IntersectionObserver === "undefined",
+  );
+  const placeholderRef = useRef<HTMLSpanElement | null>(null);
   const onReviewStatusRef = useRef(onReviewStatus);
   const onStateChangeRef = useRef(onStateChange);
 
@@ -42,6 +46,36 @@ export function AuthenticatedImage({
   }, [onStateChange]);
 
   useEffect(() => {
+    if (shouldLoad) {
+      return;
+    }
+    if (typeof IntersectionObserver === "undefined") {
+      setShouldLoad(true);
+      return;
+    }
+    const node = placeholderRef.current;
+    if (node === null) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setShouldLoad(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+    };
+  }, [shouldLoad]);
+
+  useEffect(() => {
+    if (!shouldLoad) {
+      return;
+    }
     const controller = new AbortController();
     const unregister = registerAbort(controller);
     let created: string | null = null;
@@ -92,7 +126,7 @@ export function AuthenticatedImage({
         releaseBlobUrl(created);
       }
     };
-  }, [src]);
+  }, [src, shouldLoad]);
 
   useEffect(
     () =>
@@ -109,15 +143,17 @@ export function AuthenticatedImage({
     return <img src={objectUrl} alt={alt} className={className} />;
   }
   if (state === "error") {
+    const errorClass = className === undefined ? "image-error" : className + " image-error";
     return (
-      <p role="img" aria-label={alt} className="image-error">
+      <span role="img" aria-label={alt} className={errorClass}>
         Gambar tidak tersedia.
-      </p>
+      </span>
     );
   }
+  const loadingClass = className === undefined ? "image-loading" : className + " image-loading";
   return (
-    <p role="status" className="image-loading">
+    <span ref={placeholderRef} aria-hidden="true" className={loadingClass}>
       Memuat gambar...
-    </p>
+    </span>
   );
 }

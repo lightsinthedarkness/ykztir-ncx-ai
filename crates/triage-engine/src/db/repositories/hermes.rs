@@ -1273,4 +1273,162 @@ mod tests {
         }
         assert!(FailureCategory::parse("bad").is_err());
     }
+
+    #[tokio::test]
+    async fn hermes_validation_filters_and_error_paths_fail_closed() {
+        let repo = InMemoryHermesRepository::new();
+        let run_id = Uuid::new_v4();
+
+        // finish_run on unknown run_id -> Internal error
+        let missing_run = EvalRunRecord {
+            run_id,
+            evaluator_version: "v1".to_string(),
+            source_kind: "postgres".to_string(),
+            sampled_fail_count: 0,
+            sampled_pass_count: 0,
+            evaluated_count: 0,
+            unmeasured_count: 0,
+            proposals_created: 0,
+            status: EvalRunStatus::Completed,
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+        };
+        assert_eq!(
+            repo.finish_run(missing_run).await.unwrap_err().code,
+            TriageErrorCode::Internal
+        );
+
+        // list_runs with invalid non-UUID cursor -> InvalidArgument
+        let bad_cursor = PageCursor::new(Utc::now(), "not-a-uuid");
+        assert_eq!(
+            repo.list_runs(10, Some(bad_cursor.clone()))
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+
+        // validate_proposal_record rejects segment mismatch & invalid sha256
+        let mut wrong_seg = sample_proposal(run_id, "skills/retail.md");
+        wrong_seg.segment = SopSegment::Ebis;
+        assert_eq!(
+            repo.create_proposal(wrong_seg).await.unwrap_err().code,
+            TriageErrorCode::ProposalTargetForbidden
+        );
+
+        let mut bad_sha = sample_proposal(run_id, "skills/ebis.md");
+        bad_sha.proposed_content_sha256 = "not-sha256".to_string();
+        assert_eq!(
+            repo.create_proposal(bad_sha).await.unwrap_err().code,
+            TriageErrorCode::InvalidArgument
+        );
+
+        // Duplicate branch_name conflicts
+        let prop = sample_proposal(run_id, "skills/ebis.md");
+        let dup = prop.clone();
+        let pid = prop.proposal_id;
+        repo.create_proposal(prop).await.expect("first proposal");
+        assert_eq!(
+            repo.create_proposal(dup).await.unwrap_err().code,
+            TriageErrorCode::ProposalReviewConflict
+        );
+
+        // list_proposals with status/segment filters and invalid cursor
+        let filtered = repo
+            .list_proposals(
+                &ProposalFilter {
+                    status: Some(SkillProposalStatus::PendingBenchmark),
+                    segment: Some(SopSegment::Ebis),
+                },
+                10,
+                None,
+            )
+            .await
+            .expect("filtered proposals");
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(
+            repo.list_proposals(&ProposalFilter::default(), 10, Some(bad_cursor))
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+
+        // record_benchmark rejects invalid sha256, unknown proposal, and non-pending_benchmark
+        assert_eq!(
+            repo.record_benchmark(pid, true, "short")
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            repo.record_benchmark(Uuid::new_v4(), true, &"d".repeat(64))
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::ProposalNotFound
+        );
+        repo.record_benchmark(pid, true, &"d".repeat(64))
+            .await
+            .expect("pass benchmark");
+        assert_eq!(
+            repo.record_benchmark(pid, true, &"e".repeat(64))
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::ProposalReviewConflict
+        );
+
+        // review_proposal on unknown id -> ProposalNotFound
+        assert_eq!(
+            repo.review_proposal(
+                Uuid::new_v4(),
+                ProposalDecision::Rejected,
+                Uuid::new_v4(),
+                None,
+                Utc::now()
+            )
+            .await
+            .unwrap_err()
+            .code,
+            TriageErrorCode::ProposalNotFound
+        );
+
+        // Enum helpers
+        for st in [
+            SkillProposalStatus::PendingBenchmark,
+            SkillProposalStatus::PendingApproval,
+            SkillProposalStatus::Approved,
+            SkillProposalStatus::Rejected,
+        ] {
+            assert_eq!(SkillProposalStatus::parse(st.as_str()).expect("status"), st);
+        }
+        assert!(SkillProposalStatus::parse("invalid").is_err());
+        assert_eq!(ProposalDecision::Approved.as_str(), "approved");
+        assert_eq!(ProposalDecision::Rejected.as_str(), "rejected");
+
+        // SqlxHermesRepository lazy-pool pure validation paths (no live Postgres needed)
+        let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/triage_unused")
+            .expect("lazy pool");
+        let sqlx_repo = SqlxHermesRepository::new(lazy_pool);
+        assert_eq!(
+            sqlx_repo
+                .record_benchmark(pid, true, "bad-sha")
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+        let bad_target = sample_proposal(run_id, "soul.md");
+        assert_eq!(
+            sqlx_repo
+                .create_proposal(bad_target)
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::ProposalTargetForbidden
+        );
+    }
 }

@@ -254,3 +254,274 @@ pub async fn run_mcp() -> Result<(), TriageError> {
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::InMemoryAuditSink;
+    use crate::db::repositories::assets::InMemoryAssetRepository;
+    use crate::db::repositories::documents::InMemoryDocumentRepository;
+    use crate::db::repositories::gaps::InMemoryGapRepository;
+    use crate::db::repositories::sessions::InMemorySessionRepository;
+    use crate::db::{InMemoryUserRepository, UserRecord};
+    use crate::retrieval::StaticRetriever;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn test_registry() -> Arc<ToolRegistry> {
+        let assets = Arc::new(InMemoryAssetRepository::new());
+        let gaps = Arc::new(InMemoryGapRepository::new());
+        let sessions = Arc::new(InMemorySessionRepository::new());
+        let documents = Arc::new(InMemoryDocumentRepository::new());
+        let audit: Arc<dyn AuditSink> = Arc::new(InMemoryAuditSink::new());
+        let retrieval = RetrievalService::new(
+            Arc::new(StaticRetriever::default()),
+            assets.clone(),
+            gaps.clone(),
+        );
+        Arc::new(
+            ToolRegistry::new(retrieval, gaps, sessions, documents, assets, audit, 8_192)
+                .expect("build tool registry"),
+        )
+    }
+
+    #[tokio::test]
+    async fn mcp_principal_resolve_enforces_least_privilege_and_admin_checks() {
+        let active_user_id = Uuid::new_v4();
+        let active_admin_id = Uuid::new_v4();
+        let inactive_admin_id = Uuid::new_v4();
+
+        let mut inactive_admin =
+            UserRecord::new(inactive_admin_id, "inactive_admin", "hash", Role::AdminSop);
+        inactive_admin.is_active = false;
+
+        let users = InMemoryUserRepository::new(vec![
+            UserRecord::new(active_user_id, "operator1", "hash", Role::UserKantor),
+            UserRecord::new(active_admin_id, "admin1", "hash", Role::AdminSop),
+            inactive_admin,
+        ]);
+
+        // Default (no env vars) -> user_kantor with nil UUID
+        let default_p = McpPrincipal::resolve(|_| None, &users)
+            .await
+            .expect("default principal");
+        assert_eq!(default_p.role, Role::UserKantor);
+        assert_eq!(default_p.user_id, Uuid::nil());
+        assert_eq!(default_p.username, "mcp");
+        assert_eq!(default_p.as_principal().role, Role::UserKantor);
+
+        // Explicit user_kantor with valid user id
+        let explicit_user = McpPrincipal::resolve(
+            |k| match k {
+                MCP_ROLE_ENV => Some(ROLE_USER_KANTOR.to_string()),
+                MCP_USER_ID_ENV => Some(active_user_id.to_string()),
+                _ => None,
+            },
+            &users,
+        )
+        .await
+        .expect("explicit user");
+        assert_eq!(explicit_user.user_id, active_user_id);
+        assert_eq!(explicit_user.username, "operator1");
+
+        // Unknown role fails closed
+        let bad_role = McpPrincipal::resolve(
+            |k| (k == MCP_ROLE_ENV).then(|| "superadmin".to_string()),
+            &users,
+        )
+        .await
+        .expect_err("unknown role");
+        assert_eq!(bad_role.code, TriageErrorCode::ConfigInvalid);
+
+        // admin_sop without user_id fails closed
+        let admin_no_id = McpPrincipal::resolve(
+            |k| (k == MCP_ROLE_ENV).then(|| ROLE_ADMIN_SOP.to_string()),
+            &users,
+        )
+        .await
+        .expect_err("admin without id");
+        assert_eq!(admin_no_id.code, TriageErrorCode::ConfigInvalid);
+
+        // Invalid UUID fails closed
+        let bad_uuid = McpPrincipal::resolve(
+            |k| (k == MCP_USER_ID_ENV).then(|| "not-a-uuid".to_string()),
+            &users,
+        )
+        .await
+        .expect_err("invalid uuid");
+        assert_eq!(bad_uuid.code, TriageErrorCode::ConfigInvalid);
+
+        // Nonexistent user id fails closed
+        let missing_user = McpPrincipal::resolve(
+            |k| (k == MCP_USER_ID_ENV).then(|| Uuid::new_v4().to_string()),
+            &users,
+        )
+        .await
+        .expect_err("missing user");
+        assert_eq!(missing_user.code, TriageErrorCode::ConfigInvalid);
+
+        // Inactive user fails closed
+        let inactive = McpPrincipal::resolve(
+            |k| match k {
+                MCP_ROLE_ENV => Some(ROLE_ADMIN_SOP.to_string()),
+                MCP_USER_ID_ENV => Some(inactive_admin_id.to_string()),
+                _ => None,
+            },
+            &users,
+        )
+        .await
+        .expect_err("inactive admin");
+        assert_eq!(inactive.code, TriageErrorCode::ConfigInvalid);
+
+        // Non-admin user cannot elevate to admin_sop
+        let non_admin = McpPrincipal::resolve(
+            |k| match k {
+                MCP_ROLE_ENV => Some(ROLE_ADMIN_SOP.to_string()),
+                MCP_USER_ID_ENV => Some(active_user_id.to_string()),
+                _ => None,
+            },
+            &users,
+        )
+        .await
+        .expect_err("non-admin elevation");
+        assert_eq!(non_admin.code, TriageErrorCode::ConfigInvalid);
+
+        // Active admin_sop succeeds
+        let admin = McpPrincipal::resolve(
+            |k| match k {
+                MCP_ROLE_ENV => Some(ROLE_ADMIN_SOP.to_string()),
+                MCP_USER_ID_ENV => Some(active_admin_id.to_string()),
+                _ => None,
+            },
+            &users,
+        )
+        .await
+        .expect("active admin");
+        assert_eq!(admin.role, Role::AdminSop);
+        assert_eq!(admin.user_id, active_admin_id);
+        assert_eq!(admin.username, "admin1");
+    }
+
+    #[tokio::test]
+    async fn triage_mcp_server_exposes_info_lists_tools_and_executes_calls_over_io() {
+        let principal = McpPrincipal::new(Uuid::new_v4(), "admin_mcp", Role::AdminSop);
+        let server = TriageMcpServer::new(test_registry(), principal.clone());
+        assert_eq!(server.principal(), &principal);
+
+        let info = server.get_info();
+        assert_eq!(info.server_info.name, MCP_SERVER_NAME);
+        assert_eq!(info.instructions.as_deref(), Some(MCP_INSTRUCTIONS));
+        assert!(info.capabilities.tools.is_some());
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let running = server.serve(server_io).await.expect("serve mcp");
+            let _ = running.waiting().await;
+        });
+
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(client_read);
+        let mut line = String::new();
+
+        // 1. initialize
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.1.0" }
+            }
+        });
+        client_write
+            .write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .expect("write init");
+        client_write.flush().await.expect("flush init");
+        line.clear();
+        reader.read_line(&mut line).await.expect("read init resp");
+        let init_resp: Value = serde_json::from_str(&line).expect("parse init resp");
+        assert_eq!(init_resp["id"], 1);
+        assert_eq!(init_resp["result"]["serverInfo"]["name"], MCP_SERVER_NAME);
+
+        // 2. notifications/initialized
+        let notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        client_write
+            .write_all(format!("{notif}\n").as_bytes())
+            .await
+            .expect("write notif");
+        client_write.flush().await.expect("flush notif");
+
+        // 3. tools/list
+        let list_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
+        client_write
+            .write_all(format!("{list_req}\n").as_bytes())
+            .await
+            .expect("write list");
+        client_write.flush().await.expect("flush list");
+        line.clear();
+        reader.read_line(&mut line).await.expect("read list resp");
+        let list_resp: Value = serde_json::from_str(&line).expect("parse list resp");
+        let tools = list_resp["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert_eq!(tools.len(), TOOL_WHITELIST.len());
+
+        // 4. tools/call valid tool (document_list)
+        let call_ok = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_DOCUMENT_LIST,
+                "arguments": {}
+            }
+        });
+        client_write
+            .write_all(format!("{call_ok}\n").as_bytes())
+            .await
+            .expect("write call_ok");
+        client_write.flush().await.expect("flush call_ok");
+        line.clear();
+        reader
+            .read_line(&mut line)
+            .await
+            .expect("read call_ok resp");
+        let ok_resp: Value = serde_json::from_str(&line).expect("parse call_ok resp");
+        assert_eq!(ok_resp["result"]["isError"], false);
+
+        // 5. tools/call unknown tool returns isError = true
+        let call_err = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "oracle_exec_sql"
+            }
+        });
+        client_write
+            .write_all(format!("{call_err}\n").as_bytes())
+            .await
+            .expect("write call_err");
+        client_write.flush().await.expect("flush call_err");
+        line.clear();
+        reader
+            .read_line(&mut line)
+            .await
+            .expect("read call_err resp");
+        let err_resp: Value = serde_json::from_str(&line).expect("parse call_err resp");
+        assert_eq!(err_resp["result"]["isError"], true);
+
+        drop(client_write);
+        drop(reader);
+        let _ = server_task.await;
+    }
+}

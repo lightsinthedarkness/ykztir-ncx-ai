@@ -219,7 +219,11 @@ export function AssetsReviewPage() {
                   " (" +
                   asset.section_heading +
                   ")" +
-                  (previewState[asset.asset_id] === "error" ? " — Gambar tidak tersedia." : "")
+                  (previewState[asset.asset_id] === "error"
+                    ? " — Gambar tidak tersedia."
+                    : previewState[asset.asset_id] === "ready"
+                      ? ""
+                      : " — Memuat gambar...")
                 }
                 onClick={() =>
                   setLightbox({

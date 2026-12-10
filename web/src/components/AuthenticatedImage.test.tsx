@@ -246,5 +246,110 @@ describe("AuthenticatedImage hardening", () => {
     });
     expect(revokeUrl).toHaveBeenCalledTimes(createUrl.mock.calls.length);
   });
+
+  it("renders phrasing <span> placeholders and marks loading text aria-hidden", async () => {
+    let resolveFetch: (response: Response) => void = () => undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      ),
+    );
+
+    const { container } = render(<AuthenticatedImage src="/api/v1/assets/a-1" alt="SOP" />);
+    const loadingEl = screen.getByText("Memuat gambar...");
+    expect(loadingEl.tagName).toBe("SPAN");
+    expect(loadingEl.getAttribute("aria-hidden")).toBe("true");
+    expect(container.querySelector("p")).toBeNull();
+
+    resolveFetch(imageResponse({ ok: false, status: 404 }));
+    const errorEl = await screen.findByText("Gambar tidak tersedia.");
+    expect(errorEl.tagName).toBe("SPAN");
+    expect(errorEl.getAttribute("role")).toBe("img");
+    expect(errorEl.getAttribute("aria-label")).toBe("SOP");
+    expect(container.querySelector("p")).toBeNull();
+  });
+
+  it("defers fetching until IntersectionObserver reports intersection (rootMargin 200px)", async () => {
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    let capturedCallback: IntersectionObserverCallback | null = null;
+    let capturedOptions: IntersectionObserverInit | undefined;
+
+    class MockIntersectionObserver {
+      constructor(cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        capturedCallback = cb;
+        capturedOptions = options;
+      }
+      observe = observe;
+      disconnect = disconnect;
+      unobserve = vi.fn();
+      takeRecords = vi.fn(() => []);
+      root = null;
+      rootMargin = "200px";
+      thresholds = [0];
+    }
+
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+    const fetchMock = vi.fn(async () => imageResponse());
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<AuthenticatedImage src="/api/v1/admin/assets/a-1/preview" alt="Lazy SOP" />);
+
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(capturedOptions).toEqual({ rootMargin: "200px" });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Non-intersecting callback must not trigger fetch
+    act(() => {
+      capturedCallback?.(
+        [{ isIntersecting: false } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Intersecting callback triggers fetch and disconnects observer
+    act(() => {
+      capturedCallback?.(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+
+    const image = await screen.findByRole("img", { name: "Lazy SOP" });
+    expect(image.getAttribute("src")).toBe("blob:image-1");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it("disconnects IntersectionObserver on unmount without fetching off-screen images", () => {
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+
+    class MockIntersectionObserver {
+      observe = observe;
+      disconnect = disconnect;
+      unobserve = vi.fn();
+      takeRecords = vi.fn(() => []);
+      root = null;
+      rootMargin = "200px";
+      thresholds = [0];
+    }
+
+    vi.stubGlobal("IntersectionObserver", MockIntersectionObserver);
+    const fetchMock = vi.fn(async () => imageResponse());
+    vi.stubGlobal("fetch", fetchMock);
+
+    const view = render(<AuthenticatedImage src="/api/v1/admin/assets/a-2/preview" alt="Offscreen" />);
+    expect(observe).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 

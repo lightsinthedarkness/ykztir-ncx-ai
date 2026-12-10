@@ -1107,4 +1107,224 @@ mod tests {
         };
         assert!(QdrantGrpcTransport::connect(&ok_cfg).is_ok());
     }
+
+    #[test]
+    fn classify_payload_schema_rejects_unknown_data_type_and_non_text_params() {
+        use qdrant_client::qdrant::{KeywordIndexParams, PayloadIndexParams, SnowballParams};
+
+        let invalid_enum = PayloadSchemaInfo {
+            data_type: 9999,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&invalid_enum),
+            PayloadIndexKind::Incompatible
+        );
+
+        let wrong_params = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Text as i32,
+            params: Some(PayloadIndexParams {
+                index_params: Some(IndexParams::KeywordIndexParams(
+                    KeywordIndexParams::default(),
+                )),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&wrong_params),
+            PayloadIndexKind::Incompatible
+        );
+
+        let snowball_s = PayloadSchemaInfo {
+            data_type: PayloadSchemaType::Text as i32,
+            params: Some(PayloadIndexParams {
+                index_params: Some(IndexParams::TextIndexParams(
+                    TextIndexParamsBuilder::new(TokenizerType::Multilingual)
+                        .lowercase(true)
+                        .stemmer(StemmingParams::Snowball(SnowballParams {
+                            language: "english".to_string(),
+                        }))
+                        .bm25_scoring()
+                        .build(),
+                )),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_payload_schema(&snowball_s),
+            PayloadIndexKind::Incompatible
+        );
+
+        // Missing named dense vector returns None
+        let empty_named = VectorsOutput {
+            vectors_options: Some(VectorsOptions::Vectors(NamedVectorsOutput {
+                vectors: HashMap::new(),
+            })),
+        };
+        assert_eq!(extract_named_dense_vector(Some(empty_named)), None);
+    }
+
+    #[tokio::test]
+    async fn qdrant_grpc_transport_methods_fail_closed_when_server_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let cfg = SopMemoryConfig {
+            qdrant_url: format!("http://127.0.0.1:{port}"),
+            query_timeout_ms: 500,
+            ingest_batch_timeout_ms: 500,
+            ..SopMemoryConfig::default()
+        };
+        let transport = QdrantGrpcTransport::connect(&cfg).expect("lazy connect");
+        let filter = PointFilter {
+            doc_id: Some("doc-1".to_string()),
+            is_active: Some(true),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            transport
+                .health_check("sop_chunks_v1")
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert_eq!(
+            transport
+                .collection_schema("sop_chunks_v1")
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert_eq!(
+            transport
+                .create_collection("sop_chunks_v1", 1024)
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+
+        // Incompatible index fails immediately with InvalidArgument before network I/O
+        assert_eq!(
+            transport
+                .create_payload_index(
+                    "sop_chunks_v1",
+                    PayloadIndexSpec {
+                        field_name: "bad_field",
+                        kind: PayloadIndexKind::Incompatible,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::InvalidArgument
+        );
+
+        // All valid payload index kinds build their Qdrant request and map transport errors
+        for (field_name, kind) in [
+            ("doc_id", PayloadIndexKind::Keyword),
+            ("doc_version", PayloadIndexKind::Integer),
+            ("is_active", PayloadIndexKind::Bool),
+            ("valid_from", PayloadIndexKind::Datetime),
+            ("lexical_text", PayloadIndexKind::TextBm25),
+        ] {
+            assert_eq!(
+                transport
+                    .create_payload_index("sop_chunks_v1", PayloadIndexSpec { field_name, kind })
+                    .await
+                    .unwrap_err()
+                    .code,
+                SopMemoryErrorCode::QdrantUnavailable
+            );
+        }
+
+        assert_eq!(
+            transport
+                .max_doc_version("sop_chunks_v1", "doc-1", true)
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert_eq!(
+            transport
+                .max_doc_version("sop_chunks_v1", "doc-1", false)
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+
+        let pt = StoredPoint {
+            point_id: Uuid::new_v4(),
+            dense_vector: vec![0.1, 0.2, 0.3],
+            payload: sample_payload(),
+        };
+        assert_eq!(
+            transport
+                .upsert_points("sop_chunks_v1", vec![pt])
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert_eq!(
+            transport
+                .count_points("sop_chunks_v1", &filter)
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert_eq!(
+            transport
+                .set_payload(
+                    "sop_chunks_v1",
+                    &filter,
+                    &PayloadUpdate {
+                        is_active: false,
+                        valid_until: Utc::now(),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert_eq!(
+            transport
+                .delete_points("sop_chunks_v1", &filter)
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert_eq!(
+            transport
+                .query_batch(
+                    "sop_chunks_v1",
+                    vec![
+                        QueryLeg::Dense {
+                            vector: vec![0.1, 0.2],
+                            filter: filter.clone(),
+                            limit: 5,
+                        },
+                        QueryLeg::Bm25 {
+                            text: "ORA-01017".to_string(),
+                            filter,
+                            limit: 5,
+                            return_dense_vector: true,
+                        },
+                    ],
+                )
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+    }
 }

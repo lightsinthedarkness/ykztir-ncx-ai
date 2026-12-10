@@ -110,7 +110,7 @@ describe("AssetsReviewPage", () => {
 
   it("opens the screenshot lightbox from a preview", async () => {
     render(<AssetsReviewPage />);
-    await screen.findByText("asset-1");
+    await screen.findByRole("img", { name: "Konfigurasi" });
 
     fireEvent.click(screen.getByRole("button", { name: "Perbesar pratinjau asset-1 (Konfigurasi)" }));
     const dialog = await screen.findByRole("dialog");
@@ -214,5 +214,18 @@ describe("AssetsReviewPage", () => {
         name: "Perbesar pratinjau asset-1 (Konfigurasi) — Gambar tidak tersedia.",
       }),
     ).toBeTruthy();
+  });
+
+  it("includes loading text in the preview button accessible name and keeps phrasing-only children (WCAG 2.5.3)", async () => {
+    fetchMock.mockImplementation(() => new Promise<Response>(() => undefined));
+
+    render(<AssetsReviewPage />);
+    const button = await screen.findByRole("button", {
+      name: "Perbesar pratinjau asset-1 (Konfigurasi) — Memuat gambar...",
+    });
+    expect(button.querySelector("p")).toBeNull();
+    const placeholder = button.querySelector("span.image-loading");
+    expect(placeholder).not.toBeNull();
+    expect(placeholder?.textContent).toBe("Memuat gambar...");
   });
 });

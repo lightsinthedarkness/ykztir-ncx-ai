@@ -201,3 +201,105 @@ impl JwtSigner {
 pub fn unauthorized(message: impl Into<String>) -> TriageError {
     TriageError::new(TriageErrorCode::Unauthorized, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_cfg() -> JwtConfig {
+        JwtConfig {
+            secret: "a".repeat(MIN_JWT_SECRET_BYTES),
+            issuer: "triage-api".to_string(),
+            audience: "triage-web".to_string(),
+            access_token_ttl_secs: 900,
+        }
+    }
+
+    #[test]
+    fn jwt_config_validate_and_debug_redact_secret_and_reject_invalid() {
+        let cfg = valid_cfg();
+        assert!(cfg.validate().is_ok());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(&cfg.secret));
+        assert!(dbg.contains("<REDACTED>"));
+
+        for bad in [
+            JwtConfig {
+                secret: "short".to_string(),
+                ..cfg.clone()
+            },
+            JwtConfig {
+                secret: format!(" {} ", "a".repeat(MIN_JWT_SECRET_BYTES)),
+                ..cfg.clone()
+            },
+            JwtConfig {
+                issuer: " ".to_string(),
+                ..cfg.clone()
+            },
+            JwtConfig {
+                audience: " bad ".to_string(),
+                ..cfg.clone()
+            },
+            JwtConfig {
+                access_token_ttl_secs: 0,
+                ..cfg.clone()
+            },
+            JwtConfig {
+                access_token_ttl_secs: MAX_ACCESS_TOKEN_TTL_SECS + 1,
+                ..cfg.clone()
+            },
+        ] {
+            assert_eq!(
+                bad.validate().unwrap_err().code,
+                TriageErrorCode::ConfigInvalid
+            );
+        }
+    }
+
+    #[test]
+    fn jwt_signer_rejects_empty_expired_future_and_unknown_role_tokens() {
+        let signer = JwtSigner::new(valid_cfg()).expect("signer");
+        assert_eq!(signer.config().issuer, "triage-api");
+
+        let now = Utc::now();
+        let user = UserRecord::new(Uuid::new_v4(), "alice", "hash", Role::UserKantor);
+        let (token, claims) = signer
+            .issue_access_token(&user, Uuid::new_v4(), now)
+            .expect("issue");
+        assert_eq!(claims.role().expect("role"), Role::UserKantor);
+
+        // Empty token
+        assert_eq!(
+            signer.verify_access_token("  ", now).unwrap_err().code,
+            TriageErrorCode::Unauthorized
+        );
+
+        // Expired token (now >= exp)
+        let expired_now = now + chrono::Duration::seconds(901);
+        assert_eq!(
+            signer
+                .verify_access_token(&token, expired_now)
+                .unwrap_err()
+                .code,
+            TriageErrorCode::Unauthorized
+        );
+
+        // Future iat beyond skew
+        let past_now = now - chrono::Duration::seconds(MAX_CLOCK_SKEW_SECS + 10);
+        assert_eq!(
+            signer
+                .verify_access_token(&token, past_now)
+                .unwrap_err()
+                .code,
+            TriageErrorCode::Unauthorized
+        );
+
+        // Unknown role claim
+        let mut bad_claims = claims;
+        bad_claims.role = "superadmin".to_string();
+        assert_eq!(
+            bad_claims.role().unwrap_err().code,
+            TriageErrorCode::Unauthorized
+        );
+    }
+}

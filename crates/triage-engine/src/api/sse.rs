@@ -213,3 +213,109 @@ pub fn error_and_done(
         }),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn sse_event_variants_encode_names_data_and_terminal_helpers() {
+        let citation = Citation {
+            doc_id: "doc-1".to_string(),
+            source_filename: "sop.docx".to_string(),
+            segment: SopSegment::Wibs,
+            doc_version: NonZeroU32::new(2).expect("nz"),
+            section_heading: "BAB 2".to_string(),
+            content_sha256: "a".repeat(64),
+            asset_ids: vec!["asset-1".to_string()],
+        };
+        let hit = CitationHit::from(&citation);
+        assert_eq!(hit.segment, "WIBS");
+        assert_eq!(segment_label(SopSegment::Ebis), "EBIS");
+        assert_eq!(segment_label(SopSegment::Retail), "RETAIL");
+        assert_eq!(segment_label(SopSegment::General), "GENERAL");
+
+        let done = DoneEvent {
+            request_id: "req-1".to_string(),
+            trace_id: Some("trace-1".to_string()),
+            stage: TriageStage::Verdict,
+            verdict_kind: Some("VERDICT".to_string()),
+            audit_seq: Some(42),
+            partial: false,
+        };
+        let events = vec![
+            SseEvent::Stage(StageEvent {
+                stage: TriageStage::Analyze,
+                previous_stage: TriageStage::Interview,
+                fast_path: false,
+                turn_index: 1,
+            }),
+            SseEvent::Token(TokenEvent {
+                delta: "hello".to_string(),
+            }),
+            SseEvent::Slots(SlotsEvent {
+                slots: serde_json::json!({"segment": "EBIS"}),
+                missing: vec!["error_code".to_string()],
+            }),
+            SseEvent::ToolCall(ToolCallEvent {
+                tool_name: "sop_search".to_string(),
+                step: 1,
+                args_sha256: "b".repeat(64),
+                receipt_seq: 1,
+            }),
+            SseEvent::ToolResult(ToolResultEvent {
+                tool_name: "sop_search".to_string(),
+                is_error: false,
+                duration_ms: 12,
+                receipt_seq: 1,
+                summary: "found 2 hits".to_string(),
+            }),
+            SseEvent::Citations(CitationsEvent {
+                status: "grounded".to_string(),
+                hits: vec![hit],
+            }),
+            SseEvent::Notice(NoticeEvent {
+                code: "ZERO_DB_REFUSAL".to_string(),
+                message: "advisory only".to_string(),
+            }),
+            SseEvent::Error(ErrorEvent {
+                code: TriageErrorCode::ModelUnavailable,
+                message: "timeout".to_string(),
+                request_id: "req-1".to_string(),
+            }),
+            SseEvent::Done(done.clone()),
+        ];
+
+        let encoded = encode_events(&events);
+        for name in [
+            "stage",
+            "token",
+            "slots",
+            "tool_call",
+            "tool_result",
+            "citations",
+            "notice",
+            "error",
+            "done",
+        ] {
+            assert!(encoded.contains(&format!("event: {name}\n")));
+        }
+
+        // terminal_events appends Done(partial=true) when missing, no-ops when already present
+        let mut partial_list = vec![SseEvent::Token(TokenEvent {
+            delta: "hi".to_string(),
+        })];
+        terminal_events(&mut partial_list, "req-2", done.clone());
+        assert_eq!(partial_list.len(), 2);
+        terminal_events(&mut partial_list, "req-2", done.clone());
+        assert_eq!(partial_list.len(), 2);
+
+        // error_and_done scrubs secrets and marks partial=true
+        let err =
+            crate::error::TriageError::new(TriageErrorCode::Internal, "failed password=topsecret");
+        let pair = error_and_done("req-3", &err, done);
+        assert_eq!(pair.len(), 2);
+        assert!(!pair[0].encode().contains("topsecret"));
+    }
+}

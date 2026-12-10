@@ -488,3 +488,102 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_workflows_and_job_kind_mappings_cover_all_variants() {
+        let (all_wfs, include_visual) = resolve_workflows("all").expect("all");
+        assert_eq!(all_wfs.len(), 3);
+        assert!(include_visual);
+
+        let (wf_only, include_visual) = resolve_workflows("workflow_run").expect("workflow_run");
+        assert!(wf_only.is_empty());
+        assert!(include_visual);
+
+        let (single, include_visual) =
+            resolve_workflows("sop_freshness_audit").expect("sop_freshness_audit");
+        assert_eq!(single, vec![AutomationWorkflowKind::SopFreshnessAudit]);
+        assert!(!include_visual);
+
+        assert!(resolve_workflows("unknown_workflow").is_err());
+
+        for kind in [
+            AutomationWorkflowKind::SopFreshnessAudit,
+            AutomationWorkflowKind::KnowledgeConsistencySync,
+            AutomationWorkflowKind::PeriodicTriageReportDraft,
+        ] {
+            let jk = workflow_to_job_kind(kind);
+            assert_eq!(job_kind_to_workflow(jk), Some(kind));
+        }
+        assert_eq!(job_kind_to_workflow(DurableJobKind::HermesEvalCycle), None);
+        assert_eq!(job_kind_to_workflow(DurableJobKind::WorkflowRun), None);
+
+        assert_eq!(
+            validated_stale_days_from_payload(&serde_json::json!({"stale_days": 45}), 90),
+            45
+        );
+        assert_eq!(
+            validated_stale_days_from_payload(&serde_json::json!({"stale_days": 0}), 90),
+            90
+        );
+        assert_eq!(
+            validated_stale_days_from_payload(&serde_json::json!({"stale_days": 99999}), 90),
+            90
+        );
+        assert_eq!(
+            validated_stale_days_from_payload(&serde_json::json!({}), 90),
+            90
+        );
+    }
+
+    #[tokio::test]
+    async fn run_rejects_invalid_cli_flags_before_db_connect() {
+        let bad_interval = Cli {
+            workflow: "all".to_string(),
+            once: false,
+            interval_secs: 60,
+            poll_secs: 15,
+            stale_days: DEFAULT_STALE_DAYS,
+        };
+        assert_eq!(
+            run(bad_interval).await.unwrap_err().code,
+            TriageErrorCode::ConfigInvalid
+        );
+
+        let bad_poll = Cli {
+            workflow: "all".to_string(),
+            once: true,
+            interval_secs: 3600,
+            poll_secs: 1,
+            stale_days: DEFAULT_STALE_DAYS,
+        };
+        assert_eq!(
+            run(bad_poll).await.unwrap_err().code,
+            TriageErrorCode::ConfigInvalid
+        );
+
+        let bad_stale = Cli {
+            workflow: "all".to_string(),
+            once: true,
+            interval_secs: 3600,
+            poll_secs: 15,
+            stale_days: 0,
+        };
+        assert_eq!(
+            run(bad_stale).await.unwrap_err().code,
+            TriageErrorCode::ConfigInvalid
+        );
+
+        let bad_workflow = Cli {
+            workflow: "not_a_workflow".to_string(),
+            once: true,
+            interval_secs: 3600,
+            poll_secs: 15,
+            stale_days: DEFAULT_STALE_DAYS,
+        };
+        assert!(run(bad_workflow).await.is_err());
+    }
+}

@@ -249,3 +249,143 @@ impl JevClient {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::TriageStage;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn sample_payload() -> JevPayload {
+        JevPayload::probe(TriageStage::Analyze)
+    }
+
+    #[test]
+    fn jev_config_validate_and_debug_enforce_https_and_redact_key() {
+        let valid = JevConfig::new("https://api.example.com", "super-secret-jev-key", true);
+        assert!(valid.validate().is_ok());
+        let dbg = format!("{valid:?}");
+        assert!(!dbg.contains("super-secret-jev-key"));
+        assert!(dbg.contains("<REDACTED>"));
+
+        // Loopback HTTP allowed
+        let local = JevConfig::new("http://127.0.0.1:8080", "k", true);
+        assert!(local.validate().is_ok());
+        let local_v6 = JevConfig::new("http://[::1]:8080", "k", true);
+        assert!(local_v6.validate().is_ok());
+
+        // Non-loopback HTTP rejected
+        let plain_remote = JevConfig::new("http://api.example.com", "k", true);
+        assert_eq!(
+            plain_remote.validate().unwrap_err().code,
+            TriageErrorCode::ConfigInvalid
+        );
+
+        // Missing host / bad scheme / whitespace / empty model / missing key when enabled
+        for bad in [
+            JevConfig::new("ftp://example.com", "k", true),
+            JevConfig::new("https://", "k", true),
+            JevConfig::new(" https://example.com", "k", true),
+            JevConfig {
+                model: " ".to_string(),
+                ..valid.clone()
+            },
+            JevConfig::new("https://api.example.com", "", true),
+        ] {
+            assert_eq!(
+                bad.validate().unwrap_err().code,
+                TriageErrorCode::ConfigInvalid
+            );
+        }
+
+        // from_env_if_enabled returns None when disabled or missing env
+        let outbound = OutboundClientConfig::default();
+        assert!(JevClient::from_env_if_enabled(false, &outbound, |_| None)
+            .expect("disabled")
+            .is_none());
+        assert!(JevClient::from_env_if_enabled(true, &outbound, |_| None)
+            .expect("missing env")
+            .is_none());
+        let built = JevClient::from_env_if_enabled(true, &outbound, |k| match k {
+            "TYPESAFE_API_BASE_URL" => Some("http://127.0.0.1:9999".to_string()),
+            "TYPESAFE_API_KEY" => Some("secret-key".to_string()),
+            _ => None,
+        })
+        .expect("from env")
+        .expect("some client");
+        assert!(built.enabled());
+        assert!(!format!("{built:?}").contains("secret-key"));
+    }
+
+    #[tokio::test]
+    async fn jev_client_complete_handles_disabled_http_errors_malformed_and_success() {
+        let server = MockServer::start().await;
+        let outbound = OutboundClientConfig::default();
+        let payload = sample_payload();
+
+        // Disabled client fails closed
+        let disabled =
+            JevClient::new(JevConfig::new(server.uri(), "", false), &outbound).expect("disabled");
+        assert_eq!(
+            disabled.complete(&payload).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+
+        let client =
+            JevClient::new(JevConfig::new(server.uri(), "k", true), &outbound).expect("enabled");
+
+        // HTTP 500 -> ModelUnavailable
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.complete(&payload).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+        server.reset().await;
+
+        // Invalid JSON -> ModelUnavailable
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not-json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.complete(&payload).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+        server.reset().await;
+
+        // Empty JSON (no answer/choice/output) -> ModelUnavailable
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.complete(&payload).await.unwrap_err().code,
+            TriageErrorCode::ModelUnavailable
+        );
+        server.reset().await;
+
+        // Success with choice + request_id
+        Mock::given(method("POST"))
+            .and(path(JEV_ENDPOINT_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choice": "ANALYZE", "request_id": "req-1"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let answer = client.complete(&payload).await.expect("complete ok");
+        assert_eq!(answer.content, "ANALYZE");
+        assert_eq!(answer.request_id.as_deref(), Some("req-1"));
+    }
+}

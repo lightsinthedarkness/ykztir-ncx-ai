@@ -369,4 +369,120 @@ mod tests {
         assert!(!text.contains("mysecret"));
         assert!(!text.contains("secret123"));
     }
+
+    #[test]
+    fn durable_job_enums_sanitization_and_input_validation_cover_all_bounds() {
+        for kind in [
+            DurableJobKind::SopFreshnessAudit,
+            DurableJobKind::KnowledgeConsistencySync,
+            DurableJobKind::PeriodicTriageReportDraft,
+            DurableJobKind::HermesEvalCycle,
+            DurableJobKind::WorkflowRun,
+        ] {
+            assert_eq!(
+                DurableJobKind::parse_str(kind.as_str()).expect("kind"),
+                kind
+            );
+        }
+        assert_eq!(
+            DurableJobKind::parse_str("invalid").unwrap_err().code,
+            TriageErrorCode::InvalidArgument
+        );
+
+        for status in [
+            DurableJobStatus::Queued,
+            DurableJobStatus::Running,
+            DurableJobStatus::Completed,
+            DurableJobStatus::DeadLetter,
+        ] {
+            assert_eq!(
+                DurableJobStatus::parse_str(status.as_str()).expect("status"),
+                status
+            );
+        }
+        assert_eq!(
+            DurableJobStatus::parse_str("unknown").unwrap_err().code,
+            TriageErrorCode::InvalidArgument
+        );
+
+        // Secret JSON keys redacted
+        let scrubbed = scrub_json_value(&serde_json::json!({
+            "api_key": "raw-token-123",
+            "password": "",
+            "count": 42
+        }));
+        assert_eq!(scrubbed["api_key"], "[REDACTED]");
+        assert_eq!(scrubbed["password"], "");
+        assert_eq!(scrubbed["count"], 42);
+
+        // sanitize_error_code handles empty/control/overlong strings
+        assert_eq!(sanitize_error_code("  \n\t "), "UNKNOWN_ERROR");
+        assert_eq!(sanitize_error_code("ERR_TIMEOUT\x00"), "ERR_TIMEOUT");
+
+        // validate_enqueue_input rejects empty key, control char, bad priority, bad max_attempts, oversized payload
+        let now = Utc::now();
+        let base = EnqueueJobInput {
+            job_kind: DurableJobKind::SopFreshnessAudit,
+            idempotency_key: "key-1".to_string(),
+            payload: serde_json::json!({"stale_days": 30}),
+            priority: 0,
+            max_attempts: 3,
+            run_after: now,
+            now,
+        };
+        assert!(validate_enqueue_input(&base).is_ok());
+
+        for mut bad in [
+            EnqueueJobInput {
+                idempotency_key: "  ".to_string(),
+                ..base.clone()
+            },
+            EnqueueJobInput {
+                idempotency_key: "bad\nkey".to_string(),
+                ..base.clone()
+            },
+            EnqueueJobInput {
+                priority: MAX_JOB_PRIORITY + 1,
+                ..base.clone()
+            },
+            EnqueueJobInput {
+                max_attempts: 0,
+                ..base.clone()
+            },
+        ] {
+            bad.now = now;
+            assert_eq!(
+                validate_enqueue_input(&bad).unwrap_err().code,
+                TriageErrorCode::InvalidArgument
+            );
+        }
+
+        let huge = EnqueueJobInput {
+            payload: serde_json::json!({"blob": "x".repeat(MAX_JOB_PAYLOAD_BYTES + 100)}),
+            ..base
+        };
+        assert_eq!(
+            validate_enqueue_input(&huge).unwrap_err().code,
+            TriageErrorCode::PayloadTooLarge
+        );
+
+        // validate_claim_args rejects bad worker_id, empty kinds, out-of-range lease_secs
+        assert!(validate_claim_args("worker-1", &[DurableJobKind::WorkflowRun], 60).is_ok());
+        assert_eq!(
+            validate_claim_args(" ", &[DurableJobKind::WorkflowRun], 60)
+                .unwrap_err()
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_claim_args("worker-1", &[], 60).unwrap_err().code,
+            TriageErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_claim_args("worker-1", &[DurableJobKind::WorkflowRun], 1)
+                .unwrap_err()
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+    }
 }

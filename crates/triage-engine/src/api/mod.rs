@@ -718,4 +718,178 @@ mod tests {
             Err(error) if error.code == TriageErrorCode::ConfigInvalid
         ));
     }
+
+    #[test]
+    fn model_env_and_retrieval_env_debug_redact_secrets() {
+        let model_env = super::ModelEnv {
+            primary_base_url: Some("http://127.0.0.1:8001/v1".to_string()),
+            primary_model: Some("qwen3-4b".to_string()),
+            primary_api_key: Some("super-secret-primary-key".to_string()),
+            fallback_base_url: Some("http://127.0.0.1:8002/v1".to_string()),
+            fallback_model: Some("qwen3-1.7b".to_string()),
+            fallback_api_key: Some("super-secret-fallback-key".to_string()),
+        };
+        let rendered = format!("{model_env:?}");
+        assert!(!rendered.contains("super-secret-primary-key"));
+        assert!(!rendered.contains("super-secret-fallback-key"));
+        assert!(!rendered.contains("8001"));
+        assert!(!rendered.contains("8002"));
+        assert!(rendered.contains("qwen3-4b"));
+        assert!(rendered.contains("<REDACTED>"));
+
+        let ret_env = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            qdrant_api_key: Some("qdrant-secret-token".to_string()),
+            ..RetrievalEnv::default()
+        };
+        let ret_rendered = format!("{ret_env:?}");
+        assert!(!ret_rendered.contains("qdrant-secret-token"));
+        assert!(ret_rendered.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn build_model_with_http_handles_empty_primary_fallback_and_orphan_errors() {
+        use std::sync::Arc;
+        let http = crate::http_client::OutboundClientConfig::default();
+        let audit: Arc<dyn crate::audit::AuditSink> =
+            Arc::new(crate::audit::InMemoryAuditSink::new());
+
+        // Empty env -> Ok(None)
+        let none = super::build_model_with_http(&super::ModelEnv::default(), &http, audit.clone())
+            .expect("empty model env");
+        assert!(none.is_none());
+
+        // Orphan primary_model without primary_base_url -> ConfigInvalid
+        let orphan_primary = super::ModelEnv {
+            primary_model: Some("qwen3".to_string()),
+            ..super::ModelEnv::default()
+        };
+        assert!(matches!(
+            super::build_model_with_http(&orphan_primary, &http, audit.clone()),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Orphan fallback_base_url without primary_base_url -> ConfigInvalid
+        let orphan_fallback = super::ModelEnv {
+            fallback_base_url: Some("http://127.0.0.1:8002/v1".to_string()),
+            ..super::ModelEnv::default()
+        };
+        assert!(matches!(
+            super::build_model_with_http(&orphan_fallback, &http, audit.clone()),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Valid primary only (default model name + api key)
+        let primary_only = super::ModelEnv {
+            primary_base_url: Some("http://127.0.0.1:8001/v1".to_string()),
+            primary_api_key: Some("local-key".to_string()),
+            ..super::ModelEnv::default()
+        };
+        assert!(
+            super::build_model_with_http(&primary_only, &http, audit.clone())
+                .expect("primary only")
+                .is_some()
+        );
+
+        // Primary + orphan fallback_api_key without fallback_base_url -> ConfigInvalid
+        let orphan_fb_key = super::ModelEnv {
+            primary_base_url: Some("http://127.0.0.1:8001/v1".to_string()),
+            fallback_api_key: Some("fb-key".to_string()),
+            ..super::ModelEnv::default()
+        };
+        assert!(matches!(
+            super::build_model_with_http(&orphan_fb_key, &http, audit.clone()),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Primary + valid fallback -> ProviderChain
+        let with_fallback = super::ModelEnv {
+            primary_base_url: Some("http://127.0.0.1:8001/v1".to_string()),
+            primary_model: Some("qwen3-4b".to_string()),
+            primary_api_key: Some("pk".to_string()),
+            fallback_base_url: Some("http://127.0.0.1:8002/v1".to_string()),
+            fallback_model: Some("qwen3-1.7b".to_string()),
+            fallback_api_key: Some("fk".to_string()),
+        };
+        assert!(super::build_model_with_http(&with_fallback, &http, audit)
+            .expect("primary + fallback chain")
+            .is_some());
+    }
+
+    #[test]
+    fn build_retrieval_stack_validates_partial_qdrant_and_rerank_score_errors() {
+        // Orphan qdrant_api_key without Qdrant trio
+        let orphan_key = RetrievalEnv {
+            qdrant_api_key: Some("secret".to_string()),
+            ..RetrievalEnv::default()
+        };
+        assert!(matches!(
+            build_retrieval_stack_from(&orphan_key),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Partial Qdrant trio (missing tokenizer dir)
+        let partial_qdrant = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            bge_model_path: Some("/nonexistent/model.onnx".to_string()),
+            ..RetrievalEnv::default()
+        };
+        assert!(matches!(
+            build_retrieval_stack_from(&partial_qdrant),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Non-numeric min_rerank_score
+        let non_numeric_score = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            bge_model_path: Some("/nonexistent/model.onnx".to_string()),
+            bge_tokenizer_dir: Some("/nonexistent".to_string()),
+            min_rerank_score: Some("not-a-float".to_string()),
+            ..RetrievalEnv::default()
+        };
+        assert!(matches!(
+            build_retrieval_stack_from(&non_numeric_score),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Valid min_rerank_score fails closed when BGE model cannot load
+        let missing_bge = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            qdrant_api_key: Some("local-key".to_string()),
+            bge_model_path: Some("/nonexistent/model.onnx".to_string()),
+            bge_tokenizer_dir: Some("/nonexistent".to_string()),
+            min_rerank_score: Some("0.35".to_string()),
+            ..RetrievalEnv::default()
+        };
+        let err = build_retrieval_stack_from(&missing_bge)
+            .err()
+            .expect("missing bge model");
+        assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
+        assert!(err.message.contains("BGE-M3"));
+
+        // Process env helpers & version store with api key
+        let _ = super::ModelEnv::from_process_env();
+        let _ = RetrievalEnv::from_process_env();
+        assert!(super::build_qdrant_version_store_from(
+            Some("http://127.0.0.1:6334"),
+            Some("local-key".to_string())
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn noop_dense_embedder_reports_dimensions_and_rejects_embed() {
+        use sop_memory_rag::{DenseEmbedder, SopMemoryErrorCode};
+        let embedder = super::NoopDenseEmbedder;
+        assert_eq!(embedder.dimension(), sop_memory_rag::DEFAULT_BGE_M3_DIM);
+        assert_eq!(
+            embedder.max_length(),
+            sop_memory_rag::MAX_MODEL_CONTEXT_LENGTH
+        );
+        let err = embedder
+            .embed(&["hello".to_string()])
+            .await
+            .expect_err("noop embedder must fail");
+        assert_eq!(err.code, SopMemoryErrorCode::ModelLoadFailed);
+    }
 }

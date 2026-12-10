@@ -92,10 +92,11 @@ export function MessageList({
           {notices.map((notice) => (
             <li
               key={notice.code + notice.message}
-              role="status"
               className={styles.banner + " " + styles.bannerWarn}
             >
-              {NOTICE_LABEL[notice.code] ?? notice.code}: {notice.message}
+              <span role="status">
+                {NOTICE_LABEL[notice.code] ?? notice.code}: {notice.message}
+              </span>
             </li>
           ))}
         </ul>

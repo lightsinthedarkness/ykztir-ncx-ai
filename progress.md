@@ -1,12 +1,23 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-11T03:46:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **QA Tester Swarm (Chat + Kanban) & 4 Rust Bug Fixes `GO` (`17/17` live `uat-live-eval.py`, `C1–C10` & `K1–K7` 100% PASS, `542/542` Rust tests)** on `lightvela-vm`)
-- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Completed QA Tester Swarm expanding Chat & Kanban test suites (**35** zero-secret golden Chat cases in `evals/golden-sop-qa.json`, **24** Playwright E2E tests across 7 files, **17** live `uat-live-eval.py` checks, **37** pytest + 22 subtests) and fixing all **4 backend bugs** caught by live QA (`P1 #1` `CONFIRM` `"mungkin"` hedge deterministic short-circuit `5 ms`, `P1 #2` interrogative `"...sesuai SOP?"` excluded from `Confirmation::Yes`, `P2 #3` manual Kanban `approval`/`dead_letter` rejected `400`, `P2 #4` empty `content` rejected `400`). Live re-verification: **`17/17` `uat-live-eval.py` PASS**, `K3`/`C8`/`C5` PASS, `542/542` Rust tests, `gitleaks` `0` leaks. **Zero production deploy performed (requires explicit Owner approval).**
+- **Last Updated:** `2026-12-11T04:22:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **LLM (RAFT + Unsloth `Qwen3-1.7B` -> GGUF) & RAG (`FlagOpen/FlagEmbedding` `BGE-M3` -> ONNX INT8) Training Pipeline Swarm `PASS`**)
+- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Completed Training Pipeline Swarm building both **Track A** (UC Berkeley RAFT dataset builder + `unslothai/unsloth` free Colab T4 notebook targeting `unsloth/Qwen3-1.7B` -> `mo-ncx-qwen3-1.7b-raft-q8_0.gguf`, `105` train / `30` val examples) and **Track B** (`FlagOpen/FlagEmbedding` hard-negative dataset builder + free Colab T4 notebook fine-tuning `BAAI/bge-m3` -> `bge-m3-mo-ncx-onnx-int8.tar.gz`, `66` train / `18` eval triplets). All offline builders, datasets, notebooks (`nbformat` 4.5), and unit tests verified (`48 passed, 22 subtests`, `gitleaks` `0` leaks, `0` `ADR-002` violations); **actual Google Colab T4 GPU training runs are pending user execution**. **Zero production deploy performed (requires explicit Owner approval).**
 
 ---
 
 ## 1. Completed Tasks — Detailed Record
+
+### `LLM (RAFT + Unsloth Qwen3-1.7B GGUF) & RAG (FlagEmbedding BGE-M3 ONNX INT8) Training Pipeline Swarm` (2026-12-11) — BUILT & UNIT-TESTED (PENDING COLAB T4 EXECUTION)
+- **Track A — UC Berkeley RAFT (`ShishirPatil/gorilla/raft`) + `unslothai/unsloth` `Qwen3-1.7B` -> `Q8_0` GGUF:**
+  - `training/raft_dataset_builder.py`: Deterministic, secret-scrubbed RAFT builder (`oracle + distractor` passages, `<DOCUMENT>` context + citation grounding + abstention cases) generating `training/data/mo_ncx_raft_train.jsonl` (`105` examples) and `training/data/mo_ncx_raft_val.jsonl` (`30` examples).
+  - `training/colab/build_raft_qwen3_1_7b_colab.py` -> `training/colab/raft_unsloth_qwen3_1_7b_gguf.ipynb` (`nbformat` 4.5, `9` cells): Free Google Colab T4 notebook using `unsloth/Qwen3-1.7B` (QLoRA 4-bit) -> exports `mo-ncx-qwen3-1.7b-raft-q8_0.gguf` drop-in compatible with `ykztir-llamacpp.service`.
+  - `training/tests/test_raft_pipeline.py`: Unit tests covering RAFT formatting, distractor sampling, secret scrubbing, and `nbformat` validation.
+- **Track B — `FlagOpen/FlagEmbedding` `BAAI/bge-m3` Hard-Negative Fine-Tuning + ONNX INT8 Export:**
+  - `training/bgem3_dataset_builder.py`: Deterministic hard-negative triplet builder (`query`, `pos`, `neg` mined from same-segment/cross-doc distractors, secret-scrubbed) generating `training/data/mo_ncx_bgem3_train.jsonl` (`66` triplets) and `training/data/mo_ncx_bgem3_eval.jsonl` (`18` triplets).
+  - `training/colab/build_bgem3_colab.py` -> `training/colab/finetune_bgem3_flagembedding_onnx.ipynb` (`nbformat` 4.5, `10` cells): Free Google Colab T4 notebook using `FlagOpen/FlagEmbedding` (`BAAI/bge-m3` dense+lexical+colbert) + Optimum ONNX INT8 quantization -> exports `bge-m3-mo-ncx-onnx-int8.tar.gz` drop-in compatible with `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` (`fastembed` offline Rust loader).
+  - `training/tests/test_bgem3_pipeline.py`: Unit tests covering triplet schema, hard-negative non-overlap, secret scrubbing, and `nbformat` validation.
+- **Observed Verification:** `pytest training/tests/ -q` (`48 passed, 22 subtests`, exit `0`); `gitleaks detect --source . --redact --no-banner` (`0` leaks) & `gitleaks detect --no-git --source training/ --redact --no-banner` (`0` leaks); `py_compile` & `nbformat` 4.5 valid; `0` `ADR-002` violations. *(Unverified live: actual GPU fine-tuning on Google Colab T4 and post-train GGUF/ONNX swap on `lightvela-vm` have not been executed yet.)*
 
 ### `QA Tester Swarm (Chat + Kanban Expansion) & 4 Backend Bug Fixes` (2026-12-11, Live on `lightvela-vm`) — DONE & VERIFIED (`GO`)
 - **QA Suite Expansion:**

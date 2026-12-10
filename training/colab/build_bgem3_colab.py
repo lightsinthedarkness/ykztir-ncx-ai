@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""
+Builds the validated Google Colab T4 Notebook for Track B:
+  `training/colab/finetune_bgem3_flagembedding_onnx.ipynb`
+
+Pipeline stages:
+1. GPU check (free Google Colab T4 16 GB VRAM) + dependency install:
+   `FlagEmbedding` (`FlagOpen/FlagEmbedding`), `optimum[onnxruntime]`, `onnxruntime`,
+   and `sentence-transformers`.
+2. Build & zero-leak verify `training/data/mo_ncx_bgem3_{train,eval}.jsonl`.
+3. Baseline retrieval eval BEFORE fine-tuning on `mo_ncx_bgem3_eval.jsonl`
+   (Recall@1, Recall@5, MRR).
+4. Hard-negative fine-tuning of `BAAI/bge-m3` via
+   `FlagEmbedding.finetune.embedder.encoder_only.m3` (with automatic
+   `sentence-transformers` MultipleNegativesRankingLoss fallback).
+5. Post-fine-tuning retrieval eval AFTER fine-tuning (Before vs After delta).
+6. ONNX export + dynamic INT8 quantization (`model_quantized.onnx` +
+   `tokenizer.json`, `config.json`, `special_tokens_map.json`,
+   `tokenizer_config.json`) — drop-in compatible with
+   `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` on `lightvela-vm` (dim 1024).
+7. SHA-256 verification manifest + packaging + `lightvela-vm` deployment &
+   Qdrant re-ingest runbook.
+"""
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def md_cell(text: str) -> dict[str, Any]:
+    lines = [ln + "\n" for ln in text.strip("\n").splitlines()]
+    if lines:
+        lines[-1] = lines[-1].rstrip("\n")
+    return {"cell_type": "markdown", "metadata": {}, "source": lines}
+
+
+def code_cell(code: str) -> dict[str, Any]:
+    non_magic = "\n".join(
+        ln for ln in code.splitlines() if not ln.lstrip().startswith(("!", "%"))
+    )
+    ast.parse(non_magic)
+    lines = [ln + "\n" for ln in code.strip("\n").splitlines()]
+    if lines:
+        lines[-1] = lines[-1].rstrip("\n")
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": lines,
+    }
+
+
+def build_notebook() -> dict[str, Any]:
+    cells = [
+        md_cell(
+            """# MO NCX RAG — Track B: `FlagOpen/FlagEmbedding` BGE-M3 Hard-Negative Fine-Tuning + ONNX INT8 Export (Colab T4)
+
+**Tujuan:** Meningkatkan akurasi retrieval dense `BAAI/bge-m3` pada korpus SOP MO NCX (`EBIS`, `RETAIL`, `WIBS`, `GENERAL`) dengan **hard-negative fine-tuning** menggunakan `FlagOpen/FlagEmbedding`, lalu mengekspor dan mengkuantisasi hasilnya ke **ONNX INT8** (`model_quantized.onnx` + berkas tokenizer) yang **drop-in compatible** dengan `crates/sop-memory-rag` pada `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` di `lightvela-vm`.
+
+**Hard-Negative Collision Pairs yang Dilatih:**
+- `Order AO` vs `Modify Agreement` / `Disconnect`
+- `Quote New Install` (termasuk typo `qoute`, `new instal`) vs `Change Data Late Input SN`
+- `Total OTC vs Termin Value` vs `Business Scheme`
+- Isolasi lintas segmen: `RETAIL` vs `EBIS` vs `WIBS`
+- Penolakan Out-of-Scope (OOS): `HR / cuti / reimburse / slip gaji / parkir`
+
+> **Kepatuhan Keamanan (`CONSTRAINTS.md`):** Notebook ini **HANYA** memakai dataset sintetis ter-anonymize (`training/data/mo_ncx_bgem3_*.jsonl`, `privacy_leaks=0`). **DILARANG** mengunggah SOP produksi mentah, IP internal, atau kredensial ke Google Colab.
+"""
+        ),
+        code_cell(
+            """# Cell 1 — Cek GPU Google Colab (T4 16 GB) & Konfigurasi Memori Aman
+import torch
+
+assert torch.cuda.is_available(), "Aktifkan Runtime -> Change runtime type -> T4 GPU!"
+gpu_name = torch.cuda.get_device_name(0)
+vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 1)
+print(f"GPU Terdeteksi: {gpu_name} ({vram_gb} GB VRAM)")
+
+BASE_MODEL = "BAAI/bge-m3"
+USE_FP16 = True
+MAX_QUERY_LEN = 128
+MAX_PASSAGE_LEN = 384
+TRAIN_GROUP_SIZE = 4  # 1 pos + 3 hard negs (aman di T4 16 GB)
+PER_DEVICE_BATCH_SIZE = 2 if vram_gb < 22.0 else 4
+GRAD_ACCUM_STEPS = 4 if vram_gb < 22.0 else 2
+NUM_EPOCHS = 5
+LEARNING_RATE = 1e-5
+
+print(
+    f"Config: model={BASE_MODEL}, fp16={USE_FP16}, group_size={TRAIN_GROUP_SIZE}, "
+    f"batch={PER_DEVICE_BATCH_SIZE}x{GRAD_ACCUM_STEPS}, epochs={NUM_EPOCHS}"
+)
+"""
+        ),
+        code_cell(
+            """# Cell 2 — Install FlagEmbedding, Optimum[ONNXRuntime], ONNXRuntime & Clone Repo
+import subprocess, sys
+
+pkgs = [
+    "FlagEmbedding>=1.3.2",
+    "optimum[onnxruntime]>=1.23.0",
+    "onnxruntime>=1.19.0",
+    "sentence-transformers>=3.0.0",
+    "transformers>=4.44.0,<5.0.0",
+    "datasets>=2.20.0,<4.0.0",
+    "accelerate>=0.34.0",
+]
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
+
+!git clone --depth 1 --branch main https://github.com/lightsinthedarkness/ykztir-ncx-ai.git /content/ykztir-ncx-ai || (cd /content/ykztir-ncx-ai && git pull --ff-only)
+"""
+        ),
+        code_cell(
+            """# Cell 3 — Bangun & Verifikasi Dataset Hard-Negative BGE-M3 (Zero-Leak Gate)
+import json, sys
+from pathlib import Path
+
+REPO = Path("/content/ykztir-ncx-ai")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from training.bgem3_dataset_builder import build_bgem3_datasets
+from training.rewards.mo_ncx_rewards import assert_zero_leak
+
+DATA_DIR = REPO / "training" / "data"
+summary = build_bgem3_datasets(DATA_DIR)
+print("Dataset Summary:", json.dumps(summary, indent=2, ensure_ascii=False))
+
+assert summary["train_count"] >= 60, f"Expected >= 60 train triplets, got {summary['train_count']}"
+assert summary["eval_count"] >= 15, f"Expected >= 15 eval triplets, got {summary['eval_count']}"
+assert summary["train_eval_overlap"] == 0
+assert summary["privacy_leaks"] == 0
+
+TRAIN_JSONL = DATA_DIR / "mo_ncx_bgem3_train.jsonl"
+EVAL_JSONL = DATA_DIR / "mo_ncx_bgem3_eval.jsonl"
+assert_zero_leak(TRAIN_JSONL.read_text(encoding="utf-8"), "colab:mo_ncx_bgem3_train.jsonl")
+assert_zero_leak(EVAL_JSONL.read_text(encoding="utf-8"), "colab:mo_ncx_bgem3_eval.jsonl")
+print("ZERO-LEAK PRIVACY GATE: PASS")
+"""
+        ),
+        code_cell(
+            """# Cell 4 — Fungsi Evaluasi Retrieval (Recall@1, Recall@5, MRR) & Skor Baseline SEBELUM Fine-Tuning
+import json
+import numpy as np
+from pathlib import Path
+from sentence_transformers import SentenceTransformer
+
+def load_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+def evaluate_retrieval(model_name_or_path: str, eval_path: Path) -> dict[str, float]:
+    rows = load_jsonl(eval_path)
+    # Kumpulkan seluruh korpus unik (pos + hard neg) dari eval set
+    corpus_set: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for p in row["pos"] + row["neg"]:
+            if p not in seen:
+                seen.add(p)
+                corpus_set.append(p)
+    passage_to_idx = {p: i for i, p in enumerate(corpus_set)}
+
+    model = SentenceTransformer(model_name_or_path, trust_remote_code=True)
+    corpus_emb = model.encode(corpus_set, normalize_embeddings=True, batch_size=16, show_progress_bar=False)
+    queries = [row["query"] for row in rows]
+    query_emb = model.encode(queries, normalize_embeddings=True, batch_size=16, show_progress_bar=False)
+
+    sim_matrix = np.matmul(query_emb, corpus_emb.T)
+
+    r1_hits = 0
+    r5_hits = 0
+    mrr_total = 0.0
+    for q_idx, row in enumerate(rows):
+        pos_indices = {passage_to_idx[p] for p in row["pos"]}
+        ranked = np.argsort(-sim_matrix[q_idx])
+        if ranked[0] in pos_indices:
+            r1_hits += 1
+        if any(idx in pos_indices for idx in ranked[:5]):
+            r5_hits += 1
+        for rank_pos, doc_idx in enumerate(ranked, start=1):
+            if doc_idx in pos_indices:
+                mrr_total += 1.0 / rank_pos
+                break
+
+    n = len(rows)
+    metrics = {
+        "eval_queries": n,
+        "corpus_size": len(corpus_set),
+        "recall_at_1": round(r1_hits / n, 4),
+        "recall_at_5": round(r5_hits / n, 4),
+        "mrr": round(mrr_total / n, 4),
+    }
+    del model
+    torch.cuda.empty_cache()
+    return metrics
+
+baseline_metrics = evaluate_retrieval(BASE_MODEL, EVAL_JSONL)
+print("BASELINE (SEBELUM Fine-Tuning):", json.dumps(baseline_metrics, indent=2))
+"""
+        ),
+        code_cell(
+            """# Cell 5 — Fine-Tuning BAAI/bge-m3 via FlagOpen/FlagEmbedding (dengan Fallback sentence-transformers)
+import os, subprocess, sys
+from pathlib import Path
+
+OUTPUT_DIR = Path("/content/bge-m3-mo-ncx-ft")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+# Format khusus FlagEmbedding JSONL (query, pos, neg)
+FLAG_TRAIN_JSONL = Path("/content/flag_train_bge_m3.jsonl")
+with TRAIN_JSONL.open("r", encoding="utf-8") as fin, FLAG_TRAIN_JSONL.open("w", encoding="utf-8") as fout:
+    for line in fin:
+        row = json.loads(line)
+        fout.write(json.dumps({"query": row["query"], "pos": row["pos"], "neg": row["neg"]}, ensure_ascii=False) + "\\n")
+
+cmd = [
+    sys.executable, "-m", "torch.distributed.run",
+    "--nproc_per_node", "1",
+    "--master_port", "29517",
+    "-m", "FlagEmbedding.finetune.embedder.encoder_only.m3",
+    "--model_name_or_path", BASE_MODEL,
+    "--train_data", str(FLAG_TRAIN_JSONL),
+    "--output_dir", str(OUTPUT_DIR),
+    "--overwrite_output_dir", "True",
+    "--learning_rate", str(LEARNING_RATE),
+    "--fp16", "True",
+    "--num_train_epochs", str(NUM_EPOCHS),
+    "--per_device_train_batch_size", str(PER_DEVICE_BATCH_SIZE),
+    "--gradient_accumulation_steps", str(GRAD_ACCUM_STEPS),
+    "--dataloader_drop_last", "False",
+    "--normlized", "True",
+    "--temperature", "0.02",
+    "--query_max_len", str(MAX_QUERY_LEN),
+    "--passage_max_len", str(MAX_PASSAGE_LEN),
+    "--train_group_size", str(TRAIN_GROUP_SIZE),
+    "--negatives_cross_device", "False",
+    "--logging_steps", "5",
+    "--save_strategy", "no",
+    "--gradient_checkpointing", "True",
+    "--unified_finetuning", "False",
+    "--use_self_distill", "False",
+    "--sentence_pooling_method", "cls",
+]
+
+print("Menjalankan FlagEmbedding fine-tuning...")
+proc = subprocess.run(cmd, env={**os.environ, "WANDB_DISABLED": "true", "TOKENIZERS_PARALLELISM": "false"})
+
+if proc.returncode != 0 or not (OUTPUT_DIR / "config.json").exists():
+    print(f"FlagEmbedding CLI exit={proc.returncode}; beralih ke fallback sentence-transformers MultipleNegativesRankingLoss...")
+    from datasets import Dataset
+    from sentence_transformers import SentenceTransformer, SentenceTransformerTrainer, SentenceTransformerTrainingArguments
+    from sentence_transformers.losses import MultipleNegativesRankingLoss
+
+    st_model = SentenceTransformer(BASE_MODEL, trust_remote_code=True)
+    triplets = []
+    for row in load_jsonl(TRAIN_JSONL):
+        pos_doc = row["pos"][0]
+        for neg_doc in row["neg"][:3]:
+            triplets.append({"anchor": row["query"], "positive": pos_doc, "negative": neg_doc})
+
+    train_ds = Dataset.from_list(triplets)
+    loss = MultipleNegativesRankingLoss(st_model)
+    args = SentenceTransformerTrainingArguments(
+        output_dir=str(OUTPUT_DIR),
+        num_train_epochs=NUM_EPOCHS,
+        per_device_train_batch_size=PER_DEVICE_BATCH_SIZE,
+        gradient_accumulation_steps=GRAD_ACCUM_STEPS,
+        learning_rate=LEARNING_RATE,
+        fp16=USE_FP16,
+        logging_steps=5,
+        save_strategy="no",
+        report_to=[],
+    )
+    trainer = SentenceTransformerTrainer(model=st_model, args=args, train_dataset=train_ds, loss=loss)
+    trainer.train()
+    st_model.save_pretrained(str(OUTPUT_DIR))
+    del st_model
+    torch.cuda.empty_cache()
+
+assert (OUTPUT_DIR / "config.json").exists(), "Checkpoint hasil fine-tuning tidak ditemukan!"
+print(f"Fine-tuning selesai. Model tersimpan di: {OUTPUT_DIR}")
+"""
+        ),
+        code_cell(
+            """# Cell 6 — Evaluasi Retrieval SETELAH Fine-Tuning (Before vs After Delta)
+ft_metrics = evaluate_retrieval(str(OUTPUT_DIR), EVAL_JSONL)
+
+comparison = {
+    "base_model": BASE_MODEL,
+    "finetuned_dir": str(OUTPUT_DIR),
+    "before": baseline_metrics,
+    "after": ft_metrics,
+    "delta": {
+        "recall_at_1": round(ft_metrics["recall_at_1"] - baseline_metrics["recall_at_1"], 4),
+        "recall_at_5": round(ft_metrics["recall_at_5"] - baseline_metrics["recall_at_5"], 4),
+        "mrr": round(ft_metrics["mrr"] - baseline_metrics["mrr"], 4),
+    },
+}
+print("=== PERBANDINGAN RETRIEVAL (BEFORE vs AFTER) ===")
+print(json.dumps(comparison, indent=2))
+Path("/content/bgem3_eval_comparison.json").write_text(
+    json.dumps(comparison, indent=2), encoding="utf-8"
+)
+"""
+        ),
+        code_cell(
+            """# Cell 7 — Export ONNX + Kuantisasi Dinamis INT8 (model_quantized.onnx) & Verifikasi SHA-256
+import hashlib
+import shutil
+import numpy as np
+import onnxruntime as ort
+from pathlib import Path
+from optimum.onnxruntime import ORTModelForFeatureExtraction, ORTQuantizer
+from optimum.onnxruntime.configuration import AutoQuantizationConfig
+from transformers import AutoTokenizer
+
+ONNX_FP32_DIR = Path("/content/bge-m3-mo-ncx-onnx-fp32")
+ONNX_INT8_DIR = Path("/content/bge-m3-mo-ncx-onnx-int8")
+ONNX_FP32_DIR.mkdir(parents=True, exist_ok=True)
+ONNX_INT8_DIR.mkdir(parents=True, exist_ok=True)
+
+# 1) Export PyTorch fine-tuned model -> ONNX FP32
+ort_model = ORTModelForFeatureExtraction.from_pretrained(str(OUTPUT_DIR), export=True)
+ort_model.save_pretrained(str(ONNX_FP32_DIR))
+tokenizer = AutoTokenizer.from_pretrained(str(OUTPUT_DIR))
+tokenizer.save_pretrained(str(ONNX_FP32_DIR))
+
+# 2) Dynamic INT8 Quantization -> menghasilkan model_quantized.onnx
+quantizer = ORTQuantizer.from_pretrained(str(ONNX_FP32_DIR))
+qconfig = AutoQuantizationConfig.avx2(is_static=False, per_channel=False)
+quantizer.quantize(save_dir=str(ONNX_INT8_DIR), quantization_config=qconfig)
+
+# Pastikan seluruh berkas tokenizer yang dibaca `crates/sop-memory-rag/src/embedder.rs` tersedia
+REQUIRED_FILES = (
+    "model_quantized.onnx",
+    "tokenizer.json",
+    "config.json",
+    "special_tokens_map.json",
+    "tokenizer_config.json",
+)
+for fname in REQUIRED_FILES[1:]:
+    src = ONNX_FP32_DIR / fname
+    dst = ONNX_INT8_DIR / fname
+    if src.exists() and not dst.exists():
+        shutil.copy2(src, dst)
+
+for fname in REQUIRED_FILES:
+    fpath = ONNX_INT8_DIR / fname
+    assert fpath.exists() and fpath.stat().st_size > 0, f"Missing required artifact: {fpath}"
+
+# 3) Smoke-test ONNXRuntime inference (verifikasi output 1024-dim)
+sess = ort.InferenceSession(str(ONNX_INT8_DIR / "model_quantized.onnx"), providers=["CPUExecutionProvider"])
+sample = tokenizer(
+    ["Bagaimana cara membuat Order AO pada environment Prod EBIS?"],
+    padding=True,
+    truncation=True,
+    max_length=128,
+    return_tensors="np",
+)
+ort_inputs = {k: v for k, v in sample.items() if k in {i.name for i in sess.get_inputs()}}
+outputs = sess.run(None, ort_inputs)
+cls_vec = outputs[0][:, 0, :]
+assert cls_vec.shape == (1, 1024), f"Unexpected embedding shape: {cls_vec.shape}"
+print(f"ONNX INT8 smoke-test OK: shape={cls_vec.shape}, norm={float(np.linalg.norm(cls_vec)):.4f}")
+
+# 4) Hitung & simpan SHA-256 manifest untuk verifikasi integritas saat deploy ke lightvela-vm
+sha_lines = []
+for fname in REQUIRED_FILES:
+    fpath = ONNX_INT8_DIR / fname
+    digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    sha_lines.append(f"{digest}  {fname}")
+    print(f"SHA256 {fname}: {digest} ({fpath.stat().st_size / (1024*1024):.2f} MB)")
+
+(ONNX_INT8_DIR / "SHA256SUMS.txt").write_text("\\n".join(sha_lines) + "\\n", encoding="utf-8")
+"""
+        ),
+        code_cell(
+            """# Cell 8 — Kemas Arsip Tarball Drop-In untuk lightvela-vm
+import tarfile
+from pathlib import Path
+
+ARCHIVE_PATH = Path("/content/bge-m3-mo-ncx-onnx-int8.tar.gz")
+with tarfile.open(ARCHIVE_PATH, "w:gz") as tar:
+    for item in sorted(ONNX_INT8_DIR.iterdir()):
+        if item.is_file():
+            tar.add(item, arcname=item.name)
+
+archive_sha = hashlib.sha256(ARCHIVE_PATH.read_bytes()).hexdigest()
+print(f"Archive siap: {ARCHIVE_PATH} ({ARCHIVE_PATH.stat().st_size / (1024*1024):.2f} MB)")
+print(f"Archive SHA-256: {archive_sha}")
+
+# Opsional: aktifkan baris berikut jika ingin langsung unduh dari browser Colab
+# from google.colab import files
+# files.download(str(ARCHIVE_PATH))
+"""
+        ),
+        md_cell(
+            """## Deployment ke `lightvela-vm` & Qdrant Re-Ingest Runbook
+
+Model hasil kuantisasi ini **drop-in compatible** dengan `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` yang dimuat oleh `LocalBgem3Embedder` (`crates/sop-memory-rag/src/embedder.rs`).
+
+> **Penting:** Karena bobot embedding `bge-m3` berubah, **seluruh koleksi vektor Qdrant WAJIB di-re-ingest** setelah pergantian model agar ruang vektor query dan dokumen tetap konsisten!
+
+```bash
+# 1. Salin arsip dari mesin lokal ke lightvela-vm
+scp bge-m3-mo-ncx-onnx-int8.tar.gz lightvela-vm:/tmp/
+
+# 2. Di lightvela-vm: backup model lama, ekstrak model baru, dan verifikasi SHA-256
+ssh lightvela-vm '
+  set -euo pipefail
+  sudo cp -a /opt/ykztir-ncx-ai/models/bge-m3-onnx-int8 /opt/ykztir-ncx-ai/models/bge-m3-onnx-int8.bak.$(date +%Y%m%d%H%M%S)
+  mkdir -p /tmp/bge-m3-staging
+  tar -xzf /tmp/bge-m3-mo-ncx-onnx-int8.tar.gz -C /tmp/bge-m3-staging
+  (cd /tmp/bge-m3-staging && sha256sum -c SHA256SUMS.txt)
+  sudo rsync -av --delete /tmp/bge-m3-staging/ /opt/ykztir-ncx-ai/models/bge-m3-onnx-int8/
+  sudo systemctl restart ykztir-triage-api
+'
+
+# 3. Verifikasi kesehatan layanan & re-ingest seluruh SOP + domain-pack ke Qdrant
+ssh lightvela-vm '
+  set -euo pipefail
+  curl -fsS http://127.0.0.1:8080/healthz
+  cd /opt/ykztir-ncx-ai
+  node evals/scripts/ingest_domain_pack.mjs
+  # Jalankan ulang pipeline sop-ingestion untuk seluruh SOP aktif (EBIS/RETAIL/WIBS/GENERAL)
+  # agar seluruh embedding di Qdrant memakai bobot BGE-M3 fine-tuned terbaru.
+'
+```
+"""
+        ),
+    ]
+
+    return {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {
+                "name": "python",
+                "version": "3.12.0",
+            },
+            "accelerator": "GPU",
+            "colab": {
+                "name": "finetune_bgem3_flagembedding_onnx.ipynb",
+                "provenance": [],
+                "gpuType": "T4",
+            },
+        },
+        "cells": cells,
+    }
+
+
+def write_notebook(output_path: Path | None = None) -> Path:
+    target = output_path or (
+        REPO_ROOT / "training" / "colab" / "finetune_bgem3_flagembedding_onnx.ipynb"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    nb = build_notebook()
+    target.write_text(
+        json.dumps(nb, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return target
+
+
+def main() -> int:
+    out = write_notebook()
+    print(f"Generated notebook: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

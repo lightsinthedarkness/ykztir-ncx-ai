@@ -1,7 +1,7 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-11T03:46:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **QA Tester Swarm (Chat + Kanban) & 4 Rust Bug Fixes completed with `GO` (`17/17` live `uat-live-eval.py`, `C1–C10` & `K1–K7` 100% PASS, 35 golden Chat cases, 24 Playwright E2E tests, `542/542` Rust tests); ready for `T10` Human Office UAT & Owner Sign-Off.**
+- **Last Updated:** `2026-12-11T04:22:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **Training Pipeline Swarm completed (`PASS`, `48 passed, 22 subtests`, `gitleaks 0 leaks`): Track A (UC Berkeley RAFT + Unsloth `Qwen3-1.7B` -> `Q8_0` GGUF) and Track B (`FlagOpen/FlagEmbedding` `BGE-M3` -> ONNX INT8) ready for free Google Colab T4 execution; live UAT also ready for `T10` Human Office UAT & Owner Sign-Off.**
 - **Active Branch:** `main` (clean working tree, synced with `origin/main`)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)
@@ -27,6 +27,9 @@
 ---
 
 ## Recommended Next Step
-1. **Human UAT & Kanban Evaluation (`/app/admin/board`):** Run operator UAT on Chat + Kanban board (`Perlu perbaikan` auto-escalation cards, workflow triggers, split AI assistant pane) on `http://100.76.73.71:8080/app`.
-2. **SOP Curation (`/app/admin/documents` & `/app/admin/assets`):** Review/approve pending screenshot assets and archive any superseded `SOP USER (*.pptx)` files.
-3. **Production Go-Live:** Strictly gated on `T9` GPU verification, `T10` Human UAT, Nginx TLS/HSTS, and explicit written Owner approval per `AGENTS.md`.
+1. **Run Training on Free Google Colab T4 (Optional Quality Boost):**
+   - **Track A (LLM RAFT):** Upload `training/colab/raft_unsloth_qwen3_1_7b_gguf.ipynb` + `training/data/mo_ncx_raft_{train,val}.jsonl` to Google Colab T4 -> export `mo-ncx-qwen3-1.7b-raft-q8_0.gguf` -> swap into `ykztir-llamacpp.service` on `lightvela-vm` and re-run `infra/scripts/uat-live-eval.py`.
+   - **Track B (RAG BGE-M3):** Upload `training/colab/finetune_bgem3_flagembedding_onnx.ipynb` + `training/data/mo_ncx_bgem3_{train,eval}.jsonl` to Google Colab T4 -> export `bge-m3-mo-ncx-onnx-int8.tar.gz` -> replace `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` and re-index Qdrant `sop_chunks_v1`.
+2. **Human UAT & Kanban Evaluation (`/app/admin/board`):** Run operator UAT on Chat + Kanban board (`Perlu perbaikan` auto-escalation cards, workflow triggers, split AI assistant pane) on `http://100.76.73.71:8080/app`.
+3. **SOP Curation (`/app/admin/documents` & `/app/admin/assets`):** Review/approve pending screenshot assets and archive any superseded `SOP USER (*.pptx)` files.
+4. **Production Go-Live:** Strictly gated on `T10` Human UAT, Nginx TLS/HSTS, and explicit written Owner approval per `AGENTS.md`.

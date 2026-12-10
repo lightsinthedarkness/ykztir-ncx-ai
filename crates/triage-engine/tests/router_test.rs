@@ -631,3 +631,37 @@ async fn error_symptoms_mentioning_update_are_not_refused() {
         );
     }
 }
+
+#[tokio::test]
+async fn interrogative_or_sesuai_sop_utterances_are_not_classified_as_yes() {
+    for non_yes in [
+        "bagaimana cara cek order sesuai SOP?",
+        "apakah langkah ini sudah sesuai SOP?",
+        "kenapa masih muncul error padahal sudah sesuai?",
+        "kalau restart komponen dulu oke?",
+        "kalo langsung lanjut gimana?",
+        "gimana cara cek sesuai SOP",
+        "bukannya buat quote dulu?",
+        "apa langkah ini sesuai SOP",
+        "dimana menu yang benar?",
+        "siapa yang harus approve?",
+        "kapan bisa lanjut?",
+        "cek dulu sesuai sop",
+    ] {
+        let dec = classify(TriageStage::Confirm, non_yes).await;
+        assert_ne!(
+            dec.confirmation,
+            Some(Confirmation::Yes),
+            "interrogative or 'sesuai sop' utterance must NOT be Confirmation::Yes: {non_yes}"
+        );
+    }
+
+    for real_yes in ["ya", "ya, analisa sesuai", "sudah sesuai", "oke lanjut"] {
+        let dec = classify(TriageStage::Confirm, real_yes).await;
+        assert_eq!(
+            dec.confirmation,
+            Some(Confirmation::Yes),
+            "real confirmation must remain Confirmation::Yes: {real_yes}"
+        );
+    }
+}

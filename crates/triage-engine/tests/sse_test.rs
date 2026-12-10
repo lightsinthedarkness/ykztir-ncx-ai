@@ -2900,3 +2900,104 @@ async fn single_session_multi_topic_followups_use_fresh_query_and_normalize_typo
         "Turn 3 follow-up must NOT carry stale Turn 1 symptom into retrieval query: {q3}"
     );
 }
+
+/// Regression (QA P1 #1): short ambiguous hedge ("mungkin") in CONFIRM must NOT invoke the LLM
+/// and must immediately return the deterministic clarification prompt.
+#[tokio::test]
+async fn confirm_ambiguous_hedge_skips_llm_deterministically() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(CountingModel {
+        calls: calls.clone(),
+    });
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1: fast-path INTERVIEW -> ANALYZE -> CONFIRM (calls LLM once with grounded SOP chunks).
+    let (st1, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "workflow error di production EBIS, ORA-00942"
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Turn 2: ambiguous hedge "mungkin" in CONFIRM -> must NOT call LLM again.
+    let (st2, _, bytes2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "mungkin" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let body2 = body_json(&bytes2);
+    assert_eq!(body2["stage"], "CONFIRM");
+    assert_eq!(
+        body2["reply"],
+        "Konfirmasi belum jelas; mohon jawab ya atau tidak."
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "ambiguous CONFIRM hedge must not invoke the LLM"
+    );
+}
+
+/// Regression (QA P2 #4): empty/whitespace-only content without non-empty log_paste returns 400.
+#[tokio::test]
+async fn empty_message_content_without_log_paste_returns_bad_request() {
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        None,
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    for payload in [
+        json!({ "content": "" }),
+        json!({ "content": "   \n\t  " }),
+        json!({ "content": "   ", "log_paste": "  \t " }),
+    ] {
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+            Some(&harness.engineer_token),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "payload={payload}");
+        let body = body_json(&bytes);
+        assert_eq!(body["error"]["code"], "INVALID_ARGUMENT");
+    }
+
+    // Empty content WITH a non-empty log_paste remains allowed.
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "",
+            "log_paste": "ORA-01017 invalid username/password di production EBIS"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}

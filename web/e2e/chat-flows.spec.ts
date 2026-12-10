@@ -37,11 +37,19 @@ function buildSseFrame(event: string, data: unknown): string {
  * states (hidden citations while streaming, Hentikan abort) and feedback->Kanban
  * escalation can be asserted without race conditions or mutating live DB state.
  */
+type MockMessagePostResult =
+  | string
+  | {
+      status: number;
+      contentType?: string;
+      body: string;
+    };
+
 async function installChatApiMock(
   page: Page,
   options: {
     role: "user_kantor" | "admin_sop";
-    onMessagePost?: (body: { content: string; log_paste?: string }) => Promise<string>;
+    onMessagePost?: (body: { content: string; log_paste?: string }) => Promise<MockMessagePostResult>;
   },
 ): Promise<MockChatState> {
   const now = "2026-12-10T10:00:00Z";
@@ -213,16 +221,24 @@ async function installChatApiMock(
     if (path === `/api/v1/sessions/${state.sessionId}/messages` && method === "POST") {
       const payload = (req.postDataJSON() ?? {}) as { content: string; log_paste?: string };
       state.lastMessageRequest = payload;
-      const sseBody = options.onMessagePost
+      const result: MockMessagePostResult = options.onMessagePost
         ? await options.onMessagePost(payload)
         : buildSseFrame("stage", { stage: "CONFIRM" }) +
           buildSseFrame("token", { delta: "Langkah triage sesuai SOP." }) +
           buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" });
-      await route.fulfill({
-        status: 200,
-        contentType: "text/event-stream",
-        body: sseBody,
-      });
+      if (typeof result === "string") {
+        await route.fulfill({
+          status: 200,
+          contentType: "text/event-stream",
+          body: result,
+        });
+      } else {
+        await route.fulfill({
+          status: result.status,
+          contentType: result.contentType ?? "application/json",
+          body: result.body,
+        });
+      }
       return;
     }
 
@@ -526,6 +542,353 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     await expect(backlogCol).toBeVisible();
     await expect(backlogCol).toContainText("Feedback Perlu Perbaikan (wrong_sop)");
     await expect(backlogCol).toContainText(noteText);
+
+    guard.assertClean();
+  });
+
+  test("Multi-topic single-session switches SOP citations across turns without stale carryover", async ({
+    page,
+  }) => {
+    const guard = await attachSecurityGuard(page);
+    let callIndex = 0;
+
+    const state = await installChatApiMock(page, {
+      role: "user_kantor",
+      onMessagePost: async (payload) => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          const hits = [
+            {
+              doc_id: "doc-ebis-order-ao",
+              source_filename: "SOP-EBIS-Order-AO.pdf",
+              segment: "EBIS",
+              doc_version: 2,
+              section_heading: "Pembuatan Order AO",
+              content_sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+              asset_ids: [],
+            },
+          ];
+          state.stage = "CONFIRM";
+          state.verdictKind = "grounded";
+          state.messages.push(
+            {
+              turn_index: 1,
+              role: "user",
+              content: payload.content,
+              citations: null,
+              created_at: "2026-12-10T10:10:00Z",
+            },
+            {
+              turn_index: 1,
+              role: "assistant",
+              content: "Untuk Order AO Prod EBIS, buat Quote terlebih dahulu lalu submit order.",
+              citations: { status: "grounded", hits, gap: null },
+              created_at: "2026-12-10T10:10:01Z",
+            },
+          );
+          return (
+            buildSseFrame("stage", { stage: "CONFIRM", turn_index: 1 }) +
+            buildSseFrame("citations", { status: "grounded", hits, gap: null }) +
+            buildSseFrame("token", {
+              delta: "Untuk Order AO Prod EBIS, buat Quote terlebih dahulu lalu submit order.",
+            }) +
+            buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+          );
+        }
+
+        const hits = [
+          {
+            doc_id: "doc-ebis-otc-termin",
+            source_filename: "SOP-EBIS-OTC-Termin.pdf",
+            segment: "EBIS",
+            doc_version: 1,
+            section_heading: "Validasi Total OTC vs Termin Value",
+            content_sha256: "2222222222222222222222222222222222222222222222222222222222222222",
+            asset_ids: [],
+          },
+        ];
+        state.stage = "CONFIRM";
+        state.verdictKind = "grounded";
+        state.messages.push(
+          {
+            turn_index: 2,
+            role: "user",
+            content: payload.content,
+            citations: null,
+            created_at: "2026-12-10T10:11:00Z",
+          },
+          {
+            turn_index: 2,
+            role: "assistant",
+            content: "Untuk error Total OTC not same with Termin Value, samakan nilai OTC dan termin.",
+            citations: { status: "grounded", hits, gap: null },
+            created_at: "2026-12-10T10:11:01Z",
+          },
+        );
+        return (
+          buildSseFrame("stage", { stage: "CONFIRM", turn_index: 2 }) +
+          buildSseFrame("citations", { status: "grounded", hits, gap: null }) +
+          buildSseFrame("token", {
+            delta: "Untuk error Total OTC not same with Termin Value, samakan nilai OTC dan termin.",
+          }) +
+          buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+        );
+      },
+    });
+
+    await loginMocked(page, "e2e_user");
+    await page.goto(`/app/triage/${state.sessionId}`);
+
+    const composer = page.getByLabel("Pesan triage");
+    await composer.fill("Bagaimana cara membuat Order AO pada environment Prod EBIS?");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+    await expect(page.getByRole("log")).toContainText("Untuk Order AO Prod EBIS");
+
+    // Turn 2 switches to a completely different SOP topic in the same session.
+    await composer.fill("Kalau error Total OTC not same with Termin Value bagaimana?");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+    await expect(page.getByRole("log")).toContainText("samakan nilai OTC dan termin");
+
+    const summaries = page.locator("details summary", { hasText: /Sumber SOP/i });
+    const summaryCount = await summaries.count();
+    for (let i = 0; i < summaryCount; i += 1) {
+      const detailsEl = summaries.nth(i).locator("..");
+      if ((await detailsEl.getAttribute("open")) === null) {
+        await summaries.nth(i).click();
+      }
+    }
+
+    const citationLists = page.getByRole("list", { name: "Sitasi SOP" });
+    await expect(citationLists).toHaveCount(2);
+    await expect(citationLists.nth(0)).toContainText("SOP-EBIS-Order-AO.pdf");
+    await expect(citationLists.nth(1)).toContainText("SOP-EBIS-OTC-Termin.pdf");
+
+    guard.assertClean();
+  });
+
+  test("Typo query (qoute/instal) retrieves grounded SOP guidance cleanly", async ({ page }) => {
+    const guard = await attachSecurityGuard(page);
+
+    const state = await installChatApiMock(page, {
+      role: "user_kantor",
+      onMessagePost: async (payload) => {
+        const hits = [
+          {
+            doc_id: "doc-ebis-quote-new-install",
+            source_filename: "SOP-EBIS-Quote-New-Install.pdf",
+            segment: "EBIS",
+            doc_version: 3,
+            section_heading: "Buat Quote New Install",
+            content_sha256: "3333333333333333333333333333333333333333333333333333333333333333",
+            asset_ids: [],
+          },
+        ];
+        state.stage = "CONFIRM";
+        state.verdictKind = "grounded";
+        state.messages = [
+          {
+            turn_index: 1,
+            role: "user",
+            content: payload.content,
+            citations: null,
+            created_at: "2026-12-10T10:15:00Z",
+          },
+          {
+            turn_index: 1,
+            role: "assistant",
+            content: "Untuk Quote New Install Prod EBIS, pilih akun pelanggan lalu buat Quote baru.",
+            citations: { status: "grounded", hits, gap: null },
+            created_at: "2026-12-10T10:15:01Z",
+          },
+        ];
+        return (
+          buildSseFrame("stage", { stage: "CONFIRM", turn_index: 1 }) +
+          buildSseFrame("citations", { status: "grounded", hits, gap: null }) +
+          buildSseFrame("token", {
+            delta: "Untuk Quote New Install Prod EBIS, pilih akun pelanggan lalu buat Quote baru.",
+          }) +
+          buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+        );
+      },
+    });
+
+    await loginMocked(page, "e2e_user");
+    await page.goto(`/app/triage/${state.sessionId}`);
+
+    const typoPrompt = "jika buat qoute new instal di Prod EBIS?";
+    const composer = page.getByLabel("Pesan triage");
+    await composer.fill(typoPrompt);
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+
+    expect(state.lastMessageRequest?.content).toBe(typoPrompt);
+    await expect(page.getByRole("log")).toContainText("Quote New Install Prod EBIS");
+
+    const summary = page.locator("details summary", { hasText: /Sumber SOP/i }).first();
+    if ((await summary.count()) > 0) {
+      const detailsEl = summary.locator("..");
+      if ((await detailsEl.getAttribute("open")) === null) {
+        await summary.click();
+      }
+    }
+    await expect(page.getByRole("list", { name: "Sitasi SOP" }).first()).toContainText(
+      "SOP-EBIS-Quote-New-Install.pdf",
+    );
+
+    guard.assertClean();
+  });
+
+  test("Negative confirmation with inline error correction keeps CONFIRM stage and updates analysis", async ({
+    page,
+  }) => {
+    const guard = await attachSecurityGuard(page);
+    let callIndex = 0;
+
+    const state = await installChatApiMock(page, {
+      role: "user_kantor",
+      onMessagePost: async (payload) => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          state.stage = "CONFIRM";
+          state.verdictKind = "grounded";
+          state.messages.push(
+            {
+              turn_index: 1,
+              role: "user",
+              content: payload.content,
+              citations: null,
+              created_at: "2026-12-10T10:20:00Z",
+            },
+            {
+              turn_index: 1,
+              role: "assistant",
+              content: "Analisa awal: periksa status provisioning order di Siebel. Apakah sudah sesuai?",
+              citations: { status: "grounded", hits: [], gap: null },
+              created_at: "2026-12-10T10:20:01Z",
+            },
+          );
+          return (
+            buildSseFrame("stage", { stage: "CONFIRM", turn_index: 1 }) +
+            buildSseFrame("token", {
+              delta: "Analisa awal: periksa status provisioning order di Siebel. Apakah sudah sesuai?",
+            }) +
+            buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+          );
+        }
+
+        state.stage = "CONFIRM";
+        state.verdictKind = "grounded";
+        state.messages.push(
+          {
+            turn_index: 2,
+            role: "user",
+            content: payload.content,
+            citations: null,
+            created_at: "2026-12-10T10:21:00Z",
+          },
+          {
+            turn_index: 2,
+            role: "assistant",
+            content: "Revisi analisa untuk ORA-01403: periksa referensi data pelanggan yang kosong di Siebel.",
+            citations: { status: "grounded", hits: [], gap: null },
+            created_at: "2026-12-10T10:21:01Z",
+          },
+        );
+        return (
+          buildSseFrame("stage", { stage: "CONFIRM", turn_index: 2 }) +
+          buildSseFrame("slots", {
+            slots: { segment: "EBIS", environment: "Prod", error_code: "ORA-01403" },
+            missing: [],
+          }) +
+          buildSseFrame("token", {
+            delta: "Revisi analisa untuk ORA-01403: periksa referensi data pelanggan yang kosong di Siebel.",
+          }) +
+          buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+        );
+      },
+    });
+
+    await loginMocked(page, "e2e_user");
+    await page.goto(`/app/triage/${state.sessionId}`);
+
+    const composer = page.getByLabel("Pesan triage");
+    await composer.fill("Di Prod EBIS, order stuck di provisioning NCX.");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+    await expect(page.getByRole("log")).toContainText("Analisa awal:");
+
+    // Send negative confirmation with inline ORA-01403 correction.
+    await composer.fill("Belum sesuai, errornya ORA-01403");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+
+    await expect(page.getByRole("log")).toContainText("Revisi analisa untuk ORA-01403");
+    // Stage remains CONFIRM (not VERDICT), so Handover Note button stays disabled.
+    await expect(page.getByRole("button", { name: "Buat Handover Note" })).toBeDisabled();
+
+    guard.assertClean();
+  });
+
+  test("HTTP 413 and 400 message errors render accessible alert banners", async ({ page }) => {
+    const guard = await attachSecurityGuard(page);
+    let callIndex = 0;
+
+    const state = await installChatApiMock(page, {
+      role: "user_kantor",
+      onMessagePost: async () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return {
+            status: 413,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: {
+                code: "PAYLOAD_TOO_LARGE",
+                message: "Ukuran pesan atau paste log melebihi batas maksimum.",
+                request_id: "req-e2e-413",
+              },
+            }),
+          };
+        }
+        return {
+          status: 400,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: {
+              code: "INVALID_ARGUMENT",
+              message: "Format pesan tidak valid.",
+              request_id: "req-e2e-400",
+            },
+          }),
+        };
+      },
+    });
+
+    await loginMocked(page, "e2e_user");
+    await page.goto(`/app/triage/${state.sessionId}`);
+
+    const composer = page.getByLabel("Pesan triage");
+
+    // First send triggers HTTP 413 PAYLOAD_TOO_LARGE
+    await composer.fill("Pesan uji batas ukuran payload 413.");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+
+    const alertBanner = page.getByRole("alert").first();
+    await expect(alertBanner).toBeVisible();
+    await expect(alertBanner).toContainText("Pesan melebihi batas ukuran");
+    await expect(alertBanner).toContainText("req-e2e-413");
+
+    // Second send triggers HTTP 400 INVALID_ARGUMENT
+    await composer.fill("Pesan uji validasi 400.");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+
+    await expect(alertBanner).toBeVisible();
+    await expect(alertBanner).toContainText("INVALID_ARGUMENT");
+    await expect(alertBanner).toContainText("req-e2e-400");
 
     guard.assertClean();
   });

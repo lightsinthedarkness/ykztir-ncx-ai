@@ -118,6 +118,19 @@ const AMBIGUOUS_MARKERS: [&str; 7] = [
     "ragu",
 ];
 const NEGATED_AGREEMENT: [&str; 4] = ["belum sesuai", "tidak sesuai", "bukan itu", "tidak benar"];
+const QUESTION_WORDS: [&str; 11] = [
+    "bagaimana",
+    "apa",
+    "apakah",
+    "kenapa",
+    "kalau",
+    "kalo",
+    "gimana",
+    "bukannya",
+    "dimana",
+    "siapa",
+    "kapan",
+];
 const YES_MARKERS: [&str; 13] = [
     "ya",
     "yup",
@@ -337,6 +350,11 @@ fn classify_confirmation(stage: TriageStage, lower: &str) -> Option<Confirmation
     if contains_any(lower, &AMBIGUOUS_MARKERS) {
         return Some(Confirmation::Ambiguous);
     }
+    // Interrogative utterances (containing `?` or Indonesian question words) or phrases
+    // referencing SOP compliance ("sesuai sop") are follow-up questions, not a `Yes`.
+    let is_interrogative = lower.contains('?')
+        || contains_any(lower, &QUESTION_WORDS)
+        || contains_word(lower, "sesuai sop");
     // Strip negated agreement before looking for affirmatives, otherwise "belum sesuai"
     // would match the bare word "sesuai" and read as a yes.
     let mut affirmative_view = lower.to_string();
@@ -344,7 +362,7 @@ fn classify_confirmation(stage: TriageStage, lower: &str) -> Option<Confirmation
         affirmative_view = affirmative_view.replace(negated, " ");
     }
     let no = contains_any(lower, &NO_MARKERS);
-    let yes = contains_any(&affirmative_view, &YES_MARKERS);
+    let yes = !is_interrogative && contains_any(&affirmative_view, &YES_MARKERS);
     match (yes, no) {
         (true, false) => Some(Confirmation::Yes),
         (false, true) => Some(Confirmation::No),

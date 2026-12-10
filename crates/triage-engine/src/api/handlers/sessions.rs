@@ -1392,13 +1392,17 @@ async fn run_turn(
                 citations_emitted = true;
             }
         }
-        // A refusal, an incomplete INTERVIEW slot check, the INTERVIEW->ANALYZE handoff, or a
-        // deterministic NO_SOP_MATCH abstention is answered without invoking the LLM so replies
-        // are instant (<50ms), never hallucinate procedures, and never echo internal prompt tags.
+        // A refusal, an incomplete INTERVIEW slot check, the INTERVIEW->ANALYZE handoff, an
+        // ambiguous CONFIRM reply with no fresh retrieval, or a deterministic NO_SOP_MATCH
+        // abstention is answered without invoking the LLM so replies are instant (<50ms),
+        // never hallucinate procedures, and never echo internal prompt tags.
         let mut tokens_streamed = false;
         let mut verification_outcome: Option<crate::agent::VerificationOutcome> = None;
         let skip_llm = triage.stage == TriageStage::Interview
             || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty())
+            || (previous_stage == TriageStage::Confirm
+                && triage.stage == TriageStage::Confirm
+                && prompt_chunks.is_empty())
             || (state.agent_config().short_circuit_no_sop_match
                 && ((triage.stage == TriageStage::Confirm
                     && retrieval_status.as_deref() == Some("no_sop_match"))
@@ -1825,6 +1829,17 @@ pub async fn post_message(
                 "log_paste exceeds 200 KiB",
             ));
         }
+    }
+    let has_content = !request.content.trim().is_empty();
+    let has_log_paste = request
+        .log_paste
+        .as_deref()
+        .is_some_and(|paste| !paste.trim().is_empty());
+    if !has_content && !has_log_paste {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "message content must not be empty",
+        ));
     }
     let log_paste = request.log_paste.as_deref().map(scrub_secrets);
     let request_id = request_id_from(&headers);

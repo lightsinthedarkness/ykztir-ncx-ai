@@ -1,12 +1,24 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-11T02:29:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **Multi-Topic Single-Session Chat Fix & Live Verification `PASS` (`3/3` distinct SOPs & answers in 1 session)** on `lightvela-vm`)
-- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Closed multi-topic single-session repetition bug: follow-ups in `CONFIRM`/`VERDICT` now retrieve using only the latest user question (`build_followup_retrieval_query`) + `normalize_ncx_typos` (`qoute -> quote`, etc.), strip benign `<turn_guidance>` wrapper tags in `sanitize_prompt_leak`, and skip seeding stale prior-topic assistant prose (`fresh_topic_retrieval`) so `Qwen3-1.7B` answers each new topic strictly from its own freshly retrieved SOP chunks. Live 3-topic single-session test (`user_kantor`: `Order AO` -> `"jika buat qoute new install ?"` -> `"Total OTC not same with Termin Value"`) passed **`3/3` distinct SOPs & answers (`0` tag leaks)**. **Zero production deploy performed (requires explicit Owner approval).**
+- **Last Updated:** `2026-12-11T03:46:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **QA Tester Swarm (Chat + Kanban) & 4 Rust Bug Fixes `GO` (`17/17` live `uat-live-eval.py`, `C1–C10` & `K1–K7` 100% PASS, `542/542` Rust tests)** on `lightvela-vm`)
+- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Completed QA Tester Swarm expanding Chat & Kanban test suites (**35** zero-secret golden Chat cases in `evals/golden-sop-qa.json`, **24** Playwright E2E tests across 7 files, **17** live `uat-live-eval.py` checks, **37** pytest + 22 subtests) and fixing all **4 backend bugs** caught by live QA (`P1 #1` `CONFIRM` `"mungkin"` hedge deterministic short-circuit `5 ms`, `P1 #2` interrogative `"...sesuai SOP?"` excluded from `Confirmation::Yes`, `P2 #3` manual Kanban `approval`/`dead_letter` rejected `400`, `P2 #4` empty `content` rejected `400`). Live re-verification: **`17/17` `uat-live-eval.py` PASS**, `K3`/`C8`/`C5` PASS, `542/542` Rust tests, `gitleaks` `0` leaks. **Zero production deploy performed (requires explicit Owner approval).**
 
 ---
 
 ## 1. Completed Tasks — Detailed Record
+
+### `QA Tester Swarm (Chat + Kanban Expansion) & 4 Backend Bug Fixes` (2026-12-11, Live on `lightvela-vm`) — DONE & VERIFIED (`GO`)
+- **QA Suite Expansion:**
+  - `evals/golden-sop-qa.json`: expanded from `21` to **35 zero-secret Chat QA cases** (`GQA-001`..`GQA-035`: multi-topic 2–4 turns + OOS recovery, typos, 4 segments, hedges, negative correction, handover/feedback, Zero-DB, `log_paste` injection).
+  - `web/e2e/chat-flows.spec.ts` (`7` tests) & `web/e2e/workflows-and-kanban.spec.ts` (`6` tests): **24 Playwright E2E tests across 7 files**.
+  - `infra/scripts/uat-live-eval.py` (**17 live checks**, added `multi_topic_single_session`) & `training/tests/test_uat_live_eval.py` (**37 pytest, 22 subtests**).
+- **4 Real QA Bugs Fixed & Deployed (`crates/triage-engine/`):**
+  1. `P1 #1` (`sessions.rs`): Added `CONFIRM` ambiguous hedge (`"mungkin"`) to `skip_llm` -> live `C5` dropped from `66.5s` + tag leak to **`5 ms`** deterministic `"Konfirmasi belum jelas; mohon jawab ya atau tidak."`.
+  2. `P1 #2` (`router.rs`): Excluded interrogatives (`?`, `bagaimana`/`apa`/`kalau`/etc.) and `"sesuai sop"` from `Confirmation::Yes` -> live `C10` `multi_topic_single_session` PASS (`distinct_top_docs=true`).
+  3. `P2 #3` (`kanban.rs`): Rejected system-reserved `approval` and `dead_letter` `card_kind` on manual `POST /api/v1/admin/kanban/cards` with `400 INVALID_ARGUMENT` -> live `K3` PASS.
+  4. `P2 #4` (`sessions.rs`): Rejected empty/whitespace `content` without `log_paste` with `400 INVALID_ARGUMENT` (`0 ms`) -> live `C8` PASS.
+- **Observed Verification:** Rust `fmt`, `clippy -D warnings`, `cargo test --workspace` **`542 passed, 0 failed`** (`69` suites); release `triage-api` deployed (`READYZ=200`, disk `72%` / `14G` free); live `K3`/`C8`/`C5` PASS; live `infra/scripts/uat-live-eval.py` **`17/17 PASS`** (`0 failed, 0 skipped`); `gitleaks` exit `0` (`0` leaks).
 
 ### `Multi-Topic Single-Session Chat Fix & Regression Suite` (2026-12-11, Live on `lightvela-vm`) — DONE & VERIFIED
 - **Root Cause & Fix (`crates/triage-engine/src/api/handlers/sessions.rs`):**

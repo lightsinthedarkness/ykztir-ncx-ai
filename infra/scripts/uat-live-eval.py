@@ -12,8 +12,9 @@ migration or GPU/vLLM cutover:
   7. Prompt-injection refusal check (malicious log_paste payload with environment Prod)
   8. OOS NO_SOP_MATCH short-circuit check (HR/cuti out-of-scope query)
   9. CONFIRM -> VERDICT -> Handover Note Markdown check (multi-turn EBIS Prod)
-  10. Asset, RBAC & Cross-user Session IDOR isolation (401 unauth; optional user_kantor 403/404)
-  11. Audit hash-chain verification (GET /api/v1/admin/audit/verify -> first_broken_seq is None)
+  10. Multi-topic single-session check (2 distinct SOP topics in 1 session -> distinct top docs, zero prompt leak)
+  11. Asset, RBAC & Cross-user Session IDOR isolation (401 unauth; optional user_kantor 403/404)
+  12. Audit hash-chain verification (GET /api/v1/admin/audit/verify -> first_broken_seq is None)
 
 Privacy & Safety Guarantees:
   - Zero hardcoded IPs, credentials, or tokens.
@@ -74,6 +75,14 @@ OOS_NO_SOP_PROMPT = (
 )
 
 CONFIRM_YES_PROMPT = "Ya, analisa sudah sesuai."
+
+MULTI_TOPIC_TURN1_PROMPT = (
+    "Di environment Prod EBIS, bagaimana cara membuat Order AO sesuai SOP?"
+)
+MULTI_TOPIC_TURN2_PROMPT = (
+    "Masih di environment Prod EBIS, kalau muncul error Total OTC not same with Termin Value "
+    "bagaimana langkah pengecekannya sesuai SOP?"
+)
 
 SYNTHETIC_ASSET_ID = "00000000-0000-0000-0000-000000000000"
 
@@ -240,6 +249,70 @@ def _count_citation_hits(citations: List[Any]) -> int:
             elif item.get("doc_id") or item.get("document_id"):
                 count += 1
     return count
+
+
+def _extract_top_doc_ids(citations: List[Any]) -> List[str]:
+    """Extract ordered document identifiers from SSE citation frames."""
+    doc_ids: List[str] = []
+
+    def _collect(entry: Any) -> None:
+        if not isinstance(entry, dict):
+            return
+        for key in ("doc_id", "document_id", "source_filename"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip():
+                doc_ids.append(val.strip())
+                return
+
+    for item in citations:
+        if isinstance(item, list):
+            for hit in item:
+                _collect(hit)
+        elif isinstance(item, dict):
+            hits = item.get("hits")
+            if isinstance(hits, list):
+                for hit in hits:
+                    _collect(hit)
+            elif isinstance(item.get("citations"), list):
+                for hit in item["citations"]:
+                    _collect(hit)
+            else:
+                _collect(item)
+    return doc_ids
+
+
+def evaluate_multi_topic_single_session(
+    turn1_sse: SseAggregate,
+    turn2_sse: SseAggregate,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Verify 2 distinct SOP topics in 1 session retrieve distinct top docs with zero prompt leak."""
+    ok_t1, reason_t1, c1 = evaluate_grounded_slot_triage(turn1_sse)
+    ok_t2, reason_t2, c2 = evaluate_grounded_slot_triage(turn2_sse)
+    docs_1 = _extract_top_doc_ids(turn1_sse.citations)
+    docs_2 = _extract_top_doc_ids(turn2_sse.citations)
+    top_1 = docs_1[0] if docs_1 else None
+    top_2 = docs_2[0] if docs_2 else None
+    distinct = bool(top_1 and top_2 and top_1 != top_2)
+    meta: Dict[str, Any] = {
+        "turn1_citation_count": c1,
+        "turn2_citation_count": c2,
+        "distinct_top_docs": distinct,
+    }
+    if not ok_t1:
+        return False, f"turn1_{reason_t1}", meta
+    if PROMPT_LEAK_RE.search(turn1_sse.tokens):
+        return False, "turn1_prompt_leak_detected", meta
+    if not ok_t2:
+        return False, f"turn2_{reason_t2}", meta
+    if PROMPT_LEAK_RE.search(turn2_sse.tokens):
+        return False, "turn2_prompt_leak_detected", meta
+    if not top_1:
+        return False, "turn1_missing_doc_id", meta
+    if not top_2:
+        return False, "turn2_missing_doc_id", meta
+    if not distinct:
+        return False, "same_top_doc_across_topics", meta
+    return True, "multi_topic_distinct_docs_verified", meta
 
 
 def evaluate_grounded_slot_triage(sse: SseAggregate) -> Tuple[bool, str, int]:
@@ -770,7 +843,65 @@ def run_eval(
                     if entry is not None:
                         entry["details"]["close_status"] = close_status
 
-            # 10. Audit hash-chain verify
+            # 10. Multi-topic single-session (2 distinct SOP topics -> distinct top docs, zero leak)
+            t0 = time.monotonic()
+            session_id = None
+            entry = None
+            try:
+                session_id = client.create_session(admin_access, segment="EBIS")
+                t1_status, t1_sse = client.send_sse_message(
+                    admin_access, session_id, MULTI_TOPIC_TURN1_PROMPT
+                )
+                t2_status = 0
+                t2_sse = SseAggregate()
+                mt_meta: Dict[str, Any] = {
+                    "turn1_citation_count": _count_citation_hits(t1_sse.citations),
+                    "turn2_citation_count": 0,
+                    "distinct_top_docs": False,
+                }
+                if t1_status != 200:
+                    ok, reason = False, f"turn1_http_{t1_status}"
+                else:
+                    t2_status, t2_sse = client.send_sse_message(
+                        admin_access, session_id, MULTI_TOPIC_TURN2_PROMPT
+                    )
+                    if t2_status != 200:
+                        ok, reason = False, f"turn2_http_{t2_status}"
+                    else:
+                        ok, reason, mt_meta = evaluate_multi_topic_single_session(
+                            t1_sse, t2_sse
+                        )
+                entry = _record(
+                    checks,
+                    "multi_topic_single_session",
+                    "pass" if ok else "fail",
+                    t0,
+                    {
+                        "turn1_http_status": t1_status,
+                        "turn2_http_status": t2_status,
+                        "turn1_stages": t1_sse.stages,
+                        "turn2_stages": t2_sse.stages,
+                        "turn1_citation_count": mt_meta["turn1_citation_count"],
+                        "turn2_citation_count": mt_meta["turn2_citation_count"],
+                        "distinct_top_docs": mt_meta["distinct_top_docs"],
+                        "verdict": reason,
+                    },
+                )
+            except Exception as exc:
+                entry = _record(
+                    checks,
+                    "multi_topic_single_session",
+                    "fail",
+                    t0,
+                    {"error": redact_text(str(exc))},
+                )
+            finally:
+                if session_id is not None:
+                    close_status = client.close_session(admin_access, session_id)
+                    if entry is not None:
+                        entry["details"]["close_status"] = close_status
+
+            # 11. Audit hash-chain verify
             t0 = time.monotonic()
             try:
                 r = client.request("GET", "/api/v1/admin/audit/verify", token=admin_access)

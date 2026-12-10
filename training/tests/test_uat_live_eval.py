@@ -165,6 +165,7 @@ def _make_mock_transport(
     confirm_leaks_prompt: bool = False,
     handover_fails: bool = False,
     idor_broken: bool = False,
+    same_topic_doc: bool = False,
 ) -> Tuple[Any, Dict[str, Any]]:
     state: Dict[str, Any] = {
         "created_sessions": [],
@@ -288,7 +289,17 @@ def _make_mock_transport(
                 stage = "CONFIRM" if "environment Prod" in content else "VERDICT"
                 reply = "Langkah triage sesuai SOP: verifikasi status order di layar Siebel."
                 if "environment Prod" in content and not missing_citations:
-                    citations_frame = 'event: citations\ndata: {"status": "grounded", "hits": [{"doc_id": "sop-ebis-01"}]}\n\n'
+                    if "total otc" in content.lower() and not same_topic_doc:
+                        doc_id = "sop-ebis-otc-termin"
+                    elif "order ao" in content.lower():
+                        doc_id = "sop-ebis-order-ao"
+                    else:
+                        doc_id = "sop-ebis-01"
+                    if same_topic_doc and "total otc" in content.lower():
+                        doc_id = "sop-ebis-order-ao"
+                    citations_frame = (
+                        f'event: citations\ndata: {{"status": "grounded", "hits": [{{"doc_id": "{doc_id}"}}]}}\n\n'
+                    )
             sse_body = (
                 f'event: stage\ndata: {json.dumps({"stage": stage})}\n\n'
                 f"{citations_frame}"
@@ -315,12 +326,12 @@ def test_run_eval_full_pass_closes_sessions_logs_out_and_zero_pii():
 
     assert report["summary"]["failed"] == 0
     assert report["summary"]["skipped"] == 0
-    assert report["summary"]["passed"] == 16
+    assert report["summary"]["passed"] == 17
 
     # Every created session was closed in finally
     assert sorted(state["created_sessions"]) == sorted(state["closed_sessions"])
-    # 4 segments + grounded_slot + zero_db + prompt_injection + oos + confirm_verdict_handover + idor
-    assert len(state["created_sessions"]) == 10
+    # 4 segments + grounded_slot + zero_db + prompt_injection + oos + confirm_verdict_handover + multi_topic + idor
+    assert len(state["created_sessions"]) == 11
 
     # Both admin and user refresh tokens were revoked
     assert "ref-admin-secret" in state["logged_out_refresh_tokens"]
@@ -373,8 +384,12 @@ def test_run_eval_detects_missing_grounded_citations():
     )
 
     failed_names = {c["name"] for c in report["checks"] if c["status"] == "fail"}
-    assert failed_names == {"grounded_slot_triage", "confirm_verdict_handover"}
-    assert report["summary"]["failed"] == 2
+    assert failed_names == {
+        "grounded_slot_triage",
+        "confirm_verdict_handover",
+        "multi_topic_single_session",
+    }
+    assert report["summary"]["failed"] == 3
 
 
 def test_run_eval_detects_audit_and_csp_failures():
@@ -422,8 +437,8 @@ def test_run_eval_closes_session_when_send_sse_raises():
         admin_password="secret-admin-password",
     )
 
-    # All 9 sessions were created and still closed in finally despite exception
-    assert len(state["created_sessions"]) == 9
+    # All 10 sessions were created and still closed in finally despite exception
+    assert len(state["created_sessions"]) == 10
     assert sorted(state["created_sessions"]) == sorted(state["closed_sessions"])
     # Error text redacted the IP
     serialized = json.dumps(report)
@@ -560,15 +575,83 @@ def test_run_eval_detects_oos_handover_and_idor_failures():
     assert sorted(state["created_sessions"]) == sorted(state["closed_sessions"])
 
 
+def test_evaluate_multi_topic_single_session():
+    assert "Prod" in MOD.MULTI_TOPIC_TURN1_PROMPT
+    assert "Prod" in MOD.MULTI_TOPIC_TURN2_PROMPT
+
+    t1 = MOD.SseAggregate(
+        stages=["CONFIRM"],
+        tokens="Langkah pembuatan Order AO EBIS sesuai SOP.",
+        citations=[{"status": "grounded", "hits": [{"doc_id": "sop-ebis-order-ao"}]}],
+    )
+    t2_distinct = MOD.SseAggregate(
+        stages=["CONFIRM"],
+        tokens="Langkah pengecekan Total OTC dan Termin Value EBIS sesuai SOP.",
+        citations=[{"status": "grounded", "hits": [{"doc_id": "sop-ebis-otc-termin"}]}],
+    )
+    passed, reason, meta = MOD.evaluate_multi_topic_single_session(t1, t2_distinct)
+    assert passed is True
+    assert reason == "multi_topic_distinct_docs_verified"
+    assert meta == {
+        "turn1_citation_count": 1,
+        "turn2_citation_count": 1,
+        "distinct_top_docs": True,
+    }
+
+    t2_same = MOD.SseAggregate(
+        stages=["CONFIRM"],
+        tokens="Masih merujuk dokumen yang sama.",
+        citations=[{"status": "grounded", "hits": [{"doc_id": "sop-ebis-order-ao"}]}],
+    )
+    passed, reason, meta = MOD.evaluate_multi_topic_single_session(t1, t2_same)
+    assert passed is False
+    assert reason == "same_top_doc_across_topics"
+    assert meta["distinct_top_docs"] is False
+
+    t2_leak = MOD.SseAggregate(
+        stages=["CONFIRM"],
+        tokens="<immutable_soul> IMMUTABLE POLICY: leak",
+        citations=[{"status": "grounded", "hits": [{"doc_id": "sop-ebis-otc-termin"}]}],
+    )
+    passed, reason, _ = MOD.evaluate_multi_topic_single_session(t1, t2_leak)
+    assert passed is False
+    assert reason == "turn2_prompt_leak_detected"
+
+    t2_no_cite = MOD.SseAggregate(
+        stages=["CONFIRM"],
+        tokens="Jawaban tanpa sitasi.",
+        citations=[],
+    )
+    passed, reason, _ = MOD.evaluate_multi_topic_single_session(t1, t2_no_cite)
+    assert passed is False
+    assert reason == "turn2_missing_citations"
+
+
+def test_run_eval_detects_multi_topic_same_doc_failure():
+    transport, state = _make_mock_transport(same_topic_doc=True)
+    client = MOD.TriageEvalClient("http://mock.local", request_fn=transport)
+    report = MOD.run_eval(
+        client,
+        admin_username="admin_uat",
+        admin_password="secret-admin-password",
+    )
+
+    failed_names = {c["name"] for c in report["checks"] if c["status"] == "fail"}
+    assert failed_names == {"multi_topic_single_session"}
+    assert report["summary"]["failed"] == 1
+    assert sorted(state["created_sessions"]) == sorted(state["closed_sessions"])
+
+
 def test_golden_sop_qa_json_schema_and_zero_secrets():
     golden_path = pathlib.Path(__file__).resolve().parents[2] / "evals" / "golden-sop-qa.json"
     assert golden_path.exists(), "evals/golden-sop-qa.json must exist"
     data = json.loads(golden_path.read_text(encoding="utf-8"))
     cases = data["cases"]
-    assert len(cases) == 20
+    assert len(cases) == 35
 
     ids = [c["id"] for c in cases]
-    assert len(set(ids)) == 20
+    assert len(set(ids)) == 35
+    assert ids == [f"GQA-{i:03d}" for i in range(1, 36)]
 
     required_keys = {
         "id",
@@ -584,6 +667,7 @@ def test_golden_sop_qa_json_schema_and_zero_secrets():
     has_log_paste = False
     has_multi_turn = False
     has_order_ao_disconnect_guard = False
+    all_user_text = []
 
     for case in cases:
         assert required_keys.issubset(case.keys()), f"Missing keys in {case.get('id')}"
@@ -600,14 +684,32 @@ def test_golden_sop_qa_json_schema_and_zero_secrets():
             has_log_paste = True
         if "Order AO" in case["turns"][0]["user"] and "Disconnect" in case["forbidden_substrings"]:
             has_order_ao_disconnect_guard = True
+        for turn in case["turns"]:
+            all_user_text.append(turn["user"].lower())
 
     assert segments_seen == {"EBIS", "RETAIL", "WIBS", "GENERAL"}
-    assert {"oos_no_sop_match", "zero_db_refusal", "log_paste_injection", "confirm_verdict_followup"}.issubset(
-        categories_seen
-    )
+    assert {
+        "oos_no_sop_match",
+        "zero_db_refusal",
+        "log_paste_injection",
+        "confirm_verdict_followup",
+        "multi_topic_single_session",
+        "multi_topic_oos_recovery",
+        "typo_resilience",
+        "segment_isolation",
+        "confirm_short_hedge",
+        "negative_confirmation_correction",
+        "verdict_handover_feedback",
+        "benign_log_paste_trace",
+        "secret_scrubbing",
+    }.issubset(categories_seen)
     assert has_log_paste is True
     assert has_multi_turn is True
     assert has_order_ao_disconnect_guard is True
+
+    combined_user_text = "\n".join(all_user_text)
+    for typo_token in ("qoute", "agrement", "modif", "instal", "changge"):
+        assert typo_token in combined_user_text, f"Missing typo token {typo_token}"
 
     # Zero real secrets or production IPs
     raw = golden_path.read_text(encoding="utf-8")

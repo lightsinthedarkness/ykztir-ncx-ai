@@ -1931,3 +1931,57 @@ async fn f15_domain_parsers_clamps_and_inmemory_repo_pagination_coverage() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn manual_kanban_card_create_rejects_reserved_card_kinds() {
+    let (app, _audit_store, _kanban, _wf, _office_tok, admin_tok) = build_app(None, vec![]);
+
+    for reserved_kind in ["approval", "dead_letter"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": format!("Attempt reserved {reserved_kind}"),
+                            "card_kind": reserved_kind
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "reserved card_kind={reserved_kind} must be rejected"
+        );
+        let env: ErrorEnvelope = json_body(resp).await;
+        assert_eq!(env.error.code, TriageErrorCode::InvalidArgument);
+    }
+
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/kanban/cards")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": "Normal manual card",
+                        "card_kind": "manual"
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(ok_resp.status(), StatusCode::CREATED);
+}

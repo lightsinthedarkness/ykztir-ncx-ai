@@ -154,6 +154,19 @@ pub async fn create_card(
     headers: HeaderMap,
     Json(body): Json<CreateKanbanCardRequest>,
 ) -> Result<(StatusCode, Json<KanbanCardRecord>), TriageError> {
+    let card_kind = body.card_kind.unwrap_or(KanbanCardKind::Manual);
+    if matches!(
+        card_kind,
+        KanbanCardKind::Approval | KanbanCardKind::DeadLetter
+    ) {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            format!(
+                "card_kind '{}' is system-reserved and cannot be created manually",
+                card_kind.as_str()
+            ),
+        ));
+    }
     let (_wf, kanban) = state.workflow_and_kanban_services();
     let card = kanban
         .create_card(CreateKanbanCardInput {
@@ -162,7 +175,7 @@ pub async fn create_card(
             column_status: body.column_status.unwrap_or(KanbanColumn::Backlog),
             position: body.position,
             priority: body.priority.unwrap_or(KanbanPriority::Medium),
-            card_kind: body.card_kind.unwrap_or(KanbanCardKind::Manual),
+            card_kind,
             workflow_id: None,
             workflow_run_id: None,
             workflow_node_id: None,

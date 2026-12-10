@@ -1,12 +1,20 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-10T13:55:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **ECC + AddyOsmani Wave 2 `GO` + P3 Quick Wins + Live 16-Turn CPU-Only Compaction `PASS` (`T9` No-GPU Target)** on `lightvela-vm`)
-- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`** on `127.0.0.1:8000` with `--metrics`, Qdrant on `127.0.0.1:6333/6334` with `0600` API key, PG `statement_timeout=30s`, `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_MAX_COMPLETION_TOKENS=512`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`). Verified **16/16 live turns (`32` stored messages, `max_ms=96.8s`, 0 timeouts)** with live 75% auto-compaction on CPU-only `lightvela-vm` (Turn 10 `96.8s -> 56.9s`, Turn 13 `70.8s -> 56.5s`, Turn 9 `ZERO_DB_REFUSAL` `13 ms`), plus `cargo llvm-cov` **`80.72%`** (`531/531` Rust tests), Web **`305/305`**, `uat-live-eval.py` **`13/13`**, and `gitleaks` **`0` leaks**. **Zero production deploy performed (requires explicit Owner approval).**
+- **Last Updated:** `2026-12-10T17:27:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **VERDICT `<immutable_soul>` Prompt-Leak Fix & Live `user_kantor` SOP Regression `U1–U7` PASS (`0` leaks)** on `lightvela-vm`)
+- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Closed P1 live chat bug where `Qwen3-1.7B` echoed `<immutable_soul>` on `VERDICT` turns: added `sanitize_prompt_leak`, deterministic `CONFIRM -> VERDICT` short-circuit (`32 ms`), and fresh SOP retrieval on `VERDICT` follow-ups (`sessions.rs` + regression tests in `sse_test.rs`), plus hid live citation cards during streaming in `MessageList.tsx` (`05cdcb8`). Live `user_kantor` SOP regression suite (`U1–U7` across `EBIS`/`RETAIL`/`WIBS`/`GENERAL` + Handover + Feedback + RBAC `403`) passed with **`leaks=0`**. **Zero production deploy performed (requires explicit Owner approval).**
 
 ---
 
 ## 1. Completed Tasks — Detailed Record
+
+### `VERDICT Prompt-Leak Fix & Live user_kantor SOP Regression (U1–U7)` (2026-12-10, Live on `lightvela-vm`) — DONE & VERIFIED
+- **UI Citation Timing (`05cdcb8`, `web/src/features/triage/MessageList.tsx`):** Hid `CitationCardList` while `streaming === true` so citation cards appear cleanly beneath the assistant answer only after streaming finishes (`305/305` Vitest, `372.15 kB` bundle, `APP_HTTP=200`).
+- **P1 `<immutable_soul>` Echo Fix (`crates/triage-engine/src/api/handlers/sessions.rs`, `tests/sse_test.rs`):**
+  - Added `sanitize_prompt_leak` blocking `<immutable_soul>`, `IMMUTABLE POLICY:`, and `<turn_guidance` echo.
+  - Enabled deterministic `CONFIRM -> VERDICT` short-circuit when `short_circuit_no_sop_match=true` (`80.5s` + leak -> **`32 ms`**, `leak=False`).
+  - Added fresh SOP retrieval on `TriageStage::Verdict` follow-ups (e.g. `"bukannya buat quote dulu?"` now retrieves `5` fresh SOP citations including `SOP Account & QAO`) and disabled redundant tool loops on grounded `VERDICT` turns.
+- **Observed Verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` exit `0` (`0` failed); release `triage-api` deployed (`READYZ=200`, disk `72%` / `14G` free); live `user_kantor` SOP regression **`U1`–`U7` PASS (`leaks=0`, `RBAC_USER_ADMIN_DOCS=403`)** covering `EBIS` Change Data (`58.2s`, `5` cits), `EBIS` Order AO -> `VERDICT` (`32 ms`) -> `"bukannya buat quote dulu?"` (`48.9s`, `5` cits) + Handover (`201`, `2,308 B`), `EBIS` Total OTC (`75.6s`, `5` cits) + Feedback (`200`), `RETAIL` Modify Order (`28.4s`, `5` cits), `WIBS` Activation/Modify (`84.0s`, `5` cits), Incomplete Slot -> Grounded (`3 ms` + `56.2s`, `5` cits), and Guardrails (`OOS 43 ms`, `Zero-DB 5 ms`, `log_paste injection 3 ms`).
 
 ### `Live 16-Turn CPU-Only Compaction & Gap Verification` (2026-12-10, Live on `lightvela-vm`) — DONE & VERIFIED (NO-GPU TARGET)
 - **CPU-Only Runtime Tuning (`lightvela-vm`):** Configured `TRIAGE_MAX_COMPLETION_TOKENS=512`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_WALL_CLOCK_MS=180000` in `/etc/ykztir-ncx-ai/triage.env` (and `--n-predict 512` on `ykztir-llamacpp.service`), eliminating runaway `1053+`-token CPU decodes and triggering 75% auto-compaction cleanly on long sessions.

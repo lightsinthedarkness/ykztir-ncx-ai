@@ -1156,6 +1156,29 @@ async fn run_turn(
                 }
                 TriageStage::Verdict => {
                     machine.apply(&mut triage, StageSignal::FollowUp)?;
+                    // Retrieve fresh SOP chunks for follow-up questions (e.g. "bukannya buat
+                    // quote dulu?") so small local models answer from grounded SOP context
+                    // instead of receiving an empty chunk list and echoing system prompt tags.
+                    let followup_query = build_retrieval_query(&triage.slots, &content);
+                    if let Ok(outcome) = retrieval
+                        .for_turn(TurnQuery {
+                            principal,
+                            query: &followup_query,
+                            segment: triage.slots.segment,
+                            source_type: None,
+                            include_inactive: false,
+                            top_k: DEFAULT_TURN_TOP_K,
+                            session_id: Some(session.session_id),
+                            now,
+                        })
+                        .await
+                    {
+                        if outcome.is_match() {
+                            citations = outcome.citations.clone();
+                            prompt_chunks = outcome.prompt_chunks.clone();
+                            retrieval_status = Some("matched".to_string());
+                        }
+                    }
                     reply = verdict_reply(&triage);
                 }
             }
@@ -1203,8 +1226,10 @@ async fn run_turn(
         let skip_llm = triage.stage == TriageStage::Interview
             || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty())
             || (state.agent_config().short_circuit_no_sop_match
-                && triage.stage == TriageStage::Confirm
-                && retrieval_status.as_deref() == Some("no_sop_match"));
+                && ((triage.stage == TriageStage::Confirm
+                    && retrieval_status.as_deref() == Some("no_sop_match"))
+                    || (previous_stage == TriageStage::Confirm
+                        && triage.stage == TriageStage::Verdict)));
         if decision.refusal.is_none() && !skip_llm && state.model().is_some() {
             let verifier = state.grounding_verifier();
             let should_verify = verifier.is_some()
@@ -1265,7 +1290,8 @@ async fn run_turn(
             // extra `search_sop` tool calls until wall-clock timeout.
             let tools_disabled = triage.stage == TriageStage::Interview
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
-                || (triage.stage == TriageStage::Confirm && !input.chunks.is_empty());
+                || (matches!(triage.stage, TriageStage::Confirm | TriageStage::Verdict)
+                    && !input.chunks.is_empty());
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
@@ -1339,7 +1365,7 @@ async fn run_turn(
                 }
             }
         }
-        reply = scrub_secrets(&reply);
+        reply = sanitize_prompt_leak(scrub_secrets(&reply), &triage);
         triage.turn_count = triage.turn_count.saturating_add(1);
 
         let stage = triage.stage;
@@ -1829,9 +1855,42 @@ fn strip_refusal_prefix(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Blocks small local models from echoing internal system prompt envelopes
+/// (`<immutable_soul>`, `<turn_guidance>`, `IMMUTABLE POLICY:`) back to end users.
+fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> String {
+    const LEAK_MARKERS: [&str; 5] = [
+        "<immutable_soul>",
+        "</immutable_soul>",
+        "immutable policy:",
+        "<turn_guidance",
+        "</turn_guidance>",
+    ];
+    let lower = reply.to_ascii_lowercase();
+    if LEAK_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        if triage.stage == TriageStage::Verdict {
+            return verdict_reply(triage);
+        }
+        return "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string();
+    }
+    reply
+}
+
 #[cfg(test)]
 mod refusal_prefix_tests {
-    use super::strip_refusal_prefix;
+    use super::{sanitize_prompt_leak, strip_refusal_prefix};
+    use crate::state::TriageState;
+
+    #[test]
+    fn sanitize_prompt_leak_replaces_immutable_soul_and_turn_guidance_echo() {
+        let state = TriageState::default();
+        let leaked = "<immutable_soul>\n# MO NCX Triage AI\n> **IMMUTABLE POLICY:** read-only";
+        let cleaned = sanitize_prompt_leak(leaked.to_string(), &state);
+        assert!(!cleaned.contains("<immutable_soul>"));
+        assert!(!cleaned.to_ascii_lowercase().contains("immutable policy:"));
+
+        let clean = "Langkah membuat Order AO adalah buka menu Sales Order.";
+        assert_eq!(sanitize_prompt_leak(clean.to_string(), &state), clean);
+    }
 
     #[test]
     fn strip_refusal_prefix_preserves_word_boundaries_and_extracts_correction() {

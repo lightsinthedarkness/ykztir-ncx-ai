@@ -2602,3 +2602,81 @@ async fn framework_400_and_413_return_uniform_json_triage_error() {
     let json = body_json(&raw);
     assert_eq!(json["error"]["code"], "PAYLOAD_TOO_LARGE");
 }
+
+#[tokio::test]
+async fn verdict_confirm_short_circuits_and_followup_retrieves_sop_without_prompt_leak() {
+    let model = Arc::new(TranscriptModel::new(&[
+        "Berdasarkan SOP, langkah Order AO dimulai dari Quote lalu Submit Order.",
+        "<immutable_soul>\n# MO NCX Triage AI — Immutable Soul (`soul.md`)",
+    ]));
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model.clone()),
+        AgentLoopConfig {
+            short_circuit_no_sop_match: true,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // 1. Direct grounded turn -> CONFIRM (calls model once).
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana cara membuat order ao pada production ebis?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(model.calls(), 1);
+
+    // 2. CONFIRM -> VERDICT ("ya, analisa sesuai") short-circuits deterministically (0 extra LLM calls).
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya, analisa sesuai" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body_json(&bytes);
+    assert_eq!(body["stage"], "VERDICT");
+    assert_eq!(
+        model.calls(),
+        1,
+        "CONFIRM->VERDICT should short-circuit when enabled"
+    );
+    assert!(!body["reply"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<immutable_soul>"));
+
+    // 3. VERDICT follow-up ("bukannya buat quote dulu?") retrieves SOP chunks and sanitizes leaked prompt tags.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bukannya buat quote dulu?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body_json(&bytes);
+    assert_eq!(body["stage"], "VERDICT");
+    assert_eq!(
+        body["citations"].as_array().map(Vec::len),
+        Some(1),
+        "VERDICT follow-up must retrieve fresh SOP citations"
+    );
+    let reply = body["reply"].as_str().unwrap_or("");
+    assert!(
+        !reply.contains("<immutable_soul>"),
+        "system prompt echo must be sanitized: {reply}"
+    );
+}

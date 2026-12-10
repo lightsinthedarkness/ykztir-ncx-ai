@@ -1,7 +1,7 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-10T13:55:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **100% CPU-only `llama.cpp` target (no GPU required) verified end-to-end including live 16/16-turn auto-compaction (`max_ms=96.8s`, 0 timeouts) and `cargo llvm-cov` `80.72%` (`531/531` Rust tests); only `T10` Human Office UAT + Nginx TLS/HSTS + Owner Sign-Off remain.**
+- **Last Updated:** `2026-12-10T17:27:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **100% CPU-only `llama.cpp` target verified end-to-end (live 16/16-turn auto-compaction, VERDICT `<immutable_soul>` prompt-leak fixed & live `user_kantor` `U1–U7` SOP regression `PASS` with `leaks=0`, streaming citations hidden until answer completes); ready for `T10` Human Office UAT & Owner Sign-Off.**
 - **Active Branch:** `main` (clean working tree, synced with `origin/main`)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)

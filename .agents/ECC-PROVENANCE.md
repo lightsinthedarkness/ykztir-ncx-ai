@@ -5,6 +5,7 @@
 - **Upstream Commit SHA:** `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`
 - **License:** MIT
 - **Installed Date:** `2026-12-06`
+- **Swarm Playbook:** [ECC-SWARM-PLAYBOOK.md](ECC-SWARM-PLAYBOOK.md) (100% project-local ECC skill & rule binding for `/swarm` UAT & fix waves)
 - **Curation Strategy:** Stack-scoped install for `ykztir-ncx-ai` (100% Pure Rust backend + OpenDesign React/TypeScript/Vite frontend + PostgreSQL + MCP + Agentic/RAG/Security). Excludes 230+ unrelated language/domain skills (Swift, Laravel, Java, Kotlin, Blender, Godot, DeFi, etc.) to preserve context window efficiency.
 
 ## Installed Curated ECC Skills (16 in `.agents/skills/`)

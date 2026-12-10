@@ -1,69 +1,87 @@
-# ECC Swarm Playbook — `ykztir-ncx-ai`
+# ECC + AddyOsmani Swarm Playbook — `ykztir-ncx-ai`
 
-Standard multi-agent `/swarm` configuration for this repository, strictly bound to **project-installed `affaan-m/ECC` (`v2.2.3`) skills & rules** in `.agents/skills/` and `.agents/rules/ecc/` (plus project-local domain skills in `.agents/skills/`).
+Standard multi-agent `/swarm` configuration combining **`affaan-m/ECC` (`v2.2.3`)** (stack-specific technical skills & rules) with **`addyosmani/agent-skills`** (SDLC engineering process skills), enforcing a strict **2–4 focused skills per worker** budget to keep context windows lean and sharp.
 
-- **Provenance:** [ECC-PROVENANCE.md](ECC-PROVENANCE.md) (`affaan-m/ECC` `v2.2.3`, commit `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`)
-- **Orchestration Rules:** [.agents/rules/ecc/common/agents.md](rules/ecc/common/agents.md) + [CONSTRAINTS.md](../CONSTRAINTS.md)
-- **Hard Guardrails:** `ADR-002` (Zero Direct Oracle 12c DB / Zero Siebel 16 SSH Execution), `ADR-003` (100% Pure Rust backend), zero secrets in logs/git, read-only testers vs disjoint-ownership fixers.
+- **ECC Provenance:** [ECC-PROVENANCE.md](ECC-PROVENANCE.md) (`affaan-m/ECC` `v2.2.3`, commit `4adeee6732a12d1540f49a4d50a38ce8c97f9a53`)
+- **Skill Roots:**
+  - **Project-Local (`ECC` + Domain):** `c:\Users\Administrator\LLM\.agents\skills\<skill>\SKILL.md`
+  - **Project-Local ECC Rules:** `c:\Users\Administrator\LLM\.agents\rules\ecc\<group>\<rule>.md`
+  - **AddyOsmani SDLC Skills:** `C:\Users\Administrator\.gemini\config\plugins\agent-skills\skills\<skill>\SKILL.md`
+- **Hard Guardrails:** [CONSTRAINTS.md](../CONSTRAINTS.md), `ADR-002` (Zero Direct Oracle 12c DB / Zero Siebel 16 SSH Execution), `ADR-003` (100% Pure Rust backend), zero secrets in logs/git, read-only testers vs disjoint-ownership builders/fixers.
 
 ---
 
-## 1. Wave 1 — All-Layer UAT & Audit Swarm (6 Parallel Testers + Monitor)
+## Playbook A — All-Layer UAT & Audit Swarm (6 Parallel Testers + Monitor)
 
-Every worker **must** load its assigned project-local `SKILL.md` and ECC rules before executing.
-
-| Worker Name | Role | Project-Local ECC Skills (`.agents/skills/`) | Project-Local Domain Skills (`.agents/skills/`) | ECC Rules (`.agents/rules/ecc/`) | Mode |
+| Worker | Role | AddyOsmani Process Skill (1) | ECC & Domain Stack Skills (2–3) | ECC Rules | Mode |
 | :--- | :--- | :--- | :--- | :--- | :---: |
-| **`prompt-tester`** | Prompt, Context & Grounding | `agent-eval`, `prompt-caching-strategy` | `llm-evaluation`, `rag-implementation`, `qdrant-search-quality`, `hybrid-search-implementation` | `common/testing.md` | Read-only |
-| **`code-tester`** | Code & Quality Gates | `rust-testing`, `react-testing`, `typescript-patterns`, `vite-patterns`, `verification-loop` | — | `rust/coding-style.md`, `rust/testing.md`, `typescript/testing.md`, `common/testing.md` | Read-only |
-| **`user-tester`** | User E2E & UI/A11y | `e2e-testing`, `react-patterns` | `web-design-guidelines` | `typescript/coding-style.md`, `typescript/patterns.md` | Read-only |
-| **`perf-tester`** | Performance, DB & Ops | `prompt-caching-strategy`, `postgres-patterns` | `vllm-deploy-docker`, `qdrant-search-quality` | `common/performance.md` | Read-only |
-| **`pentest-auditor`** | Security & Pentest | `security-review`, `agent-security-hardening` | `security-audit` | `common/security.md`, `rust/security.md`, `typescript/security.md` | Read-only |
-| **`reviewer`** | Arch Review & Verdict Lead | `agent-architecture-audit`, `rust-patterns`, `mcp-server-patterns`, `verification-loop` | `agent-self-evaluation` | `common/code-review.md`, `common/agents.md`, `rust/patterns.md` | Read-only |
-| **`monitor`** | Stall Monitor | *(built-in `swarm_monitor`)* | — | — | Monitor |
+| **`ecc-prompt`** | Prompt, Context & Grounding | `source-driven-development` | `agent-eval`, `llm-evaluation`, `qdrant-search-quality` | `common/testing.md` | Read-only |
+| **`ecc-code`** | Code & Quality Gates | `test-driven-development` | `rust-testing`, `react-testing`, `verification-loop` | `rust/coding-style.md`, `rust/testing.md`, `typescript/testing.md` | Read-only |
+| **`ecc-user`** | User E2E & WCAG 2.2 AA | `accessibility-engineering` | `e2e-testing`, `react-patterns`, `web-design-guidelines` | `typescript/coding-style.md`, `typescript/patterns.md` | Read-only |
+| **`ecc-perf`** | Performance, DB & Ops | `performance-optimization`, `observability-and-instrumentation` | `postgres-patterns`, `prompt-caching-strategy` | `common/performance.md` | Read-only |
+| **`ecc-pentest`** | Security & Pentest | `security-and-hardening` | `security-review`, `agent-security-hardening`, `security-audit` | `common/security.md`, `rust/security.md`, `typescript/security.md` | Read-only |
+| **`ecc-reviewer`** | Arch Review & Verdict Lead | `code-review-and-quality` | `agent-architecture-audit`, `rust-patterns`, `verification-loop` | `common/code-review.md`, `common/agents.md`, `rust/patterns.md` | Read-only |
+| **`ecc-monitor`** | Stall Monitor | *(built-in `swarm_monitor`)* | — | — | Monitor |
 
 ---
 
-## 2. Wave 2 — Disjoint Fix Swarm (Launched Only on `NO-GO` / `CONDITIONAL GO`)
+## Playbook B — Feature / Fix Build Swarm (Disjoint Parallel Implementation)
 
-To prevent file conflicts when fixing P0/P1/P2 findings in parallel, each fixer owns a strictly disjoint file set and **never** runs `git commit` (coordinator commits only after `reviewer` + re-testers verify green).
+Each builder owns a strictly disjoint file set and **never** runs `git commit` until `ecc-reviewer` + verification gates pass.
 
-| Fixer Name | Owned Paths (Disjoint) | Project-Local ECC Skills (`.agents/skills/`) | ECC Rules (`.agents/rules/ecc/`) |
+| Worker | Owned Paths (Disjoint) | AddyOsmani Process Skills | ECC Stack Skills | ECC Rules |
+| :--- | :--- | :--- | :--- | :--- |
+| **`spec-planner`** | `spec/**`, `tasks/**`, `docs/adr/**` | `spec-driven-development`, `planning-and-task-breakdown`, `api-and-interface-design`, `documentation-and-adrs` | `rust-patterns`, `postgres-patterns` | `common/agents.md` |
+| **`rust-builder`** | `crates/**` | `incremental-implementation`, `debugging-and-error-recovery` | `rust-patterns`, `rust-testing`, `agent-security-hardening` | `rust/patterns.md`, `rust/security.md`, `rust/testing.md` |
+| **`web-builder`** | `web/**` | `frontend-ui-engineering`, `accessibility-engineering` | `react-patterns`, `react-testing`, `typescript-patterns`, `vite-patterns` | `typescript/patterns.md`, `typescript/security.md`, `typescript/testing.md` |
+| **`db-ops-builder`** | `migrations/**`, `infra/**`, `scripts/**`, `training/**` | `ci-cd-and-automation`, `deprecation-and-migration` | `postgres-patterns`, `database-migrations`, `vllm-deploy-docker` | `common/security.md`, `common/performance.md` |
+| **`code-reviewer`** | Read-only diff audit | `code-review-and-quality`, `code-simplification` | `agent-architecture-audit`, `verification-loop` | `common/code-review.md`, `common/testing.md` |
+
+---
+
+## Playbook C — Go-Live / Release Swarm (`T9` GPU Cutover & `T10` Human UAT)
+
+| Worker | Focus | AddyOsmani Process Skills | ECC & Domain Skills |
 | :--- | :--- | :--- | :--- |
-| **`rust-fixer`** | `crates/**` | `rust-patterns`, `rust-testing`, `qdrant-search-quality`, `agent-security-hardening` | `rust/patterns.md`, `rust/security.md`, `rust/testing.md`, `rust/coding-style.md` |
-| **`web-fixer`** | `web/**` | `react-patterns`, `react-testing`, `typescript-patterns`, `vite-patterns`, `e2e-testing`, `web-design-guidelines` | `typescript/patterns.md`, `typescript/security.md`, `typescript/testing.md`, `typescript/coding-style.md` |
-| **`db-ops-fixer`** | `migrations/**`, `infra/**`, `scripts/**`, `training/**` | `postgres-patterns`, `database-migrations`, `vllm-deploy-docker`, `verification-loop` | `common/security.md`, `common/performance.md`, `common/git-workflow.md` |
+| **`gpu-cutover`** | Office NVIDIA GPU `vLLM` + LoRA `T9` (`TTFT <= 3.0s`, 16-turn compaction) | `performance-optimization`, `observability-and-instrumentation` | `vllm-deploy-docker`, `prompt-caching-strategy`, `agent-eval` |
+| **`migration-drill`** | Backup/Restore bundle parity & zero-downtime cutover | `deprecation-and-migration`, `ci-cd-and-automation` | `postgres-patterns`, `database-migrations` |
+| **`release-security`** | Pre-production security & secret hygiene gate | `security-and-hardening` | `security-review`, `security-audit`, `agent-security-hardening` |
+| **`release-lead`** | Go-Live checklist, rollback plan, Owner Sign-Off pack | `shipping-and-launch`, `documentation-and-adrs` | `verification-loop` |
 
 ---
 
-## 3. Delegation & Verification Contract
+## Delegation & Verification Contract
 
-1. **Evidence Before Verdict (`verification-loop`):** Every worker must cite exact commands, exit codes, HTTP status codes, and observed counts. Unverified checks must be labeled `unverified — <missing check>`.
-2. **Completion Contract (`rules/ecc/common/agents.md`):**
-   - Workers post `@reviewer [done] <summary + evidence>` when finished (never fire-and-forget).
-   - `reviewer` cross-verifies all 5 tester reports + git diff against `CONSTRAINTS.md`, then posts `@coordinator [done] <GO / CONDITIONAL GO / NO-GO>`.
-   - Coordinator posts `[done] <summary>` (no `@`) when reporting final status so `monitor` goes quiet, and kills finished workers once the swarm is complete.
-3. **Mandatory Pre-Commit Gates (Coordinator):**
-   - `cargo fmt --all -- --check --config newline_style=Auto`
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo test --workspace`
-   - `web/`: `npm run typecheck`, `lint`, `test`, `build`, `check:bundle`, `check:offline`
-   - `gitleaks detect --source . --redact --no-banner` (`0` leaks)
-   - Update `progress.md` & `session-handoff.md` before committing.
+1. **Context Hygiene:** Load only the 2–4 skills assigned to your role — never bulk-load unrelated skills.
+2. **Evidence Before Verdict (`verification-loop`):** Every worker cites exact commands, exit codes, HTTP status codes, and observed counts; untested items must be marked `unverified — <missing check>`.
+3. **Completion Contract (`rules/ecc/common/agents.md`):**
+   - Testers/builders post `@ecc-reviewer [done] <summary + evidence>` (never fire-and-forget).
+   - `ecc-reviewer` cross-verifies all reports against `CONSTRAINTS.md` and posts `@coordinator [done] <GO / CONDITIONAL GO / NO-GO>`.
+   - Coordinator posts `[done] <summary>` (no `@`) so `ecc-monitor` goes quiet, runs pre-commit gates (`fmt`, `clippy`, `test`, `web` 6 gates, `gitleaks`), updates `progress.md` & `session-handoff.md`, and kills finished workers.
 
 ---
 
-## 4. Quick Launch Prompt
+## Quick Launch Prompts
 
-Use this prompt with `/swarm` to run an ECC-strict UAT verification swarm:
-
+### A. UAT & Audit Swarm (ECC + AddyOsmani)
 ```text
-/swarm Jalankan All-Layer UAT Verification Swarm menggunakan playbook .agents/ECC-SWARM-PLAYBOOK.md (100% skill & rules project dari affaan-m/ECC v2.2.3 + .agents/skills/):
-1. prompt-tester
-2. code-tester
-3. user-tester
-4. perf-tester
-5. pentest-auditor
-6. reviewer (+ monitor)
+/swarm Jalankan Playbook A (UAT & Audit Swarm — ECC + AddyOsmani) dari .agents/ECC-SWARM-PLAYBOOK.md:
+1. ecc-prompt
+2. ecc-code
+3. ecc-user
+4. ecc-perf
+5. ecc-pentest
+6. ecc-reviewer (+ ecc-monitor)
 Target UAT: http://100.76.73.71:8080/app (read-only pada repo, zero secrets di output).
+```
+
+### B. Feature / Fix Build Swarm (ECC + AddyOsmani)
+```text
+/swarm Jalankan Playbook B (Feature/Fix Build Swarm — ECC + AddyOsmani) dari .agents/ECC-SWARM-PLAYBOOK.md untuk task: <deskripsi fitur/fix>.
+Gunakan ownership disjoint (rust-builder, web-builder, db-ops-builder) + code-reviewer (+ ecc-monitor). Jangan git commit sebelum reviewer PASS.
+```
+
+### C. Go-Live / Release Swarm (`T9` GPU + `T10` Sign-Off)
+```text
+/swarm Jalankan Playbook C (Go-Live / Release Swarm — ECC + AddyOsmani) dari .agents/ECC-SWARM-PLAYBOOK.md untuk persiapan T9 GPU cutover & T10 Owner Sign-Off (no production deploy tanpa approval tertulis Owner).
 ```

@@ -138,7 +138,7 @@ export function MessageList({
                 ) : (
                   <p className={styles.messageText}>{message.content}</p>
                 )}
-                {message.citations === null ? null : (
+                {message.citations === null || (streaming && message.persisted === false) ? null : (
                   <CitationCardList citations={message.citations} />
                 )}
                 {message.role === "assistant" &&
@@ -162,8 +162,8 @@ export function MessageList({
           Asisten sedang menjawab...
         </p>
       ) : null}
-      {verdictKind === "no_sop_match" && !hasGapBanner ? <GapBanner gap={null} /> : null}
-      {citations === null ? null : <CitationCardList citations={citations} />}
+      {!streaming && verdictKind === "no_sop_match" && !hasGapBanner ? <GapBanner gap={null} /> : null}
+      {!streaming && citations !== null ? <CitationCardList citations={citations} /> : null}
     </section>
   );
 }

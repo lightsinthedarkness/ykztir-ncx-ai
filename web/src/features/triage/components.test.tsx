@@ -240,8 +240,8 @@ describe("MessageList", () => {
     expect(screen.getByRole("status", { name: "SOP-Gap" })).toBeTruthy();
   });
 
-  it("maps notices, failures and partial replies", () => {
-    render(
+  it("maps notices, failures and partial replies and hides live citations until streaming finishes", () => {
+    const { rerender } = render(
       <MessageList
         messages={[]}
         notices={[{ code: "ZERO_DB_REFUSAL", message: "ditolak" }, { code: "OTHER", message: "info" }]}
@@ -256,6 +256,18 @@ describe("MessageList", () => {
     expect(screen.getByRole("alert").textContent).toBe("Giliran sebelumnya masih diproses.");
     expect(screen.getByText("Jawaban terpotong — turn bisa diulang.")).toBeTruthy();
     expect(screen.getByText("Asisten sedang menjawab...")).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Sitasi SOP" })).toBeNull();
+
+    rerender(
+      <MessageList
+        messages={[]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={{ status: "matched", hits: [] }}
+      />,
+    );
     expect(screen.getByRole("list", { name: "Sitasi SOP" })).toBeTruthy();
   });
 

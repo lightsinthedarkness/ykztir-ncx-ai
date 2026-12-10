@@ -1,15 +1,15 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-10T12:23:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **ECC + AddyOsmani All-Layer UAT Swarm Wave 2 completed with `GO` verdict for Internal Tailscale UAT (6/6 tracks PASS, 0 P0 / 0 P1 / 0 P2 remaining, `cargo llvm-cov` `80.69% >= 80%`); ready for `T10` Human UAT / Kanban evaluation & `T9` GPU cutover.**
-- **Active Branch:** `main` (clean working tree after Wave 2 commit, synced with `origin/main`)
+- **Last Updated:** `2026-12-10T12:55:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **ECC + AddyOsmani Wave 2 `GO` + P3 Quick Wins deployed & live-verified on `lightvela-vm`, and `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md` ready for `T10` Human Office UAT & Owner Go-Live Sign-Off.**
+- **Active Branch:** `main` (clean working tree, synced with `origin/main`)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)
   - **Hardened Loopback Services:**
-    - `ykztir-llamacpp.service`: `127.0.0.1:8000` only (`100.76.73.71:8000` refused), serving `Qwen3-1.7B-Q8_0.gguf` (`--cache-reuse 256`, `99.97%` KV hit).
+    - `ykztir-llamacpp.service`: `127.0.0.1:8000` only (`100.76.73.71:8000` refused), serving `Qwen3-1.7B-Q8_0.gguf` (`--cache-reuse 256`, `--metrics` `200`, synced Description).
     - `ykztir-qdrant.service`: `127.0.0.1:6333/6334` only (`100.76.73.71:6333/6334` refused) with `QDRANT__SERVICE__API_KEY` (`0600` `qdrant.env`, unauth loopback `401`).
     - `postgresql` (`triage_uat`): `statement_timeout=30s`, `idle_in_transaction_session_timeout=30s`.
-    - `ykztir-triage-api.service`: `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000` for CPU UAT headroom.
+    - `ykztir-triage-api.service`: `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000`, `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true` (live `T8b` OOS `84 ms`, early SSE `citations` before LLM decode, asset sandbox `CSP`, uniform JSON `400`/`413`).
   - **Knowledge Base & Kanban State:** `45` active SOP docs (`4` Domain Pack + `41` real MO NCX SOPs), `1,561` Qdrant `sop_chunks_v1` points, `2,910` screenshot assets in `pending_review`, `kanban_cards=0`, `workflow_runs=0`, `10` workflow templates intact, `0` secret leaks.
   - **Systemd Services (all `active`):** `ykztir-triage-api`, `ykztir-triage-automation`, `ykztir-llamacpp`, `ykztir-qdrant`, `postgresql`.
 - **ECC + AddyOsmani Swarm Verification (`2026-12-10` — `GO`, 6/6 Tracks PASS, 0 P0 / 0 P1 / 0 P2):**

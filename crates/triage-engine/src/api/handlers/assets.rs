@@ -74,6 +74,10 @@ pub fn asset_response(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; sandbox"),
+    );
     if let Some(status) = extra_review_status {
         headers.insert("x-review-status", header_value(status)?);
     }
@@ -158,4 +162,43 @@ pub async fn admin_preview(
         )
         .await?;
     asset_response(authorized, Some(status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sop_core::AssetReviewStatus;
+
+    #[test]
+    fn asset_response_sets_sandbox_csp_and_security_headers() {
+        let authorized = AuthorizedAsset {
+            asset: AssetRecord {
+                asset_id: "asset-1".to_string(),
+                doc_id: "doc-1".to_string(),
+                doc_version: 1,
+                storage_uri: "v1/diagram.png".to_string(),
+                mime_type: "image/png".to_string(),
+                content_sha256: "abc123".to_string(),
+                caption: "Diagram".to_string(),
+                section_heading: "Overview".to_string(),
+                review_status: AssetReviewStatus::Approved,
+                reviewed_by: None,
+                reviewed_at: None,
+            },
+            bytes: vec![0x89, b'P', b'N', b'G'],
+        };
+        let resp = asset_response(authorized, None).expect("asset response");
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; frame-ancestors 'none'; sandbox")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+    }
 }

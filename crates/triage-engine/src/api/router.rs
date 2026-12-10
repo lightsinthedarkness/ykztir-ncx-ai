@@ -1,12 +1,14 @@
 //! Full HTTP router (spec §3.1): health, auth, sessions, asset gate and admin surface.
 
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::Router;
 use uuid::Uuid;
+
+use crate::error::{TriageError, TriageErrorCode};
 
 use crate::api::handlers::{
     admin, assets, audit, auth, automation, feedback, gaps, health, hermes, jobs, kanban, memory,
@@ -181,9 +183,30 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 
-/// Applies baseline browser security headers across every API response.
+/// Applies baseline browser security headers across every API response and normalizes
+/// framework-level plain-text `400`/`413` rejections into uniform JSON `TriageError` envelopes.
 async fn security_headers_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json"));
+    if !is_json {
+        if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            response = TriageError::new(
+                TriageErrorCode::PayloadTooLarge,
+                "request body exceeds maximum allowed size",
+            )
+            .into_response();
+        } else if response.status() == StatusCode::BAD_REQUEST {
+            response = TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "invalid request payload or query parameters",
+            )
+            .into_response();
+        }
+    }
     let headers = response.headers_mut();
     headers
         .entry("x-content-type-options")

@@ -1160,8 +1160,11 @@ async fn run_turn(
                 }
             }
         }
-        // Stage and slots are known before the model runs, so a streaming client receives them
-        // immediately; the refusal path below still never calls the model or the loop.
+        // Stage, slots, and retrieval citations are known before the model runs, so a streaming
+        // client receives them immediately (showing cited SOP cards while CPU/GPU LLM decodes);
+        // the refusal path below still never calls the model or the loop.
+        let mut citations_emitted = false;
+        let hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
         if let Some(emitter) = sink.as_deref_mut() {
             let missing = triage
                 .missing_slots()
@@ -1182,15 +1185,26 @@ async fn run_turn(
                     missing,
                 }))
                 .await;
+            if let Some(status) = &retrieval_status {
+                emitter
+                    .emit(SseEvent::Citations(CitationsEvent {
+                        status: status.clone(),
+                        hits: hits.clone(),
+                    }))
+                    .await;
+                citations_emitted = true;
+            }
         }
-        // A refusal, an incomplete INTERVIEW slot check, or the INTERVIEW->ANALYZE handoff
-        // (before any SOP chunks are retrieved) is answered deterministically so replies are
-        // instant (<50ms), never hallucinate SOP versions before retrieval, and never repeat
-        // already-answered slots.
+        // A refusal, an incomplete INTERVIEW slot check, the INTERVIEW->ANALYZE handoff, or a
+        // deterministic NO_SOP_MATCH abstention is answered without invoking the LLM so replies
+        // are instant (<50ms), never hallucinate procedures, and never echo internal prompt tags.
         let mut tokens_streamed = false;
         let mut verification_outcome: Option<crate::agent::VerificationOutcome> = None;
         let skip_llm = triage.stage == TriageStage::Interview
-            || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty());
+            || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty())
+            || (state.agent_config().short_circuit_no_sop_match
+                && triage.stage == TriageStage::Confirm
+                && retrieval_status.as_deref() == Some("no_sop_match"));
         if decision.refusal.is_none() && !skip_llm && state.model().is_some() {
             let verifier = state.grounding_verifier();
             let should_verify = verifier.is_some()
@@ -1330,7 +1344,6 @@ async fn run_turn(
 
         let stage = triage.stage;
         let verdict_kind = triage.verdict_kind.map(|kind| kind.as_str().to_string());
-        let hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
         let gap_payload = triage.pending_gap.as_ref().map(|gap| {
             json!({
                 "gap_id": gap.gap_id,
@@ -1510,13 +1523,15 @@ async fn run_turn(
                     }))
                     .await;
             }
-            if let Some(status) = &retrieval_status {
-                emitter
-                    .emit(SseEvent::Citations(CitationsEvent {
-                        status: status.clone(),
-                        hits: hits.clone(),
-                    }))
-                    .await;
+            if !citations_emitted {
+                if let Some(status) = &retrieval_status {
+                    emitter
+                        .emit(SseEvent::Citations(CitationsEvent {
+                            status: status.clone(),
+                            hits: hits.clone(),
+                        }))
+                        .await;
+                }
             }
             if let Some(v_out) = &verification_outcome {
                 if v_out.unverified_fallback || v_out.zero_db_blocked {

@@ -433,7 +433,7 @@ async fn session_turn_streams_stage_token_citations_done() {
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "slots", "token", "citations", "done"]
+        vec!["stage", "slots", "citations", "token", "done"]
     );
     assert!(!body.contains("event: error"));
     assert!(body.contains("matched"));
@@ -452,7 +452,7 @@ async fn session_turn_streams_stage_token_citations_done() {
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "slots", "token", "citations", "done"]
+        vec!["stage", "slots", "citations", "token", "done"]
     );
     assert!(body.contains("grounded"));
 
@@ -1498,7 +1498,7 @@ async fn portal_readiness_segment_seeding_citations_notice_and_ambiguous_loopbac
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "slots", "token", "citations", "done"]
+        vec!["stage", "slots", "citations", "token", "done"]
     );
     assert!(body.contains(r#""stage":"CONFIRM""#));
     assert!(body.contains(r#""segment":"EBIS""#));
@@ -2499,4 +2499,106 @@ async fn retrieval_query_strips_slot_routing_boilerplate() {
         query.contains("jadwal cuti tahunan karyawan"),
         "core user question must be preserved: {query}"
     );
+}
+
+#[tokio::test]
+async fn no_sop_match_short_circuits_llm_deterministically() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::default()),
+        60_000,
+        Some(Arc::new(CountingModel {
+            calls: calls.clone(),
+        })),
+        AgentLoopConfig {
+            short_circuit_no_sop_match: true,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "di production general, jadwal cuti tahunan karyawan dan approval HR"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    assert_eq!(
+        event_names(&body),
+        vec!["stage", "slots", "citations", "token", "done"]
+    );
+    assert!(body.contains("no_sop_match"));
+    assert!(body.contains("Tidak ada SOP yang cocok"));
+    assert!(
+        !body.contains("<turn_guidance"),
+        "deterministic no_sop_match must never echo internal prompt tags: {body}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no_sop_match must short-circuit without invoking the LLM"
+    );
+}
+
+#[tokio::test]
+async fn framework_400_and_413_return_uniform_json_triage_error() {
+    let harness = harness().await;
+
+    // 1. Malformed JSON (400) returns uniform JSON TriageError envelope.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("content-type", "application/json")
+        .body(Body::from("{not-valid-json"))
+        .expect("request");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json")));
+    let raw = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let json = body_json(&raw);
+    assert_eq!(json["error"]["code"], "INVALID_ARGUMENT");
+
+    // 2. Oversized body (> 1 MiB) returns 413 JSON TriageError envelope.
+    let huge = "x".repeat(1024 * 1024 + 64);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("content-type", "application/json")
+        .body(Body::from(huge))
+        .expect("request");
+    let response = harness
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("application/json")));
+    let raw = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let json = body_json(&raw);
+    assert_eq!(json["error"]["code"], "PAYLOAD_TOO_LARGE");
 }

@@ -96,6 +96,8 @@ pub struct AgentLoopConfig {
     pub max_sop_chunk_prompt_chars: usize,
     #[serde(default = "default_max_sop_total_prompt_chars")]
     pub max_sop_total_prompt_chars: usize,
+    #[serde(default)]
+    pub short_circuit_no_sop_match: bool,
 }
 
 impl Default for AgentLoopConfig {
@@ -112,6 +114,7 @@ impl Default for AgentLoopConfig {
             context_window_tokens: 8_192,
             max_sop_chunk_prompt_chars: DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS,
             max_sop_total_prompt_chars: DEFAULT_MAX_SOP_TOTAL_PROMPT_CHARS,
+            short_circuit_no_sop_match: false,
         }
     }
 }
@@ -541,6 +544,11 @@ impl TriageConfig {
                 lk,
                 "TRIAGE_MAX_SOP_TOTAL_PROMPT_CHARS",
                 default_agent.max_sop_total_prompt_chars,
+            )?,
+            short_circuit_no_sop_match: bool_value(
+                lk,
+                "TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH",
+                default_agent.short_circuit_no_sop_match,
             )?,
         };
 

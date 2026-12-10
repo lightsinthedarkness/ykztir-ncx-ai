@@ -1,12 +1,20 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-10T12:23:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **ECC + AddyOsmani All-Layer UAT Swarm Wave 2 `GO` (6/6 Tracks PASS, 0 P0 / 0 P1 / 0 P2 Open)** on `lightvela-vm`)
-- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, CPU-only `llama.cpp` `b13097` bound to `127.0.0.1:8000`, Qdrant bound to `127.0.0.1:6333/6334` with `0600` API key, PG `statement_timeout=30s` & `idle_in_transaction_session_timeout=30s`, CPU UAT `TRIAGE_WALL_CLOCK_MS=180000`). Completed ECC + AddyOsmani Wave 2 Disjoint Fix Swarm closing all **4 P1** and **3 P2** findings: Rust **`522/522` PASS** + **`cargo llvm-cov --workspace --fail-under-lines 80` PASS at `80.69%`**, Web **`6/6` gates (`305/305` Vitest, `372.12 kB`)** + live **`13/13` `axe-core` WCAG 2.2 AA `0` violations** + lazy `/preview` (`0` HTTP `429`), live `uat-live-eval.py` **`13/13 PASS`** (`grounded_slot_triage` `5` citations, `96.98s`), Security **`0` Crit/High/Med**, and `gitleaks` **`0` leaks**. **Zero production deploy performed (requires explicit Owner approval).**
+- **Last Updated:** `2026-12-10T12:55:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **ECC + AddyOsmani Wave 2 `GO` + P3 Quick Wins & T10 UAT Sign-Off Pack** live on `lightvela-vm`)
+- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, CPU-only `llama.cpp` `b13097` on `127.0.0.1:8000` with `--metrics`, Qdrant on `127.0.0.1:6333/6334` with `0600` API key, PG `statement_timeout=30s`, `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`). Closed P3 quick wins & added T10 Human UAT checklist (`docs/runbooks/UAT-SIGNOFF-CHECKLIST.md`): `NO_SOP_MATCH` short-circuit cut live `T8b` HR/cuti OOS latency from `86.8s` to **`84 ms`** (zero `<turn_guidance>` echo), SSE `citations` now stream immediately post-retrieval before LLM decode, asset responses carry `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox`, and framework `400`/`413` rejections return uniform JSON `TriageError` envelopes. **Zero production deploy performed (requires explicit Owner approval).**
 
 ---
 
 ## 1. Completed Tasks — Detailed Record
+
+### `P3 Quick Wins & T10 UAT Sign-Off Pack` (2026-12-10, Live on `lightvela-vm`) — DONE & VERIFIED
+- **Short-Circuit `NO_SOP_MATCH` (`config.rs`, `sessions.rs`):** Added `AgentLoopConfig.short_circuit_no_sop_match` (`TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH`, default `false`, enabled `true` on CPU UAT) so `no_sop_match` returns deterministic Indonesian abstention without invoking LLM → live `T8b` dropped from `86,757 ms` to **`84 ms`** with zero `<turn_guidance>` XML echo.
+- **Early SSE `citations` (`sessions.rs`):** Emits `SseEvent::Citations` immediately after `SseEvent::Slots` (post-retrieval, before LLM decode) so cited SOP cards appear immediately while CPU/GPU LLM streams.
+- **Asset Inline CSP (`assets.rs`):** Added `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox` to `asset_response(...)` + unit test.
+- **Uniform JSON `400`/`413` (`router.rs`):** Normalized non-JSON Axum `400`/`413` rejections into JSON `TriageError` (`INVALID_ARGUMENT` / `PAYLOAD_TOO_LARGE`) while preserving security headers & `x-request-id`.
+- **Ops & T10 Pack:** Enabled `--metrics` (`127.0.0.1:8000/metrics` `200`) & synced `ykztir-llamacpp.service` Description (`Qwen3-1.7B-Q8_0`); authored `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md` for `T10` Human UAT & Owner Sign-Off.
+- **Observed Verification:** `cargo fmt --all -- --check --config newline_style=Auto`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` exit `0` (`0` failed); release deploy `READYZ=200`, `METRICS=200`, `/` disk `72%` (`14G` free); live probes `CHECK_400 400 application/json INVALID_ARGUMENT`, `CHECK_413 413 application/json PAYLOAD_TOO_LARGE`, `CHECK_ASSET_CSP 200 default-src 'none'; frame-ancestors 'none'; sandbox`, `CHECK_T8B 200 84ms ['stage', 'slots', 'citations', 'token', 'done'] no_xml=True no_sop=True`; `gitleaks` exit `0` (`0` leaks).
 
 ### `ECC + AddyOsmani UAT Swarm Wave 2` (2026-12-10, Live on `lightvela-vm`) — DONE & VERIFIED (`GO`, 6/6 TRACKS PASS)
 - **Playbook Formalized (`29e3f37`):** Created `.agents/ECC-SWARM-PLAYBOOK.md` combining `affaan-m/ECC` (`v2.2.3`) stack skills/rules with `addyosmani/agent-skills` SDLC skills (Playbook A/B/C, 2–4 skills/worker).

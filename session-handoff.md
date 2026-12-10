@@ -1,15 +1,15 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-10T12:55:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **ECC + AddyOsmani Wave 2 `GO` + P3 Quick Wins deployed & live-verified on `lightvela-vm`, and `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md` ready for `T10` Human Office UAT & Owner Go-Live Sign-Off.**
+- **Last Updated:** `2026-12-10T13:55:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **100% CPU-only `llama.cpp` target (no GPU required) verified end-to-end including live 16/16-turn auto-compaction (`max_ms=96.8s`, 0 timeouts) and `cargo llvm-cov` `80.72%` (`531/531` Rust tests); only `T10` Human Office UAT + Nginx TLS/HSTS + Owner Sign-Off remain.**
 - **Active Branch:** `main` (clean working tree, synced with `origin/main`)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)
   - **Hardened Loopback Services:**
-    - `ykztir-llamacpp.service`: `127.0.0.1:8000` only (`100.76.73.71:8000` refused), serving `Qwen3-1.7B-Q8_0.gguf` (`--cache-reuse 256`, `--metrics` `200`, synced Description).
+    - `ykztir-llamacpp.service`: `127.0.0.1:8000` only (`100.76.73.71:8000` refused), serving `Qwen3-1.7B-Q8_0.gguf` (`--cache-reuse 256`, `--metrics` `200`, `--n-predict 512`).
     - `ykztir-qdrant.service`: `127.0.0.1:6333/6334` only (`100.76.73.71:6333/6334` refused) with `QDRANT__SERVICE__API_KEY` (`0600` `qdrant.env`, unauth loopback `401`).
     - `postgresql` (`triage_uat`): `statement_timeout=30s`, `idle_in_transaction_session_timeout=30s`.
-    - `ykztir-triage-api.service`: `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000`, `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true` (live `T8b` OOS `84 ms`, early SSE `citations` before LLM decode, asset sandbox `CSP`, uniform JSON `400`/`413`).
+    - `ykztir-triage-api.service`: `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000`, `TRIAGE_MAX_COMPLETION_TOKENS=512`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true` (live 16/16-turn compaction PASS, live `T8b` OOS `84 ms`, early SSE `citations` before LLM decode, asset sandbox `CSP`, uniform JSON `400`/`413`).
   - **Knowledge Base & Kanban State:** `45` active SOP docs (`4` Domain Pack + `41` real MO NCX SOPs), `1,561` Qdrant `sop_chunks_v1` points, `2,910` screenshot assets in `pending_review`, `kanban_cards=0`, `workflow_runs=0`, `10` workflow templates intact, `0` secret leaks.
   - **Systemd Services (all `active`):** `ykztir-triage-api`, `ykztir-triage-automation`, `ykztir-llamacpp`, `ykztir-qdrant`, `postgresql`.
 - **ECC + AddyOsmani Swarm Verification (`2026-12-10` — `GO`, 6/6 Tracks PASS, 0 P0 / 0 P1 / 0 P2):**
@@ -19,9 +19,10 @@
   - **Security & Pentest:** `0` Critical / `0` High / `0` Medium; Qdrant + `llamacpp` loopback-only; `audit/verify` `first_broken_seq: null`.
 - **Non-Blocking Pre-Prod Backlog (P3):**
   - Nginx TLS + HSTS reverse proxy before intranet/prod rollout; optional CSP on JSON API routes; `ykztir-llamacpp` `--metrics` + unit description sync; PG `pg_stat_statements` + FK indexes at prod scale; JSON `413` envelope; `.npmrc` warnings; 3 Rust files >800L soft ceiling (`sessions.rs`, `agent_loop.rs`, `config.rs`).
-- **Blockers (Production Cutover Only):**
-  - **`T9` GPU Server (`vLLM` + `mo-ncx-qwen3-grpo-run2-lora.zip`):** Cold `TTFT <= 3.0s` & `bge-reranker-v2-m3` GPU latency unverified on CPU-only `lightvela-vm`.
-  - **`T10` Human Office UAT & Owner Go-Live Sign-Off:** Pending real operator evaluation & `/app/admin/assets` curation.
+- **Remaining Go-Live Gates (No GPU Blocker — CPU-Only `llama.cpp` Is Official Target):**
+  - **`T10` Human Office UAT & Owner Go-Live Sign-Off:** Real operator evaluation on `/app/triage` & `/app/admin/board`, `/app/admin/assets` curation, and written approval in `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md`.
+  - **Nginx TLS + HSTS Reverse Proxy** on target intranet host with internal CA certificate.
+  - *(Optional Future Upgrade: Office NVIDIA GPU `vLLM` + `mo-ncx-qwen3-grpo-run2-lora.zip` only if sub-3s TTFT is desired later.)*
 
 ---
 

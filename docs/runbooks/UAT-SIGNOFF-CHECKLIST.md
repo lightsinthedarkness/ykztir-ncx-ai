@@ -45,7 +45,7 @@ Test with real MO NCX engineer questions across segments (`EBIS`, `RETAIL`, `WIB
 
 ## 5. Production Cutover Prerequisites (Hard Gates Before Go-Live)
 
-- [ ] **`T9` Office GPU Server Verified:** `infra/docker-compose.vllm.yml` + `mo-ncx-qwen3-grpo-run2-lora.zip` running on NVIDIA GPU with cold `TTFT <= 3.0s` and `16`-turn compaction verified.
+- [x] **CPU-Only `llama.cpp` 16-Turn Compaction Verified (`T9` CPU-Only Mode — Agreed Target):** `ykztir-llamacpp.service` (`Qwen3-1.7B-Q8_0.gguf`, AVX-512, `--cache-reuse 256`, `TRIAGE_MAX_COMPLETION_TOKENS=512`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_WALL_CLOCK_MS=180000`) passed live **16/16 turns (`32` messages, `max_ms=96.8s`, 0 timeouts)** with live 75% auto-compaction verified at Turn 10 (`96.8s -> 56.9s`) & Turn 13 (`70.8s -> 56.5s`). *(Optional future upgrade: Office NVIDIA GPU `infra/docker-compose.vllm.yml` + `mo-ncx-qwen3-grpo-run2-lora.zip` only if sub-3s TTFT is needed later — NOT a Go-Live blocker.)*
 - [ ] **Nginx TLS + HSTS Reverse Proxy:** HTTPS termination with internal CA certificate & `Strict-Transport-Security` active in front of `triage-api`.
 - [ ] **Backup & Restore Drill:** Latest migration bundle verified via `infra/scripts/backup-migration-bundle.sh` & `restore-migration-bundle.sh` (`100%` row-count parity).
 

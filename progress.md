@@ -1,12 +1,18 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-10T12:55:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **ECC + AddyOsmani Wave 2 `GO` + P3 Quick Wins & T10 UAT Sign-Off Pack** live on `lightvela-vm`)
-- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, CPU-only `llama.cpp` `b13097` on `127.0.0.1:8000` with `--metrics`, Qdrant on `127.0.0.1:6333/6334` with `0600` API key, PG `statement_timeout=30s`, `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`). Closed P3 quick wins & added T10 Human UAT checklist (`docs/runbooks/UAT-SIGNOFF-CHECKLIST.md`): `NO_SOP_MATCH` short-circuit cut live `T8b` HR/cuti OOS latency from `86.8s` to **`84 ms`** (zero `<turn_guidance>` echo), SSE `citations` now stream immediately post-retrieval before LLM decode, asset responses carry `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox`, and framework `400`/`413` rejections return uniform JSON `TriageError` envelopes. **Zero production deploy performed (requires explicit Owner approval).**
+- **Last Updated:** `2026-12-10T13:55:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **ECC + AddyOsmani Wave 2 `GO` + P3 Quick Wins + Live 16-Turn CPU-Only Compaction `PASS` (`T9` No-GPU Target)** on `lightvela-vm`)
+- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`** on `127.0.0.1:8000` with `--metrics`, Qdrant on `127.0.0.1:6333/6334` with `0600` API key, PG `statement_timeout=30s`, `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_MAX_COMPLETION_TOKENS=512`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`). Verified **16/16 live turns (`32` stored messages, `max_ms=96.8s`, 0 timeouts)** with live 75% auto-compaction on CPU-only `lightvela-vm` (Turn 10 `96.8s -> 56.9s`, Turn 13 `70.8s -> 56.5s`, Turn 9 `ZERO_DB_REFUSAL` `13 ms`), plus `cargo llvm-cov` **`80.72%`** (`531/531` Rust tests), Web **`305/305`**, `uat-live-eval.py` **`13/13`**, and `gitleaks` **`0` leaks**. **Zero production deploy performed (requires explicit Owner approval).**
 
 ---
 
 ## 1. Completed Tasks — Detailed Record
+
+### `Live 16-Turn CPU-Only Compaction & Gap Verification` (2026-12-10, Live on `lightvela-vm`) — DONE & VERIFIED (NO-GPU TARGET)
+- **CPU-Only Runtime Tuning (`lightvela-vm`):** Configured `TRIAGE_MAX_COMPLETION_TOKENS=512`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_WALL_CLOCK_MS=180000` in `/etc/ykztir-ncx-ai/triage.env` (and `--n-predict 512` on `ykztir-llamacpp.service`), eliminating runaway `1053+`-token CPU decodes and triggering 75% auto-compaction cleanly on long sessions.
+- **Live 16-Turn Session Verification (`http://100.76.73.71:8080`):** **`16/16` turns `HTTP 200`**, `32` stored messages, `max_ms=96,811 ms` (`< 180s` budget), `final_stage=VERDICT`, `0` timeouts; Turn 1–5 (`INTERVIEW`) `2–5 ms`, Turn 6 (`CONFIRM` grounded EBIS Prod) `83.8s`, Turn 9 (`ZERO_DB_REFUSAL`) `13 ms`, live auto-compaction observed at Turn 10 (`96.8s -> 56.9s`) & Turn 13 (`70.8s -> 56.5s`).
+- **ECC Gap-Verification Swarm (`ae6f8ab`):** `cargo llvm-cov --workspace --fail-under-lines 80` **`80.72%`** (`531/531` Rust tests), Web `305/305`, `gitleaks` `0` leaks, `uat-live-eval.py` `13/13 PASS`, early SSE `citations` before `token` verified, and `backup/restore-migration-bundle.sh` verified compatible with hardened loopback+API-key Qdrant.
+- **Checklist Updated:** Marked `T9` CPU-only 16-turn compaction verified in `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md` (GPU cutover demoted to optional future speed upgrade, not a Go-Live blocker).
 
 ### `P3 Quick Wins & T10 UAT Sign-Off Pack` (2026-12-10, Live on `lightvela-vm`) — DONE & VERIFIED
 - **Short-Circuit `NO_SOP_MATCH` (`config.rs`, `sessions.rs`):** Added `AgentLoopConfig.short_circuit_no_sop_match` (`TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH`, default `false`, enabled `true` on CPU UAT) so `no_sop_match` returns deterministic Indonesian abstention without invoking LLM → live `T8b` dropped from `86,757 ms` to **`84 ms`** with zero `<turn_guidance>` XML echo.

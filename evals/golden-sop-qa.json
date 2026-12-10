@@ -384,6 +384,31 @@
         "Verdict: grounded",
         "Disconnect"
       ]
+    },
+    {
+      "id": "GQA-021",
+      "category": "multi_topic_single_session",
+      "segment": "EBIS",
+      "turns": [
+        {
+          "user": "Bagaimana cara membuat Order AO pada environment Prod EBIS?"
+        },
+        {
+          "user": "jika buat qoute new install ?"
+        },
+        {
+          "user": "kalau error Total OTC not same with Termin Value bagaimana?"
+        }
+      ],
+      "expected_stage": "CONFIRM",
+      "expected_doc_keywords": ["otc", "termin", "ebis"],
+      "required_concepts": ["otc", "termin"],
+      "forbidden_substrings": [
+        "<immutable_soul>",
+        "<turn_guidance",
+        "IMMUTABLE POLICY:",
+        "Konfirmasi belum jelas"
+      ]
     }
   ]
 }

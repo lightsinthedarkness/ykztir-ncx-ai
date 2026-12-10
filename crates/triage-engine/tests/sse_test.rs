@@ -2790,3 +2790,113 @@ async fn confirm_followup_stays_in_confirm_and_verdict_followup_filters_verdict_
         "VERDICT follow-up must include anti-parroting turn guidance: {transcript:?}"
     );
 }
+
+struct RecordingMatchedRetriever {
+    queries: Arc<std::sync::Mutex<Vec<String>>>,
+    hit: sop_memory_rag::RetrievedChunk,
+}
+
+#[async_trait::async_trait]
+impl SopRetriever for RecordingMatchedRetriever {
+    async fn search(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+        self.queries.lock().expect("queries lock").push(req.query);
+        Ok(SearchResponse {
+            status: MatchStatus::Matched,
+            hits: vec![self.hit.clone()],
+        })
+    }
+
+    async fn find_similar_active_documents(
+        &self,
+        _caller_role: &str,
+        _title_text: &str,
+        _segment: Option<SopSegment>,
+        _limit: usize,
+    ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Multi-topic single-session regression: when a user asks distinct SOP topics within ONE
+/// chat session (Turn 1: Order AO -> Turn 2: "jika buat qoute new install ?" -> Turn 3:
+/// "kalau error Total OTC not same with Termin Value bagaimana?"), each follow-up must query
+/// ONLY the latest user question (normalized for common typos like `qoute` -> `quote`) without
+/// dragging Turn 1's stale `slots.symptom` into the retrieval query.
+#[tokio::test]
+async fn single_session_multi_topic_followups_use_fresh_query_and_normalize_typos() {
+    let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let harness = harness_with(
+        Arc::new(RecordingMatchedRetriever {
+            queries: queries.clone(),
+            hit: chunk(vec![ASSET_ID.to_string()]),
+        }),
+        60_000,
+        None,
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1: Order AO in EBIS Prod
+    let (st1, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "bagaimana cara membuat order ao pada production ebis?"
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+
+    // Turn 2: Different topic in the SAME session (with typo "qoute")
+    let (st2, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "jika buat qoute new install ?"
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    // Turn 3: Third distinct topic in the SAME session
+    let (st3, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "kalau error Total OTC not same with Termin Value bagaimana?"
+        })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+
+    let captured = queries.lock().expect("queries lock").clone();
+    assert_eq!(
+        captured.len(),
+        3,
+        "expected 3 distinct retrieval queries: {captured:?}"
+    );
+    let q2 = captured[1].to_ascii_lowercase();
+    assert!(
+        q2.contains("quote new install"),
+        "Turn 2 query must normalize typo qoute -> quote: {q2}"
+    );
+    assert!(
+        !q2.contains("order ao"),
+        "Turn 2 follow-up must NOT carry stale Turn 1 symptom into retrieval query: {q2}"
+    );
+    let q3 = captured[2].to_ascii_lowercase();
+    assert!(
+        q3.contains("total otc not same with termin value"),
+        "Turn 3 query must preserve new error topic: {q3}"
+    );
+    assert!(
+        !q3.contains("order ao"),
+        "Turn 3 follow-up must NOT carry stale Turn 1 symptom into retrieval query: {q3}"
+    );
+}

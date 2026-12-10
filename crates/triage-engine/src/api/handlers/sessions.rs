@@ -312,15 +312,41 @@ fn strip_slot_boilerplate(raw: &str) -> String {
     }
 }
 
+/// Normalizes common Indonesian/NCX typing typos on token boundaries so BM25 & dense
+/// retrieval still match the intended SOP (e.g. `qoute` -> `quote`, `agrement` -> `agreement`).
+fn normalize_ncx_typos(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|token| {
+            let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            let lower = trimmed.to_ascii_lowercase();
+            let replacement = match lower.as_str() {
+                "qoute" | "quoute" => Some("quote"),
+                "qoutes" => Some("quotes"),
+                "agrement" | "aggrement" => Some("agreement"),
+                "modif" => Some("modify"),
+                "instal" => Some("install"),
+                "changge" => Some("change"),
+                _ => None,
+            };
+            if let Some(fixed) = replacement {
+                token.replacen(trimmed, fixed, 1)
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> String {
     const MAX_QUERY_CHARS: usize = 4_000;
-    let content = strip_slot_boilerplate(turn_content);
+    let content = normalize_ncx_typos(&strip_slot_boilerplate(turn_content));
     let mut parts: Vec<String> = Vec::new();
     for value in [slots.component.as_deref(), slots.symptom.as_deref()]
         .into_iter()
         .flatten()
     {
-        let value = strip_slot_boilerplate(value);
+        let value = normalize_ncx_typos(&strip_slot_boilerplate(value));
         if !value.is_empty() && !content.contains(&value) && !parts.contains(&value) {
             parts.push(value);
         }
@@ -330,6 +356,19 @@ fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> String {
     }
     let joined = parts.join("\n");
     sop_core::scrub_secrets(&joined)
+        .chars()
+        .take(MAX_QUERY_CHARS)
+        .collect()
+}
+
+/// Builds a retrieval query for a substantive follow-up or topic switch inside an already
+/// active session (CONFIRM / VERDICT). Uses ONLY the latest user question (with typo
+/// normalization) so asking a new SOP topic in the same chat session is never drowned out
+/// by Turn 1's `slots.symptom`.
+fn build_followup_retrieval_query(turn_content: &str) -> String {
+    const MAX_QUERY_CHARS: usize = 4_000;
+    let cleaned = normalize_ncx_typos(&strip_slot_boilerplate(turn_content));
+    sop_core::scrub_secrets(&cleaned)
         .chars()
         .take(MAX_QUERY_CHARS)
         .collect()
@@ -717,6 +756,7 @@ struct AgentTurnContext<'a> {
     session_id: Uuid,
     triage: &'a crate::state::TriageState,
     tools_disabled: bool,
+    fresh_topic_retrieval: bool,
     elapsed: std::time::Duration,
 }
 
@@ -775,7 +815,12 @@ async fn run_agent_turn(
         let prompt_ctx = loader.load_for_segment(seg)?;
         agent = agent.with_system_prefix(crate::agent::format_system_prompt_prefix(&prompt_ctx));
     }
-    agent.seed_history(conversation_history(state, ctx.session_id, ctx.triage.stage).await?);
+    // When a CONFIRM/VERDICT follow-up retrieved fresh SOP chunks for a new question inside
+    // the same session, skip seeding stale prior-topic assistant prose so small local models
+    // answer strictly from the newly retrieved SOP chunks instead of repeating Turn 1's steps.
+    if !ctx.fresh_topic_retrieval {
+        agent.seed_history(conversation_history(state, ctx.session_id, ctx.triage.stage).await?);
+    }
 
     let mut streamed = false;
     let outcome = match sink {
@@ -1198,7 +1243,7 @@ async fn run_turn(
                         // quote dulu?"): stay in CONFIRM without incrementing
                         // `ambiguous_confirmations`, retrieve fresh SOP chunks for the question,
                         // and let the LLM answer naturally from grounded SOP context.
-                        let followup_query = build_retrieval_query(&triage.slots, &content);
+                        let followup_query = build_followup_retrieval_query(&content);
                         if let Ok(outcome) = retrieval
                             .for_turn(TurnQuery {
                                 principal,
@@ -1216,6 +1261,10 @@ async fn run_turn(
                                 citations = outcome.citations.clone();
                                 prompt_chunks = outcome.prompt_chunks.clone();
                                 retrieval_status = Some("matched".to_string());
+                            } else {
+                                citations = Vec::new();
+                                prompt_chunks = Vec::new();
+                                retrieval_status = Some("no_sop_match".to_string());
                             }
                         }
                         reply = if !prompt_chunks.is_empty() {
@@ -1280,7 +1329,7 @@ async fn run_turn(
                     // Retrieve fresh SOP chunks for follow-up questions (e.g. "bukannya buat
                     // quote dulu?") so small local models answer from grounded SOP context
                     // instead of receiving an empty chunk list and echoing system prompt tags.
-                    let followup_query = build_retrieval_query(&triage.slots, &content);
+                    let followup_query = build_followup_retrieval_query(&content);
                     if let Ok(outcome) = retrieval
                         .for_turn(TurnQuery {
                             principal,
@@ -1298,6 +1347,10 @@ async fn run_turn(
                             citations = outcome.citations.clone();
                             prompt_chunks = outcome.prompt_chunks.clone();
                             retrieval_status = Some("matched".to_string());
+                        } else {
+                            citations = Vec::new();
+                            prompt_chunks = Vec::new();
+                            retrieval_status = Some("no_sop_match".to_string());
                         }
                     }
                     reply = verdict_reply(&triage);
@@ -1413,6 +1466,9 @@ async fn run_turn(
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
                 || (matches!(triage.stage, TriageStage::Confirm | TriageStage::Verdict)
                     && !input.chunks.is_empty());
+            let fresh_topic_retrieval =
+                matches!(previous_stage, TriageStage::Confirm | TriageStage::Verdict)
+                    && !input.chunks.is_empty();
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
@@ -1420,6 +1476,7 @@ async fn run_turn(
                     session_id: session.session_id,
                     triage: &triage,
                     tools_disabled,
+                    fresh_topic_retrieval,
                     elapsed: turn_started.elapsed(),
                 },
                 input,
@@ -1976,24 +2033,52 @@ fn strip_refusal_prefix(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Blocks small local models from echoing internal system prompt envelopes
-/// (`<immutable_soul>`, `<turn_guidance>`, `IMMUTABLE POLICY:`) back to end users.
+/// Strips benign `<turn_guidance ...>` / `</turn_guidance>` wrapper tags that small local
+/// models occasionally echo around a valid answer, while blocking full system-prompt leaks
+/// (`<immutable_soul>`, `IMMUTABLE POLICY:`).
 fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> String {
-    const LEAK_MARKERS: [&str; 5] = [
-        "<immutable_soul>",
-        "</immutable_soul>",
-        "immutable policy:",
-        "<turn_guidance",
-        "</turn_guidance>",
-    ];
+    const HARD_LEAK_MARKERS: [&str; 3] =
+        ["<immutable_soul>", "</immutable_soul>", "immutable policy:"];
     let lower = reply.to_ascii_lowercase();
-    if LEAK_MARKERS.iter().any(|marker| lower.contains(marker)) {
+    if HARD_LEAK_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
         if triage.stage == TriageStage::Verdict {
             return verdict_reply(triage);
         }
         return "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string();
     }
-    reply
+    // Strip `<turn_guidance ...>` opening tags and `</turn_guidance>` closing tags while
+    // preserving the model's actual Indonesian SOP answer inside/outside them.
+    let mut cleaned = reply;
+    loop {
+        let lower_now = cleaned.to_ascii_lowercase();
+        let Some(start) = lower_now.find("<turn_guidance") else {
+            break;
+        };
+        if let Some(rel_end) = cleaned[start..].find('>') {
+            cleaned.replace_range(start..=(start + rel_end), "");
+        } else {
+            cleaned.truncate(start);
+            break;
+        }
+    }
+    loop {
+        let lower_now = cleaned.to_ascii_lowercase();
+        let Some(start) = lower_now.find("</turn_guidance>") else {
+            break;
+        };
+        cleaned.replace_range(start..(start + "</turn_guidance>".len()), "");
+    }
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        if triage.stage == TriageStage::Verdict {
+            return verdict_reply(triage);
+        }
+        return "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string();
+    }
+    trimmed
 }
 
 #[cfg(test)]
@@ -2002,12 +2087,18 @@ mod refusal_prefix_tests {
     use crate::state::TriageState;
 
     #[test]
-    fn sanitize_prompt_leak_replaces_immutable_soul_and_turn_guidance_echo() {
+    fn sanitize_prompt_leak_replaces_immutable_soul_and_strips_turn_guidance_tags() {
         let state = TriageState::default();
         let leaked = "<immutable_soul>\n# MO NCX Triage AI\n> **IMMUTABLE POLICY:** read-only";
         let cleaned = sanitize_prompt_leak(leaked.to_string(), &state);
         assert!(!cleaned.contains("<immutable_soul>"));
         assert!(!cleaned.to_ascii_lowercase().contains("immutable policy:"));
+
+        let wrapped = "<turn_guidance stage=\"CONFIRM\">Langkah buat Quote New Install adalah buka menu Quote.</turn_guidance>";
+        assert_eq!(
+            sanitize_prompt_leak(wrapped.to_string(), &state),
+            "Langkah buat Quote New Install adalah buka menu Quote."
+        );
 
         let clean = "Langkah membuat Order AO adalah buka menu Sales Order.";
         assert_eq!(sanitize_prompt_leak(clean.to_string(), &state), clean);

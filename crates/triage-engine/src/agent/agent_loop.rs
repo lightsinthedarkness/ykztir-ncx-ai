@@ -576,7 +576,15 @@ NO SOP MATCH: state honestly in Bahasa Indonesia that no active SOP matches this
 Do NOT invent procedures, commands, or workarounds; ask whether to proceed to handover and SOP gap recording.\n\
 </turn_guidance>"
         }
-        (TriageStage::Verdict, _, _) => {
+        (TriageStage::Verdict, true, _) => {
+            "<turn_guidance stage=\"VERDICT\">\n\
+The user is asking a follow-up question after the verdict. Relevant active SOP chunks are provided above inside `<sop_chunk>`. \
+Answer the user's follow-up question directly and naturally in Bahasa Indonesia (under 180 words unless quoting a verbatim command block) strictly from the content inside `<sop_chunk>` and the confirmed analysis. \
+Do NOT repeat generic status lines like \"Verdict: grounded...\" and do NOT invent CLI commands, SQL queries, page numbers, or SOP version numbers that do not appear verbatim in `<sop_chunk>`. \
+When a command block is cited, preserve it verbatim and state clearly that it is a manual advisory reference only (AI does not execute it).\n\
+</turn_guidance>"
+        }
+        (TriageStage::Verdict, false, _) => {
             "<turn_guidance stage=\"VERDICT\">\n\
 Summarize the final advisory verdict concisely in Bahasa Indonesia (under 140 words) using ONLY facts, citations, SOP versions, and commands already present in the confirmed analysis from the previous assistant turn. \
 NEVER introduce new CLI commands, SQL queries, SOP version numbers, page numbers, or tool names from segment skills that were not in the confirmed analysis, and state clearly that all steps/commands are manual references for the engineer (not executed by AI).\n\

@@ -46,18 +46,76 @@ describe("CitationCardList", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders doc id, filename, segment, version, heading and short hash", () => {
-    render(<CitationCardList citations={{ status: "matched", hits: [hit()] }} />);
+  it("renders a collapsed summary and groups duplicate (doc_id, doc_version) hits into one card", () => {
+    const { container } = render(
+      <CitationCardList
+        citations={{
+          status: "matched",
+          hits: [
+            hit({ section_heading: "Slide 12", asset_ids: ["asset-1", "asset-2"] }),
+            hit({ section_heading: "Slide 13", asset_ids: ["asset-2", "asset-3"] }),
+            hit({ section_heading: "Slide 12", asset_ids: [] }),
+            hit({ section_heading: "Slide 14", asset_ids: [] }),
+            hit({ section_heading: "Slide 34", asset_ids: [] }),
+            hit({
+              doc_id: "doc-second-99999999",
+              source_filename: "SOP Billing.pdf",
+              segment: "WIBS",
+              doc_version: 1,
+              section_heading: "Konfigurasi",
+              content_sha256: "b".repeat(64),
+              asset_ids: [],
+            }),
+          ],
+        }}
+      />,
+    );
+
+    const details = container.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details?.open).toBe(false);
+
+    const summary = screen.getByText("Sumber SOP (2 dokumen · 6 referensi)");
+    fireEvent.click(summary);
+    expect(details?.open).toBe(true);
+
+    const list = screen.getByRole("list", { name: "Sitasi SOP" });
+    expect(list.querySelectorAll(":scope > li")).toHaveLength(2);
+
     expect(screen.getByText("SOP HTTPS.docx")).toBeTruthy();
     expect(screen.getByText("EBIS")).toBeTruthy();
     expect(screen.getByText("v2")).toBeTruthy();
-    expect(screen.getByText("Konfigurasi")).toBeTruthy();
+    expect(screen.getByText("Slide 12, 13, 14, 34")).toBeTruthy();
     expect(screen.getByTitle("a".repeat(64))).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /Buka screenshot/ })).toHaveLength(3);
+
+    expect(screen.getByText("SOP Billing.pdf")).toBeTruthy();
+    expect(screen.getByText("WIBS")).toBeTruthy();
+    expect(screen.getByText("v1")).toBeTruthy();
+    expect(screen.getByText("Konfigurasi")).toBeTruthy();
+  });
+
+  it("keeps different versions of the same doc_id as separate cards", () => {
+    render(
+      <CitationCardList
+        citations={{
+          status: "matched",
+          hits: [
+            hit({ doc_version: 1, section_heading: "Bab 1" }),
+            hit({ doc_version: 2, section_heading: "Bab 2" }),
+          ],
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByText("Sumber SOP (2 dokumen · 2 referensi)"));
+    expect(screen.getByText("v1")).toBeTruthy();
+    expect(screen.getByText("v2")).toBeTruthy();
   });
 
   it("loads only the hit asset ids and opens the lightbox with focus restore", async () => {
     render(<CitationCardList citations={{ status: "matched", hits: [hit({ asset_ids: ["asset-1"] })] }} />);
 
+    fireEvent.click(screen.getByText("Sumber SOP (1 dokumen · 1 referensi)"));
     const thumb = await screen.findByRole("button", { name: /Buka screenshot Konfigurasi \(1\/1\)/ });
     fireEvent.click(thumb);
 
@@ -154,6 +212,7 @@ describe("HandoverModal", () => {
     render(<HandoverModal sessionId="s-1" onClose={onClose} />);
     await screen.findByRole("heading", { name: "Ringkasan" });
 
+    fireEvent.click(screen.getByText("Sumber SOP (1 dokumen · 1 referensi)"));
     const thumb = await screen.findByRole("button", { name: /Buka screenshot Konfigurasi/ });
     fireEvent.click(thumb);
     await screen.findByRole("dialog", { name: /Konfigurasi/ });

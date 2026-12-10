@@ -59,12 +59,21 @@ test.describe("T3 Extended E2E: Unlimited Sessions, Collapsible Sidebar & Split 
       await page.getByRole("button", { name: "Buka riwayat sesi" }).click();
       await expect(searchBox).toBeVisible();
 
-      // Verify 2-step Tutup Semua confirmation cancel path without closing yet.
+      // Verify 2-step Tutup Semua confirmation cancel path first.
       await page.getByRole("button", { name: "Tutup Semua" }).click();
       await expect(page.getByRole("button", { name: /^Yakin \(/ })).toBeVisible();
       await page.getByRole("button", { name: "Batal" }).click();
 
       await expectZeroSevereAxe(page, "/app/triage (SessionSidebar with 21 open sessions)");
+
+      // Verify 2-step Tutup Semua confirm (Yakin) path closes all open sessions.
+      await page.getByRole("button", { name: "Tutup Semua" }).click();
+      const confirmCloseAllBtn = page.getByRole("button", { name: /^Yakin \(/ });
+      await expect(confirmCloseAllBtn).toBeVisible();
+      await confirmCloseAllBtn.click();
+      await expect(page.getByRole("button", { name: "Tutup Semua" })).toHaveCount(0);
+      await expect(page.getByLabel("0 sesi aktif")).toBeVisible();
+
       guard.assertClean();
     } finally {
       // Clean up all test sessions created during this run so UAT stays tidy.

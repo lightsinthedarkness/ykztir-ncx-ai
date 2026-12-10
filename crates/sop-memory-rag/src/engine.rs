@@ -21,6 +21,128 @@ fn extract_lexical_terms(text: &str, stopwords: &HashSet<&str>) -> HashSet<Strin
         .collect()
 }
 
+/// Mutually exclusive NCX order-lifecycle action families used to align document
+/// titles/headings with user query intent (e.g. creating an Order AO vs Modify Agreement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LifecycleIntent {
+    CreateAo,
+    Modify,
+    Disconnect,
+    SuspendResume,
+    Renewal,
+}
+
+fn extract_lifecycle_intents(terms: &HashSet<String>, is_query: bool) -> HashSet<LifecycleIntent> {
+    let mut intents = HashSet::new();
+    const CREATE_AO_COMMON: [&str; 7] = [
+        "ao",
+        "qao",
+        "activation",
+        "aktivasi",
+        "onboarding",
+        "create",
+        "new",
+    ];
+    const CREATE_AO_QUERY_ONLY: [&str; 4] = ["membuat", "buat", "baru", "pasang"];
+    const MODIFY_TERMS: [&str; 9] = [
+        "modify",
+        "ubah",
+        "perubahan",
+        "change",
+        "upgrade",
+        "downgrade",
+        "migrasi",
+        "migrate",
+        "reconfig",
+    ];
+    const DISCONNECT_TERMS: [&str; 7] = [
+        "disconnect",
+        "putus",
+        "cabut",
+        "terminate",
+        "termination",
+        "deactivate",
+        "deaktivasi",
+    ];
+    const SUSPEND_RESUME_TERMS: [&str; 5] =
+        ["suspend", "isolir", "resume", "reaktivasi", "unsuspend"];
+    const RENEWAL_TERMS: [&str; 4] = ["renew", "renewal", "perpanjangan", "extend"];
+
+    if terms.iter().any(|t| {
+        CREATE_AO_COMMON.contains(&t.as_str())
+            || (is_query && CREATE_AO_QUERY_ONLY.contains(&t.as_str()))
+    }) {
+        intents.insert(LifecycleIntent::CreateAo);
+    }
+    if terms.iter().any(|t| MODIFY_TERMS.contains(&t.as_str())) {
+        intents.insert(LifecycleIntent::Modify);
+    }
+    if terms.iter().any(|t| DISCONNECT_TERMS.contains(&t.as_str())) {
+        intents.insert(LifecycleIntent::Disconnect);
+    }
+    if terms
+        .iter()
+        .any(|t| SUSPEND_RESUME_TERMS.contains(&t.as_str()))
+    {
+        intents.insert(LifecycleIntent::SuspendResume);
+    }
+    if terms.iter().any(|t| RENEWAL_TERMS.contains(&t.as_str())) {
+        intents.insert(LifecycleIntent::Renewal);
+    }
+    intents
+}
+
+/// Computes a scale-invariant post-admission ranking multiplier combining:
+/// 1. Title/heading lexical overlap (`source_filename` stem + `section_heading` + `section_path`)
+/// 2. NCX order-lifecycle action-intent alignment (boosting matching lifecycle SOPs and
+///    gently demoting conflicting lifecycle SOPs such as `Modify Agreement` on `Order AO` queries).
+///
+/// Always runs strictly AFTER the admission gate, so out-of-scope (`NoSopMatch`) decisions
+/// are never weakened.
+fn title_and_intent_multiplier(
+    query_terms: &HashSet<String>,
+    query_intents: &HashSet<LifecycleIntent>,
+    payload: &ChunkPayload,
+    stopwords: &HashSet<&str>,
+) -> f32 {
+    if query_terms.is_empty() {
+        return 1.0;
+    }
+    let stem = payload
+        .source_filename
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&payload.source_filename);
+    let mut title_terms = extract_lexical_terms(stem, stopwords);
+    title_terms.extend(extract_lexical_terms(&payload.section_heading, stopwords));
+    for seg in &payload.section_path {
+        title_terms.extend(extract_lexical_terms(seg, stopwords));
+    }
+
+    let matched_title_terms = query_terms
+        .iter()
+        .filter(|q| {
+            title_terms.contains(*q)
+                || (q.as_str() == "ao" && title_terms.contains("qao"))
+                || (q.as_str() == "qao" && title_terms.contains("ao"))
+        })
+        .count();
+    let title_coverage = matched_title_terms as f32 / query_terms.len() as f32;
+    let mut multiplier = 1.0 + 0.25 * title_coverage;
+
+    if !query_intents.is_empty() {
+        let title_intents = extract_lifecycle_intents(&title_terms, false);
+        if !title_intents.is_empty() {
+            if query_intents.iter().any(|qi| title_intents.contains(qi)) {
+                multiplier += 0.15;
+            } else {
+                multiplier -= 0.18;
+            }
+        }
+    }
+    multiplier
+}
+
 /// Guards the BM25-only fallback clause (`dense_cos < min_dense_cosine`) against single-term
 /// high-IDF incidental overlap on out-of-scope queries (e.g. `"karyawan"` matching a CRM role
 /// glossary slide in an HR leave/reimbursement query).
@@ -291,6 +413,17 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                 }
             })
             .collect();
+
+        let query_intents = extract_lifecycle_intents(&query_terms, true);
+        for candidate in &mut admitted {
+            let mult = title_and_intent_multiplier(
+                &query_terms,
+                &query_intents,
+                &candidate.payload,
+                &stopwords,
+            );
+            candidate.rrf_score *= mult;
+        }
 
         admitted.sort_by(|a, b| {
             b.rrf_score

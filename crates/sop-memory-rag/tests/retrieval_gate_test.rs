@@ -1377,3 +1377,105 @@ async fn hr_cuti_oos_query_abstains_while_in_domain_ncx_sop_matches() {
     assert_eq!(ncx_res.status, MatchStatus::Matched);
     assert_eq!(ncx_res.hits[0].doc_id, "ebis_order_ao");
 }
+
+/// Regression (Priority #1 RAG ranking): when querying how to create an Order AO in EBIS,
+/// SOPs titled with Order Management (AO), Activation Agreement, and Account & QAO must
+/// outrank `02 Modify Agreement.pdf` even when Modify Agreement has slightly higher raw BM25,
+/// while Modify queries still rank Modify Agreement #1 and OOS queries still abstain.
+#[tokio::test]
+async fn order_ao_query_ranks_ao_activation_qao_ahead_of_modify_agreement_without_oos_regression() {
+    let emb = Arc::new(ControlledConstEmbedder {
+        vec: vec![1.0, 0.0],
+    });
+
+    let make_ebis_hit = |doc_id: &str,
+                         filename: &str,
+                         heading: &str,
+                         bm25: f32,
+                         cos: f32,
+                         text: &str|
+     -> ScoredChunkHit {
+        let mut hit = controlled_point(doc_id, 1, "c0", bm25, cos);
+        hit.payload.segment = SopSegment::Ebis;
+        hit.payload.source_filename = filename.to_string();
+        hit.payload.section_heading = heading.to_string();
+        hit.payload.section_path = vec![heading.to_string()];
+        hit.payload.content = text.to_string();
+        hit.payload.lexical_text = text.to_string();
+        hit
+    };
+
+    // Modify Agreement is placed first in raw BM25 hits (rank 1) ahead of AO/Activation/QAO.
+    let hits = vec![
+        make_ebis_hit(
+            "doc_modify_agreement",
+            "02 Modify Agreement.pdf",
+            "Modify Agreement Procedure",
+            9.2,
+            0.72,
+            "Setelah Order AO selesai, proses modify agreement dilakukan pada menu Agreement.",
+        ),
+        make_ebis_hit(
+            "doc_order_ao",
+            "SOP USER (4) - Order Management (AO).pptx",
+            "Langkah Membuat Order AO",
+            8.1,
+            0.71,
+            "Langkah membuat Order AO pada NCX EBIS dimulai dari pembuatan Quote lalu Submit Order.",
+        ),
+        make_ebis_hit(
+            "doc_activation_agreement",
+            "01 Activation Agreement.pdf",
+            "Activation Agreement",
+            7.6,
+            0.70,
+            "Prosedur Activation Agreement untuk order layanan baru pelanggan EBIS.",
+        ),
+        make_ebis_hit(
+            "doc_account_qao",
+            "SOP Account & QAO.pdf",
+            "Pembuatan Account dan QAO",
+            7.1,
+            0.69,
+            "Pembuatan Account dan Quote AO (QAO) sebelum aktivasi layanan EBIS.",
+        ),
+    ];
+
+    let retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(ControlledBm25Transport { hits }),
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("retriever");
+
+    // 1. Order AO creation query -> AO / Activation / QAO all outrank Modify Agreement.
+    let mut ao_req = SearchRequest::new(
+        "bagaimana cara membuat order ao pada production ebis?",
+        "user_kantor",
+    );
+    ao_req.segment = Some(SopSegment::Ebis);
+    ao_req.top_k = 5;
+    let ao_res = retriever.search(ao_req).await.expect("ao search");
+    assert_eq!(ao_res.status, MatchStatus::Matched);
+    assert_eq!(ao_res.hits.len(), 4);
+    assert_eq!(
+        ao_res.hits[0].doc_id, "doc_order_ao",
+        "SOP USER (4) - Order Management (AO) must rank #1 for Order AO query"
+    );
+    assert_eq!(
+        ao_res.hits[3].doc_id, "doc_modify_agreement",
+        "02 Modify Agreement must rank below AO, Activation Agreement, and Account & QAO"
+    );
+
+    // 2. Modify Agreement query -> Modify Agreement ranks #1.
+    let mut mod_req = SearchRequest::new(
+        "bagaimana cara modify agreement pada production ebis?",
+        "user_kantor",
+    );
+    mod_req.segment = Some(SopSegment::Ebis);
+    mod_req.top_k = 5;
+    let mod_res = retriever.search(mod_req).await.expect("modify search");
+    assert_eq!(mod_res.status, MatchStatus::Matched);
+    assert_eq!(mod_res.hits[0].doc_id, "doc_modify_agreement");
+}

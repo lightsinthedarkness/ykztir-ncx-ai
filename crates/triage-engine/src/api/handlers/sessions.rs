@@ -560,7 +560,7 @@ impl TokenSink for EmitterTokenSink<'_> {
     }
 }
 
-fn is_deterministic_slot_handoff(role: &str, content: &str) -> bool {
+fn is_deterministic_status_message(role: &str, content: &str) -> bool {
     if role != "assistant" {
         return false;
     }
@@ -570,6 +570,90 @@ fn is_deterministic_slot_handoff(role: &str, content: &str) -> bool {
         || trimmed.starts_with("Slot lengkap.")
         || trimmed.starts_with("Slot yang masih perlu dilengkapi:")
         || (trimmed.starts_with("Baik, ") && trimmed.contains("sudah tercatat."))
+        || trimmed.starts_with("Verdict: ")
+        || trimmed.starts_with("Verdict belum tersedia.")
+        || trimmed.starts_with("Konfirmasi belum jelas;")
+}
+
+/// Detects a substantive follow-up question asked while the session is in `CONFIRM`
+/// (e.g. `"bukannya buat quote dulu?"`), distinguishing it from short/pure ambiguity
+/// hedges (`"mungkin"`, `"hmm"`, `"entah"`, `"hmm mungkin saja attempt 1"`) that should
+/// keep incrementing `ambiguous_confirmations` toward the 3-attempt loopback.
+fn is_substantive_confirm_followup(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    const PURE_HEDGE_WORDS: [&str; 21] = [
+        "hmm", "hm", "mungkin", "saja", "aja", "entah", "ragu", "kurang", "yakin", "tahu", "tau",
+        "attempt", "tidak", "nggak", "enggak", "gak", "belum", "not", "sure", "saya", "aku",
+    ];
+    let has_non_hedge_word = words.iter().any(|w| {
+        w.len() >= 2 && !PURE_HEDGE_WORDS.contains(w) && !w.chars().all(|c| c.is_ascii_digit())
+    });
+    if !has_non_hedge_word {
+        return false;
+    }
+    if trimmed.contains('?') && words.len() >= 2 {
+        return true;
+    }
+    if words.len() >= 3 {
+        const FOLLOWUP_INTENT_MARKERS: [&str; 42] = [
+            "apa",
+            "apakah",
+            "bagaimana",
+            "gimana",
+            "kenapa",
+            "mengapa",
+            "kapan",
+            "dimana",
+            "bukannya",
+            "bukankah",
+            "kalau",
+            "kalo",
+            "jelaskan",
+            "bedanya",
+            "beda",
+            "langkah",
+            "tahap",
+            "cara",
+            "prosedur",
+            "syarat",
+            "aturan",
+            "order",
+            "quote",
+            "agreement",
+            "account",
+            "modify",
+            "disconnect",
+            "suspend",
+            "resume",
+            "aktivasi",
+            "activation",
+            "siebel",
+            "oracle",
+            "ncx",
+            "workflow",
+            "error",
+            "tabel",
+            "menu",
+            "status",
+            "submit",
+            "approval",
+            "asset",
+        ];
+        if words.iter().any(|w| {
+            FOLLOWUP_INTENT_MARKERS.contains(w) || w.starts_with("ora-") || w.starts_with("sbl-")
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 async fn conversation_history(
@@ -582,7 +666,7 @@ async fn conversation_history(
     Ok(messages[start..]
         .iter()
         .enumerate()
-        .filter(|(_, message)| !is_deterministic_slot_handoff(&message.role, &message.content))
+        .filter(|(_, message)| !is_deterministic_status_message(&message.role, &message.content))
         .map(|(offset, message)| ConversationTurn {
             turn_index: u32::try_from(start + offset + 1).unwrap_or(u32::MAX),
             stage,
@@ -1107,52 +1191,89 @@ async fn run_turn(
                     };
                     machine.confirm_analysis(&mut triage, analysis)?;
                     let decision_value = decision.confirmation.unwrap_or(Confirmation::Ambiguous);
-                    machine.apply(
-                        &mut triage,
-                        StageSignal::Confirmation {
-                            decision: decision_value,
-                        },
-                    )?;
-                    reply = if triage.stage == TriageStage::Verdict {
-                        verdict_reply(&triage)
-                    } else if triage.stage == TriageStage::Interview
-                        && decision_value == Confirmation::No
+                    if decision_value == Confirmation::Ambiguous
+                        && is_substantive_confirm_followup(&scrubbed_request)
                     {
-                        // P0-6: Preserve any inline correction clause sent with `Confirmation::No`
-                        // (e.g. "Belum sesuai, errornya SBL-EAI-04117 di EAIObjMgr_enu").
-                        let remainder = strip_refusal_prefix(&scrubbed_request);
-                        if !remainder.is_empty() {
-                            let correction = crate::state::StructuredRouter::classify(
-                                &crate::state::HeuristicRouter,
-                                &RouterRequest {
-                                    stage: TriageStage::Interview,
-                                    turn_index,
-                                    message: &remainder,
-                                    slots: &triage.slots,
-                                },
-                            )
-                            .await?;
-                            if correction.refusal.is_none() {
-                                let mut updated_slots = triage.slots.clone();
-                                updated_slots.apply(&correction.patch);
-                                if updated_slots != triage.slots {
-                                    machine.apply(
-                                        &mut triage,
-                                        StageSignal::SlotUpdate {
-                                            slots: updated_slots,
-                                        },
-                                    )?;
-                                }
+                        // Substantive follow-up question while in CONFIRM (e.g. "bukannya buat
+                        // quote dulu?"): stay in CONFIRM without incrementing
+                        // `ambiguous_confirmations`, retrieve fresh SOP chunks for the question,
+                        // and let the LLM answer naturally from grounded SOP context.
+                        let followup_query = build_retrieval_query(&triage.slots, &content);
+                        if let Ok(outcome) = retrieval
+                            .for_turn(TurnQuery {
+                                principal,
+                                query: &followup_query,
+                                segment: triage.slots.segment,
+                                source_type: None,
+                                include_inactive: false,
+                                top_k: DEFAULT_TURN_TOP_K,
+                                session_id: Some(session.session_id),
+                                now,
+                            })
+                            .await
+                        {
+                            if outcome.is_match() {
+                                citations = outcome.citations.clone();
+                                prompt_chunks = outcome.prompt_chunks.clone();
+                                retrieval_status = Some("matched".to_string());
                             }
                         }
-                        if triage.stage == TriageStage::Analyze {
-                            "Baik, analisa sebelumnya dibatalkan dan koreksi gejala sudah dicatat. Silakan lanjutkan untuk analisa SOP yang relevan.".to_string()
+                        reply = if !prompt_chunks.is_empty() {
+                            format!(
+                                "Ditemukan {} referensi SOP terkait pertanyaan lanjutan Anda. Konfirmasi apakah analisis ini sesuai.",
+                                citations.len()
+                            )
                         } else {
-                            "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
-                        }
+                            "Silakan tinjau kembali referensi SOP di atas dan konfirmasi apakah analisis sudah sesuai.".to_string()
+                        };
                     } else {
-                        "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
-                    };
+                        machine.apply(
+                            &mut triage,
+                            StageSignal::Confirmation {
+                                decision: decision_value,
+                            },
+                        )?;
+                        reply = if triage.stage == TriageStage::Verdict {
+                            verdict_reply(&triage)
+                        } else if triage.stage == TriageStage::Interview
+                            && decision_value == Confirmation::No
+                        {
+                            // P0-6: Preserve any inline correction clause sent with `Confirmation::No`
+                            // (e.g. "Belum sesuai, errornya SBL-EAI-04117 di EAIObjMgr_enu").
+                            let remainder = strip_refusal_prefix(&scrubbed_request);
+                            if !remainder.is_empty() {
+                                let correction = crate::state::StructuredRouter::classify(
+                                    &crate::state::HeuristicRouter,
+                                    &RouterRequest {
+                                        stage: TriageStage::Interview,
+                                        turn_index,
+                                        message: &remainder,
+                                        slots: &triage.slots,
+                                    },
+                                )
+                                .await?;
+                                if correction.refusal.is_none() {
+                                    let mut updated_slots = triage.slots.clone();
+                                    updated_slots.apply(&correction.patch);
+                                    if updated_slots != triage.slots {
+                                        machine.apply(
+                                            &mut triage,
+                                            StageSignal::SlotUpdate {
+                                                slots: updated_slots,
+                                            },
+                                        )?;
+                                    }
+                                }
+                            }
+                            if triage.stage == TriageStage::Analyze {
+                                "Baik, analisa sebelumnya dibatalkan dan koreksi gejala sudah dicatat. Silakan lanjutkan untuk analisa SOP yang relevan.".to_string()
+                            } else {
+                                "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
+                            }
+                        } else {
+                            "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
+                        };
+                    }
                 }
                 TriageStage::Verdict => {
                     machine.apply(&mut triage, StageSignal::FollowUp)?;
@@ -1928,5 +2049,59 @@ mod refusal_prefix_tests {
         assert!(p2.contains("Prod, Cons, atau SIT/UAT"));
         assert!(!p2.contains("EBIS, RETAIL, WIBS"));
         assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn substantive_confirm_followup_distinguishes_questions_from_short_hedges() {
+        for question in [
+            "bukannya buat quote dulu?",
+            "bukannya buat quote dulu",
+            "bagaimana cara buat quote di siebel",
+            "apakah harus approve dulu?",
+            "beda order ao sama mo apa",
+            "error ORA-01017 ini kenapa ya",
+        ] {
+            assert!(
+                super::is_substantive_confirm_followup(question),
+                "expected substantive follow-up: {question}"
+            );
+        }
+        for hedge in [
+            "",
+            "mungkin",
+            "hmm",
+            "entah",
+            "tidak tahu",
+            "kurang yakin",
+            "saya tidak yakin?",
+            "hmm mungkin saja attempt 1",
+            "hmm mungkin saja attempt 3",
+        ] {
+            assert!(
+                !super::is_substantive_confirm_followup(hedge),
+                "expected ambiguous hedge (not follow-up): {hedge}"
+            );
+        }
+    }
+
+    #[test]
+    fn deterministic_status_messages_are_filtered_from_llm_history() {
+        for status_msg in [
+            "Verdict: grounded dengan 3 sitasi SOP yang disetujui.",
+            "Verdict: tidak ada SOP yang cocok; sesi dicatat sebagai gap.",
+            "Verdict belum tersedia.",
+            "Konfirmasi belum jelas; mohon jawab ya atau tidak.",
+            "Konteks lengkap (EBIS, prod).",
+        ] {
+            assert!(super::is_deterministic_status_message(
+                "assistant",
+                status_msg
+            ));
+            assert!(!super::is_deterministic_status_message("user", status_msg));
+        }
+        assert!(!super::is_deterministic_status_message(
+            "assistant",
+            "Langkah membuat Order AO adalah buka menu Quote lalu Sales Order."
+        ));
     }
 }

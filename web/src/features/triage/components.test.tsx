@@ -255,7 +255,7 @@ describe("MessageList", () => {
     expect(screen.getByText(/OTHER: info/)).toBeTruthy();
     expect(screen.getByRole("alert").textContent).toBe("Giliran sebelumnya masih diproses.");
     expect(screen.getByText("Jawaban terpotong — turn bisa diulang.")).toBeTruthy();
-    expect(screen.getByText("Asisten sedang menjawab...")).toBeTruthy();
+    expect(screen.getByText("Mencari referensi SOP yang relevan...")).toBeTruthy();
     expect(screen.queryByRole("list", { name: "Sitasi SOP" })).toBeNull();
 
     rerender(
@@ -268,7 +268,65 @@ describe("MessageList", () => {
         citations={{ status: "matched", hits: [] }}
       />,
     );
+    fireEvent.click(screen.getByText("Sumber SOP (0 dokumen · 0 referensi)"));
     expect(screen.getByRole("list", { name: "Sitasi SOP" })).toBeTruthy();
+  });
+
+  it("transitions streaming status across search, reading citations, and writing tokens", () => {
+    const hit = {
+      doc_id: "d-1",
+      source_filename: "SOP.docx",
+      segment: "EBIS" as const,
+      doc_version: 2,
+      section_heading: "Slide 1",
+      content_sha256: "a".repeat(64),
+      asset_ids: [],
+    };
+    const { rerender } = render(
+      <MessageList
+        messages={[message({ turn_index: 1, role: "user", content: "Cek error" })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={null}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Mencari referensi SOP yang relevan...");
+
+    rerender(
+      <MessageList
+        messages={[message({ turn_index: 1, role: "user", content: "Cek error" })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={{ status: "matched", hits: [hit, { ...hit, section_heading: "Slide 2" }] }}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toContain(
+      "Membaca 2 referensi SOP dan menyusun jawaban...",
+    );
+
+    rerender(
+      <MessageList
+        messages={[
+          message({ turn_index: 1, role: "user", content: "Cek error" }),
+          message({
+            turn_index: 1,
+            role: "assistant",
+            content: "Langkah pertama...",
+            persisted: false,
+          }),
+        ]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={{ status: "matched", hits: [hit] }}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Menulis jawaban...");
   });
 
   it("keeps semantic <li> children in the notice list and places role=status on inner spans (WCAG list)", () => {

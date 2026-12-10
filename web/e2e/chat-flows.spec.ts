@@ -1,0 +1,532 @@
+import { expect, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { attachSecurityGuard } from "./helpers";
+
+interface MockChatState {
+  sessionId: string;
+  stage: "INTERVIEW" | "ANALYZE" | "CONFIRM" | "VERDICT";
+  verdictKind: "grounded" | "no_sop_match" | null;
+  messages: Array<{
+    turn_index: number;
+    role: string;
+    content: string;
+    citations: unknown;
+    created_at: string;
+  }>;
+  feedbacks: Array<{
+    feedback_id: string;
+    session_id: string;
+    turn_index: number;
+    user_id: string;
+    rating: "helpful" | "unhelpful";
+    reason_code: string | null;
+    note: string | null;
+    created_at: string;
+    updated_at: string;
+  }>;
+  kanbanCards: Array<Record<string, unknown>>;
+  lastMessageRequest: { content: string; log_paste?: string } | null;
+}
+
+function buildSseFrame(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/**
+ * Installs deterministic same-origin API mocks for chat E2E flows so mid-stream
+ * states (hidden citations while streaming, Hentikan abort) and feedback->Kanban
+ * escalation can be asserted without race conditions or mutating live DB state.
+ */
+async function installChatApiMock(
+  page: Page,
+  options: {
+    role: "user_kantor" | "admin_sop";
+    onMessagePost?: (body: { content: string; log_paste?: string }) => Promise<string>;
+  },
+): Promise<MockChatState> {
+  const now = "2026-12-10T10:00:00Z";
+  const state: MockChatState = {
+    sessionId: "e2e-chat-session-0001",
+    stage: "INTERVIEW",
+    verdictKind: null,
+    messages: [],
+    feedbacks: [],
+    kanbanCards: [],
+    lastMessageRequest: null,
+  };
+
+  await page.route("**/api/v1/**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const method = req.method();
+
+    if (path === "/api/v1/auth/login" && method === "POST") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          access_token: "e2e-mock-access-token",
+          expires_in: 3600,
+          refresh_token: "e2e-mock-refresh-token",
+          user: {
+            user_id: "u-e2e-01",
+            username: options.role === "admin_sop" ? "e2e_admin" : "e2e_user",
+            role: options.role,
+          },
+        }),
+      });
+      return;
+    }
+
+    if (path === "/api/v1/auth/me" && method === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          user_id: "u-e2e-01",
+          username: options.role === "admin_sop" ? "e2e_admin" : "e2e_user",
+          role: options.role,
+          expires_at: "2026-12-10T11:00:00Z",
+        }),
+      });
+      return;
+    }
+
+    if (path === "/api/v1/auth/logout" && method === "POST") {
+      await route.fulfill({ status: 204, body: "" });
+      return;
+    }
+
+    if (path === "/api/v1/sessions" && method === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          items: [
+            {
+              session_id: state.sessionId,
+              stage: state.stage,
+              segment: "EBIS",
+              turn_count: state.messages.length,
+              created_at: now,
+              updated_at: now,
+              closed_at: null,
+            },
+          ],
+          next_cursor: null,
+        }),
+      });
+      return;
+    }
+
+    if (path === "/api/v1/sessions" && method === "POST") {
+      await route.fulfill({
+        status: 201,
+        contentType: "application/json",
+        body: JSON.stringify({
+          session_id: state.sessionId,
+          stage: "INTERVIEW",
+          slots: { segment: "EBIS", environment: null, error_code: null },
+          created_at: now,
+        }),
+      });
+      return;
+    }
+
+    if (path === `/api/v1/sessions/${state.sessionId}` && method === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          session_id: state.sessionId,
+          segment: "EBIS",
+          stage: state.stage,
+          verdict_kind: state.verdictKind,
+          slots: { segment: "EBIS", environment: "Prod", error_code: null },
+          fast_path: false,
+          closed_at: null,
+          messages: state.messages,
+        }),
+      });
+      return;
+    }
+
+    if (path === `/api/v1/sessions/${state.sessionId}/feedback` && method === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: state.feedbacks }),
+      });
+      return;
+    }
+
+    if (path === `/api/v1/sessions/${state.sessionId}/feedback` && method === "POST") {
+      const payload = (req.postDataJSON() ?? {}) as {
+        turn_index: number;
+        rating: "helpful" | "unhelpful";
+        reason_code?: string;
+        note?: string;
+      };
+      const fb = {
+        feedback_id: `fb-e2e-${String(state.feedbacks.length + 1)}`,
+        session_id: state.sessionId,
+        turn_index: payload.turn_index,
+        user_id: "u-e2e-01",
+        rating: payload.rating,
+        reason_code: payload.reason_code ?? null,
+        note: payload.note ?? null,
+        created_at: now,
+        updated_at: now,
+      };
+      state.feedbacks.push(fb);
+      if (payload.rating === "unhelpful") {
+        state.kanbanCards.unshift({
+          card_id: `card-fb-${String(state.kanbanCards.length + 1)}`,
+          title: `Feedback Perlu Perbaikan (${payload.reason_code ?? "other"})`,
+          description: payload.note ?? "Eskalasi feedback triage dari chat.",
+          column_status: "backlog",
+          position: 0,
+          priority: "high",
+          card_kind: "sop_gap",
+          workflow_id: null,
+          workflow_run_id: null,
+          workflow_node_id: null,
+          linked_gap_id: null,
+          linked_job_id: null,
+          assignee_user_id: null,
+          created_by: "u-e2e-01",
+          review_note: null,
+          archived_at: null,
+          created_at: now,
+          updated_at: now,
+        });
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(fb),
+      });
+      return;
+    }
+
+    if (path === `/api/v1/sessions/${state.sessionId}/messages` && method === "POST") {
+      const payload = (req.postDataJSON() ?? {}) as { content: string; log_paste?: string };
+      state.lastMessageRequest = payload;
+      const sseBody = options.onMessagePost
+        ? await options.onMessagePost(payload)
+        : buildSseFrame("stage", { stage: "CONFIRM" }) +
+          buildSseFrame("token", { delta: "Langkah triage sesuai SOP." }) +
+          buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" });
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: sseBody,
+      });
+      return;
+    }
+
+    if (path === "/api/v1/admin/kanban/cards" && method === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: state.kanbanCards, next_cursor: null }),
+      });
+      return;
+    }
+
+    await route.continue();
+  });
+
+  return state;
+}
+
+async function loginMocked(page: Page, username: string) {
+  await page.goto("/app/login");
+  await expect(page.getByRole("heading", { name: "Login Kantor" })).toBeVisible();
+  await page.getByLabel("Username").fill(username);
+  await page.getByLabel("Password").fill("E2eMockPass!2026");
+  await page.getByRole("button", { name: "Masuk" }).click();
+  await expect(page).toHaveURL(/\/app\/triage/);
+}
+
+test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedback -> Kanban)", () => {
+  test("NO_SOP_MATCH renders GapBanner and grouped SOP citations stay hidden while streaming then render on done", async ({
+    page,
+  }) => {
+    const guard = await attachSecurityGuard(page);
+
+    let releaseGrounded!: () => void;
+    const groundedGate = new Promise<void>((resolve) => {
+      releaseGrounded = resolve;
+    });
+
+    let callIndex = 0;
+    const state = await installChatApiMock(page, {
+      role: "user_kantor",
+      onMessagePost: async () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          await groundedGate;
+          const hits = [
+            {
+              doc_id: "doc-ebis-order-ao",
+              source_filename: "SOP-EBIS-Order-AO.pdf",
+              segment: "EBIS",
+              doc_version: 2,
+              section_heading: "Slide 12 - Buat Quote",
+              content_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              asset_ids: [],
+            },
+            {
+              doc_id: "doc-ebis-order-ao",
+              source_filename: "SOP-EBIS-Order-AO.pdf",
+              segment: "EBIS",
+              doc_version: 2,
+              section_heading: "Slide 13 - Submit Order AO",
+              content_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              asset_ids: [],
+            },
+            {
+              doc_id: "doc-ebis-ohs",
+              source_filename: "SOP-EBIS-OHS-Check.md",
+              segment: "EBIS",
+              doc_version: 1,
+              section_heading: "Verifikasi Status",
+              content_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              asset_ids: [],
+            },
+          ];
+          state.stage = "CONFIRM";
+          state.verdictKind = "grounded";
+          state.messages = [
+            {
+              turn_index: 1,
+              role: "user",
+              content: "Bagaimana cara membuat Order AO di Prod EBIS?",
+              citations: null,
+              created_at: "2026-12-10T10:01:00Z",
+            },
+            {
+              turn_index: 1,
+              role: "assistant",
+              content: "Buat Quote terlebih dahulu lalu lanjutkan Submit Order AO sesuai SOP EBIS.",
+              citations: { status: "grounded", hits, gap: null },
+              created_at: "2026-12-10T10:01:02Z",
+            },
+          ];
+          return (
+            buildSseFrame("stage", { stage: "CONFIRM" }) +
+            buildSseFrame("citations", { status: "grounded", hits, gap: null }) +
+            buildSseFrame("token", {
+              delta: "Buat Quote terlebih dahulu lalu lanjutkan Submit Order AO sesuai SOP EBIS.",
+            }) +
+            buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+          );
+        }
+
+        // Turn 2: OOS NO_SOP_MATCH -> GapBanner
+        const gap = { gap_id: "gap-e2e-oos-01", segment: "EBIS", occurrence_count: 1 };
+        state.stage = "VERDICT";
+        state.verdictKind = "no_sop_match";
+        state.messages.push(
+          {
+            turn_index: 2,
+            role: "user",
+            content: "Bagaimana prosedur pengajuan cuti tahunan HR?",
+            citations: null,
+            created_at: "2026-12-10T10:02:00Z",
+          },
+          {
+            turn_index: 2,
+            role: "assistant",
+            content: "Tidak ditemukan SOP MO NCX yang cocok untuk topik tersebut.",
+            citations: { status: "no_sop_match", hits: [], gap },
+            created_at: "2026-12-10T10:02:01Z",
+          },
+        );
+        return (
+          buildSseFrame("stage", { stage: "VERDICT" }) +
+          buildSseFrame("citations", { status: "no_sop_match", hits: [], gap }) +
+          buildSseFrame("token", {
+            delta: "Tidak ditemukan SOP MO NCX yang cocok untuk topik tersebut.",
+          }) +
+          buildSseFrame("done", { stage: "VERDICT", verdict_kind: "no_sop_match" })
+        );
+      },
+    });
+
+    await loginMocked(page, "e2e_user");
+    await page.goto(`/app/triage/${state.sessionId}`);
+
+    const composer = page.getByLabel("Pesan triage");
+    await expect(composer).toBeVisible();
+
+    // Turn 1: Send grounded query and verify citations stay hidden while streaming.
+    await composer.fill("Bagaimana cara membuat Order AO di Prod EBIS?");
+    await page.getByRole("button", { name: "Kirim" }).click();
+
+    await expect(page.getByRole("button", { name: "Hentikan" })).toBeVisible();
+    await expect(page.getByRole("list", { name: "Sitasi SOP" })).toHaveCount(0);
+
+    // Release SSE response and verify citations appear after streaming completes.
+    releaseGrounded();
+    await expect(composer).toBeEnabled();
+    await expect(page.getByRole("log")).toContainText("Buat Quote terlebih dahulu");
+
+    // Support both native <details> collapsible grouped citations and direct list rendering.
+    const summary = page.locator("details summary", { hasText: /Sumber SOP/i }).first();
+    if ((await summary.count()) > 0) {
+      await expect(summary).toContainText(/2 dokumen · 3 referensi/i);
+      const detailsEl = summary.locator("..");
+      if ((await detailsEl.getAttribute("open")) === null) {
+        await summary.click();
+      }
+    }
+    const citationList = page.getByRole("list", { name: "Sitasi SOP" }).first();
+    await expect(citationList).toBeVisible();
+    await expect(citationList).toContainText("SOP-EBIS-Order-AO.pdf");
+    await expect(citationList).toContainText("SOP-EBIS-OHS-Check.md");
+
+    // Turn 2: OOS query -> GapBanner renders cleanly.
+    await composer.fill("Bagaimana prosedur pengajuan cuti tahunan HR?");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+
+    const gapBanner = page.getByRole("status", { name: "SOP-Gap" });
+    await expect(gapBanner).toBeVisible();
+    await expect(gapBanner.getByRole("heading", { name: "Tidak ada SOP yang cocok" })).toBeVisible();
+    await expect(gapBanner).toContainText("gap-e2e-oos-01");
+    await expect(gapBanner).toContainText("Segmen: EBIS");
+
+    guard.assertClean();
+  });
+
+  test("PasteLogDrawer open/attach/clear and Hentikan mid-stream abort", async ({ page }) => {
+    const guard = await attachSecurityGuard(page);
+
+    let releaseNever!: () => void;
+    const holdStream = new Promise<void>((resolve) => {
+      releaseNever = resolve;
+    });
+
+    const state = await installChatApiMock(page, {
+      role: "user_kantor",
+      onMessagePost: async () => {
+        await holdStream;
+        return buildSseFrame("done", { stage: "ANALYZE" });
+      },
+    });
+
+    await loginMocked(page, "e2e_user");
+    await page.goto(`/app/triage/${state.sessionId}`);
+
+    // Open PasteLogDrawer, fill, clear, then re-attach.
+    const toggleBtn = page.getByRole("button", { name: "Buka Paste Log" });
+    await expect(toggleBtn).toBeVisible();
+    await toggleBtn.click();
+    await expect(page.getByRole("button", { name: "Tutup Paste Log" })).toBeVisible();
+
+    const pasteArea = page.getByLabel("Paste log");
+    await expect(pasteArea).toBeVisible();
+    const clearBtn = page.getByRole("button", { name: "Kosongkan" });
+    await expect(clearBtn).toBeDisabled();
+
+    await pasteArea.fill("[ERROR] ORA-01403: no data found");
+    await expect(clearBtn).toBeEnabled();
+    await clearBtn.click();
+    await expect(pasteArea).toHaveValue("");
+    await expect(clearBtn).toBeDisabled();
+
+    const attachedLog = "[ERROR] SBL-DAT-00225: Validation failed on Prod EBIS";
+    await pasteArea.fill(attachedLog);
+
+    const composer = page.getByLabel("Pesan triage");
+    await composer.fill("Mohon analisa log error Siebel Prod ini.");
+    await page.getByRole("button", { name: "Kirim" }).click();
+
+    // Verify Hentikan appears mid-stream and aborts cleanly.
+    const stopBtn = page.getByRole("button", { name: "Hentikan" });
+    await expect(stopBtn).toBeVisible();
+    await expect
+      .poll(() => state.lastMessageRequest?.log_paste)
+      .toBe(attachedLog);
+
+    await stopBtn.click();
+    releaseNever();
+
+    await expect(stopBtn).toBeHidden();
+    await expect(composer).toBeEnabled();
+    await expect(page.getByText(/Jawaban terpotong/i)).toBeVisible();
+
+    guard.assertClean();
+  });
+
+  test("Feedback Perlu perbaikan in chat escalates card visible on /app/admin/board", async ({
+    page,
+  }) => {
+    const guard = await attachSecurityGuard(page);
+    const noteText = "Langkah Order AO di Prod perlu ditambah pengecekan Quote.";
+
+    const state = await installChatApiMock(page, {
+      role: "admin_sop",
+      onMessagePost: async () => {
+        state.stage = "CONFIRM";
+        state.verdictKind = "grounded";
+        state.messages = [
+          {
+            turn_index: 1,
+            role: "user",
+            content: "Langkah Order AO di Prod EBIS?",
+            citations: null,
+            created_at: "2026-12-10T10:05:00Z",
+          },
+          {
+            turn_index: 1,
+            role: "assistant",
+            content: "Lakukan pengecekan account lalu submit Order AO.",
+            citations: { status: "grounded", hits: [], gap: null },
+            created_at: "2026-12-10T10:05:01Z",
+          },
+        ];
+        return (
+          buildSseFrame("stage", { stage: "CONFIRM" }) +
+          buildSseFrame("token", { delta: "Lakukan pengecekan account lalu submit Order AO." }) +
+          buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+        );
+      },
+    });
+
+    await loginMocked(page, "e2e_admin");
+    await page.goto(`/app/triage/${state.sessionId}`);
+
+    const composer = page.getByLabel("Pesan triage");
+    await composer.fill("Langkah Order AO di Prod EBIS?");
+    await page.getByRole("button", { name: "Kirim" }).click();
+    await expect(composer).toBeEnabled();
+
+    // Submit "Perlu perbaikan" feedback with reason & note.
+    await page.getByRole("button", { name: "Perlu perbaikan" }).click();
+    await page.getByLabel("Alasan (opsional)").selectOption("wrong_sop");
+    await page.getByLabel(/Catatan \(opsional/i).fill(noteText);
+
+    const feedbackRespPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        res.url().includes(`/api/v1/sessions/${state.sessionId}/feedback`),
+    );
+    await page.getByRole("button", { name: "Kirim masukan" }).click();
+    expect((await feedbackRespPromise).status()).toBe(200);
+    await expect(page.getByText("Masukan tersimpan.")).toBeVisible();
+
+    // Navigate to Kanban board and verify the escalated card is rendered.
+    await page.goto("/app/admin/board");
+    await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
+    const backlogCol = page.locator('[data-column="backlog"]');
+    await expect(backlogCol).toBeVisible();
+    await expect(backlogCol).toContainText("Feedback Perlu Perbaikan (wrong_sop)");
+    await expect(backlogCol).toContainText(noteText);
+
+    guard.assertClean();
+  });
+});

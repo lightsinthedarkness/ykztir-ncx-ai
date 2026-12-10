@@ -174,6 +174,19 @@ run_pg_dump() {
   fi
 }
 
+if [ "${QDRANT_MODE}" = "http" ]; then
+  case "${QDRANT_HTTP_URL}" in
+    http://* | https://*) ;;
+    *) echo "[ERROR] QDRANT_HTTP_URL must start with http:// or https://" >&2; exit 2 ;;
+  esac
+  echo "[0/6] Preflight Qdrant HTTP auth probe (${QDRANT_HTTP_URL}/collections)..."
+  if ! qdrant_curl "${QDRANT_HTTP_URL}/collections" >/dev/null; then
+    echo "[ERROR] Qdrant auth/connectivity preflight failed on ${QDRANT_HTTP_URL}/collections (check QDRANT_API_KEY and QDRANT_HTTP_URL)." >&2
+    exit 1
+  fi
+  echo "  OK: Qdrant /collections reachable and authenticated"
+fi
+
 echo "[1/6] Querying PostgreSQL version (${PG_MODE}) and dumping database..."
 PG_SERVER_VERSION="$(run_psql_scalar "SHOW server_version;" | tr -d '\r\n')"
 PG_SERVER_VERSION_NUM="$(run_psql_scalar "SHOW server_version_num;" | tr -d '\r\n')"
@@ -192,11 +205,6 @@ echo "  OK: postgres.dump and postgres.plain.sql.gz written"
 echo "[2/6] Backing up Qdrant (mode=${QDRANT_MODE})..."
 QDRANT_SNAPSHOT_NAME=""
 if [ "${QDRANT_MODE}" = "http" ]; then
-  case "${QDRANT_HTTP_URL}" in
-    http://* | https://*) ;;
-    *) echo "[ERROR] QDRANT_HTTP_URL must start with http:// or https://" >&2; exit 2 ;;
-  esac
-
   qdrant_curl -X POST "${QDRANT_HTTP_URL}/collections/${QDRANT_COLLECTION}/snapshots" \
     > "${OUTPUT_DIR}/qdrant_snapshot_meta.json"
 

@@ -15,7 +15,7 @@ Rujuk spesifikasi kapasitas penuh di [infra/HARDWARE-SIZING.md](../../infra/HARD
   - *Server UAT / Produksi Linux:* Gunakan **Docker Engine CE** atau **Podman** rootless (dukungan penuh NVIDIA Container Toolkit jika LLM memakai container GPU dan tanpa fitur tunnel keluar).
   - *Workstation Developer Lokal (macOS / Windows WSL2 / Linux Dev non-GPU):* Dapat memakai **[`libracoder/kiri`](https://github.com/libracoder/kiri)** (`Apache-2.0`, Rust) sebagai pengganti ringan Docker Desktop (`docker context use kiri` lalu `docker compose -f infra/docker-compose.onprem.yml up -d`). *Catatan:* Kiri belum mendukung `--gpus` / NVIDIA GPU, sehingga tidak dipakai untuk container GPU di server UAT/produksi.
 - **Qdrant `v1.20.2`** (pin digest SHA-256, dilindungi `QDRANT__SERVICE__API_KEY`, bind `127.0.0.1:6333` HTTP snapshots/readiness + `127.0.0.1:6334` gRPC) — menyimpan hybrid dense + BM25 + strict-token SOP vectors. Koleksi `sop_chunks_v1` dan payload index dibootstrap otomatis secara idempoten oleh `triage-api` saat startup.
-- **Inference LLM Lokal (`mistral.rs` / `vLLM`)** pada jaringan privat/loopback (mis. `http://127.0.0.1:8000`, `Qwen3-14B/32B` + opsional `Qwen2.5-VL-7B`).
+- **Inference LLM Lokal (`llama-server` CPU-Only default, `mistral.rs`, atau opsional `vLLM` GPU)** pada jaringan privat/loopback (mis. `http://127.0.0.1:8000`, `Qwen3-1.7B-Q8_0.gguf` untuk profil CPU-Only; atau opsional `Qwen3-14B/32B` / `mo-ncx-qwen3-grpo-run2-lora` di GPU).
 - **4 Binary 100% Pure Rust** (0 Python runtime, 0 `openssl-sys`) + bundle statis OpenDesign `web/dist` (0 host eksternal):
   - `triage-api` (API + portal `/app` di `127.0.0.1:8080`, plus utilitas CLI `--hash-password` tanpa Python)
   - `triage-automation` (daemon non-DB berbasis durable PG job queue, **tanpa `TRIAGE_JWT_SECRET` dan tanpa ONNX weights**)
@@ -119,17 +119,20 @@ export POSTGRES_PASSWORD QDRANT_API_KEY
 docker compose -f infra/docker-compose.onprem.yml up -d
 docker compose -f infra/docker-compose.onprem.yml ps
 
-# Verifikasi kesiapan host-side Qdrant (HTTP port 6333, header JSON-escaped via stdin — tidak terlihat di ps)
+# Verifikasi kesiapan & autentikasi host-side Qdrant (HTTP port 6333, header JSON-escaped via stdin — tidak terlihat di ps)
+# Catatan: Qdrant yang dikeraskan (`QDRANT__SERVICE__API_KEY`) WAJIB diautentikasi dengan `QDRANT_API_KEY` pada `/collections` & snapshot API (`/readyz` sendiri tidak memvalidasi key).
 jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' | \
-  curl --fail --silent --noproxy '*' --config - http://127.0.0.1:6333/readyz && echo " Qdrant OK"
+  curl --fail --silent --noproxy '*' --config - http://127.0.0.1:6333/readyz >/dev/null && \
+jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' | \
+  curl --fail --silent --noproxy '*' --config - http://127.0.0.1:6333/collections >/dev/null && echo " Qdrant OK (readyz + auth)"
 ```
 
 ### 3.1b Jalankan Migrasi Skema & Provision Role Least-Privilege `triage_app` (`ADR-002` §5)
 
-Jalankan migrasi `0001`–`0013` sekali menggunakan role owner `triage`, lalu buat role non-superuser `triage_app` (hak `UPDATE`/`DELETE`/`TRUNCATE` pada `audit_log` dicabut penuh) untuk digunakan oleh seluruh daemon runtime:
+Jalankan migrasi `0001`–`0014` sekali menggunakan role owner `triage`, lalu buat role non-superuser `triage_app` (hak `UPDATE`/`DELETE`/`TRUNCATE` pada `audit_log` dicabut penuh) untuk digunakan oleh seluruh daemon runtime:
 
 ```bash
-# 1. Jalankan migrasi skema (0001..0013) sebagai owner role `triage`
+# 1. Jalankan migrasi skema (0001..0014) sebagai owner role `triage`
 read -r -s -p "POSTGRES_PASSWORD (owner triage): " PG_OWNER_PW; echo
 TRIAGE_DATABASE_URL="postgres://${POSTGRES_USER:-triage}:${PG_OWNER_PW}@127.0.0.1:5432/${POSTGRES_DB:-ykztir_triage}" \
   /opt/ykztir-ncx-ai/bin/triage-api --migrate-only
@@ -189,7 +192,7 @@ sudo systemctl enable --now ykztir-triage-api.service
 sudo systemctl status ykztir-triage-api.service --no-pager
 ```
 
-*(Saat startup pertama dengan `TRIAGE_SKIP_MIGRATIONS=true`, `triage-api` memverifikasi bahwa seluruh migrasi `0001`–`0013` sudah diterapkan oleh §3.1b dan membootstrap koleksi Qdrant `sop_chunks_v1` secara idempoten.)*
+*(Saat startup pertama dengan `TRIAGE_SKIP_MIGRATIONS=true`, `triage-api` memverifikasi bahwa seluruh migrasi `0001`–`0014` sudah diterapkan oleh §3.1b dan membootstrap koleksi Qdrant `sop_chunks_v1` secara idempoten.)*
 
 ### 3.3b Reverse Proxy TLS Intranet (Nginx — Wajib untuk SSE & Upload 16 MiB)
 
@@ -230,9 +233,9 @@ unset UAT_HASH UAT_USER UAT_ROLE
 1. **Verifikasi Preflight & Smoke Test (Non-Destruktif):**
    ```bash
    CHECK_QDRANT=1 UAT_ADMIN_USERNAME=admin_uat \
-     bash -c 'read -r -s -p "UAT Admin Password: " UAT_ADMIN_PASSWORD; echo; read -r -s -p "Qdrant API Key (kosong jika tanpa key): " QDRANT_API_KEY; echo; export UAT_ADMIN_PASSWORD QDRANT_API_KEY; ./infra/scripts/onprem-uat-smoke.sh'
+     bash -c 'read -r -s -p "UAT Admin Password: " UAT_ADMIN_PASSWORD; echo; read -r -s -p "Qdrant API Key (wajib untuk Qdrant loopback ter-hardening): " QDRANT_API_KEY; echo; export UAT_ADMIN_PASSWORD QDRANT_API_KEY; ./infra/scripts/onprem-uat-smoke.sh'
    ```
-   Pastikan seluruh cek (`/healthz`, `/readyz`, `/app` + CSP, Qdrant `/readyz`, `/api/v1/admin/documents`, `/api/v1/admin/feedback`, `/api/v1/admin/jobs`, `/api/v1/admin/audit/verify`) menghasilkan `PASS`.
+   Pastikan seluruh cek (`/healthz`, `/readyz`, `/app` + CSP, Qdrant `/readyz` + authenticated `/collections` saat `QDRANT_API_KEY` diset, `/api/v1/admin/documents`, `/api/v1/admin/feedback`, `/api/v1/admin/jobs`, `/api/v1/admin/audit/verify`) menghasilkan `PASS`.
 
 2. **Ingest 5–10 Dokumen SOP Teranonimisasi (Tanpa Kredensial/IP Produksi) di Direktori Privat `0700`:**
    ```bash
@@ -402,7 +405,7 @@ Gunakan alur ini saat memindahkan seluruh state UAT dari VM sumber ke server GPU
    sudo -i
    export PGHOST=127.0.0.1
    read -r -s -p "PGPASSWORD (owner triage): " PGPASSWORD; echo
-   read -r -s -p "QDRANT_API_KEY (kosong jika tanpa key): " QDRANT_API_KEY; echo
+   read -r -s -p "QDRANT_API_KEY (wajib untuk Qdrant loopback ter-hardening): " QDRANT_API_KEY; echo
    export PGPASSWORD QDRANT_API_KEY
    ./infra/scripts/backup-migration-bundle.sh \
      --output-dir /var/backups/ykztir-ncx-ai/migration-cutover \
@@ -410,6 +413,7 @@ Gunakan alur ini saat memindahkan seluruh state UAT dari VM sumber ke server GPU
      --qdrant-mode http
    unset PGPASSWORD QDRANT_API_KEY
    ```
+   *(Dalam `--qdrant-mode http`, `backup-migration-bundle.sh` menjalankan probe fail-fast `GET /collections` dengan `QDRANT_API_KEY` sebelum dump PostgreSQL agar key yang kosong/salah langsung gagal di `[0/6]`.)*
    Skrip menghasilkan `postgres.dump` (custom), `postgres.plain.sql.gz` (kompatibel lintas versi mayor mis. PG 18 → PG 16 Docker karena `SET transaction_timeout` serta `\restrict`/`\unrestrict` dibersihkan), snapshot Qdrant (lalu menghapus snapshot remote), `assets.tar.gz`, `skills.tar.gz`, `soul.md` (+ `soul.md.sha256`), `bundle_meta.json` (hanya nama key env, tanpa nilai), serta `SHA256SUMS`, dan otomatis gagal jika ada berkas `*.env` di dalam bundle.
 
 2. **Transfer Bundle ke Server GPU Target:**

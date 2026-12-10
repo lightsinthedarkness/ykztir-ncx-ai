@@ -391,7 +391,7 @@ describe("TriageWorkspacePage", () => {
       expect(aborted).toBe(true);
     });
     expect(await screen.findByText("Hanya sesi B")).toBeTruthy();
-    expect(screen.queryByText("Asisten sedang menjawab...")).toBeNull();
+    expect(screen.queryByText(/Mencari referensi SOP|Membaca .* referensi SOP|Menulis jawaban/)).toBeNull();
   });
 
   it("locks the composer after a pre-turn SESSION_CLOSED conflict", async () => {

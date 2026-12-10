@@ -58,15 +58,19 @@ if [ "${CHECK_QDRANT}" = "1" ]; then
       elif command -v node >/dev/null 2>&1; then
         QDRANT_API_KEY="${QDRANT_API_KEY}" node -e 'console.log("header = " + JSON.stringify("api-key: " + process.env.QDRANT_API_KEY))'
       else
-        printf 'header = "api-key: %s"\n' "${QDRANT_API_KEY}"
+        esc="${QDRANT_API_KEY//\\/\\\\}"
+        esc="${esc//\"/\\\"}"
+        printf 'header = "api-key: %s"\n' "${esc}"
       fi
     )"
     printf '%s\n' "${QDRANT_ESCAPED_HDR}" | "${CURL_COMMON[@]}" --config - "${QDRANT_HTTP_URL}/readyz" >/dev/null
+    printf '%s\n' "${QDRANT_ESCAPED_HDR}" | "${CURL_COMMON[@]}" --config - "${QDRANT_HTTP_URL}/collections" >/dev/null
     unset QDRANT_ESCAPED_HDR
+    echo "  OK: Qdrant /readyz and authenticated /collections returned 200"
   else
     "${CURL_COMMON[@]}" "${QDRANT_HTTP_URL}/readyz" >/dev/null
+    echo "  OK: Qdrant /readyz returned 200"
   fi
-  echo "  OK: Qdrant /readyz returned 200"
 else
   echo "[3/4] Skipping Qdrant host-side check (set CHECK_QDRANT=1 to enable)"
 fi

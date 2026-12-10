@@ -266,6 +266,15 @@ export function TriageWorkspacePage() {
                 failure={triage.failure}
                 partial={triage.partial}
                 streaming={triage.streaming}
+                hasStreamedTokens={
+                  triage.streaming &&
+                  triage.messages.some(
+                    (message) =>
+                      message.role === "assistant" &&
+                      message.persisted === false &&
+                      message.content.length > 0,
+                  )
+                }
                 citations={triage.citations}
                 verdictKind={triage.verdictKind}
                 feedbackByTurn={triage.feedbackByTurn}

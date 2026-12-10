@@ -62,11 +62,35 @@ interface MessageListProps {
   failure: StreamFailure | null;
   partial: boolean;
   streaming: boolean;
+  hasStreamedTokens?: boolean;
   citations: CitationsEvent | null;
   verdictKind?: VerdictKind | null;
   feedbackByTurn?: Record<number, FeedbackDto>;
   onSubmitFeedback?: (payload: SubmitFeedbackRequest) => Promise<FeedbackDto>;
   onReload?: () => void;
+}
+
+function hasActiveAssistantTokens(messages: MessageDto[]): boolean {
+  return messages.some(
+    (message) =>
+      message.role === "assistant" &&
+      message.persisted === false &&
+      message.content.length > 0,
+  );
+}
+
+function streamingStatusText(citations: CitationsEvent | null, hasTokens: boolean): string {
+  if (hasTokens) {
+    return "Menulis jawaban...";
+  }
+  if (citations !== null && citations.hits.length > 0) {
+    return (
+      "Membaca " +
+      String(citations.hits.length) +
+      " referensi SOP dan menyusun jawaban..."
+    );
+  }
+  return "Mencari referensi SOP yang relevan...";
 }
 
 /** Conversation log. Everything renders as text: no raw HTML reaches this tree. */
@@ -76,12 +100,14 @@ export function MessageList({
   failure,
   partial,
   streaming,
+  hasStreamedTokens,
   citations,
   verdictKind = null,
   feedbackByTurn,
   onSubmitFeedback,
   onReload,
 }: MessageListProps) {
+  const tokensStarted = hasStreamedTokens ?? hasActiveAssistantTokens(messages);
   const hasGapBanner =
     citations?.status === "no_sop_match" ||
     messages.some((message) => message.citations?.status === "no_sop_match");
@@ -159,7 +185,7 @@ export function MessageList({
       {streaming ? (
         <p role="status" className={styles.streamingIndicator}>
           <span className={styles.streamingDot} aria-hidden="true" />
-          Asisten sedang menjawab...
+          {streamingStatusText(citations, tokensStarted)}
         </p>
       ) : null}
       {!streaming && verdictKind === "no_sop_match" && !hasGapBanner ? <GapBanner gap={null} /> : null}

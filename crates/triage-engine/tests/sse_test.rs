@@ -2680,3 +2680,113 @@ async fn verdict_confirm_short_circuits_and_followup_retrieves_sop_without_promp
         "system prompt echo must be sanitized: {reply}"
     );
 }
+
+#[tokio::test]
+async fn confirm_followup_stays_in_confirm_and_verdict_followup_filters_verdict_status_history() {
+    let model = Arc::new(TranscriptModel::new(&[
+        "Berdasarkan SOP, langkah Order AO dimulai dari Account & Quote lalu Submit Order.",
+        "Betul, berdasarkan SOP Anda membuat Quote terlebih dahulu sebelum Submit Order AO.",
+        "Untuk aktivasi, pastikan Quote sudah berstatus Approved sebelum membuat Agreement.",
+        "Ya, Quote tetap wajib dibuat terlebih dahulu sesuai SOP Account & QAO.",
+    ]));
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model.clone()),
+        AgentLoopConfig {
+            short_circuit_no_sop_match: true,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // 1. Initial Order AO query -> CONFIRM.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana cara membuat order ao pada production ebis?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["stage"], "CONFIRM");
+    assert_eq!(model.calls(), 1);
+
+    // 2. Ask two substantive follow-up questions in CONFIRM: must stay in CONFIRM,
+    //    never increment ambiguous_confirmations toward loopback, retrieve SOP chunks,
+    //    and answer naturally via LLM (never robotic "Konfirmasi belum jelas").
+    for question in [
+        "bukannya buat quote dulu?",
+        "apakah quote harus approved dulu sebelum agreement?",
+    ] {
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": question })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = body_json(&bytes);
+        assert_eq!(body["stage"], "CONFIRM");
+        assert_eq!(body["citations"].as_array().map(Vec::len), Some(1));
+        let reply = body["reply"].as_str().unwrap_or("");
+        assert!(
+            !reply.contains("Konfirmasi belum jelas"),
+            "substantive CONFIRM follow-up must not reply robotically: {reply}"
+        );
+    }
+    assert_eq!(model.calls(), 3);
+
+    // 3. Confirm ("ya, sesuai") -> VERDICT (deterministic short-circuit).
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya, sesuai" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body_json(&bytes)["stage"], "VERDICT");
+    assert_eq!(model.calls(), 3);
+
+    // 4. VERDICT follow-up: must NOT replay "Verdict: grounded..." in LLM history
+    //    and must pass VERDICT follow-up guidance with fresh <sop_chunk>.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bukannya buat quote dulu?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body_json(&bytes);
+    assert_eq!(body["stage"], "VERDICT");
+    assert_eq!(model.calls(), 4);
+    let transcript = model.last_transcript();
+    assert!(
+        transcript
+            .iter()
+            .all(|(role, content)| !(role == "assistant" && content.starts_with("Verdict: "))),
+        "deterministic 'Verdict: ' assistant message must be filtered from LLM history: {transcript:?}"
+    );
+    assert!(
+        transcript
+            .iter()
+            .any(|(role, content)| role == "user" && content.contains("<sop_chunk")),
+        "VERDICT follow-up must include retrieved <sop_chunk> in prompt: {transcript:?}"
+    );
+    assert!(
+        transcript.iter().any(|(role, content)| {
+            role == "user" && content.contains("Do NOT repeat generic status lines")
+        }),
+        "VERDICT follow-up must include anti-parroting turn guidance: {transcript:?}"
+    );
+}

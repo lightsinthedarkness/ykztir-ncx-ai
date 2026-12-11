@@ -181,6 +181,7 @@ def load_raft_dataset(path: Path) -> Dataset:
             r["messages"],
             tokenize=False,
             add_generation_prompt=False,
+            enable_thinking=False,
         )
     return Dataset.from_list(rows)
 

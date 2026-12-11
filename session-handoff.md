@@ -1,7 +1,7 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-11T04:22:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **Training Pipeline Swarm completed (`PASS`, `48 passed, 22 subtests`, `gitleaks 0 leaks`): Track A (UC Berkeley RAFT + Unsloth `Qwen3-1.7B` -> `Q8_0` GGUF) and Track B (`FlagOpen/FlagEmbedding` `BGE-M3` -> ONNX INT8) ready for free Google Colab T4 execution; live UAT also ready for `T10` Human Office UAT & Owner Sign-Off.**
+- **Last Updated:** `2026-12-11T18:50:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **Track A (`Qwen3-1.7B` RAFT -> `Q8_0` GGUF) PASSED 4/4 sanity checks & saved to Google Drive; Track B (`BAAI/bge-m3`) fine-tuned on Colab T4 (`Recall@1 88.89% -> 94.44%`, `MRR 0.9444 -> 0.9722`) with pure `torch.onnx` + `onnxruntime` INT8 Cell 7 fix pushed to `main` (ready for 1-click Colab export + `lightvela-vm` deploy); live UAT also ready for `T10` Human Office UAT & Owner Sign-Off.**
 - **Active Branch:** `main` (clean working tree, synced with `origin/main`)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)

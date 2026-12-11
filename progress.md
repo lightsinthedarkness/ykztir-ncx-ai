@@ -1,8 +1,10 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-11T04:22:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **LLM (RAFT + Unsloth `Qwen3-1.7B` -> GGUF) & RAG (`FlagOpen/FlagEmbedding` `BGE-M3` -> ONNX INT8) Training Pipeline Swarm `PASS`**)
-- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Completed Training Pipeline Swarm building both **Track A** (UC Berkeley RAFT dataset builder + `unslothai/unsloth` free Colab T4 notebook targeting `unsloth/Qwen3-1.7B` -> `mo-ncx-qwen3-1.7b-raft-q8_0.gguf`, `105` train / `30` val examples) and **Track B** (`FlagOpen/FlagEmbedding` hard-negative dataset builder + free Colab T4 notebook fine-tuning `BAAI/bge-m3` -> `bge-m3-mo-ncx-onnx-int8.tar.gz`, `66` train / `18` eval triplets). All offline builders, datasets, notebooks (`nbformat` 4.5), and unit tests verified (`48 passed, 22 subtests`, `gitleaks` `0` leaks, `0` `ADR-002` violations); **actual Google Colab T4 GPU training runs are pending user execution**. **Zero production deploy performed (requires explicit Owner approval).**
+- **Last Updated:** `2026-12-11T18:50:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **Track A RAFT `Qwen3-1.7B` -> `Q8_0` GGUF EXECUTED & PASSED 4/4 on Colab T4 + Track B `BGE-M3` Fine-Tuned on Colab T4 (`Recall@1 88.89% -> 94.44%`, `MRR 0.9444 -> 0.9722`)**)
+- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Executed Google Colab T4 GPU training for both tracks:
+  - **Track A (LLM RAFT + Unsloth `Qwen3-1.7B` -> `Q8_0` GGUF, `85a0205`):** Trained `117` train / `34` val non-thinking RAFT dataset (`train_on_responses_only`, `packing=False`, `lr=1e-4`, `grad_accum=2`), passed **4/4 post-train sanity checks** (`order_ao_no_disconnect`, `zero_db_refusal`, `oos_abstention`, `0` XML/tag leaks), exported `mo-ncx-qwen3-1.7b-raft-q8_0.gguf` + `.sha256` to Google Drive (`MyDrive/ykztir-ncx-ai/models/`).
+  - **Track B (RAG `BAAI/bge-m3` Hard-Negative -> ONNX INT8):** Fine-tuned on Colab T4 (`2m 44s`, `[125/125]`, loss `0.1121`), improving eval **Recall@1 `0.8889 -> 0.9444` (`+5.55%`)** and **MRR `0.9444 -> 0.9722` (`+0.0278`)**. Fixed Cell 7 `optimum`/`diffusers` `ImportError` by switching directly to `torch.onnx.export` + `onnxruntime.quantization.quantize_dynamic` + auto Drive backup in Cell 8 (pending final Colab export re-run & `lightvela-vm` deployment). **Zero production deploy performed (requires explicit Owner approval).**
 
 ---
 

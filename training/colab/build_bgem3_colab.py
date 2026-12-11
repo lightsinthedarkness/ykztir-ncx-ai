@@ -313,27 +313,51 @@ Path("/content/bgem3_eval_comparison.json").write_text(
 import hashlib
 import shutil
 import numpy as np
+import torch
 import onnxruntime as ort
+from onnxruntime.quantization import QuantType, quantize_dynamic
 from pathlib import Path
-from optimum.onnxruntime import ORTModelForFeatureExtraction, ORTQuantizer
-from optimum.onnxruntime.configuration import AutoQuantizationConfig
-from transformers import AutoTokenizer
+from transformers import AutoModel, AutoTokenizer
 
 ONNX_FP32_DIR = Path("/content/bge-m3-mo-ncx-onnx-fp32")
 ONNX_INT8_DIR = Path("/content/bge-m3-mo-ncx-onnx-int8")
 ONNX_FP32_DIR.mkdir(parents=True, exist_ok=True)
 ONNX_INT8_DIR.mkdir(parents=True, exist_ok=True)
 
-# 1) Export PyTorch fine-tuned model -> ONNX FP32
-ort_model = ORTModelForFeatureExtraction.from_pretrained(str(OUTPUT_DIR), export=True)
-ort_model.save_pretrained(str(ONNX_FP32_DIR))
+# 1) Export PyTorch fine-tuned model -> ONNX FP32 (langsung via torch.onnx, bebas konflik diffusers/optimum)
 tokenizer = AutoTokenizer.from_pretrained(str(OUTPUT_DIR))
-tokenizer.save_pretrained(str(ONNX_FP32_DIR))
+tokenizer.save_pretrained(str(ONNX_INT8_DIR))
+shutil.copy2(OUTPUT_DIR / "config.json", ONNX_INT8_DIR / "config.json")
+
+pt_model = AutoModel.from_pretrained(str(OUTPUT_DIR)).eval().cpu()
+dummy = tokenizer(
+    ["Bagaimana cara membuat Order AO pada environment Prod EBIS?"],
+    padding=True,
+    truncation=True,
+    max_length=128,
+    return_tensors="pt",
+)
+fp32_onnx = ONNX_FP32_DIR / "model.onnx"
+with torch.no_grad():
+    torch.onnx.export(
+        pt_model,
+        (dummy["input_ids"], dummy["attention_mask"]),
+        str(fp32_onnx),
+        input_names=["input_ids", "attention_mask"],
+        output_names=["last_hidden_state"],
+        dynamic_axes={
+            "input_ids": {0: "batch_size", 1: "sequence_length"},
+            "attention_mask": {0: "batch_size", 1: "sequence_length"},
+            "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+del pt_model
 
 # 2) Dynamic INT8 Quantization -> menghasilkan model_quantized.onnx
-quantizer = ORTQuantizer.from_pretrained(str(ONNX_FP32_DIR))
-qconfig = AutoQuantizationConfig.avx2(is_static=False, per_channel=False)
-quantizer.quantize(save_dir=str(ONNX_INT8_DIR), quantization_config=qconfig)
+int8_onnx = ONNX_INT8_DIR / "model_quantized.onnx"
+quantize_dynamic(str(fp32_onnx), str(int8_onnx), weight_type=QuantType.QUInt8)
 
 # Pastikan seluruh berkas tokenizer yang dibaca `crates/sop-memory-rag/src/embedder.rs` tersedia
 REQUIRED_FILES = (
@@ -343,12 +367,6 @@ REQUIRED_FILES = (
     "special_tokens_map.json",
     "tokenizer_config.json",
 )
-for fname in REQUIRED_FILES[1:]:
-    src = ONNX_FP32_DIR / fname
-    dst = ONNX_INT8_DIR / fname
-    if src.exists() and not dst.exists():
-        shutil.copy2(src, dst)
-
 for fname in REQUIRED_FILES:
     fpath = ONNX_INT8_DIR / fname
     assert fpath.exists() and fpath.stat().st_size > 0, f"Missing required artifact: {fpath}"
@@ -391,12 +409,22 @@ with tarfile.open(ARCHIVE_PATH, "w:gz") as tar:
             tar.add(item, arcname=item.name)
 
 archive_sha = hashlib.sha256(ARCHIVE_PATH.read_bytes()).hexdigest()
+sha_file = Path("/content/bge-m3-mo-ncx-onnx-int8.tar.gz.sha256")
+sha_file.write_text(f"{archive_sha}  {ARCHIVE_PATH.name}\\n", encoding="utf-8")
 print(f"Archive siap: {ARCHIVE_PATH} ({ARCHIVE_PATH.stat().st_size / (1024*1024):.2f} MB)")
 print(f"Archive SHA-256: {archive_sha}")
 
-# Opsional: aktifkan baris berikut jika ingin langsung unduh dari browser Colab
-# from google.colab import files
-# files.download(str(ARCHIVE_PATH))
+# Backup otomatis ke Google Drive (opsional jika Drive dimount di Colab)
+try:
+    from google.colab import drive
+    drive.mount("/content/drive")
+    drive_dir = Path("/content/drive/MyDrive/ykztir-ncx-ai/models")
+    drive_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ARCHIVE_PATH, drive_dir / ARCHIVE_PATH.name)
+    shutil.copy2(sha_file, drive_dir / sha_file.name)
+    print("Google Drive backup selesai di:", drive_dir / ARCHIVE_PATH.name)
+except Exception as exc:
+    print(f"Lewati backup Google Drive otomatis ({exc}); silakan unduh manual dari {ARCHIVE_PATH}.")
 """
         ),
         md_cell(

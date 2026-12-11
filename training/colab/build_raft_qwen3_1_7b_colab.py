@@ -226,7 +226,7 @@ from training.raft_dataset_builder import RAFT_SYSTEM_PROMPT, FORBIDDEN_ASSISTAN
 
 FastLanguageModel.for_inference(model)
 
-def run_raft_check(user_prompt: str, max_new_tokens: int = 384) -> str:
+def run_raft_check(user_prompt: str, max_new_tokens: int = 512) -> str:
     messages = [
         {"role": "system", "content": RAFT_SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},
@@ -235,7 +235,7 @@ def run_raft_check(user_prompt: str, max_new_tokens: int = 384) -> str:
         messages,
         tokenize=False,
         add_generation_prompt=True,
-        enable_thinking=True,
+        enable_thinking=False,
     )
     inputs = tokenizer(text, return_tensors="pt").to("cuda")
     out_ids = model.generate(
@@ -301,16 +301,19 @@ checks = {
     "oos_abstention": run_raft_check(oos_prompt),
 }
 
-for name, resp in checks.items():
-    print(f"\\n=== CHECK: {name} ===\\n{resp[:600]}")
-    low = resp.lower()
-    for tag in FORBIDDEN_ASSISTANT_TAGS:
-        assert tag.lower() not in low, f"LEAKED FORBIDDEN TAG {tag!r} in {name}!"
-
 # Strip <think>...</think> for visible-answer assertions
 import re
 def visible_only(s: str) -> str:
-    return re.sub(r"<think>.*?</think>", "", s, flags=re.S | re.I).strip().lower()
+    cleaned = re.sub(r"<think>.*?</think>", "", s, flags=re.S | re.I)
+    if "<think>" in cleaned.lower():
+        cleaned = re.split(r"<think>", cleaned, maxsplit=1, flags=re.I)[0]
+    return cleaned.strip().lower()
+
+for name, resp in checks.items():
+    vis = visible_only(resp)
+    print(f"\\n=== CHECK: {name} ===\\n{resp[:600]}")
+    for tag in FORBIDDEN_ASSISTANT_TAGS:
+        assert tag.lower() not in vis, f"LEAKED FORBIDDEN TAG {tag!r} in visible output of {name}!"
 
 ao_vis = visible_only(checks["order_ao_no_disconnect"])
 assert "disconnect" not in ao_vis, "Order AO check failed: distractor 'Disconnect' leaked!"

@@ -173,6 +173,7 @@ print("Model Qwen3-1.7B + QLoRA adapter siap untuk RAFT SFT.")
 import json
 from datasets import Dataset
 from trl import SFTConfig, SFTTrainer
+from unsloth.chat_templates import train_on_responses_only
 
 def load_raft_dataset(path: Path) -> Dataset:
     rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -198,6 +199,7 @@ trainer = SFTTrainer(
         output_dir="/content/outputs/mo-ncx-qwen3-1.7b-raft",
         dataset_text_field="text",
         max_length=MAX_SEQ_LENGTH,
+        packing=False,
         per_device_train_batch_size=2,
         gradient_accumulation_steps=4,
         num_train_epochs=3,
@@ -213,6 +215,13 @@ trainer = SFTTrainer(
         seed=SEED,
         report_to="none",
     ),
+)
+
+# Mask system + user (<sop_chunk>) tokens so loss ONLY trains assistant responses!
+trainer = train_on_responses_only(
+    trainer,
+    instruction_part="<|im_start|>user\\n",
+    response_part="<|im_start|>assistant\\n",
 )
 
 train_stats = trainer.train()

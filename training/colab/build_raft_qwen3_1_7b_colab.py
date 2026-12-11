@@ -302,6 +302,11 @@ oos_prompt = '''Segmen: GENERAL
 Prosedur pembuatan Quote dan Submit Order AO segmen EBIS.
 </sop_chunk>
 
+<sop_chunk doc_id="sop-ebis-modify-agreement.md" chunk_id="ebis-mod-agr-01" doc_version="2" content_sha256="synth00000000003">
+# SOP EBIS — Prosedur Modify Agreement Layanan Aktif
+Cari Agreement aktif pelanggan enterprise lalu lakukan Revise untuk mengubah parameter layanan.
+</sop_chunk>
+
 Pertanyaan Engineer:
 Di environment Prod, bagaimana prosedur pengajuan cuti tahunan karyawan dan klaim reimburse kacamata di portal HR?'''
 

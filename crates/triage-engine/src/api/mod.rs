@@ -54,6 +54,8 @@ pub const BGE_TOKENIZER_DIR_ENV: &str = "TRIAGE_BGE_TOKENIZER_DIR";
 pub const RERANKER_MODEL_PATH_ENV: &str = "TRIAGE_RERANKER_MODEL_PATH";
 pub const RERANKER_TOKENIZER_DIR_ENV: &str = "TRIAGE_RERANKER_TOKENIZER_DIR";
 pub const MIN_RERANK_SCORE_ENV: &str = "TRIAGE_MIN_RERANK_SCORE";
+pub const MIN_DENSE_COSINE_ENV: &str = "TRIAGE_MIN_DENSE_COSINE";
+pub const MIN_LEXICAL_FLOOR_COSINE_ENV: &str = "TRIAGE_MIN_LEXICAL_FLOOR_COSINE";
 pub const MODEL_BASE_URL_ENV: &str = "TRIAGE_MODEL_BASE_URL";
 pub const MODEL_NAME_ENV: &str = "TRIAGE_MODEL_NAME";
 pub const MODEL_API_KEY_ENV: &str = "TRIAGE_MODEL_API_KEY";
@@ -367,6 +369,8 @@ pub(crate) struct RetrievalEnv {
     pub reranker_model_path: Option<String>,
     pub reranker_tokenizer_dir: Option<String>,
     pub min_rerank_score: Option<String>,
+    pub min_dense_cosine: Option<String>,
+    pub min_lexical_floor_cosine: Option<String>,
 }
 
 impl std::fmt::Debug for RetrievalEnv {
@@ -382,6 +386,8 @@ impl std::fmt::Debug for RetrievalEnv {
             .field("reranker_model_path", &self.reranker_model_path)
             .field("reranker_tokenizer_dir", &self.reranker_tokenizer_dir)
             .field("min_rerank_score", &self.min_rerank_score)
+            .field("min_dense_cosine", &self.min_dense_cosine)
+            .field("min_lexical_floor_cosine", &self.min_lexical_floor_cosine)
             .finish()
     }
 }
@@ -396,12 +402,31 @@ impl RetrievalEnv {
             reranker_model_path: env_nonempty(RERANKER_MODEL_PATH_ENV),
             reranker_tokenizer_dir: env_nonempty(RERANKER_TOKENIZER_DIR_ENV),
             min_rerank_score: env_nonempty(MIN_RERANK_SCORE_ENV),
+            min_dense_cosine: env_nonempty(MIN_DENSE_COSINE_ENV),
+            min_lexical_floor_cosine: env_nonempty(MIN_LEXICAL_FLOOR_COSINE_ENV),
         }
     }
 }
 
 fn config_invalid(message: impl Into<String>) -> TriageError {
     TriageError::new(TriageErrorCode::ConfigInvalid, message)
+}
+
+fn parse_unit_interval_f32(raw: Option<&str>, env_name: &str) -> Result<Option<f32>, TriageError> {
+    match raw {
+        Some(raw) => {
+            let value = raw.trim().parse::<f32>().map_err(|_| {
+                config_invalid(format!("{env_name} must be finite and within 0.0..=1.0"))
+            })?;
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(config_invalid(format!(
+                    "{env_name} must be finite and within 0.0..=1.0"
+                )));
+            }
+            Ok(Some(value))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Loads the optional local cross-encoder. The default stack keeps NoopReranker; a
@@ -468,9 +493,11 @@ pub(crate) fn build_retrieval_stack_from(
         if reranker_model.is_some()
             || env.qdrant_api_key.is_some()
             || env.min_rerank_score.is_some()
+            || env.min_dense_cosine.is_some()
+            || env.min_lexical_floor_cosine.is_some()
         {
             return Err(config_invalid(
-                "TRIAGE_QDRANT_API_KEY, TRIAGE_MIN_RERANK_SCORE and reranker vars require TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR",
+                "TRIAGE_QDRANT_API_KEY, TRIAGE_MIN_RERANK_SCORE, TRIAGE_MIN_DENSE_COSINE, TRIAGE_MIN_LEXICAL_FLOOR_COSINE and reranker vars require TRIAGE_QDRANT_URL, TRIAGE_BGE_MODEL_PATH and TRIAGE_BGE_TOKENIZER_DIR",
             ));
         }
         return Ok((
@@ -502,18 +529,39 @@ pub(crate) fn build_retrieval_stack_from(
         }
         None => None,
     };
+    let parsed_min_dense_cosine =
+        parse_unit_interval_f32(env.min_dense_cosine.as_deref(), MIN_DENSE_COSINE_ENV)?;
+    let parsed_min_lexical_floor_cosine = parse_unit_interval_f32(
+        env.min_lexical_floor_cosine.as_deref(),
+        MIN_LEXICAL_FLOOR_COSINE_ENV,
+    )?;
     let reranker = configure_reranker(reranker_model, reranker_tokenizer)?;
     let min_rerank_score = if reranker.is_some() {
         Some(parsed_min_rerank_score.unwrap_or(0.0))
     } else {
         None
     };
+    let defaults = SopMemoryConfig::default();
+    let min_dense_cosine = parsed_min_dense_cosine.unwrap_or(defaults.min_dense_cosine);
+    let min_lexical_floor_cosine =
+        parsed_min_lexical_floor_cosine.unwrap_or(defaults.min_lexical_floor_cosine);
     let memory_config = SopMemoryConfig {
         qdrant_url: url,
         api_key: env.qdrant_api_key.clone(),
+        min_dense_cosine,
+        min_lexical_floor_cosine,
+        min_domain_pack_dense_cosine: defaults.min_domain_pack_dense_cosine.max(min_dense_cosine),
+        min_domain_pack_lexical_floor_cosine: defaults
+            .min_domain_pack_lexical_floor_cosine
+            .max(min_lexical_floor_cosine),
         min_rerank_score,
-        ..SopMemoryConfig::default()
+        ..defaults
     };
+    tracing::info!(
+        min_dense_cosine = memory_config.min_dense_cosine,
+        min_lexical_floor_cosine = memory_config.min_lexical_floor_cosine,
+        "configured Qdrant retrieval thresholds"
+    );
     let transport = Arc::new(QdrantGrpcTransport::connect(&memory_config).map_err(|_| {
         TriageError::new(
             TriageErrorCode::ConfigInvalid,
@@ -852,13 +900,50 @@ mod tests {
             Err(err) if err.code == TriageErrorCode::ConfigInvalid
         ));
 
-        // Valid min_rerank_score fails closed when BGE model cannot load
+        // Orphan cosine threshold without Qdrant trio
+        let orphan_cosine = RetrievalEnv {
+            min_dense_cosine: Some("0.38".to_string()),
+            ..RetrievalEnv::default()
+        };
+        assert!(matches!(
+            build_retrieval_stack_from(&orphan_cosine),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Out-of-range cosine threshold
+        let bad_cosine = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            bge_model_path: Some("/nonexistent/model.onnx".to_string()),
+            bge_tokenizer_dir: Some("/nonexistent".to_string()),
+            min_dense_cosine: Some("1.5".to_string()),
+            ..RetrievalEnv::default()
+        };
+        assert!(matches!(
+            build_retrieval_stack_from(&bad_cosine),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        let bad_lexical_floor = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            bge_model_path: Some("/nonexistent/model.onnx".to_string()),
+            bge_tokenizer_dir: Some("/nonexistent".to_string()),
+            min_lexical_floor_cosine: Some("-0.1".to_string()),
+            ..RetrievalEnv::default()
+        };
+        assert!(matches!(
+            build_retrieval_stack_from(&bad_lexical_floor),
+            Err(err) if err.code == TriageErrorCode::ConfigInvalid
+        ));
+
+        // Valid min_rerank_score + cosine overrides pass validation and fail closed on missing BGE model
         let missing_bge = RetrievalEnv {
             qdrant_url: Some("http://127.0.0.1:6334".to_string()),
             qdrant_api_key: Some("local-key".to_string()),
             bge_model_path: Some("/nonexistent/model.onnx".to_string()),
             bge_tokenizer_dir: Some("/nonexistent".to_string()),
             min_rerank_score: Some("0.35".to_string()),
+            min_dense_cosine: Some("0.38".to_string()),
+            min_lexical_floor_cosine: Some("0.30".to_string()),
             ..RetrievalEnv::default()
         };
         let err = build_retrieval_stack_from(&missing_bge)

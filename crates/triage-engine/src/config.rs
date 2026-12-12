@@ -326,6 +326,8 @@ pub struct TriageConfig {
     pub verifier_timeout_ms: u64,
     pub max_completion_tokens: u32,
     pub model_enable_thinking: Option<bool>,
+    pub min_dense_cosine: Option<f32>,
+    pub min_lexical_floor_cosine: Option<f32>,
     pub sample_ratio: f32,
     pub otlp_endpoint: Option<String>,
     pub langfuse_host: Option<String>,
@@ -360,6 +362,8 @@ impl fmt::Debug for TriageConfig {
             .field("verifier_timeout_ms", &self.verifier_timeout_ms)
             .field("max_completion_tokens", &self.max_completion_tokens)
             .field("model_enable_thinking", &self.model_enable_thinking)
+            .field("min_dense_cosine", &self.min_dense_cosine)
+            .field("min_lexical_floor_cosine", &self.min_lexical_floor_cosine)
             .field("sample_ratio", &self.sample_ratio)
             .field(
                 "otlp_endpoint",
@@ -449,6 +453,22 @@ fn f32_value(lookup: Lookup<'_>, key: &str, default: f32) -> Result<f32, TriageE
                 .map_err(|_| invalid_config(format!("{key} must be a decimal number")))?;
             if parsed.is_finite() {
                 Ok(parsed)
+            } else {
+                Err(invalid_config(format!("{key} must be finite")))
+            }
+        }
+    }
+}
+
+fn opt_f32_value(lookup: Lookup<'_>, key: &str) -> Result<Option<f32>, TriageError> {
+    match raw_value(lookup, key) {
+        None => Ok(None),
+        Some(value) => {
+            let parsed = value
+                .parse::<f32>()
+                .map_err(|_| invalid_config(format!("{key} must be a decimal number")))?;
+            if parsed.is_finite() {
+                Ok(Some(parsed))
             } else {
                 Err(invalid_config(format!("{key} must be finite")))
             }
@@ -636,6 +656,8 @@ impl TriageConfig {
                 Some(_) => Some(bool_value(lk, "TRIAGE_MODEL_ENABLE_THINKING", true)?),
                 None => None,
             },
+            min_dense_cosine: opt_f32_value(lk, "TRIAGE_MIN_DENSE_COSINE")?,
+            min_lexical_floor_cosine: opt_f32_value(lk, "TRIAGE_MIN_LEXICAL_FLOOR_COSINE")?,
             sample_ratio: f32_value(lk, "TRIAGE_SAMPLE_RATIO", DEFAULT_SAMPLE_RATIO)?,
             otlp_endpoint: raw_value(lk, "TRIAGE_OTLP_ENDPOINT"),
             langfuse_host: raw_value(lk, "TRIAGE_LANGFUSE_HOST"),
@@ -763,6 +785,20 @@ impl TriageConfig {
             return Err(invalid_config(
                 "sample_ratio must be finite and within 0.0..=1.0",
             ));
+        }
+        if let Some(value) = self.min_dense_cosine {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(invalid_config(
+                    "TRIAGE_MIN_DENSE_COSINE must be finite and within 0.0..=1.0",
+                ));
+            }
+        }
+        if let Some(value) = self.min_lexical_floor_cosine {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(invalid_config(
+                    "TRIAGE_MIN_LEXICAL_FLOOR_COSINE must be finite and within 0.0..=1.0",
+                ));
+            }
         }
         for (name, endpoint) in [
             ("TRIAGE_OTLP_ENDPOINT", self.otlp_endpoint.as_deref()),

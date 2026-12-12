@@ -376,3 +376,47 @@ fn graphiti_config_validates_parses_and_redacts_debug() {
         assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
     }
 }
+
+#[test]
+fn retrieval_cosine_thresholds_default_none_parse_and_validate_range() {
+    let default_cfg = build_with(&[]).expect("default config");
+    assert_eq!(default_cfg.min_dense_cosine, None);
+    assert_eq!(default_cfg.min_lexical_floor_cosine, None);
+
+    let custom = build_with(&[
+        ("TRIAGE_MIN_DENSE_COSINE", "0.38"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "0.30"),
+    ])
+    .expect("valid cosine overrides");
+    assert_eq!(custom.min_dense_cosine, Some(0.38));
+    assert_eq!(custom.min_lexical_floor_cosine, Some(0.30));
+
+    let bounds = build_with(&[
+        ("TRIAGE_MIN_DENSE_COSINE", "0.0"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "1.0"),
+    ])
+    .expect("inclusive bounds 0.0..=1.0");
+    assert_eq!(bounds.min_dense_cosine, Some(0.0));
+    assert_eq!(bounds.min_lexical_floor_cosine, Some(1.0));
+
+    for (key, value) in [
+        ("TRIAGE_MIN_DENSE_COSINE", "-0.01"),
+        ("TRIAGE_MIN_DENSE_COSINE", "1.01"),
+        ("TRIAGE_MIN_DENSE_COSINE", "NaN"),
+        ("TRIAGE_MIN_DENSE_COSINE", "inf"),
+        ("TRIAGE_MIN_DENSE_COSINE", "abc"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "-0.5"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "1.5"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "NaN"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "not-a-float"),
+    ] {
+        let err = build_with(&[(key, value)])
+            .err()
+            .unwrap_or_else(|| panic!("{key}={value} must be rejected"));
+        assert_eq!(
+            err.code,
+            TriageErrorCode::ConfigInvalid,
+            "{key}={value}: {err}"
+        );
+    }
+}

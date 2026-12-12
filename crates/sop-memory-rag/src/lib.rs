@@ -8,7 +8,7 @@ pub mod tokens;
 pub mod transport;
 
 pub use embedder::{
-    CachedDenseEmbedder, DenseEmbedder, EmbeddingCacheConfig, EmbeddingCacheStats,
+    Bgem3OnnxSchema, CachedDenseEmbedder, DenseEmbedder, EmbeddingCacheConfig, EmbeddingCacheStats,
     LocalBgem3Embedder, DEFAULT_EMBEDDING_CACHE_CAPACITY, DEFAULT_EMBEDDING_CACHE_TTL_SECS,
 };
 pub use engine::{HybridRetriever, SopRetriever};

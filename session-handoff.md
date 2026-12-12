@@ -1,7 +1,7 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-12T03:26:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **BOTH Track A (`mo-ncx-qwen3-1.7b-raft-q8_0.gguf`, 4/4 sanity checks PASS) and Track B (`bge-m3-mo-ncx-onnx-int8.tar.gz`, `397.11 MB`, SHA-256 `dc0c6d70...`, `Recall@1 88.89% -> 94.44%`, `MRR 0.9444 -> 0.9722`) completed on Colab T4 and backed up to Google Drive (`MyDrive/ykztir-ncx-ai/models/`); ready for `scp` deploy + Qdrant re-ingest + `uat-live-eval.py` on `lightvela-vm`, and `T10` Human Office UAT & Owner Sign-Off.**
+- **Last Updated:** `2026-12-12T12:46:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **Track B (`bge-m3-mo-ncx-onnx-int8`) is DEPLOYED & LIVE on `lightvela-vm` (`1,561/1,561` Qdrant `sop_chunks_v1` re-embedded in-place, `DenseCls1Output` auto-detect, `TRIAGE_MIN_DENSE_COSINE=0.41` / `TRIAGE_MIN_LEXICAL_FLOOR_COSINE=0.33`, `16/17` live `uat-live-eval.py` / 100% retrieval PASS); remaining optional step is downloading Track A (`mo-ncx-qwen3-1.7b-raft-q8_0.gguf`) from `prabukost2@gmail.com` Drive to swap `ykztir-llamacpp.service`, plus `T10` Human Office UAT & Owner Sign-Off.**
 - **Active Branch:** `main` (clean working tree, synced with `origin/main`)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)

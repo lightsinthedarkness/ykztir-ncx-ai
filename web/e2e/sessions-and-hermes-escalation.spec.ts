@@ -23,6 +23,7 @@ test.describe("T3 Extended E2E: Unlimited Sessions, Collapsible Sidebar & Split 
     request,
     baseURL,
   }) => {
+    test.setTimeout(120_000);
     const guard = await attachSecurityGuard(page);
     const origin = baseURL ?? "http://127.0.0.1:8080";
 
@@ -37,10 +38,23 @@ test.describe("T3 Extended E2E: Unlimited Sessions, Collapsible Sidebar & Split 
     const createdIds: string[] = [];
     try {
       for (let i = 0; i < 21; i++) {
-        const res = await request.post(`${origin}/api/v1/sessions`, {
+        let res = await request.post(`${origin}/api/v1/sessions`, {
           headers: authHeader,
           data: { segment: i === 20 ? "EBIS" : "WIBS" },
         });
+        if (res.status() === 429) {
+          const errBody = (await res.json().catch(() => null)) as {
+            error?: { code?: string; details?: { retry_after_secs?: number } };
+          } | null;
+          if (errBody?.error?.code === "RATE_LIMITED") {
+            const waitSecs = Math.min(Math.max(errBody.error.details?.retry_after_secs ?? 2, 1), 65);
+            await new Promise((resolve) => setTimeout(resolve, waitSecs * 1000));
+            res = await request.post(`${origin}/api/v1/sessions`, {
+              headers: authHeader,
+              data: { segment: i === 20 ? "EBIS" : "WIBS" },
+            });
+          }
+        }
         expect(res.status(), `Session #${i + 1} must not hit SESSION_LIMIT`).toBe(201);
         const body = (await res.json()) as { session_id: string };
         createdIds.push(body.session_id);
@@ -71,8 +85,10 @@ test.describe("T3 Extended E2E: Unlimited Sessions, Collapsible Sidebar & Split 
       const confirmCloseAllBtn = page.getByRole("button", { name: /^Yakin \(/ });
       await expect(confirmCloseAllBtn).toBeVisible();
       await confirmCloseAllBtn.click();
-      await expect(page.getByRole("button", { name: "Tutup Semua" })).toHaveCount(0);
-      await expect(page.getByLabel("0 sesi aktif")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Tutup Semua" })).toHaveCount(0, {
+        timeout: 75_000,
+      });
+      await expect(page.getByLabel("0 sesi aktif")).toBeVisible({ timeout: 75_000 });
 
       guard.assertClean();
     } finally {

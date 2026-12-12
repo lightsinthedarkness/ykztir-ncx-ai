@@ -665,3 +665,44 @@ async fn interrogative_or_sesuai_sop_utterances_are_not_classified_as_yes() {
         );
     }
 }
+
+#[test]
+fn obvious_non_ncx_oos_and_kanban_card_context_detectors() {
+    use triage_engine::state::router::{is_kanban_card_context, is_obvious_non_ncx_oos};
+
+    for oos in [
+        "bagaimana prosedur pengajuan cuti tahunan karyawan?",
+        "cara reimburse kacamata di portal HR",
+        "dimana download slip gaji bulanan?",
+        "password wi-fi kantor lantai 5 apa ya?",
+        "cara booking ruang rapat dan parkir gedung",
+        "klaim asuransi kesehatan karyawan",
+    ] {
+        assert!(is_obvious_non_ncx_oos(oos), "expected OOS: {oos}");
+    }
+
+    for in_domain in [
+        "cara bikin order ao di prod ebis",
+        "error ORA-01017 pada Siebel NCX",
+        "order paket indihome retail wi-fi gagal provisioning",
+        "status asset suspend lalu resume di wibs",
+    ] {
+        assert!(
+            !is_obvious_non_ncx_oos(in_domain),
+            "must NOT classify in-domain NCX query as OOS: {in_domain}"
+        );
+    }
+
+    assert!(is_kanban_card_context(
+        "[Konteks Kartu Kanban: Review SOP EBIS | Kolom: in_progress | Jenis: manual_task | Prioritas: high | Deskripsi: Cek revisi]"
+    ));
+    assert!(is_kanban_card_context(
+        "Kartu Kanban: Audit Gap\nJudul: Gap 1"
+    ));
+    assert!(is_kanban_card_context(
+        "Judul: Review\nDeskripsi: Validasi dokumen"
+    ));
+    assert!(!is_kanban_card_context(
+        "ORA-00942: table or view does not exist\nSBL-DAT-00225"
+    ));
+}

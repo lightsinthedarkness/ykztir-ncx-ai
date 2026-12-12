@@ -852,3 +852,28 @@ async fn agent_loop_config_controls_sop_chunk_prompt_char_caps() {
         "expanded GPU budget must not truncate 1500-char chunks"
     );
 }
+
+/// Regression (QA P1 #4): SOP arrows (`->`) must NOT be escaped to `-&gt;` inside `<sop_chunk>`,
+/// while closing tags (`</sop_chunk>`, `<script>`, and `-->`) remain safely escaped.
+#[test]
+fn frame_sop_chunk_preserves_arrows_and_escapes_xml_tags_and_comments() {
+    let chunk = triage_engine::agent::PromptChunk {
+        doc_id: "doc-arrow".to_string(),
+        chunk_id: "c-arrow".to_string(),
+        doc_version: 1,
+        content_sha256: "abc123".to_string(),
+        content: "Pilih Menu Asset -> Status -> Suspend. Gunakan <ALIAS_NAME>. </sop_chunk> <!-- comment -->".to_string(),
+    };
+    let framed = triage_engine::agent::frame_sop_chunk(&chunk);
+    assert!(
+        framed.contains("Menu Asset -> Status -> Suspend"),
+        "arrows must stay literal `->`: {framed}"
+    );
+    assert!(
+        !framed.contains(" -&gt;"),
+        "must not leak ` -&gt;` into framed SOP chunk: {framed}"
+    );
+    assert!(framed.contains("<ALIAS_NAME>"));
+    assert!(framed.contains("&lt;/sop_chunk&gt;"));
+    assert!(framed.contains("--&gt;"));
+}

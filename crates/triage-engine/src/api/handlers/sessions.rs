@@ -1087,6 +1087,16 @@ async fn run_turn(
         if log_paste.is_some() {
             decision.patch.has_log_paste = true;
         }
+        let is_kanban_context =
+            log_paste.is_some_and(crate::state::router::is_kanban_card_context);
+        if decision.refusal.is_none()
+            && triage.stage == TriageStage::Interview
+            && is_kanban_context
+            && decision.patch.environment.is_none()
+            && triage.slots.environment.is_none()
+        {
+            decision.patch.environment = Some(crate::state::Environment::Prod);
+        }
         if let Some(mut span) = router_span.take() {
             let refusal_label = decision.refusal.map(|r| match r {
                 crate::state::RefusalKind::Injection => "injection",
@@ -1107,6 +1117,7 @@ async fn run_turn(
         let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
         let mut confirmed_analysis_excerpt: Option<String> = None;
         let mut retrieval_status: Option<String> = None;
+        let mut prior_top_doc_id: Option<String> = None;
         let mut reply;
         if let Some(refusal) = decision.refusal {
             let signal = match refusal {
@@ -1122,7 +1133,12 @@ async fn run_turn(
                     slots.apply(&decision.patch);
                     machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
                     if triage.stage == TriageStage::Interview {
-                        reply = missing_prompt(&triage);
+                        if crate::state::router::is_obvious_non_ncx_oos(&scrubbed_request) {
+                            retrieval_status = Some("no_sop_match".to_string());
+                            reply = "Tidak ada SOP aktif MO NCX yang cocok untuk topik di luar operasional Siebel/NCX (seperti HR, cuti, reimburse, atau fasilitas kantor). Jika Anda memiliki kendala operasional Siebel/NCX, silakan sampaikan segmen, environment (Prod/Cons/SIT), dan gejalanya.".to_string();
+                        } else {
+                            reply = missing_prompt(&triage);
+                        }
                     } else {
                         // Slots are complete (either already in ANALYZE or just transitioned
                         // from INTERVIEW -> ANALYZE): immediately run SOP retrieval on this
@@ -1212,6 +1228,7 @@ async fn run_turn(
                             .with_details(json!({ "reason": "NO_PENDING_ANALYSIS" }))
                         })?;
                     let matched = analysis_snapshot.gap.is_none();
+                    prior_top_doc_id = analysis_snapshot.citations.first().map(|c| c.doc_id.clone());
                     machine.apply(
                         &mut triage,
                         StageSignal::RetrievalDone {
@@ -1315,7 +1332,84 @@ async fn run_turn(
                                 }
                             }
                             if triage.stage == TriageStage::Analyze {
-                                "Baik, analisa sebelumnya dibatalkan dan koreksi gejala sudah dicatat. Silakan lanjutkan untuk analisa SOP yang relevan.".to_string()
+                                // Immediately run fresh retrieval for the corrected topic instead
+                                // of returning an empty ANALYZE prompt that forces an extra turn.
+                                let correction_query = build_followup_retrieval_query(&remainder);
+                                let retrieval_started = std::time::Instant::now();
+                                let mut retrieval_span = parent_cx.as_ref().map(|cx| {
+                                    opentelemetry::global::tracer("triage-engine")
+                                        .start_with_context("retrieval.hybrid", cx)
+                                });
+                                let outcome = match retrieval
+                                    .for_turn(TurnQuery {
+                                        principal,
+                                        query: &correction_query,
+                                        segment: triage.slots.segment,
+                                        source_type: None,
+                                        include_inactive: false,
+                                        top_k: DEFAULT_TURN_TOP_K,
+                                        session_id: Some(session.session_id),
+                                        now,
+                                    })
+                                    .await
+                                {
+                                    Ok(outcome) => outcome,
+                                    Err(err) => {
+                                        let elapsed = u64::try_from(
+                                            retrieval_started.elapsed().as_millis(),
+                                        )
+                                        .unwrap_or(u64::MAX);
+                                        finish_child_span_error(
+                                            &mut retrieval_span,
+                                            &err,
+                                            elapsed,
+                                        );
+                                        return Err(err);
+                                    }
+                                };
+                                if let Some(mut span) = retrieval_span.take() {
+                                    let status = if outcome.is_match() {
+                                        "matched"
+                                    } else {
+                                        "no_sop_match"
+                                    };
+                                    attach_span_attributes(
+                                        &mut span,
+                                        crate::telemetry::retrieval_span_attributes(
+                                            status,
+                                            outcome.citations.len(),
+                                            u64::try_from(retrieval_started.elapsed().as_millis())
+                                                .unwrap_or(u64::MAX),
+                                        ),
+                                    );
+                                    span.end();
+                                }
+                                machine.apply(
+                                    &mut triage,
+                                    StageSignal::RetrievalDone {
+                                        matched: outcome.is_match(),
+                                        citations: outcome.citations.clone(),
+                                        gap: outcome.recorded_gap.clone(),
+                                    },
+                                )?;
+                                citations = triage.citations.clone();
+                                prompt_chunks = outcome.prompt_chunks.clone();
+                                retrieval_status = Some(
+                                    if outcome.is_match() {
+                                        "matched"
+                                    } else {
+                                        "no_sop_match"
+                                    }
+                                    .to_string(),
+                                );
+                                if outcome.is_match() {
+                                    format!(
+                                        "Ditemukan {} referensi SOP untuk topik koreksi Anda. Konfirmasi apakah analisis ini sesuai.",
+                                        citations.len()
+                                    )
+                                } else {
+                                    "Tidak ada SOP yang cocok untuk topik koreksi tersebut; saya siapkan handover note.".to_string()
+                                }
                             } else {
                                 "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
                             }
@@ -1402,8 +1496,10 @@ async fn run_turn(
             || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty())
             || (previous_stage == TriageStage::Confirm
                 && triage.stage == TriageStage::Confirm
-                && prompt_chunks.is_empty())
+                && prompt_chunks.is_empty()
+                && !is_kanban_context)
             || (state.agent_config().short_circuit_no_sop_match
+                && !is_kanban_context
                 && ((triage.stage == TriageStage::Confirm
                     && retrieval_status.as_deref() == Some("no_sop_match"))
                     || (previous_stage == TriageStage::Confirm
@@ -1470,9 +1566,19 @@ async fn run_turn(
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
                 || (matches!(triage.stage, TriageStage::Confirm | TriageStage::Verdict)
                     && !input.chunks.is_empty());
-            let fresh_topic_retrieval =
-                matches!(previous_stage, TriageStage::Confirm | TriageStage::Verdict)
-                    && !input.chunks.is_empty();
+            if prior_top_doc_id.is_none() && session.turn_count > 0 && !input.chunks.is_empty() {
+                if let Some(prev) = stored_analysis(state, session.session_id).await? {
+                    prior_top_doc_id = prev.citations.first().map(|c| c.doc_id.clone());
+                }
+            }
+            let current_top_doc_id = input.citations.first().map(|c| c.doc_id.as_str());
+            let topic_doc_shifted = prior_top_doc_id.as_deref().is_some()
+                && current_top_doc_id != prior_top_doc_id.as_deref();
+            let fresh_topic_retrieval = (matches!(
+                previous_stage,
+                TriageStage::Confirm | TriageStage::Verdict
+            ) || topic_doc_shifted)
+                && !input.chunks.is_empty();
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
@@ -1969,11 +2075,11 @@ pub async fn handover(
         .map(|analysis| analysis.citations.iter().map(CitationHit::from).collect())
         .unwrap_or_default();
     let markdown = scrub_secrets(&format!(
-        "# Handover Note - MO NCX Triage\n\n- Session: {}\n- Stage: {}\n- Verdict: {}\n- Segment: {:?}\n\n## Citations\n\n{}\n",
+        "# Handover Note - MO NCX Triage\n\n- Session: {}\n- Stage: {}\n- Verdict: {}\n- Segment: {}\n\n## Citations\n\n{}\n",
         session.session_id,
         session.stage,
         session.verdict_kind.clone().unwrap_or_else(|| "unknown".to_string()),
-        session.segment,
+        format_segment_label(session.segment),
         if hits.is_empty() {
             "- none".to_string()
         } else {
@@ -2018,6 +2124,16 @@ pub async fn handover(
     ))
 }
 
+fn format_segment_label(segment: Option<SopSegment>) -> &'static str {
+    match segment {
+        Some(SopSegment::Ebis) => "EBIS",
+        Some(SopSegment::Retail) => "RETAIL",
+        Some(SopSegment::Wibs) => "WIBS",
+        Some(SopSegment::General) => "GENERAL",
+        None => "-",
+    }
+}
+
 fn strip_refusal_prefix(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -2028,6 +2144,7 @@ fn strip_refusal_prefix(raw: &str) -> String {
         "belum cocok",
         "kurang tepat",
         "bukan itu",
+        "bukan",
         "salah",
         "tidak",
         "belum",
@@ -2064,28 +2181,40 @@ fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> St
         }
         return "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string();
     }
-    // Strip `<turn_guidance ...>` opening tags and `</turn_guidance>` closing tags while
-    // preserving the model's actual Indonesian SOP answer inside/outside them.
+    // Strip internal prompt wrapper tags that small local models occasionally echo around or
+    // inside a valid Indonesian SOP answer.
     let mut cleaned = reply;
-    loop {
-        let lower_now = cleaned.to_ascii_lowercase();
-        let Some(start) = lower_now.find("<turn_guidance") else {
-            break;
-        };
-        if let Some(rel_end) = cleaned[start..].find('>') {
-            cleaned.replace_range(start..=(start + rel_end), "");
-        } else {
-            cleaned.truncate(start);
-            break;
+    for tag in [
+        "turn_guidance",
+        "sop_chunk",
+        "untrusted_log_paste",
+        "temporal_provenance",
+        "user_message",
+        "think",
+    ] {
+        let open_prefix = format!("<{tag}");
+        loop {
+            let lower_now = cleaned.to_ascii_lowercase();
+            let Some(start) = lower_now.find(&open_prefix) else {
+                break;
+            };
+            if let Some(rel_end) = cleaned[start..].find('>') {
+                cleaned.replace_range(start..=(start + rel_end), "");
+            } else {
+                cleaned.truncate(start);
+                break;
+            }
+        }
+        let close_tag = format!("</{tag}>");
+        loop {
+            let lower_now = cleaned.to_ascii_lowercase();
+            let Some(start) = lower_now.find(&close_tag) else {
+                break;
+            };
+            cleaned.replace_range(start..(start + close_tag.len()), "");
         }
     }
-    loop {
-        let lower_now = cleaned.to_ascii_lowercase();
-        let Some(start) = lower_now.find("</turn_guidance>") else {
-            break;
-        };
-        cleaned.replace_range(start..(start + "</turn_guidance>".len()), "");
-    }
+    let cleaned = cleaned.replace("``", "").replace("-&gt;", "->");
     let trimmed = cleaned.trim().to_string();
     if trimmed.is_empty() {
         if triage.stage == TriageStage::Verdict {
@@ -2113,6 +2242,12 @@ mod refusal_prefix_tests {
         assert_eq!(
             sanitize_prompt_leak(wrapped.to_string(), &state),
             "Langkah buat Quote New Install adalah buka menu Quote."
+        );
+
+        let sop_tag = "Didukung SOP `<sop_chunk>` menu Asset -&gt; Suspend <think>ok</think>.";
+        assert_eq!(
+            sanitize_prompt_leak(sop_tag.to_string(), &state),
+            "Didukung SOP  menu Asset -> Suspend ok."
         );
 
         let clean = "Langkah membuat Order AO adalah buka menu Sales Order.";

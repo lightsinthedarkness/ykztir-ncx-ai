@@ -33,7 +33,8 @@ test.describe("Admin RBAC, Asset Review and Audit Hash-Chain E2E", () => {
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
 
-    // Navigate to Asset Review Queue via nav link (keeps in-memory D1 token).
+    // Navigate to Asset Review Queue via Basis SOP -> Review Aset nav links (keeps in-memory D1 token).
+    await page.getByRole("link", { name: "Basis SOP" }).click();
     await page.getByRole("link", { name: "Review Aset" }).click();
     await expect(page).toHaveURL(/\/app\/admin\/assets$/);
     await expect(page.getByRole("heading", { name: "Review Aset" })).toBeVisible();

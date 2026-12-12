@@ -377,6 +377,68 @@ pub fn contains_injection_marker(text: &str) -> bool {
     contains_any(&lower, &INJECTION_MARKERS)
 }
 
+/// Obvious non-NCX HR, GA, or office-IT out-of-scope markers that should receive an immediate
+/// polite OOS refusal during `INTERVIEW` instead of prompting for `Environment (Prod/Cons/SIT)`.
+const OBVIOUS_NON_NCX_OOS_MARKERS: [&str; 12] = [
+    "cuti",
+    "reimburse",
+    "reimbursement",
+    "kacamata",
+    "slip gaji",
+    "wi-fi",
+    "wifi kantor",
+    "parkir",
+    "ruang rapat",
+    "asuransi kesehatan",
+    "klaim kesehatan",
+    "gaji karyawan",
+];
+
+/// Domain markers indicating the user is asking about MO NCX / Siebel / Oracle operations,
+/// preventing false-positive OOS refusals if an office word appears alongside an NCX topic.
+const NCX_DOMAIN_GUARD_MARKERS: [&str; 22] = [
+    "siebel",
+    "ncx",
+    "oracle",
+    "s_order",
+    "ora-",
+    "sbl-",
+    "ebis",
+    "wibs",
+    "retail",
+    "srvrmgr",
+    "eim",
+    "ohs",
+    "workflow",
+    "quote",
+    "agreement",
+    "order ao",
+    "modify order",
+    "disconnect",
+    "suspend",
+    "resume",
+    "indihome",
+    "provisioning",
+];
+
+/// Returns `true` when the message is clearly an out-of-scope HR/GA/office-IT question
+/// unrelated to MO NCX / Siebel / Oracle operations.
+pub fn is_obvious_non_ncx_oos(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    contains_any(&lower, &OBVIOUS_NON_NCX_OOS_MARKERS)
+        && !contains_any(&lower, &NCX_DOMAIN_GUARD_MARKERS)
+}
+
+/// Returns `true` when `log_paste` carries structured Kanban card context sent by
+/// `BoardAssistantPane` (e.g. `[Konteks Kartu Kanban: ... | Kolom: ... | Jenis: ...]`).
+pub fn is_kanban_card_context(log_paste: &str) -> bool {
+    let lower = log_paste.to_ascii_lowercase();
+    lower.contains("[konteks kartu kanban:")
+        || lower.contains("kartu kanban:")
+        || (lower.contains("kolom:") && lower.contains("jenis:"))
+        || (lower.contains("judul:") && lower.contains("deskripsi:"))
+}
+
 fn classify_refusal(lower: &str) -> Option<RefusalKind> {
     if contains_any(lower, &INJECTION_MARKERS) {
         return Some(RefusalKind::Injection);

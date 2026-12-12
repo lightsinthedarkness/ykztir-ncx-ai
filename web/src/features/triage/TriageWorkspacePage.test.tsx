@@ -662,4 +662,97 @@ describe("TriageWorkspacePage", () => {
     });
     expect(screen.getByRole("button", { name: /Muat ulang/i })).toBeTruthy();
   });
+
+  it("closes all open sessions across pages with bounded concurrency", async () => {
+    const page1 = [
+      summary({ session_id: "aaaaaaaa-0000-0000-0000-000000000001" }),
+      summary({ session_id: "aaaaaaaa-0000-0000-0000-000000000002" }),
+      summary({ session_id: "aaaaaaaa-0000-0000-0000-000000000003" }),
+      summary({ session_id: "aaaaaaaa-0000-0000-0000-000000000004" }),
+    ];
+    const page2 = [
+      summary({ session_id: "aaaaaaaa-0000-0000-0000-000000000005" }),
+      summary({ session_id: "aaaaaaaa-0000-0000-0000-000000000006" }),
+    ];
+    const list = vi.mocked(api.listSessions);
+    list
+      .mockResolvedValueOnce({ items: page1, next_cursor: "cursor-page-2" })
+      .mockResolvedValueOnce({ items: page2, next_cursor: null })
+      .mockResolvedValue({ items: [], next_cursor: null });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const closedIds: string[] = [];
+    vi.mocked(api.closeSession).mockImplementation(async (id: string) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      closedIds.push(id);
+      inFlight -= 1;
+      return { session_id: id, closed_at: "2026-12-01T01:00:00Z", already_closed: false };
+    });
+
+    renderAt("/triage");
+    await screen.findByRole("button", { name: "Tutup Semua" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Tutup Semua" }));
+    fireEvent.click(screen.getByRole("button", { name: "Yakin (4)" }));
+
+    await waitFor(() => {
+      expect(closedIds).toHaveLength(6);
+    });
+    expect(maxInFlight).toBeLessThanOrEqual(3);
+    expect(new Set(closedIds)).toEqual(new Set([...page1, ...page2].map((s) => s.session_id)));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("retries 429 RATE_LIMITED during Tutup Semua and continues on partial failure", async () => {
+    const items = [
+      summary({ session_id: "bbbbbbbb-0000-0000-0000-000000000001" }),
+      summary({ session_id: "bbbbbbbb-0000-0000-0000-000000000002" }),
+      summary({ session_id: "bbbbbbbb-0000-0000-0000-000000000003" }),
+    ];
+    vi.mocked(api.listSessions)
+      .mockResolvedValueOnce({ items, next_cursor: null })
+      .mockResolvedValue({ items: [], next_cursor: null });
+
+    let rateLimitedOnce = false;
+    const succeeded: string[] = [];
+    vi.mocked(api.closeSession).mockImplementation(async (id: string) => {
+      if (id.endsWith("0001") && !rateLimitedOnce) {
+        rateLimitedOnce = true;
+        throw new ApiError({
+          status: 429,
+          code: "RATE_LIMITED",
+          message: "rate limit exceeded",
+          details: { retry_after_secs: 0.05 },
+        });
+      }
+      if (id.endsWith("0002")) {
+        throw new ApiError({
+          status: 500,
+          code: "INTERNAL",
+          message: "close failed",
+          requestId: "req-close-err",
+        });
+      }
+      succeeded.push(id);
+      return { session_id: id, closed_at: "2026-12-01T01:00:00Z", already_closed: false };
+    });
+
+    renderAt("/triage");
+    await screen.findByRole("button", { name: "Tutup Semua" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Tutup Semua" }));
+    fireEvent.click(screen.getByRole("button", { name: "Yakin (3)" }));
+
+    await waitFor(() => {
+      expect(succeeded).toHaveLength(2);
+    });
+    expect(succeeded).toContain("bbbbbbbb-0000-0000-0000-000000000001");
+    expect(succeeded).toContain("bbbbbbbb-0000-0000-0000-000000000003");
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("INTERNAL");
+    expect(alert.textContent).toContain("req-close-err");
+  });
 });

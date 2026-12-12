@@ -37,6 +37,16 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
     page,
   }) => {
     const guard = await attachSecurityGuard(page);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
 
     // 1. Login page
     await page.goto("/app/login");
@@ -87,11 +97,23 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
     ).toBeVisible();
     await expectZeroSeriousAxeViolations(page, "/app/admin/automation");
 
+    expect(consoleErrors, "Unexpected browser console errors across 9 pages").toEqual([]);
+    expect(pageErrors, "Unexpected uncaught page errors across 9 pages").toEqual([]);
     guard.assertClean();
   });
 
   test("has zero horizontal overflow at 390px and 320px viewports", async ({ page }) => {
     const guard = await attachSecurityGuard(page);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
 
     for (const width of [390, 320]) {
       await page.setViewportSize({ width, height: 844 });
@@ -130,11 +152,23 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
       await expect(page).toHaveURL(/\/app\/login/);
     }
 
+    expect(consoleErrors, "Unexpected browser console errors across 9 pages").toEqual([]);
+    expect(pageErrors, "Unexpected uncaught page errors across 9 pages").toEqual([]);
     guard.assertClean();
   });
 
   test("keyboard-only user can log in and send a triage message", async ({ page }) => {
     const guard = await attachSecurityGuard(page);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
 
     await page.goto("/app/login");
     // Username input receives initial focus on mount.
@@ -166,6 +200,8 @@ test.describe("Offline runtime, WCAG 2.2 AA axe-core, 390/320px responsive & key
     await expectZeroSeriousAxeViolations(page, "/app/triage (active session)");
 
     await closeOpenSessions(page);
+    expect(consoleErrors, "Unexpected browser console errors across 9 pages").toEqual([]);
+    expect(pageErrors, "Unexpected uncaught page errors across 9 pages").toEqual([]);
     guard.assertClean();
   });
 });

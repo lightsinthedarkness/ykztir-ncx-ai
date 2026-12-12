@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { byteLength, LOG_PASTE_MAX_BYTES } from "../../lib/api/limits";
+import { ApiError } from "../../lib/api/types";
 import type { SessionSummaryDto, SopSegment } from "../../lib/api/types";
 import { ChatComposer } from "./ChatComposer";
 import { GuidedEmptyState } from "./GuidedEmptyState";
@@ -34,6 +35,30 @@ function mergeSessions(
 const SESSION_LIMIT_NOTICE =
   "Batas sesi aktif tercapai. Tutup salah satu sesi atau klik Tutup Semua di sidebar lalu coba lagi.";
 
+const BULK_CLOSE_CONCURRENCY = 3;
+const BULK_CLOSE_MAX_RETRIES = 2;
+const BULK_CLOSE_MAX_PAGES = 20;
+
+function rateLimitDelayMs(caught: unknown): number | null {
+  if (!(caught instanceof ApiError)) {
+    return null;
+  }
+  if (caught.status !== 429 && caught.code !== "RATE_LIMITED") {
+    return null;
+  }
+  const raw = caught.details?.retry_after_secs;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return Math.min(Math.max(raw, 0.05), 65) * 1000;
+  }
+  return 1500;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 function firstMessageFromState(state: unknown): string | undefined {
   if (state === null || typeof state !== "object") {
     return undefined;
@@ -52,6 +77,7 @@ export function TriageWorkspacePage() {
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [includeClosed, setIncludeClosed] = useState(false);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [closingAll, setClosingAll] = useState(false);
   const [limitNotice, setLimitNotice] = useState<string | null>(null);
   const [sidebarFailure, setSidebarFailure] = useState<StreamFailure | null>(null);
   const [creating, setCreating] = useState(false);
@@ -60,7 +86,15 @@ export function TriageWorkspacePage() {
   const [logPaste, setLogPaste] = useState("");
   const consumedRef = useRef<string | null>(null);
   const sessionsGeneration = useRef(0);
+  const mountedRef = useRef(true);
   const logOverLimit = byteLength(logPaste) > LOG_PASTE_MAX_BYTES;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadSessions = useCallback(
     async (cursor: string | null, includeClosedValue: boolean) => {
@@ -164,22 +198,96 @@ export function TriageWorkspacePage() {
   };
 
   const closeAllOpenSessions = async () => {
-    const openIds = sessions.filter((s) => s.closed_at === null).map((s) => s.session_id);
+    if (closingAll) {
+      return;
+    }
+    const seen = new Set<string>();
+    const openIds: string[] = [];
+    for (const item of sessions) {
+      if (item.closed_at === null && !seen.has(item.session_id)) {
+        seen.add(item.session_id);
+        openIds.push(item.session_id);
+      }
+    }
     if (openIds.length === 0) {
       return;
     }
+
+    setClosingAll(true);
     setSidebarFailure(null);
+    let firstFailure: StreamFailure | null = null;
+
     try {
-      for (const id of openIds) {
-        await api.closeSession(id);
+      // Collect any open sessions beyond page 1 so "Tutup Semua" truly closes all active sessions.
+      let cursor = nextCursor;
+      let pages = 0;
+      while (cursor !== null && pages < BULK_CLOSE_MAX_PAGES && mountedRef.current) {
+        pages += 1;
+        try {
+          const page = await api.listSessions({ limit: 50, cursor, includeClosed: false });
+          for (const item of page.items) {
+            if (item.closed_at === null && !seen.has(item.session_id)) {
+              seen.add(item.session_id);
+              openIds.push(item.session_id);
+            }
+          }
+          cursor = page.next_cursor;
+        } catch (caught) {
+          firstFailure ??= toFailure(caught);
+          break;
+        }
       }
-    } catch (caught) {
-      setSidebarFailure(toFailure(caught));
-    }
-    setLimitNotice(null);
-    await loadSessions(null, includeClosed);
-    if (sessionId !== undefined && openIds.includes(sessionId)) {
-      triage.reload();
+
+      const closeOneWithRetry = async (id: string) => {
+        for (let attempt = 0; attempt <= BULK_CLOSE_MAX_RETRIES; attempt += 1) {
+          if (!mountedRef.current) {
+            return;
+          }
+          try {
+            await api.closeSession(id);
+            return;
+          } catch (caught) {
+            const delayMs = rateLimitDelayMs(caught);
+            if (delayMs !== null && attempt < BULK_CLOSE_MAX_RETRIES) {
+              await sleep(delayMs);
+              continue;
+            }
+            firstFailure ??= toFailure(caught);
+            return;
+          }
+        }
+      };
+
+      let nextIndex = 0;
+      const workerCount = Math.min(BULK_CLOSE_CONCURRENCY, openIds.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (mountedRef.current) {
+          const index = nextIndex;
+          nextIndex += 1;
+          const id = openIds[index];
+          if (id === undefined) {
+            return;
+          }
+          await closeOneWithRetry(id);
+        }
+      });
+      await Promise.all(workers);
+
+      if (!mountedRef.current) {
+        return;
+      }
+      if (firstFailure !== null) {
+        setSidebarFailure(firstFailure);
+      }
+      setLimitNotice(null);
+      await loadSessions(null, includeClosed);
+      if (sessionId !== undefined && openIds.includes(sessionId)) {
+        triage.reload();
+      }
+    } finally {
+      if (mountedRef.current) {
+        setClosingAll(false);
+      }
     }
   };
 
@@ -200,7 +308,7 @@ export function TriageWorkspacePage() {
         nextCursor={nextCursor}
         includeClosed={includeClosed}
         selectedSessionId={sessionId}
-        loading={sessionsLoading}
+        loading={sessionsLoading || closingAll}
         limitNotice={limitNotice}
         onToggleIncludeClosed={() => setIncludeClosed((previous) => !previous)}
         onLoadMore={() => void loadSessions(nextCursor, includeClosed)}

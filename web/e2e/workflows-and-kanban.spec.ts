@@ -175,7 +175,8 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
   }) => {
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
-    await page.goto("/app/admin/board");
+    await page.getByRole("link", { name: "Automation" }).click();
+    await expect(page).toHaveURL(/\/app\/admin\/board$/);
     await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
 
     const suffix = String(Date.now());
@@ -186,7 +187,7 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     await page.getByRole("button", { name: "+ Kartu Baru" }).click();
     await page.getByLabel("Judul Kartu").fill(initialTitle);
     await page.getByLabel("Deskripsi").fill("Deskripsi kartu manual E2E");
-    await page.getByLabel("Jenis").selectOption("manual");
+    await page.getByLabel("Jenis", { exact: true }).selectOption("manual");
     await page.getByLabel("Prioritas Kartu").selectOption("high");
 
     const createPromise = page.waitForResponse(
@@ -293,7 +294,8 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
   }) => {
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
-    await page.goto("/app/admin/board");
+    await page.getByRole("link", { name: "Automation" }).click();
+    await expect(page).toHaveURL(/\/app\/admin\/board$/);
     await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
 
     // UI guard: empty or whitespace-only title disables submit button; reserved kinds excluded from select
@@ -350,7 +352,8 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
   }) => {
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
-    await page.goto("/app/admin/board");
+    await page.getByRole("link", { name: "Automation" }).click();
+    await expect(page).toHaveURL(/\/app\/admin\/board$/);
     await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
 
     const autoBar = page.getByRole("region", { name: "Pemicu Cepat Otomasi" });
@@ -394,7 +397,8 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
   }) => {
     const guard = await attachSecurityGuard(page);
     await loginViaUi(page, ADMIN_CREDS);
-    await page.goto("/app/admin/board");
+    await page.getByRole("link", { name: "Automation" }).click();
+    await expect(page).toHaveURL(/\/app\/admin\/board$/);
     await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
 
     const cardTitle = "QA AI Pane Card " + String(Date.now());

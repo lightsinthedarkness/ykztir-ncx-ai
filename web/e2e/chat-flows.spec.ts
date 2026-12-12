@@ -266,6 +266,16 @@ async function loginMocked(page: Page, username: string) {
   await expect(page).toHaveURL(/\/app\/triage/);
 }
 
+async function openMockedSession(page: Page, sessionId: string) {
+  const sessionButton = page.getByRole("button", {
+    name: `Sesi ${sessionId.slice(0, 8)}`,
+    exact: true,
+  });
+  await expect(sessionButton).toBeVisible();
+  await sessionButton.click();
+  await expect(page).toHaveURL(new RegExp(`/app/triage/${sessionId}$`));
+}
+
 test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedback -> Kanban)", () => {
   test("NO_SOP_MATCH renders GapBanner and grouped SOP citations stay hidden while streaming then render on done", async ({
     page,
@@ -373,7 +383,7 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     });
 
     await loginMocked(page, "e2e_user");
-    await page.goto(`/app/triage/${state.sessionId}`);
+    await openMockedSession(page, state.sessionId);
 
     const composer = page.getByLabel("Pesan triage");
     await expect(composer).toBeVisible();
@@ -435,7 +445,7 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     });
 
     await loginMocked(page, "e2e_user");
-    await page.goto(`/app/triage/${state.sessionId}`);
+    await openMockedSession(page, state.sessionId);
 
     // Open PasteLogDrawer, fill, clear, then re-attach.
     const toggleBtn = page.getByRole("button", { name: "Buka Paste Log" });
@@ -473,7 +483,7 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
 
     await expect(stopBtn).toBeHidden();
     await expect(composer).toBeEnabled();
-    await expect(page.getByText(/Jawaban terpotong/i)).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
 
     guard.assertClean();
   });
@@ -506,15 +516,15 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
           },
         ];
         return (
-          buildSseFrame("stage", { stage: "CONFIRM" }) +
+          buildSseFrame("stage", { stage: "CONFIRM", fast_path: false, turn_index: 1 }) +
           buildSseFrame("token", { delta: "Lakukan pengecekan account lalu submit Order AO." }) +
-          buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded" })
+          buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded", partial: false })
         );
       },
     });
 
     await loginMocked(page, "e2e_admin");
-    await page.goto(`/app/triage/${state.sessionId}`);
+    await openMockedSession(page, state.sessionId);
 
     const composer = page.getByLabel("Pesan triage");
     await composer.fill("Langkah Order AO di Prod EBIS?");
@@ -535,8 +545,9 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     expect((await feedbackRespPromise).status()).toBe(200);
     await expect(page.getByText("Masukan tersimpan.")).toBeVisible();
 
-    // Navigate to Kanban board and verify the escalated card is rendered.
-    await page.goto("/app/admin/board");
+    // Navigate to Kanban board via in-app SPA nav (preserves D1 memory-only JWT) and verify escalated card.
+    await page.getByRole("link", { name: "Automation" }).click();
+    await expect(page).toHaveURL(/\/app\/admin\/board$/);
     await expect(page.getByRole("heading", { name: "Papan Kanban" })).toBeVisible();
     const backlogCol = page.locator('[data-column="backlog"]');
     await expect(backlogCol).toBeVisible();
@@ -637,7 +648,7 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     });
 
     await loginMocked(page, "e2e_user");
-    await page.goto(`/app/triage/${state.sessionId}`);
+    await openMockedSession(page, state.sessionId);
 
     const composer = page.getByLabel("Pesan triage");
     await composer.fill("Bagaimana cara membuat Order AO pada environment Prod EBIS?");
@@ -715,7 +726,7 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     });
 
     await loginMocked(page, "e2e_user");
-    await page.goto(`/app/triage/${state.sessionId}`);
+    await openMockedSession(page, state.sessionId);
 
     const typoPrompt = "jika buat qoute new instal di Prod EBIS?";
     const composer = page.getByLabel("Pesan triage");
@@ -811,7 +822,7 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     });
 
     await loginMocked(page, "e2e_user");
-    await page.goto(`/app/triage/${state.sessionId}`);
+    await openMockedSession(page, state.sessionId);
 
     const composer = page.getByLabel("Pesan triage");
     await composer.fill("Di Prod EBIS, order stuck di provisioning NCX.");
@@ -867,7 +878,7 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
     });
 
     await loginMocked(page, "e2e_user");
-    await page.goto(`/app/triage/${state.sessionId}`);
+    await openMockedSession(page, state.sessionId);
 
     const composer = page.getByLabel("Pesan triage");
 

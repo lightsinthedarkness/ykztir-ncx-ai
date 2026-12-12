@@ -3001,3 +3001,269 @@ async fn empty_message_content_without_log_paste_returns_bad_request() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+struct SequentialDocRetriever {
+    hits_by_call: Arc<std::sync::Mutex<VecDeque<sop_memory_rag::RetrievedChunk>>>,
+    queries: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl SopRetriever for SequentialDocRetriever {
+    async fn search(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+        self.queries.lock().expect("queries lock").push(req.query);
+        let hit = self
+            .hits_by_call
+            .lock()
+            .expect("hits lock")
+            .pop_front()
+            .expect("queued hit");
+        Ok(SearchResponse {
+            status: MatchStatus::Matched,
+            hits: vec![hit],
+        })
+    }
+
+    async fn find_similar_active_documents(
+        &self,
+        _caller_role: &str,
+        _title_text: &str,
+        _segment: Option<SopSegment>,
+        _limit: usize,
+    ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Regression (QA P0 #2): Negative correction with a new topic in CONFIRM ("bukan itu, maksud
+/// saya cara disconnect (DO)...") must immediately retrieve the new topic (no empty ANALYZE
+/// short-circuit) and drop stale Turn 1 assistant prose when the retrieved doc_id shifts.
+#[tokio::test]
+async fn negative_correction_in_confirm_retrieves_immediately_and_drops_stale_prose() {
+    let mut chunk_quote = chunk(vec![ASSET_ID.to_string()]);
+    chunk_quote.doc_id = "doc-quote-agreement".to_string();
+    let mut chunk_do = chunk(vec![ASSET_ID.to_string()]);
+    chunk_do.doc_id = "doc-disconnect-do".to_string();
+
+    let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let retriever = Arc::new(SequentialDocRetriever {
+        hits_by_call: Arc::new(std::sync::Mutex::new(VecDeque::from([
+            chunk_quote,
+            chunk_do,
+        ]))),
+        queries: queries.clone(),
+    });
+    let model = Arc::new(TranscriptModel::new(&[
+        "Langkah Quote & Agreement: buka menu Quote -&gt; Verify Quote.",
+        "Langkah Disconnect (DO): buka menu Asset -&gt; Disconnect Order.",
+    ]));
+    let harness = harness_with(retriever, 60_000, Some(model.clone())).await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1: Quote & Agreement -> CONFIRM (also verifies `-&gt;` sanitization).
+    let (st1, _, b1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "di prod ebis bagaimana cara buat quote dan agreement?" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let body1 = body_json(&b1);
+    assert_eq!(body1["stage"], "CONFIRM");
+    assert_eq!(
+        body1["reply"].as_str(),
+        Some("Langkah Quote & Agreement: buka menu Quote -> Verify Quote.")
+    );
+
+    // Turn 2: Negative correction with new topic -> immediate retrieval + CONFIRM + LLM answer.
+    let (st2, _, b2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bukan itu, maksud saya cara disconnect (DO) di prod ebis" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let body2 = body_json(&b2);
+    assert_eq!(
+        body2["stage"], "CONFIRM",
+        "negative correction with new topic must retrieve and advance directly to CONFIRM: {body2}"
+    );
+    assert_eq!(body2["citations"][0]["doc_id"], "doc-disconnect-do");
+    assert_eq!(
+        body2["reply"].as_str(),
+        Some("Langkah Disconnect (DO): buka menu Asset -> Disconnect Order.")
+    );
+    assert_eq!(model.calls(), 2);
+
+    // Verify Turn 1's stale Quote/Agreement assistant prose was dropped from Turn 2's LLM prompt.
+    let transcript = model.last_transcript();
+    assert!(
+        transcript
+            .iter()
+            .all(|(role, content)| !(role == "assistant" && content.contains("Verify Quote"))),
+        "stale prior-topic assistant prose must be dropped on topic shift: {transcript:?}"
+    );
+    let captured_queries = queries.lock().expect("queries").clone();
+    assert_eq!(captured_queries.len(), 2);
+    assert!(captured_queries[1]
+        .to_ascii_lowercase()
+        .contains("disconnect"));
+}
+
+/// Regression (QA P1 #3A): Obvious HR/GA/office-IT OOS questions in INTERVIEW must return an
+/// immediate polite OOS refusal instead of asking for Environment (Prod/Cons/SIT).
+#[tokio::test]
+async fn interview_obvious_oos_returns_polite_refusal_instead_of_environment_prompt() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(CountingModel {
+        calls: calls.clone(),
+    });
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    for prompt in [
+        "bagaimana cara pengajuan cuti tahunan karyawan?",
+        "prosedur reimburse kacamata dimana ya?",
+        "password wi-fi kantor lantai 3 apa?",
+    ] {
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": prompt })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = body_json(&bytes);
+        let reply = body["reply"].as_str().unwrap_or("");
+        assert!(
+            reply.contains("Tidak ada SOP aktif MO NCX yang cocok"),
+            "expected polite OOS refusal for `{prompt}`, got: {reply}"
+        );
+        assert!(
+            !reply.contains("Tinggal satu info lagi"),
+            "must not ask for missing Environment slot on OOS: {reply}"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "deterministic INTERVIEW OOS refusal must not call LLM"
+    );
+}
+
+/// Regression (QA P1 #3B): BoardAssistantPane Turn 1 sends Kanban card context in `log_paste`
+/// without specifying Environment in `content`; it must bypass the INTERVIEW Environment slot
+/// gate and immediately invoke the LLM to summarize/answer the card context.
+#[tokio::test]
+async fn board_assistant_kanban_context_bypasses_interview_environment_gate() {
+    let model = Arc::new(TranscriptModel::new(&[
+        "Ringkasan Kartu Kanban: tindak lanjut audit SOP EBIS secara manual.",
+    ]));
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::default()),
+        60_000,
+        Some(model.clone()),
+        AgentLoopConfig {
+            short_circuit_no_sop_match: true,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "content": "Ringkas konteks kartu ini dan berikan langkah tindak lanjut manual sesuai SOP.",
+            "log_paste": "[Konteks Kartu Kanban: Audit SOP EBIS | Kolom: in_progress | Jenis: manual_task | Prioritas: high | Deskripsi: Validasi revisi SOP]"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = body_json(&bytes);
+    assert_eq!(
+        body["stage"], "CONFIRM",
+        "Kanban card context must bypass INTERVIEW Environment gate: {body}"
+    );
+    assert_eq!(
+        model.calls(),
+        1,
+        "LLM must run on BoardAssistantPane Turn 1"
+    );
+    assert_eq!(
+        body["reply"].as_str(),
+        Some("Ringkasan Kartu Kanban: tindak lanjut audit SOP EBIS secara manual.")
+    );
+}
+
+/// Regression (QA P1 #4 / P2): Handover Markdown must format Segment cleanly (`EBIS`, never
+/// Rust Debug `Some(Ebis)`).
+#[tokio::test]
+async fn handover_markdown_formats_segment_cleanly_without_rust_debug_wrapper() {
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        None,
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    let (st1, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+
+    let (st2, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya, sesuai" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    let (st3, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/handover"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st3, StatusCode::CREATED);
+    let md = body_json(&bytes)["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        md.contains("- Segment: EBIS\n"),
+        "expected clean `- Segment: EBIS` in handover markdown: {md}"
+    );
+    assert!(
+        !md.contains("Some("),
+        "must never leak Rust Debug `Some(...)` in handover markdown: {md}"
+    );
+}

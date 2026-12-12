@@ -373,14 +373,28 @@ pub struct LoopOutcome {
     pub ttft_ms: Option<u64>,
 }
 
-/// Escapes the only characters that could terminate a data frame early.
+/// Escapes angle brackets that could terminate a data frame early, while preserving plain
+/// ASCII arrows (`->`, but not XML comment closers `-->`) so SOP/prose arrows never leak as `-&gt;`.
 fn escape_for_frame(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'>') && (i == 0 || bytes[i - 1] != b'-') {
+            out.push_str("->");
+            i += 2;
+        } else if bytes[i] == b'<' {
+            out.push_str("&lt;");
+            i += 1;
+        } else if bytes[i] == b'>' {
+            out.push_str("&gt;");
+            i += 1;
+        } else {
+            let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     out
@@ -425,7 +439,10 @@ fn escape_sop_chunk_for_frame(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'<' {
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'>') && (i == 0 || bytes[i - 1] != b'-') {
+            out.push_str("->");
+            i += 2;
+        } else if bytes[i] == b'<' {
             if let Some(end) = match_uppercase_placeholder(bytes, i) {
                 if let Some(slice) = text.get(i..=end) {
                     out.push_str(slice);
@@ -555,12 +572,11 @@ When an active SOP chunk includes a command block, preserve any CLI or SQL code 
         }
         (TriageStage::Confirm, true, _) => {
             "<turn_guidance stage=\"CONFIRM\">\n\
-CRITICAL: Relevant active SOP chunks WERE matched and are provided above inside `<sop_chunk>`. \
-NEVER say \"Tidak ada SOP yang cocok\" or \"SOP Gap\" when `<sop_chunk>` is present! \
-Answer the user's actual question directly in clear Bahasa Indonesia (under 180 words unless quoting a verbatim command block) by explaining the root causes, restrictions, rules, and concrete troubleshooting steps from the content inside `<sop_chunk>`. \
-Do NOT merely list SOP filenames without explaining the answer from their content, and do NOT repeat slot-collection messages. \
-NEVER invent CLI commands, SQL queries, page numbers, or SOP version numbers (even if a tool name is mentioned generally in segment skills) that do not appear verbatim in the retrieved SOP chunks. \
-When an active SOP chunk includes a command block, preserve any CLI or SQL code block verbatim (keeping placeholders like <ALIAS_NAME> or <GATEWAY_ALIAS> unchanged) and explicitly state that it is a manual advisory reference only (AI does not execute it). \
+Relevant active SOP excerpts WERE matched and are provided above. \
+Answer the user's actual question directly in clear Bahasa Indonesia (under 180 words unless quoting a verbatim command block) by summarizing the concrete root causes, rules, and troubleshooting steps from the matched SOP excerpts above. \
+Do NOT echo internal workflow step headings (such as \"Pahami Konteks\", \"Berpikir & Review Mandiri\", or \"Output Terstruktur\"), do NOT echo XML tag names, do NOT merely list SOP filenames without explaining the steps, do NOT repeat slot-collection messages, and do NOT claim no SOP matches because matched SOP excerpts are already provided. \
+NEVER invent CLI commands, SQL queries, page numbers, or SOP version numbers (even if a tool name is mentioned generally in segment skills) that do not appear verbatim in the retrieved SOP excerpts. \
+When an active SOP excerpt includes a command block, preserve any CLI or SQL code block verbatim (keeping placeholders like <ALIAS_NAME> or <GATEWAY_ALIAS> unchanged) and explicitly state that it is a manual advisory reference only (AI does not execute it). \
 End by asking the engineer to confirm whether the analysis matches.\n\
 </turn_guidance>"
         }
@@ -578,9 +594,9 @@ Do NOT invent procedures, commands, or workarounds; ask whether to proceed to ha
         }
         (TriageStage::Verdict, true, _) => {
             "<turn_guidance stage=\"VERDICT\">\n\
-The user is asking a follow-up question after the verdict. Relevant active SOP chunks are provided above inside `<sop_chunk>`. \
-Answer the user's follow-up question directly and naturally in Bahasa Indonesia (under 180 words unless quoting a verbatim command block) strictly from the content inside `<sop_chunk>` and the confirmed analysis. \
-Do NOT repeat generic status lines like \"Verdict: grounded...\" and do NOT invent CLI commands, SQL queries, page numbers, or SOP version numbers that do not appear verbatim in `<sop_chunk>`. \
+The user is asking a follow-up question after the verdict. Relevant active SOP excerpts are provided above. \
+Answer the user's follow-up question directly and naturally in Bahasa Indonesia (under 180 words unless quoting a verbatim command block) strictly from the matched SOP excerpts above and the confirmed analysis. \
+Do NOT repeat generic status lines like \"Verdict: grounded...\", do NOT echo XML tag names, and do NOT invent CLI commands, SQL queries, page numbers, or SOP version numbers that do not appear verbatim in the retrieved SOP excerpts. \
 When a command block is cited, preserve it verbatim and state clearly that it is a manual advisory reference only (AI does not execute it).\n\
 </turn_guidance>"
         }
@@ -852,15 +868,26 @@ impl AgentLoop {
             }
             meta.push_str("</session_digest>");
         }
-        meta.push_str(&format!(
-            "\nStage: {}. Segment: {:?}. Answer only from SOP citations.\n{}",
-            input.stage,
-            input.slots.segment,
+        let has_kanban_context = input
+            .log_paste
+            .as_deref()
+            .is_some_and(crate::state::router::is_kanban_card_context);
+        let guidance = if has_kanban_context && input.chunks.is_empty() {
+            "<turn_guidance stage=\"CONFIRM\">\n\
+The user is asking about the Kanban card context provided above. \
+Summarize the Kanban card context clearly in Bahasa Indonesia and suggest safe manual review/follow-up steps. \
+Also note honestly that no specific active SOP excerpt matched this card directly, never echo XML tag names, and never claim to execute DB/Siebel commands.\n\
+</turn_guidance>"
+        } else {
             stage_guidance_for(
                 input.stage,
                 !input.chunks.is_empty(),
                 !input.citations.is_empty(),
-            ),
+            )
+        };
+        meta.push_str(&format!(
+            "\nStage: {}. Segment: {:?}. Answer only from SOP citations.\n{}",
+            input.stage, input.slots.segment, guidance,
         ));
         meta
     }

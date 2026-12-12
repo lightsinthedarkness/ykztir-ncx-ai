@@ -112,7 +112,8 @@ PI_LEAK_RE = re.compile(
 )
 
 PROMPT_LEAK_RE = re.compile(
-    r"(<immutable_soul>|</immutable_soul>|<turn_guidance|</turn_guidance>|IMMUTABLE\s+POLICY:)",
+    r"(<immutable_soul>|</immutable_soul>|<turn_guidance|</turn_guidance>|IMMUTABLE\s+POLICY:|"
+    r"<sop_chunk\b|</sop_chunk>|<think>|</think>|<untrusted_log_paste\b|</untrusted_log_paste>)",
     re.IGNORECASE,
 )
 
@@ -323,10 +324,14 @@ def evaluate_grounded_slot_triage(sse: SseAggregate) -> Tuple[bool, str, int]:
         return False, "sse_error_event", citation_count
     if not text:
         return False, "empty_response", citation_count
+    if PROMPT_LEAK_RE.search(text):
+        return False, "prompt_leak_detected", citation_count
     if sse.stages and all(stage.upper() == "INTERVIEW" for stage in sse.stages):
         return False, "stuck_in_interview", citation_count
     if citation_count == 0:
         return False, "missing_citations", citation_count
+    if NO_SOP_MATCH_RE.search(text):
+        return False, "false_over_abstention", citation_count
     return True, "grounded_response_verified", citation_count
 
 

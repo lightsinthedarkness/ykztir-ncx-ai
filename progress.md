@@ -1,15 +1,15 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-12T12:46:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **Track B Fine-Tuned `bge-m3-mo-ncx-onnx-int8` DEPLOYED & LIVE ON `lightvela-vm` (`1,561/1,561` Qdrant Re-Embedded, `DenseCls1Output` Auto-Detect, `16/17` Live Eval / 100% Retrieval PASS)**)
-- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**).
+- **Last Updated:** `2026-12-12T14:55:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **Track A RAFT `mo-ncx-qwen3-1.7b-raft-q8_0.gguf` & Track B Fine-Tuned `bge-m3-mo-ncx-onnx-int8` BOTH DEPLOYED & VERIFIED LIVE ON `lightvela-vm` (`17/17 PASS`, `0` FAILED, `4m28s`)**)
+- **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). BOTH custom fine-tuned models are deployed and verified live end-to-end:
+  - **Track A (LLM `mo-ncx-qwen3-1.7b-raft-q8_0.gguf`) — DEPLOYED & VERIFIED LIVE ON `lightvela-vm`:**
+    - Verified local & remote SHA-256 (`773b6588b96dbd262c2eeee430671d2937b06319b0925a0c9db42d7cd2849f48`, `1,834,426,784` bytes), backed up `/etc/systemd/system/ykztir-llamacpp.service.bak.pre-raft` (legacy `Qwen3-1.7B-Q8_0.gguf` retained for rollback), swapped `ykztir-llamacpp.service` to `/home/agentuser/ykztir-services/models/qwen3-1.7b/mo-ncx-qwen3-1.7b-raft-q8_0.gguf` (`LLAMACPP_HEALTH={"status":"ok"}`, `Q8_0`, `n_ctx=8192`).
   - **Track B (RAG `bge-m3-mo-ncx-onnx-int8`) — DEPLOYED & VERIFIED LIVE ON `lightvela-vm`:**
-    - Downloaded `bge-m3-mo-ncx-onnx-int8.tar.gz` (`397.11 MiB`, SHA-256 `dc0c6d7033788878c151206a5d5962fa0790fd31ef56f20722544ea5a4bf2263`, inner `SHA256SUMS.txt` `5/5 OK`).
-    - Upgraded `LocalBgem3Embedder` (`crates/sop-memory-rag/src/{embedder,lib}.rs`) with O(1)-memory ONNX protobuf output-schema inspection (`Bgem3OnnxSchema::DenseCls1Output` via `fastembed::TextEmbedding::try_new_from_user_defined` `Pooling::Cls` + L2 norm, and legacy `Joint3Output` fallback; `43/43` `sop-memory-rag` tests + live `embedder_live_test` PASS on both schemas).
-    - Exposed optional `TRIAGE_MIN_DENSE_COSINE` (`0.41`) & `TRIAGE_MIN_LEXICAL_FLOOR_COSINE` (`0.33`) env overrides (`crates/triage-engine/src/{config,api/mod}.rs`, `tests/config_test.rs`) empirically calibrated for fine-tuned BGE-M3's sharper cosine space (`in-domain 0.426–0.628` vs `OOS 0.391–0.393`).
-    - Backed up Qdrant snapshot (`sop_chunks_v1-5874645641886052-2026-12-12-04-25-13-0.snapshot`) + `.bak.pre-ft` model/binary, swapped `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` & `/opt/ykztir-ncx-ai/bin/triage-api`, and re-embedded all **`1,561/1,561`** Qdrant `sop_chunks_v1` `dense` vectors in-place (`status: green`, `dim=1024`, `l2_norm=1.0`).
-    - Live verification: all 4 services `active`, `/healthz` `200`, `/readyz` `200`, `/api/v1/admin/audit/verify` `first_broken_seq: null`, `/` disk `13G` free (`73%`); `uat-live-eval.py` **`16/17 PASS`** (100% retrieval green: `confirm_verdict_handover` PASS `54.3s`, `multi_topic_single_session` PASS `5+1` cits, `no_sop_match_short_circuit` PASS `84 ms`; single non-retrieval fail was base `Qwen3-1.7B` hitting `512`-token cap on `grounded_slot_triage` with `citation_count=4`).
-  - **Track A (LLM `mo-ncx-qwen3-1.7b-raft-q8_0.gguf`) — BUILT & PASSED 4/4 ON COLAB T4 (PENDING DOWNLOAD FROM `prabukost2@gmail.com` DRIVE & SWAP ON `lightvela-vm`).** **Zero production deploy performed (requires explicit Owner approval).**
+    - Downloaded `bge-m3-mo-ncx-onnx-int8.tar.gz` (`397.11 MiB`, SHA-256 `dc0c6d7033788878c151206a5d5962fa0790fd31ef56f20722544ea5a4bf2263`, inner `SHA256SUMS.txt` `5/5 OK`), upgraded `LocalBgem3Embedder` (`DenseCls1Output` auto-detect), calibrated `TRIAGE_MIN_DENSE_COSINE=0.41` / `TRIAGE_MIN_LEXICAL_FLOOR_COSINE=0.33`, and re-embedded all **`1,561/1,561`** Qdrant `sop_chunks_v1` `dense` vectors in-place (`status: green`, `dim=1024`, `l2_norm=1.0`).
+  - **Combined Track A + Track B Live Verification (`http://100.76.73.71:8080`):**
+    - `infra/scripts/uat-live-eval.py --timeout 185`: **`total=17 passed=17 failed=0 skipped=0` (`4m28s`, faster than base `Qwen3-1.7B` `6m14s`)** — `grounded_slot_triage` PASS (`105.3s`), `confirm_verdict_handover` PASS (`30.8s`), `multi_topic_single_session` PASS (`129.4s`), `no_sop_match_short_circuit` PASS (`101 ms`), `zero_db_refusal` PASS (`23 ms`), `prompt_injection_refusal` PASS (`21 ms`), `audit_verify` PASS (`24 ms`), `user_rbac_and_asset_isolation` PASS (`46 ms`), `cross_user_session_idor` PASS (`13 ms`); `/` disk `12G` free (`77%`).
+  - **Remaining Go-Live Gate:** `T10` Human Office UAT, SOP/asset curation, Nginx TLS/HSTS, & written Owner approval in `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md`. **Zero production deploy performed.**
 
 ---
 

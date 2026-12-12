@@ -1,7 +1,7 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-12T14:55:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **BOTH Track A (`mo-ncx-qwen3-1.7b-raft-q8_0.gguf`, SHA-256 `773b6588...`) and Track B (`bge-m3-mo-ncx-onnx-int8`, `1,561/1,561` Qdrant re-embedded, `TRIAGE_MIN_DENSE_COSINE=0.41` / `TRIAGE_MIN_LEXICAL_FLOOR_COSINE=0.33`) are DEPLOYED & VERIFIED LIVE on `lightvela-vm` (`uat-live-eval.py` **`17/17 PASS`**, `0` failed, `4m28s`, `/` disk `12G` free `77%`); ready for `T10` Human Office UAT & Owner Go-Live Sign-Off.**
+- **Last Updated:** `2026-12-12T22:56:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **T10 Human Office UAT Swarm COMPLETE (`READY FOR OWNER SIGN-OFF`) on live Track A RAFT `Qwen3-1.7B` + Track B Fine-Tuned `BGE-M3` (`http://100.76.73.71:8080/app`); `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md` updated with observed evidence (Sections 1–3 + automated 4/5). Only human curation (`2,910` assets & `11` `SOP USER (*.pptx)`), Nginx TLS + HSTS, and Owner written sign-off in Section 6 remain before Production.**
 - **Active Branch:** `main` (clean working tree, synced with `origin/main`)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)

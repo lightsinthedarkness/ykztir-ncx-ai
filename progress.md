@@ -1,7 +1,7 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
-- **Last Updated:** `2026-12-12T22:56:00+07:00` (`Asia/Jakarta`)
-- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **T10 Human Office UAT Swarm COMPLETE (`READY FOR OWNER SIGN-OFF` — Track A RAFT `Qwen3-1.7B` + Track B Fine-Tuned `BGE-M3` Live on `lightvela-vm`)**)
+- **Last Updated:** `2026-12-12T23:49:00+07:00` (`Asia/Jakarta`)
+- **Active Branch:** `main` (`F0`–`F15` ALL 16/16 DONE + **T10 Human Office UAT Swarm COMPLETE (`READY FOR OWNER SIGN-OFF`) + 4 Top-Starred Strict QA/Audit Skills Installed**)
 - **Current State:** Live UAT portal active at **`http://100.76.73.71:8080/app`** (`lightvela-vm`, Tailscale-only, **100% CPU-only `llama.cpp` `b13097`**). Completed **T10 Human Office UAT Verification Swarm** against live combined Track A + Track B:
   - **Sections 1–3 Live UAT PASS:** Pre-flight `6/6` (`/healthz` `8.9ms`, `/readyz` `2.6ms`, RBAC `403`, audit chain `checked=2809` `first_broken_seq=null`); Chat Triage & SOP Grounding `6/6` (slot follow-up `11ms`, EBIS Change Data `5` cits `0` leaks, Quote follow-up `5` cits, OOS `69.8ms`, Zero-DB `7.4–34.5ms`, `log_paste` injection/benign, feedback->Kanban + handover `809` chars; non-blocking prose over-abstention note on terse PPTX `2.2b T1`); Kanban & Workflows `3/3` (quick-triggers `completed`, DAG `waiting_approval`->approve->`completed`, card lifecycle, `BoardAssistantPane` `1,575` chars).
   - **Live Browser & Smoke PASS:** Playwright 9-page Chromium audit (`10/10` live-compatible tests PASS, `0` WCAG 2.2 AA `axe-core` / CSP / console / cross-origin / 4xx-5xx), `onprem-uat-smoke.sh` `4/4` (`CHECK_QDRANT=1`), Asset Review Gate `404 -> 200 -> 404` restored cleanly, `11` `SOP USER (*.pptx)` curation table recorded in `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md`.

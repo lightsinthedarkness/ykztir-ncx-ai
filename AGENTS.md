@@ -26,7 +26,8 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
 - **Build & Verify:** `incremental-implementation` + `test-driven-development` (RED → GREEN → REFACTOR) + `observability-and-instrumentation` + `verification-before-completion`
 - **Review & Ship:** `code-review-and-quality` + `security-and-hardening` + `code-simplification` + `documentation-and-adrs`
 
-## Project Domain & ECC Skills (`.agents/skills/` — 41 Installed)
+## Project Domain & ECC Skills (`.agents/skills/` — 45 Installed)
+- **Strict QA & Test Audit Pack (Top-Starred):** `gstack-qa` (`qa`) & `gstack-qa-only` (`qa-only`) (`garrytan/gstack@aca69b8f54cc`, 143.7k★), `webapp-testing` (`anthropics/skills@c82f95bc9d46`, 207.3k★), `test-gap-audit` (`github/awesome-copilot@661f6a79af55`, 42.1k★)
 - **ECC Harness (`affaan-m/ECC` `v2.2.3`, rules at `.agents/rules/ecc/{common,rust,typescript}/`, provenance [ECC-PROVENANCE.md](.agents/ECC-PROVENANCE.md)):**
   - *Rust & DB:* `rust-patterns`, `rust-testing`, `postgres-patterns`, `database-migrations`
   - *Frontend (`web/`):* `typescript-patterns`, `react-patterns`, `react-testing`, `vite-patterns`, `e2e-testing`

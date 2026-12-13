@@ -100,19 +100,27 @@ print(
         code_cell(
             """# Cell 2 — Install FlagEmbedding, Optimum[ONNXRuntime], ONNXRuntime & Clone Repo
 import subprocess, sys
+from pathlib import Path
 
 pkgs = [
-    "FlagEmbedding>=1.3.2",
-    "optimum[onnxruntime]>=1.23.0",
-    "onnxruntime>=1.19.0",
-    "sentence-transformers>=3.0.0",
+    "FlagEmbedding>=1.3.2,<2.0.0",
+    "optimum[onnxruntime]>=1.23.0,<2.0.0",
+    "onnxruntime>=1.19.0,<2.0.0",
+    "sentence-transformers>=3.0.0,<5.0.0",
     "transformers>=4.44.0,<5.0.0",
     "datasets>=2.20.0,<4.0.0",
-    "accelerate>=0.34.0",
+    "accelerate>=0.34.0,<2.0.0",
 ]
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
 
-!git clone --depth 1 --branch main https://github.com/lightsinthedarkness/ykztir-ncx-ai.git /content/ykztir-ncx-ai || (cd /content/ykztir-ncx-ai && git pull --ff-only)
+# Set PINNED_REF ke SHA commit/tag spesifik sebelum training produksi
+PINNED_REF = "main"
+REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
+REPO_DIR = Path("/content/ykztir-ncx-ai")
+if not REPO_DIR.exists():
+    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
+subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF])
+subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"])
 """
         ),
         code_cell(
@@ -165,7 +173,7 @@ def evaluate_retrieval(model_name_or_path: str, eval_path: Path) -> dict[str, fl
                 corpus_set.append(p)
     passage_to_idx = {p: i for i, p in enumerate(corpus_set)}
 
-    model = SentenceTransformer(model_name_or_path, trust_remote_code=True)
+    model = SentenceTransformer(model_name_or_path)
     corpus_emb = model.encode(corpus_set, normalize_embeddings=True, batch_size=16, show_progress_bar=False)
     queries = [row["query"] for row in rows]
     query_emb = model.encode(queries, normalize_embeddings=True, batch_size=16, show_progress_bar=False)
@@ -256,7 +264,7 @@ if proc.returncode != 0 or not (OUTPUT_DIR / "config.json").exists():
     from sentence_transformers import SentenceTransformer, SentenceTransformerTrainer, SentenceTransformerTrainingArguments
     from sentence_transformers.losses import MultipleNegativesRankingLoss
 
-    st_model = SentenceTransformer(BASE_MODEL, trust_remote_code=True)
+    st_model = SentenceTransformer(BASE_MODEL)
     triplets = []
     for row in load_jsonl(TRAIN_JSONL):
         pos_doc = row["pos"][0]
@@ -386,11 +394,18 @@ cls_vec = outputs[0][:, 0, :]
 assert cls_vec.shape == (1, 1024), f"Unexpected embedding shape: {cls_vec.shape}"
 print(f"ONNX INT8 smoke-test OK: shape={cls_vec.shape}, norm={float(np.linalg.norm(cls_vec)):.4f}")
 
-# 4) Hitung & simpan SHA-256 manifest untuk verifikasi integritas saat deploy ke lightvela-vm
+# 4) Hitung & simpan SHA-256 manifest secara chunked untuk verifikasi integritas saat deploy ke lightvela-vm
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(chunk_size), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 sha_lines = []
 for fname in REQUIRED_FILES:
     fpath = ONNX_INT8_DIR / fname
-    digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    digest = sha256_file(fpath)
     sha_lines.append(f"{digest}  {fname}")
     print(f"SHA256 {fname}: {digest} ({fpath.stat().st_size / (1024*1024):.2f} MB)")
 
@@ -408,7 +423,7 @@ with tarfile.open(ARCHIVE_PATH, "w:gz") as tar:
         if item.is_file():
             tar.add(item, arcname=item.name)
 
-archive_sha = hashlib.sha256(ARCHIVE_PATH.read_bytes()).hexdigest()
+archive_sha = sha256_file(ARCHIVE_PATH)
 sha_file = Path("/content/bge-m3-mo-ncx-onnx-int8.tar.gz.sha256")
 sha_file.write_text(f"{archive_sha}  {ARCHIVE_PATH.name}\\n", encoding="utf-8")
 print(f"Archive siap: {ARCHIVE_PATH} ({ARCHIVE_PATH.stat().st_size / (1024*1024):.2f} MB)")

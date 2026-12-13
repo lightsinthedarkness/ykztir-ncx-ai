@@ -86,21 +86,27 @@ print(
         code_cell(
             """# Cell 2 — Install Versi Teruji Unsloth/TRL (+ vLLM khusus GPU >=22 GB) & Clone Repo
 import subprocess, sys
+from pathlib import Path
 
 # Pin versi kompatibel TRL >=0.16 agar SFTConfig/GRPOConfig stabil
 pkgs = [
-    "unsloth>=2025.4",
+    "unsloth>=2025.4,<2027.0",
     "trl>=0.16.0,<0.25.0",
     "datasets>=3.0.0,<4.0.0",
     "pyyaml>=6.0.1,<7.0.0",
 ]
 if USE_VLLM:
-    pkgs.append("vllm>=0.8.0")
+    pkgs.append("vllm>=0.8.0,<1.0.0")
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
 
 # Set PINNED_REF ke SHA commit/tag spesifik sebelum produksi jika diperlukan
 PINNED_REF = "main"
-!git clone --depth 1 --branch main https://github.com/lightsinthedarkness/ykztir-ncx-ai.git /content/ykztir-ncx-ai || (cd /content/ykztir-ncx-ai && git pull --ff-only)
+REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
+REPO_DIR = Path("/content/ykztir-ncx-ai")
+if not REPO_DIR.exists():
+    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
+subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF])
+subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"])
 """
         ),
         code_cell(

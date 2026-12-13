@@ -1,7 +1,7 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "ALL PHASES + PRE-UAT RC3 CLOSURE COMPLETE (F0-F14 100% DONE & VERIFIED on main — v1.0.0-uat-rc3 ready for office intranet UAT pilot; 100% Pure Rust backend + OpenDesign Web Portal + 0 reachable RustSec/npm CVEs + cargo-deny ok + Zero Direct DB / Zero Prod Execution)",
+  "active_phase": "F0-F15 DONE + /goal QA GO (Ready for Owner T10 Sign-Off)",
   "features": [
     {
       "id": "F0-foundation-docs",

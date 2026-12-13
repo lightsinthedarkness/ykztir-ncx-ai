@@ -800,6 +800,16 @@ impl TriageConfig {
                 ));
             }
         }
+        let defaults = sop_memory_rag::SopMemoryConfig::default();
+        let effective_dense = self.min_dense_cosine.unwrap_or(defaults.min_dense_cosine);
+        let effective_lexical = self
+            .min_lexical_floor_cosine
+            .unwrap_or(defaults.min_lexical_floor_cosine);
+        if effective_lexical > effective_dense {
+            return Err(invalid_config(
+                "TRIAGE_MIN_LEXICAL_FLOOR_COSINE must be <= TRIAGE_MIN_DENSE_COSINE",
+            ));
+        }
         for (name, endpoint) in [
             ("TRIAGE_OTLP_ENDPOINT", self.otlp_endpoint.as_deref()),
             ("TRIAGE_LANGFUSE_HOST", self.langfuse_host.as_deref()),

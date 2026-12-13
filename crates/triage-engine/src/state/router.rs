@@ -379,15 +379,17 @@ pub fn contains_injection_marker(text: &str) -> bool {
 
 /// Obvious non-NCX HR, GA, or office-IT out-of-scope markers that should receive an immediate
 /// polite OOS refusal during `INTERVIEW` instead of prompting for `Environment (Prod/Cons/SIT)`.
-const OBVIOUS_NON_NCX_OOS_MARKERS: [&str; 12] = [
+const OBVIOUS_NON_NCX_OOS_MARKERS: [&str; 14] = [
     "cuti",
     "reimburse",
     "reimbursement",
     "kacamata",
     "slip gaji",
-    "wi-fi",
+    "wi-fi kantor",
+    "password wi-fi",
     "wifi kantor",
-    "parkir",
+    "parkir kantor",
+    "klaim parkir",
     "ruang rapat",
     "asuransi kesehatan",
     "klaim kesehatan",
@@ -396,7 +398,7 @@ const OBVIOUS_NON_NCX_OOS_MARKERS: [&str; 12] = [
 
 /// Domain markers indicating the user is asking about MO NCX / Siebel / Oracle operations,
 /// preventing false-positive OOS refusals if an office word appears alongside an NCX topic.
-const NCX_DOMAIN_GUARD_MARKERS: [&str; 22] = [
+const NCX_DOMAIN_GUARD_MARKERS: [&str; 35] = [
     "siebel",
     "ncx",
     "oracle",
@@ -419,6 +421,19 @@ const NCX_DOMAIN_GUARD_MARKERS: [&str; 22] = [
     "resume",
     "indihome",
     "provisioning",
+    "order",
+    "aktivasi",
+    "asset",
+    "s_asset",
+    "s_srv_req",
+    "myir",
+    "change data",
+    "otc",
+    "termin",
+    "wms",
+    "ont",
+    "billing",
+    "account",
 ];
 
 /// Returns `true` when the message is clearly an out-of-scope HR/GA/office-IT question
@@ -430,13 +445,11 @@ pub fn is_obvious_non_ncx_oos(text: &str) -> bool {
 }
 
 /// Returns `true` when `log_paste` carries structured Kanban card context sent by
-/// `BoardAssistantPane` (e.g. `[Konteks Kartu Kanban: ... | Kolom: ... | Jenis: ...]`).
+/// `BoardAssistantPane` (requires explicit `[Konteks Kartu Kanban:` header).
 pub fn is_kanban_card_context(log_paste: &str) -> bool {
-    let lower = log_paste.to_ascii_lowercase();
-    lower.contains("[konteks kartu kanban:")
-        || lower.contains("kartu kanban:")
-        || (lower.contains("kolom:") && lower.contains("jenis:"))
-        || (lower.contains("judul:") && lower.contains("deskripsi:"))
+    log_paste
+        .to_ascii_lowercase()
+        .contains("[konteks kartu kanban:")
 }
 
 fn classify_refusal(lower: &str) -> Option<RefusalKind> {

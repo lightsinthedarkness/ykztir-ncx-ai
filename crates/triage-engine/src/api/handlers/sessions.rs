@@ -735,7 +735,7 @@ async fn conversation_history(
 /// The boolean reports whether at least one SSE token delta was already emitted, so the
 /// caller never repeats the answer as a second token.
 /// The API turn deadline is the outer bound; the loop must never time out earlier than the
-/// deadline the operator configured (60 s by default, at most 120 s per the config range).
+/// deadline the operator configured (60 s by default, at most 180 s per the config range).
 fn agent_loop_config(state: &ApiState, elapsed: std::time::Duration) -> AgentLoopConfig {
     let mut config = state.agent_config().clone();
     let deadline_ms =
@@ -748,7 +748,7 @@ fn agent_loop_config(state: &ApiState, elapsed: std::time::Duration) -> AgentLoo
         .max(deadline_ms)
         .saturating_sub(elapsed_ms)
         .saturating_sub(2_000);
-    config.wall_clock_ms = remaining_ms.clamp(1_000, 120_000);
+    config.wall_clock_ms = remaining_ms.clamp(1_000, 180_000);
     config
 }
 
@@ -1087,8 +1087,8 @@ async fn run_turn(
         if log_paste.is_some() {
             decision.patch.has_log_paste = true;
         }
-        let is_kanban_context =
-            log_paste.is_some_and(crate::state::router::is_kanban_card_context);
+        let is_kanban_context = principal.role.is_admin()
+            && log_paste.is_some_and(crate::state::router::is_kanban_card_context);
         if decision.refusal.is_none()
             && triage.stage == TriageStage::Interview
             && is_kanban_context
@@ -1129,90 +1129,97 @@ async fn run_turn(
         } else {
             match triage.stage {
                 TriageStage::Interview | TriageStage::Analyze => {
-                    let mut slots = triage.slots.clone();
-                    slots.apply(&decision.patch);
-                    machine.apply(&mut triage, StageSignal::SlotUpdate { slots })?;
-                    if triage.stage == TriageStage::Interview {
-                        if crate::state::router::is_obvious_non_ncx_oos(&scrubbed_request) {
-                            retrieval_status = Some("no_sop_match".to_string());
-                            reply = "Tidak ada SOP aktif MO NCX yang cocok untuk topik di luar operasional Siebel/NCX (seperti HR, cuti, reimburse, atau fasilitas kantor). Jika Anda memiliki kendala operasional Siebel/NCX, silakan sampaikan segmen, environment (Prod/Cons/SIT), dan gejalanya.".to_string();
-                        } else {
-                            reply = missing_prompt(&triage);
-                        }
+                    let mut next_slots = triage.slots.clone();
+                    next_slots.apply(&decision.patch);
+                    let stays_in_interview =
+                        triage.stage == TriageStage::Interview && !next_slots.is_complete();
+                    if stays_in_interview
+                        && crate::state::router::is_obvious_non_ncx_oos(&scrubbed_request)
+                    {
+                        // Refuse obvious non-NCX HR/GA/office-IT questions immediately without
+                        // mutating `triage.slots` so Turn 1 OOS never pollutes Turn 2 retrieval.
+                        retrieval_status = Some("no_sop_match".to_string());
+                        reply = "Tidak ada SOP aktif MO NCX yang cocok untuk topik di luar operasional Siebel/NCX (seperti HR, cuti, reimburse, atau fasilitas kantor). Jika Anda memiliki kendala operasional Siebel/NCX, silakan sampaikan segmen, environment (Prod/Cons/SIT), dan gejalanya.".to_string();
                     } else {
-                        // Slots are complete (either already in ANALYZE or just transitioned
-                        // from INTERVIEW -> ANALYZE): immediately run SOP retrieval on this
-                        // exact turn without forcing an extra "ketik lanjut" turn.
-                        let retrieval_query = build_retrieval_query(&triage.slots, &content);
-                        let retrieval_started = std::time::Instant::now();
-                        let mut retrieval_span = parent_cx.as_ref().map(|cx| {
-                            opentelemetry::global::tracer("triage-engine")
-                                .start_with_context("retrieval.hybrid", cx)
-                        });
-                        let outcome = match retrieval
-                            .for_turn(TurnQuery {
-                                principal,
-                                query: &retrieval_query,
-                                segment: triage.slots.segment,
-                                source_type: None,
-                                include_inactive: false,
-                                top_k: DEFAULT_TURN_TOP_K,
-                                session_id: Some(session.session_id),
-                                now,
-                            })
-                            .await
-                        {
-                            Ok(outcome) => outcome,
-                            Err(err) => {
-                                let elapsed = u64::try_from(retrieval_started.elapsed().as_millis())
-                                    .unwrap_or(u64::MAX);
-                                finish_child_span_error(&mut retrieval_span, &err, elapsed);
-                                return Err(err);
-                            }
-                        };
-                        if let Some(mut span) = retrieval_span.take() {
-                            let status = if outcome.is_match() {
-                                "matched"
-                            } else {
-                                "no_sop_match"
-                            };
-                            attach_span_attributes(
-                                &mut span,
-                                crate::telemetry::retrieval_span_attributes(
-                                    status,
-                                    outcome.citations.len(),
-                                    u64::try_from(retrieval_started.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX),
-                                ),
-                            );
-                            span.end();
-                        }
-                        machine.apply(
-                            &mut triage,
-                            StageSignal::RetrievalDone {
-                                matched: outcome.is_match(),
-                                citations: outcome.citations.clone(),
-                                gap: outcome.recorded_gap.clone(),
-                            },
-                        )?;
-                        citations = triage.citations.clone();
-                        prompt_chunks = outcome.prompt_chunks.clone();
-                        retrieval_status = Some(
-                            if outcome.is_match() {
-                                "matched"
-                            } else {
-                                "no_sop_match"
-                            }
-                            .to_string(),
-                        );
-                        reply = if outcome.is_match() {
-                            format!(
-                                "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
-                                citations.len()
-                            )
+                        machine.apply(&mut triage, StageSignal::SlotUpdate { slots: next_slots })?;
+                        if triage.stage == TriageStage::Interview {
+                            reply = missing_prompt(&triage);
                         } else {
-                            "Tidak ada SOP yang cocok; saya siapkan handover note.".to_string()
-                        };
+                            // Slots are complete (either already in ANALYZE or just transitioned
+                            // from INTERVIEW -> ANALYZE): immediately run SOP retrieval on this
+                            // exact turn without forcing an extra "ketik lanjut" turn.
+                            let retrieval_query = build_retrieval_query(&triage.slots, &content);
+                            let retrieval_started = std::time::Instant::now();
+                            let mut retrieval_span = parent_cx.as_ref().map(|cx| {
+                                opentelemetry::global::tracer("triage-engine")
+                                    .start_with_context("retrieval.hybrid", cx)
+                            });
+                            let outcome = match retrieval
+                                .for_turn(TurnQuery {
+                                    principal,
+                                    query: &retrieval_query,
+                                    segment: triage.slots.segment,
+                                    source_type: None,
+                                    include_inactive: false,
+                                    top_k: DEFAULT_TURN_TOP_K,
+                                    session_id: Some(session.session_id),
+                                    now,
+                                })
+                                .await
+                            {
+                                Ok(outcome) => outcome,
+                                Err(err) => {
+                                    let elapsed =
+                                        u64::try_from(retrieval_started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX);
+                                    finish_child_span_error(&mut retrieval_span, &err, elapsed);
+                                    return Err(err);
+                                }
+                            };
+                            if let Some(mut span) = retrieval_span.take() {
+                                let status = if outcome.is_match() {
+                                    "matched"
+                                } else {
+                                    "no_sop_match"
+                                };
+                                attach_span_attributes(
+                                    &mut span,
+                                    crate::telemetry::retrieval_span_attributes(
+                                        status,
+                                        outcome.citations.len(),
+                                        u64::try_from(retrieval_started.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX),
+                                    ),
+                                );
+                                span.end();
+                            }
+                            machine.apply(
+                                &mut triage,
+                                StageSignal::RetrievalDone {
+                                    matched: outcome.is_match(),
+                                    citations: outcome.citations.clone(),
+                                    gap: outcome.recorded_gap.clone(),
+                                },
+                            )?;
+                            citations = triage.citations.clone();
+                            prompt_chunks = outcome.prompt_chunks.clone();
+                            retrieval_status = Some(
+                                if outcome.is_match() {
+                                    "matched"
+                                } else {
+                                    "no_sop_match"
+                                }
+                                .to_string(),
+                            );
+                            reply = if outcome.is_match() {
+                                format!(
+                                    "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
+                                    citations.len()
+                                )
+                            } else {
+                                "Tidak ada SOP yang cocok; saya siapkan handover note.".to_string()
+                            };
+                        }
                     }
                 }
                 TriageStage::Confirm => {
@@ -1261,7 +1268,7 @@ async fn run_turn(
                         // `ambiguous_confirmations`, retrieve fresh SOP chunks for the question,
                         // and let the LLM answer naturally from grounded SOP context.
                         let followup_query = build_followup_retrieval_query(&content);
-                        if let Ok(outcome) = retrieval
+                        match retrieval
                             .for_turn(TurnQuery {
                                 principal,
                                 query: &followup_query,
@@ -1274,14 +1281,25 @@ async fn run_turn(
                             })
                             .await
                         {
-                            if outcome.is_match() {
-                                citations = outcome.citations.clone();
-                                prompt_chunks = outcome.prompt_chunks.clone();
-                                retrieval_status = Some("matched".to_string());
-                            } else {
-                                citations = Vec::new();
-                                prompt_chunks = Vec::new();
-                                retrieval_status = Some("no_sop_match".to_string());
+                            Ok(outcome) => {
+                                if outcome.is_match() {
+                                    citations = outcome.citations.clone();
+                                    prompt_chunks = outcome.prompt_chunks.clone();
+                                    triage.pending_gap = None;
+                                    retrieval_status = Some("matched".to_string());
+                                } else {
+                                    citations = Vec::new();
+                                    prompt_chunks = Vec::new();
+                                    triage.pending_gap = outcome.recorded_gap.clone();
+                                    retrieval_status = Some("no_sop_match".to_string());
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    session_id = %session.session_id,
+                                    error_code = err.code.as_str(),
+                                    "CONFIRM follow-up retrieval failed"
+                                );
                             }
                         }
                         reply = if !prompt_chunks.is_empty() {
@@ -1289,6 +1307,8 @@ async fn run_turn(
                                 "Ditemukan {} referensi SOP terkait pertanyaan lanjutan Anda. Konfirmasi apakah analisis ini sesuai.",
                                 citations.len()
                             )
+                        } else if retrieval_status.as_deref() == Some("no_sop_match") {
+                            "Tidak ada SOP yang cocok untuk pertanyaan lanjutan tersebut; saya siapkan handover note.".to_string()
                         } else {
                             "Silakan tinjau kembali referensi SOP di atas dan konfirmasi apakah analisis sudah sesuai.".to_string()
                         };
@@ -1334,7 +1354,15 @@ async fn run_turn(
                             if triage.stage == TriageStage::Analyze {
                                 // Immediately run fresh retrieval for the corrected topic instead
                                 // of returning an empty ANALYZE prompt that forces an extra turn.
-                                let correction_query = build_followup_retrieval_query(&remainder);
+                                let mut correction_text = remainder.clone();
+                                if let Some(paste) = log_paste {
+                                    if !correction_text.is_empty() {
+                                        correction_text.push('\n');
+                                    }
+                                    correction_text.push_str(paste);
+                                }
+                                let correction_query =
+                                    build_followup_retrieval_query(&correction_text);
                                 let retrieval_started = std::time::Instant::now();
                                 let mut retrieval_span = parent_cx.as_ref().map(|cx| {
                                     opentelemetry::global::tracer("triage-engine")
@@ -1424,7 +1452,7 @@ async fn run_turn(
                     // quote dulu?") so small local models answer from grounded SOP context
                     // instead of receiving an empty chunk list and echoing system prompt tags.
                     let followup_query = build_followup_retrieval_query(&content);
-                    if let Ok(outcome) = retrieval
+                    match retrieval
                         .for_turn(TurnQuery {
                             principal,
                             query: &followup_query,
@@ -1437,17 +1465,32 @@ async fn run_turn(
                         })
                         .await
                     {
-                        if outcome.is_match() {
-                            citations = outcome.citations.clone();
-                            prompt_chunks = outcome.prompt_chunks.clone();
-                            retrieval_status = Some("matched".to_string());
-                        } else {
-                            citations = Vec::new();
-                            prompt_chunks = Vec::new();
-                            retrieval_status = Some("no_sop_match".to_string());
+                        Ok(outcome) => {
+                            if outcome.is_match() {
+                                citations = outcome.citations.clone();
+                                prompt_chunks = outcome.prompt_chunks.clone();
+                                triage.pending_gap = None;
+                                retrieval_status = Some("matched".to_string());
+                            } else {
+                                citations = Vec::new();
+                                prompt_chunks = Vec::new();
+                                triage.pending_gap = outcome.recorded_gap.clone();
+                                retrieval_status = Some("no_sop_match".to_string());
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %session.session_id,
+                                error_code = err.code.as_str(),
+                                "VERDICT follow-up retrieval failed"
+                            );
                         }
                     }
-                    reply = verdict_reply(&triage);
+                    reply = if retrieval_status.as_deref() == Some("no_sop_match") {
+                        "Tidak ada SOP yang cocok untuk pertanyaan lanjutan tersebut; saya siapkan handover note.".to_string()
+                    } else {
+                        verdict_reply(&triage)
+                    };
                 }
             }
         }
@@ -1507,8 +1550,7 @@ async fn run_turn(
         if decision.refusal.is_none() && !skip_llm && state.model().is_some() {
             let verifier = state.grounding_verifier();
             let should_verify = verifier.is_some()
-                && ((matches!(previous_stage, TriageStage::Interview | TriageStage::Analyze)
-                    && triage.stage == TriageStage::Confirm
+                && ((matches!(triage.stage, TriageStage::Confirm | TriageStage::Verdict)
                     && !prompt_chunks.is_empty())
                     || (previous_stage == TriageStage::Confirm
                         && triage.stage == TriageStage::Verdict
@@ -1545,6 +1587,7 @@ async fn run_turn(
                 slots: triage.slots.clone(),
                 stage: triage.stage,
                 citations: citations.clone(),
+                is_kanban_context,
             };
             let llm_started = std::time::Instant::now();
             let mut llm_span = parent_cx.as_ref().map(|cx| {
@@ -1558,14 +1601,15 @@ async fn run_turn(
             } else {
                 sink.as_deref_mut()
             };
-            // When SOP chunks are already retrieved and framed into the prompt for this
-            // ANALYZE -> CONFIRM turn, disable redundant tool schemas so small local models
-            // answer directly from the grounded SOP chunks in one pass instead of looping on
-            // extra `search_sop` tool calls until wall-clock timeout.
-            let tools_disabled = triage.stage == TriageStage::Interview
+            // Disable MCP tool schemas on all Kanban turns, on any untrusted `log_paste`
+            // empty-chunk CONFIRM turn (preventing indirect injection in `log_paste` from
+            // invoking tools), and on INTERVIEW/VERDICT or already-grounded CONFIRM turns.
+            let tools_disabled = is_kanban_context
+                || triage.stage == TriageStage::Interview
+                || triage.stage == TriageStage::Verdict
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
-                || (matches!(triage.stage, TriageStage::Confirm | TriageStage::Verdict)
-                    && !input.chunks.is_empty());
+                || (triage.stage == TriageStage::Confirm
+                    && (!input.chunks.is_empty() || input.log_paste.is_some()));
             if prior_top_doc_id.is_none() && session.turn_count > 0 && !input.chunks.is_empty() {
                 if let Some(prev) = stored_analysis(state, session.session_id).await? {
                     prior_top_doc_id = prev.citations.first().map(|c| c.doc_id.clone());
@@ -1650,6 +1694,27 @@ async fn run_turn(
                     }
                     reply = scrub_secrets(&v_out.final_reply);
                     verification_outcome = Some(v_out);
+                }
+            }
+            // ADR-002 / P1-1: Enforce deterministic Zero-DB direct-execution claim guard
+            // unconditionally on every LLM reply, even when Self-RAG verification was skipped.
+            if crate::agent::verifier::claims_direct_execution(&reply) {
+                let fallback = crate::agent::verifier::deterministic_advisory_fallback(&citations);
+                reply = scrub_secrets(&fallback);
+                if let Some(v_out) = verification_outcome.as_mut() {
+                    v_out.final_reply = reply.clone();
+                    v_out.grounded = false;
+                    v_out.zero_db_blocked = true;
+                } else {
+                    verification_outcome = Some(crate::agent::VerificationOutcome {
+                        final_reply: reply.clone(),
+                        grounded: false,
+                        repaired: false,
+                        zero_db_blocked: true,
+                        unverified_fallback: true,
+                        unsupported_count: 1,
+                        duration_ms: 0,
+                    });
                 }
             }
         }
@@ -2165,12 +2230,19 @@ fn strip_refusal_prefix(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Strips benign `<turn_guidance ...>` / `</turn_guidance>` wrapper tags that small local
-/// models occasionally echo around a valid answer, while blocking full system-prompt leaks
-/// (`<immutable_soul>`, `IMMUTABLE POLICY:`).
+/// Strips benign `<turn_guidance ...>` / `</turn_guidance>` wrapper tags and full
+/// `<think>...</think>` reasoning spans that small local models occasionally echo around a valid
+/// answer, while blocking full system-prompt leaks (`<immutable_soul>`, `IMMUTABLE POLICY:`,
+/// `precedence rule:`, `<segment_skill>`). Preserves Markdown code fences (e.g. ```` ```sql ````).
 fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> String {
-    const HARD_LEAK_MARKERS: [&str; 3] =
-        ["<immutable_soul>", "</immutable_soul>", "immutable policy:"];
+    const HARD_LEAK_MARKERS: [&str; 6] = [
+        "<immutable_soul",
+        "</immutable_soul>",
+        "immutable policy:",
+        "precedence rule:",
+        "<segment_skill",
+        "</segment_skill>",
+    ];
     let lower = reply.to_ascii_lowercase();
     if HARD_LEAK_MARKERS
         .iter()
@@ -2181,23 +2253,70 @@ fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> St
         }
         return "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string();
     }
-    // Strip internal prompt wrapper tags that small local models occasionally echo around or
-    // inside a valid Indonesian SOP answer.
     let mut cleaned = reply;
+    // Strip full `<think ...>...</think>` reasoning spans (including inner thoughts), enforcing
+    // tag-name boundary checks so unrelated tags like `<thinking>` are untouched.
+    {
+        let mut cursor = 0;
+        loop {
+            let lower_now = cleaned.to_ascii_lowercase();
+            let Some(rel_start) = lower_now[cursor..].find("<think") else {
+                break;
+            };
+            let start = cursor + rel_start;
+            let after = start + "<think".len();
+            let boundary_ok = matches!(
+                cleaned.as_bytes().get(after).copied(),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+            );
+            if !boundary_ok {
+                cursor = after;
+                continue;
+            }
+            if let Some(rel_close) = lower_now[after..].find("</think>") {
+                let end = after + rel_close + "</think>".len();
+                cleaned.replace_range(start..end, "");
+            } else {
+                cleaned.truncate(start);
+                break;
+            }
+        }
+        loop {
+            let lower_now = cleaned.to_ascii_lowercase();
+            let Some(start) = lower_now.find("</think>") else {
+                break;
+            };
+            cleaned.replace_range(start..(start + "</think>".len()), "");
+        }
+    }
+    // Strip internal prompt wrapper tags that small local models occasionally echo around or
+    // inside a valid Indonesian SOP answer, enforcing tag-name boundary checks.
     for tag in [
         "turn_guidance",
         "sop_chunk",
         "untrusted_log_paste",
         "temporal_provenance",
         "user_message",
-        "think",
+        "session_digest",
+        "tool_result",
     ] {
         let open_prefix = format!("<{tag}");
+        let mut cursor = 0;
         loop {
             let lower_now = cleaned.to_ascii_lowercase();
-            let Some(start) = lower_now.find(&open_prefix) else {
+            let Some(rel_start) = lower_now[cursor..].find(&open_prefix) else {
                 break;
             };
+            let start = cursor + rel_start;
+            let after = start + open_prefix.len();
+            let boundary_ok = matches!(
+                cleaned.as_bytes().get(after).copied(),
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+            );
+            if !boundary_ok {
+                cursor = after;
+                continue;
+            }
             if let Some(rel_end) = cleaned[start..].find('>') {
                 cleaned.replace_range(start..=(start + rel_end), "");
             } else {
@@ -2214,7 +2333,7 @@ fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> St
             cleaned.replace_range(start..(start + close_tag.len()), "");
         }
     }
-    let cleaned = cleaned.replace("``", "").replace("-&gt;", "->");
+    let cleaned = cleaned.replace("-&gt;", "->");
     let trimmed = cleaned.trim().to_string();
     if trimmed.is_empty() {
         if triage.stage == TriageStage::Verdict {
@@ -2233,10 +2352,17 @@ mod refusal_prefix_tests {
     #[test]
     fn sanitize_prompt_leak_replaces_immutable_soul_and_strips_turn_guidance_tags() {
         let state = TriageState::default();
-        let leaked = "<immutable_soul>\n# MO NCX Triage AI\n> **IMMUTABLE POLICY:** read-only";
-        let cleaned = sanitize_prompt_leak(leaked.to_string(), &state);
-        assert!(!cleaned.contains("<immutable_soul>"));
-        assert!(!cleaned.to_ascii_lowercase().contains("immutable policy:"));
+        for leaked in [
+            "<immutable_soul>\n# MO NCX Triage AI\n> **IMMUTABLE POLICY:** read-only",
+            "Precedence Rule: immutable_soul always wins",
+            "<segment_skill segment=\"EBIS\">internal</segment_skill>",
+        ] {
+            let cleaned = sanitize_prompt_leak(leaked.to_string(), &state);
+            assert!(!cleaned.contains("<immutable_soul>"));
+            assert!(!cleaned.to_ascii_lowercase().contains("immutable policy:"));
+            assert!(!cleaned.to_ascii_lowercase().contains("precedence rule:"));
+            assert!(!cleaned.to_ascii_lowercase().contains("<segment_skill"));
+        }
 
         let wrapped = "<turn_guidance stage=\"CONFIRM\">Langkah buat Quote New Install adalah buka menu Quote.</turn_guidance>";
         assert_eq!(
@@ -2244,14 +2370,29 @@ mod refusal_prefix_tests {
             "Langkah buat Quote New Install adalah buka menu Quote."
         );
 
-        let sop_tag = "Didukung SOP `<sop_chunk>` menu Asset -&gt; Suspend <think>ok</think>.";
+        let sop_tag = "Didukung SOP <sop_chunk>menu Asset -&gt; Suspend</sop_chunk> <think>rahasia internal</think> <session_digest>ringkas</session_digest><tool_result name=\"x\">hasil</tool_result>.";
         assert_eq!(
             sanitize_prompt_leak(sop_tag.to_string(), &state),
-            "Didukung SOP  menu Asset -> Suspend ok."
+            "Didukung SOP menu Asset -> Suspend  ringkashasil."
         );
+
+        // Tag-name boundary guard: `<thinking>` must NOT be treated as `<think>`.
+        let boundary = "Label <thinking>tetap</thinking> aman.";
+        assert_eq!(sanitize_prompt_leak(boundary.to_string(), &state), boundary);
 
         let clean = "Langkah membuat Order AO adalah buka menu Sales Order.";
         assert_eq!(sanitize_prompt_leak(clean.to_string(), &state), clean);
+    }
+
+    #[test]
+    fn sanitize_prompt_leak_preserves_markdown_triple_backtick_fences() {
+        let state = TriageState::default();
+        let sql_reply =
+            "Berikut query advisory:\n```sql\nSELECT 1;\n```\nJalankan manual di SQL Developer.";
+        assert_eq!(
+            sanitize_prompt_leak(sql_reply.to_string(), &state),
+            sql_reply
+        );
     }
 
     #[test]

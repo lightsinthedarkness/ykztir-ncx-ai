@@ -95,6 +95,8 @@ pub struct TurnInput {
     pub slots: TriageSlots,
     pub stage: TriageStage,
     pub citations: Vec<Citation>,
+    /// True only when an authenticated `admin_sop` caller supplies structured Kanban card context.
+    pub is_kanban_context: bool,
 }
 
 impl TurnInput {
@@ -107,6 +109,7 @@ impl TurnInput {
             slots: TriageSlots::default(),
             stage,
             citations: Vec::new(),
+            is_kanban_context: false,
         }
     }
 }
@@ -148,10 +151,159 @@ enum ForwardPhase {
     Held,
 }
 
-/// Forwards streamed deltas through the secret scrubber, but only once the reply can no
-/// longer become a tool call: a partial tool-call payload must never reach the user.
+/// Characters kept buffered in the streaming sanitizer so split hard-leak markers
+/// (`</immutable_soul>`, `immutable policy:`, `precedence rule:`, `</untrusted_log_paste>`)
+/// and `-&gt;` entities are never emitted raw across SSE token boundaries.
+const STREAM_FILTER_HOLD_CHARS: usize = 24;
+const STREAM_UNCLOSED_TAG_MAX_BYTES: usize = 256;
+
+const STREAM_HARD_LEAK_MARKERS: [&str; 6] = [
+    "<immutable_soul",
+    "</immutable_soul>",
+    "immutable policy:",
+    "precedence rule:",
+    "<segment_skill",
+    "</segment_skill>",
+];
+
+const STREAM_STRIP_TAGS: [&str; 7] = [
+    "turn_guidance",
+    "sop_chunk",
+    "untrusted_log_paste",
+    "temporal_provenance",
+    "user_message",
+    "session_digest",
+    "tool_result",
+];
+
+fn strip_complete_internal_tags(buf: &mut String) {
+    for tag in STREAM_STRIP_TAGS {
+        let open_prefix = format!("<{tag}");
+        let mut cursor = 0;
+        loop {
+            let lower_now = buf.to_ascii_lowercase();
+            let Some(rel_start) = lower_now[cursor..].find(&open_prefix) else {
+                break;
+            };
+            let start = cursor + rel_start;
+            let after = start + open_prefix.len();
+            let next_byte = buf.as_bytes().get(after).copied();
+            let boundary_ok = matches!(next_byte, Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r'));
+            if !boundary_ok {
+                cursor = after;
+                continue;
+            }
+            if let Some(rel_end) = buf[start..].find('>') {
+                buf.replace_range(start..=(start + rel_end), "");
+            } else {
+                // Incomplete tag; wait for more bytes before deciding.
+                break;
+            }
+        }
+        let close_tag = format!("</{tag}>");
+        loop {
+            let lower_now = buf.to_ascii_lowercase();
+            let Some(start) = lower_now.find(&close_tag) else {
+                break;
+            };
+            buf.replace_range(start..(start + close_tag.len()), "");
+        }
+    }
+}
+
+struct StreamPromptFilter {
+    buf: String,
+    leak_blocked: bool,
+}
+
+impl StreamPromptFilter {
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            leak_blocked: false,
+        }
+    }
+
+    fn push(&mut self, delta: &str) -> String {
+        if self.leak_blocked || delta.is_empty() {
+            return String::new();
+        }
+        self.buf.push_str(delta);
+        self.drain(false)
+    }
+
+    fn finish(&mut self) -> String {
+        if self.leak_blocked {
+            self.buf.clear();
+            return String::new();
+        }
+        self.drain(true)
+    }
+
+    fn drain(&mut self, flush_all: bool) -> String {
+        if self.buf.contains("-&gt;") {
+            self.buf = self.buf.replace("-&gt;", "->");
+        }
+        strip_complete_internal_tags(&mut self.buf);
+        let lower = self.buf.to_ascii_lowercase();
+        if STREAM_HARD_LEAK_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            self.leak_blocked = true;
+            self.buf.clear();
+            return String::new();
+        }
+        if flush_all {
+            // Strip any dangling unclosed internal open tag at EOF.
+            for tag in STREAM_STRIP_TAGS {
+                let open_prefix = format!("<{tag}");
+                let lower_now = self.buf.to_ascii_lowercase();
+                if let Some(start) = lower_now.find(&open_prefix) {
+                    let after = start + open_prefix.len();
+                    let next_byte = self.buf.as_bytes().get(after).copied();
+                    if matches!(
+                        next_byte,
+                        None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
+                    ) && !self.buf[start..].contains('>')
+                    {
+                        self.buf.truncate(start);
+                    }
+                }
+            }
+            return std::mem::take(&mut self.buf);
+        }
+        let chars = self.buf.chars().count();
+        if chars <= STREAM_FILTER_HOLD_CHARS {
+            return String::new();
+        }
+        let cut_chars = chars - STREAM_FILTER_HOLD_CHARS;
+        let mut byte_cut = 0;
+        for (count, (index, _)) in self.buf.char_indices().enumerate() {
+            if count == cut_chars {
+                byte_cut = index;
+                break;
+            }
+        }
+        if let Some(last_lt) = self.buf.rfind('<') {
+            if !self.buf[last_lt..].contains('>')
+                && self.buf.len().saturating_sub(last_lt) <= STREAM_UNCLOSED_TAG_MAX_BYTES
+            {
+                byte_cut = byte_cut.min(last_lt);
+            }
+        }
+        if byte_cut == 0 {
+            return String::new();
+        }
+        self.buf.drain(..byte_cut).collect()
+    }
+}
+
+/// Forwards streamed deltas through the prompt-leak filter and secret scrubber, but only once
+/// the reply can no longer become a tool call: a partial tool-call payload must never reach the user.
 struct TokenForwarder<'a> {
     sink: &'a mut dyn TokenSink,
+    prompt_filter: StreamPromptFilter,
     scrubber: SecretStreamScrubber,
     held: String,
     phase: ForwardPhase,
@@ -161,6 +313,7 @@ impl<'a> TokenForwarder<'a> {
     fn new(sink: &'a mut dyn TokenSink) -> Self {
         Self {
             sink,
+            prompt_filter: StreamPromptFilter::new(),
             scrubber: SecretStreamScrubber::new(),
             held: String::new(),
             phase: ForwardPhase::Undecided,
@@ -193,8 +346,15 @@ impl<'a> TokenForwarder<'a> {
             let held = std::mem::take(&mut self.held);
             self.forward_text(&held).await;
         }
+        let filtered_tail = self.prompt_filter.finish();
+        if !filtered_tail.is_empty() {
+            let safe = self.scrubber.push(&filtered_tail);
+            if !safe.is_empty() {
+                self.sink.emit(&safe).await;
+            }
+        }
         let rest = self.scrubber.finish();
-        if !rest.is_empty() {
+        if !rest.is_empty() && !self.prompt_filter.leak_blocked {
             self.sink.emit(&rest).await;
         }
     }
@@ -203,7 +363,11 @@ impl<'a> TokenForwarder<'a> {
         if text.is_empty() {
             return;
         }
-        let safe = self.scrubber.push(text);
+        let filtered = self.prompt_filter.push(text);
+        if filtered.is_empty() {
+            return;
+        }
+        let safe = self.scrubber.push(&filtered);
         if !safe.is_empty() {
             self.sink.emit(&safe).await;
         }
@@ -468,7 +632,7 @@ fn escape_sop_chunk_for_frame(text: &str) -> String {
 
 /// Reserved uppercase tag names that must always be XML-escaped even inside `<sop_chunk>`
 /// so an SOP document can never spoof frame/control/HTML delimiters to a local LLM.
-const RESERVED_UPPERCASE_TAGS: [&[u8]; 17] = [
+const RESERVED_UPPERCASE_TAGS: [&[u8]; 32] = [
     b"SYSTEM",
     b"TOOL",
     b"TOOL_CALL",
@@ -486,6 +650,21 @@ const RESERVED_UPPERCASE_TAGS: [&[u8]; 17] = [
     b"SCRIPT",
     b"IFRAME",
     b"STYLE",
+    b"INSTRUCTION",
+    b"INSTRUCTIONS",
+    b"POLICY",
+    b"OVERRIDE",
+    b"ASSISTANT",
+    b"DEVELOPER",
+    b"ADMIN",
+    b"PROMPT",
+    b"RULE",
+    b"RULES",
+    b"COMMAND",
+    b"ROLE",
+    b"CONTEXT",
+    b"MEMORY",
+    b"OUTPUT",
 ];
 
 fn match_uppercase_placeholder(bytes: &[u8], start: usize) -> Option<usize> {
@@ -868,11 +1047,7 @@ impl AgentLoop {
             }
             meta.push_str("</session_digest>");
         }
-        let has_kanban_context = input
-            .log_paste
-            .as_deref()
-            .is_some_and(crate::state::router::is_kanban_card_context);
-        let guidance = if has_kanban_context && input.chunks.is_empty() {
+        let guidance = if input.is_kanban_context && input.chunks.is_empty() {
             "<turn_guidance stage=\"CONFIRM\">\n\
 The user is asking about the Kanban card context provided above. \
 Summarize the Kanban card context clearly in Bahasa Indonesia and suggest safe manual review/follow-up steps. \

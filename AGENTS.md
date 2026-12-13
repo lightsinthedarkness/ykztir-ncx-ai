@@ -43,7 +43,7 @@ Read `CONSTRAINTS.md` before writing code. Do not weaken it to make a change pas
 - **Shared Core & Fixtures:** `crates/sop-core` (`serde`, `schemars`, `chrono`, `sha2`, `thiserror`) + `crates/sop-test-support`
 - **Module 1 (`crates/sop-ingestion`):** `zip`, `quick-xml`, `calamine`, `pdf-extract`/`lopdf`, `image`, `encoding_rs`, `ocrs`/`rten` (pure-Rust OCR), `reqwest`, `clap`
 - **Module 2 (`crates/sop-memory-rag`):** `qdrant-client` (`1.20.0`), `fastembed` (`7.8.0` `rustls-tls`, offline local-disk), `moka` (`0.12`), `uuid`, `tracing` *(tanpa `rig-qdrant`; `SopRetriever` dibungkus langsung oleh `rig-core` di Modul #3)*
-- **Module 3 (`crates/triage-engine`):** `axum`, `tokio`, `rig-core` (`0.47.1`), `rmcp` (`1.4.0`), `sqlx`, `tokenizers` (`0.23`), `moka` (`0.12`), `jsonwebtoken`, `argon2`, `opentelemetry-otlp` *(termasuk binary `triage-api` & `triage-automation`)*
+- **Module 3 (`crates/triage-engine`):** `axum`, `tokio`, `rig-core` (`0.47.1`), `rmcp` (`1.4.0`), `sqlx`, `tokenizers` (`0.23`), `moka` (`0.12`), `jsonwebtoken`, `argon2`, `opentelemetry-otlp` *(termasuk binary `triage-api`, `triage-automation`, & `triage-mcp`)*
 - **Loop 2 Eval (`crates/hermes-eval`):** `hermes-eval-daemon` — continuous evaluation, LLM skill synthesizer, anonymized golden regression case drafter, & isolated `git worktree` proposal branches (tanpa `TRIAGE_JWT_SECRET`)
 
 ## Verification Commands

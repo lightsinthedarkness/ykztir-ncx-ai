@@ -136,7 +136,7 @@ pub async fn run_api() -> Result<(), TriageError> {
         config.rate_limit.clone(),
         audit.clone(),
     );
-    let (retriever, vector_store) = build_retrieval_stack()?;
+    let (retriever, vector_store) = build_retrieval_stack_for_config(&config)?;
     // P0-1: Bootstrap Qdrant collection idempotently on startup so fresh UAT volumes
     // pass `/readyz` and first ingest immediately.
     vector_store.ensure_collection().await.map_err(|err| {
@@ -462,12 +462,54 @@ fn hybrid_retriever<E: DenseEmbedder + 'static, R: Reranker + 'static>(
         .map_err(|_| config_invalid("failed to build the hybrid retriever"))
 }
 
+/// Resolves `SopMemoryConfig` cosine thresholds from optional operator overrides.
+///
+/// Validates `min_lexical_floor_cosine <= min_dense_cosine`, and when `min_dense_cosine` is
+/// explicitly lowered below the default (`0.55`), shifts `min_domain_pack_dense_cosine` and
+/// `min_domain_pack_lexical_floor_cosine` down by the same delta (clamped `>= base`) so
+/// `DomainPack` is not starved at `0.68`/`0.60`.
+pub(crate) fn resolve_memory_thresholds(
+    override_dense: Option<f32>,
+    override_lexical_floor: Option<f32>,
+) -> Result<(f32, f32, f32, f32), TriageError> {
+    let defaults = SopMemoryConfig::default();
+    let min_dense_cosine = override_dense.unwrap_or(defaults.min_dense_cosine);
+    let min_lexical_floor_cosine =
+        override_lexical_floor.unwrap_or(defaults.min_lexical_floor_cosine);
+    if min_lexical_floor_cosine > min_dense_cosine {
+        return Err(config_invalid(
+            "TRIAGE_MIN_LEXICAL_FLOOR_COSINE must be <= TRIAGE_MIN_DENSE_COSINE",
+        ));
+    }
+    let lower_delta = (defaults.min_dense_cosine - min_dense_cosine).max(0.0);
+    let min_domain_pack_dense_cosine =
+        (defaults.min_domain_pack_dense_cosine - lower_delta).max(min_dense_cosine);
+    let min_domain_pack_lexical_floor_cosine =
+        (defaults.min_domain_pack_lexical_floor_cosine - lower_delta).max(min_lexical_floor_cosine);
+    Ok((
+        min_dense_cosine,
+        min_lexical_floor_cosine,
+        min_domain_pack_dense_cosine,
+        min_domain_pack_lexical_floor_cosine,
+    ))
+}
+
 /// Builds the production retrieval stack from the process environment.
 ///
 /// Public so the configuration gate can exercise the env-reading path in an integration
 /// test; a partial setting is a hard `CONFIG_INVALID`.
 pub fn build_retrieval_stack() -> Result<RetrievalStack, TriageError> {
     build_retrieval_stack_from(&RetrievalEnv::from_process_env())
+}
+
+/// Builds the production retrieval stack using validated cosine thresholds from [`TriageConfig`].
+pub fn build_retrieval_stack_for_config(
+    config: &TriageConfig,
+) -> Result<RetrievalStack, TriageError> {
+    let mut env = RetrievalEnv::from_process_env();
+    env.min_dense_cosine = config.min_dense_cosine.map(|v| v.to_string());
+    env.min_lexical_floor_cosine = config.min_lexical_floor_cosine.map(|v| v.to_string());
+    build_retrieval_stack_from(&env)
 }
 
 pub(crate) fn build_retrieval_stack_from(
@@ -542,24 +584,27 @@ pub(crate) fn build_retrieval_stack_from(
         None
     };
     let defaults = SopMemoryConfig::default();
-    let min_dense_cosine = parsed_min_dense_cosine.unwrap_or(defaults.min_dense_cosine);
-    let min_lexical_floor_cosine =
-        parsed_min_lexical_floor_cosine.unwrap_or(defaults.min_lexical_floor_cosine);
+    let (
+        min_dense_cosine,
+        min_lexical_floor_cosine,
+        min_domain_pack_dense_cosine,
+        min_domain_pack_lexical_floor_cosine,
+    ) = resolve_memory_thresholds(parsed_min_dense_cosine, parsed_min_lexical_floor_cosine)?;
     let memory_config = SopMemoryConfig {
         qdrant_url: url,
         api_key: env.qdrant_api_key.clone(),
         min_dense_cosine,
         min_lexical_floor_cosine,
-        min_domain_pack_dense_cosine: defaults.min_domain_pack_dense_cosine.max(min_dense_cosine),
-        min_domain_pack_lexical_floor_cosine: defaults
-            .min_domain_pack_lexical_floor_cosine
-            .max(min_lexical_floor_cosine),
+        min_domain_pack_dense_cosine,
+        min_domain_pack_lexical_floor_cosine,
         min_rerank_score,
         ..defaults
     };
     tracing::info!(
         min_dense_cosine = memory_config.min_dense_cosine,
         min_lexical_floor_cosine = memory_config.min_lexical_floor_cosine,
+        min_domain_pack_dense_cosine = memory_config.min_domain_pack_dense_cosine,
+        min_domain_pack_lexical_floor_cosine = memory_config.min_domain_pack_lexical_floor_cosine,
         "configured Qdrant retrieval thresholds"
     );
     let transport = Arc::new(QdrantGrpcTransport::connect(&memory_config).map_err(|_| {
@@ -952,6 +997,21 @@ mod tests {
         assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
         assert!(err.message.contains("BGE-M3"));
 
+        // Inverted cosine thresholds (lexical floor > dense) must be rejected
+        let inverted_cosine = RetrievalEnv {
+            qdrant_url: Some("http://127.0.0.1:6334".to_string()),
+            bge_model_path: Some("/nonexistent/model.onnx".to_string()),
+            bge_tokenizer_dir: Some("/nonexistent".to_string()),
+            min_dense_cosine: Some("0.35".to_string()),
+            min_lexical_floor_cosine: Some("0.45".to_string()),
+            ..RetrievalEnv::default()
+        };
+        let inv_err = build_retrieval_stack_from(&inverted_cosine)
+            .err()
+            .expect("inverted cosine must fail");
+        assert_eq!(inv_err.code, TriageErrorCode::ConfigInvalid);
+        assert!(inv_err.message.contains("TRIAGE_MIN_LEXICAL_FLOOR_COSINE"));
+
         // Process env helpers & version store with api key
         let _ = super::ModelEnv::from_process_env();
         let _ = RetrievalEnv::from_process_env();
@@ -976,5 +1036,35 @@ mod tests {
             .await
             .expect_err("noop embedder must fail");
         assert_eq!(err.code, SopMemoryErrorCode::ModelLoadFailed);
+    }
+
+    #[test]
+    fn resolve_memory_thresholds_scales_domain_pack_and_rejects_inverted_floors() {
+        let (d, l, dp_d, dp_l) = super::resolve_memory_thresholds(None, None).expect("defaults");
+        assert!((d - 0.55).abs() < 1e-6);
+        assert!((l - 0.45).abs() < 1e-6);
+        assert!((dp_d - 0.68).abs() < 1e-6);
+        assert!((dp_l - 0.60).abs() < 1e-6);
+
+        // Lowering min_dense_cosine by 0.17 (0.55 -> 0.38) shifts DomainPack down by 0.17
+        let (d, l, dp_d, dp_l) =
+            super::resolve_memory_thresholds(Some(0.38), Some(0.30)).expect("lowered");
+        assert!((d - 0.38).abs() < 1e-6);
+        assert!((l - 0.30).abs() < 1e-6);
+        assert!((dp_d - 0.51).abs() < 1e-6);
+        assert!((dp_l - 0.43).abs() < 1e-6);
+
+        // Raising min_dense_cosine above 0.68 clamps DomainPack >= base
+        let (d, l, dp_d, dp_l) =
+            super::resolve_memory_thresholds(Some(0.75), Some(0.65)).expect("raised");
+        assert!((d - 0.75).abs() < 1e-6);
+        assert!((l - 0.65).abs() < 1e-6);
+        assert!((dp_d - 0.75).abs() < 1e-6);
+        assert!((dp_l - 0.65).abs() < 1e-6);
+
+        // Lexical floor > dense must fail
+        let err = super::resolve_memory_thresholds(Some(0.40), Some(0.45))
+            .expect_err("inverted thresholds");
+        assert_eq!(err.code, TriageErrorCode::ConfigInvalid);
     }
 }

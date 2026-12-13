@@ -74,21 +74,21 @@ sudo -u ykztir git -C /var/lib/ykztir-ncx-ai/repo add soul.md skills
 sudo -u ykztir git -C /var/lib/ykztir-ncx-ai/repo commit -m "chore: seed baseline soul and skills for UAT"
 ```
 
-### 2.1b Instalasi dari Release Tarball Air-Gapped (`v1.0.0-uat-rc3`)
+### 2.1b Instalasi dari Release Tarball Air-Gapped (`<RELEASE_TAG>`)
 
-Jika host UAT intranet tidak memiliki Rust/Node, transfer berkas `ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz` beserta `.sha256` dari build host, verifikasi checksum, lalu ekstrak ke `/opt/ykztir-ncx-ai`:
+Jika host UAT intranet tidak memiliki Rust/Node, transfer berkas `ykztir-ncx-ai-<RELEASE_TAG>-linux-x86_64.tar.gz` beserta `.sha256` dari build host, verifikasi checksum, lalu ekstrak ke `/opt/ykztir-ncx-ai`:
 
 ```bash
-sha256sum --check --strict ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz.sha256
+sha256sum --check --strict ykztir-ncx-ai-<RELEASE_TAG>-linux-x86_64.tar.gz.sha256
 RELEASE_STAGE="$(mktemp -d /var/tmp/ykztir-release.XXXXXX)"
-tar -xzf ykztir-ncx-ai-v1.0.0-uat-rc3-linux-x86_64.tar.gz -C "${RELEASE_STAGE}"
+tar -xzf ykztir-ncx-ai-<RELEASE_TAG>-linux-x86_64.tar.gz -C "${RELEASE_STAGE}"
 # Lanjutkan penyalinan bin/, web/dist/, soul.md, skills/, dan infra/ dari "${RELEASE_STAGE}" sesuai perintah §2.1 di atas.
 rm -rf "${RELEASE_STAGE}"
 ```
 
 ### 2.2 Pre-Staging Model Embedding Offline (`bge-m3-onnx-int8`) & Cek LLM Lokal (`:8000`)
 
-`triage-api` bersifat 100% offline dan **tidak pernah** mengunduh model dari internet saat startup. Sebelum menyalakan layanan, salin 5 berkas wajib `gpahal/bge-m3-onnx-int8` ke `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` dan verifikasi kelengkapannya:
+`triage-api` bersifat 100% offline dan **tidak pernah** mengunduh model dari internet saat startup. Embedder otomatis mendeteksi kontrak output ONNX (`MultiOutput` pada baseline `gpahal/bge-m3-onnx-int8` maupun `DenseCls1Output` pada model fine-tuned Track B `bge-m3-mo-ncx-onnx-int8`). Sebelum menyalakan layanan, salin 5 berkas wajib ke `/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8` dan verifikasi kelengkapannya:
 
 ```bash
 BGE_DIR="/opt/ykztir-ncx-ai/models/bge-m3-onnx-int8"
@@ -98,7 +98,8 @@ done
 sudo chmod -R a+rX,go-w "${BGE_DIR}"
 echo "BGE-M3 offline model files OK (5/5)"
 
-# Verifikasi server LLM lokal (mistral.rs / vLLM) siap di jaringan privat/loopback
+# Verifikasi server LLM lokal (llama-server CPU-only / mistral.rs / vLLM) siap di jaringan privat/loopback
+# Untuk profil CPU-Only llama-server, gunakan base Qwen3-1.7B-Q8_0.gguf dengan --n-predict 640 --cache-reuse 256 --metrics
 curl --fail --silent --noproxy '*' http://127.0.0.1:8000/v1/models >/dev/null && echo "Local LLM (:8000) OK"
 ```
 
@@ -179,6 +180,8 @@ Edit `/etc/ykztir-ncx-ai/triage.env`, `/etc/ykztir-ncx-ai/automation.env`, dan `
 - Pastikan `TRIAGE_QDRANT_URL=http://127.0.0.1:6334` (**port gRPC 6334**, bukan HTTP `6333`).
 - Jangan gunakan `export`, interpolasi `${VAR}`, atau komentar `#` di akhir baris nilai (`systemd` `EnvironmentFile=` menolak syntax shell).
 - Biarkan variabel opsional (reranker, fallback model, OTLP, Graphiti, Langfuse) tetap terkomentar (`#`) bila belum digunakan (startup bersifat *fail-closed*). Bila mengaktifkan reranker lokal, set juga `TRIAGE_MIN_RERANK_SCORE=0.0`.
+- Untuk profil **CPU-Only `llama-server`** (`Qwen3-1.7B-Q8_0.gguf` dengan `--n-predict 640`), set `TRIAGE_MAX_COMPLETION_TOKENS=640`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000`, dan `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`.
+- Override ambang kosinus (`TRIAGE_MIN_DENSE_COSINE` default `0.55`, `TRIAGE_MIN_LEXICAL_FLOOR_COSINE` default `0.45`) terikat *fail-closed* dengan Qdrant + BGE-M3 (`triage-api` menolak startup bila diset tanpa retrieval stack aktif). Untuk model Track B `bge-m3-mo-ncx-onnx-int8` (`DenseCls1Output`), set `TRIAGE_MIN_DENSE_COSINE=0.41` dan `TRIAGE_MIN_LEXICAL_FLOOR_COSINE=0.33`.
 
 ### 3.3 Instalasi Unit `systemd` (Template — Hanya Aktifkan di Host UAT)
 

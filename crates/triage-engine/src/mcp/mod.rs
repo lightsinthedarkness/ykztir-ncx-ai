@@ -227,7 +227,7 @@ pub async fn run_mcp() -> Result<(), TriageError> {
     ));
     // Same Qdrant/BGE stack as the HTTP API; absent env keeps the offline static retriever,
     // a partial trio fails closed inside build_retrieval_stack().
-    let (retriever, _vector_store) = crate::api::build_retrieval_stack()?;
+    let (retriever, _vector_store) = crate::api::build_retrieval_stack_for_config(&config)?;
     let retrieval = RetrievalService::new(retriever, assets.clone(), gaps.clone());
     let registry = ToolRegistry::new(
         retrieval,

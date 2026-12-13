@@ -290,7 +290,7 @@ fn render_evidence_blocks(req: &VerificationRequest) -> String {
     out
 }
 
-fn deterministic_advisory_fallback(citations: &[Citation]) -> String {
+pub fn deterministic_advisory_fallback(citations: &[Citation]) -> String {
     let mut out = String::from(
         "Peringatan kepatuhan (advisory-only): Asisten tidak dapat mengeksekusi query database atau perintah server secara langsung. Silakan ikuti langkah verifikasi manual pada referensi SOP resmi berikut:",
     );

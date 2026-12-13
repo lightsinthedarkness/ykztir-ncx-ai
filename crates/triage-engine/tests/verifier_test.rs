@@ -486,7 +486,8 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
     );
     assert!(verdict_critic_prompt.contains("Analisis terverifikasi"));
 
-    // Turn 4 (VERDICT follow-up): must NOT re-trigger verifier or duplicate incident_summary episode.
+    // Turn 4 (VERDICT follow-up with fresh retrieved SOP chunks): P1-3 widens Self-RAG
+    // verification to grounded VERDICT follow-ups without duplicating incident_summary episode.
     let turn4 = Request::builder()
         .method("POST")
         .uri(format!(
@@ -500,7 +501,7 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         .expect("turn4");
     let r4 = app.clone().oneshot(turn4).await.expect("r4");
     assert_eq!(r4.status(), StatusCode::OK);
-    assert_eq!(verifier_model.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(verifier_model.calls.load(Ordering::SeqCst), 4);
 
     // Exactly 1 F7 incident_summary episode distilled on CONFIRM -> VERDICT (never duplicated on follow-up).
     let eps = temporal_memory
@@ -515,13 +516,13 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
     assert_eq!(eps.items.len(), 1);
     assert_eq!(eps.items[0].source_ref, format!("session:{session_id}"));
 
-    // Audit recorded 2 GroundingVerified events (ANALYZE->CONFIRM and CONFIRM->VERDICT) with zero raw text.
+    // Audit recorded 3 GroundingVerified events (ANALYZE->CONFIRM, CONFIRM->VERDICT, and VERDICT follow-up).
     let events = audit.events().await;
     let verified_events: Vec<_> = events
         .iter()
         .filter(|e| e.kind == AuditEventKind::GroundingVerified)
         .collect();
-    assert_eq!(verified_events.len(), 2);
+    assert_eq!(verified_events.len(), 3);
     assert_eq!(verified_events[0].detail["repaired"], true);
     assert_eq!(verified_events[1].detail["unverified_fallback"], true);
 }

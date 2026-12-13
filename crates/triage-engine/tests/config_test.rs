@@ -392,12 +392,19 @@ fn retrieval_cosine_thresholds_default_none_parse_and_validate_range() {
     assert_eq!(custom.min_lexical_floor_cosine, Some(0.30));
 
     let bounds = build_with(&[
-        ("TRIAGE_MIN_DENSE_COSINE", "0.0"),
-        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "1.0"),
+        ("TRIAGE_MIN_DENSE_COSINE", "1.0"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "0.0"),
     ])
-    .expect("inclusive bounds 0.0..=1.0");
-    assert_eq!(bounds.min_dense_cosine, Some(0.0));
-    assert_eq!(bounds.min_lexical_floor_cosine, Some(1.0));
+    .expect("inclusive bounds 0.0..=1.0 with lexical <= dense");
+    assert_eq!(bounds.min_dense_cosine, Some(1.0));
+    assert_eq!(bounds.min_lexical_floor_cosine, Some(0.0));
+
+    let inverted = build_with(&[
+        ("TRIAGE_MIN_DENSE_COSINE", "0.35"),
+        ("TRIAGE_MIN_LEXICAL_FLOOR_COSINE", "0.45"),
+    ])
+    .expect_err("lexical floor > dense must be rejected");
+    assert_eq!(inverted.code, TriageErrorCode::ConfigInvalid);
 
     for (key, value) in [
         ("TRIAGE_MIN_DENSE_COSINE", "-0.01"),

@@ -675,7 +675,8 @@ fn obvious_non_ncx_oos_and_kanban_card_context_detectors() {
         "cara reimburse kacamata di portal HR",
         "dimana download slip gaji bulanan?",
         "password wi-fi kantor lantai 5 apa ya?",
-        "cara booking ruang rapat dan parkir gedung",
+        "cara booking ruang rapat dan parkir kantor",
+        "bagaimana prosedur klaim parkir bulanan?",
         "klaim asuransi kesehatan karyawan",
     ] {
         assert!(is_obvious_non_ncx_oos(oos), "expected OOS: {oos}");
@@ -685,6 +686,8 @@ fn obvious_non_ncx_oos_and_kanban_card_context_detectors() {
         "cara bikin order ao di prod ebis",
         "error ORA-01017 pada Siebel NCX",
         "order paket indihome retail wi-fi gagal provisioning",
+        "aktivasi wi-fi ont wms gagal di prod",
+        "status asset s_asset parkir di submitted setelah change data",
         "status asset suspend lalu resume di wibs",
     ] {
         assert!(
@@ -696,11 +699,14 @@ fn obvious_non_ncx_oos_and_kanban_card_context_detectors() {
     assert!(is_kanban_card_context(
         "[Konteks Kartu Kanban: Review SOP EBIS | Kolom: in_progress | Jenis: manual_task | Prioritas: high | Deskripsi: Cek revisi]"
     ));
-    assert!(is_kanban_card_context(
+    assert!(!is_kanban_card_context(
         "Kartu Kanban: Audit Gap\nJudul: Gap 1"
     ));
-    assert!(is_kanban_card_context(
+    assert!(!is_kanban_card_context(
         "Judul: Review\nDeskripsi: Validasi dokumen"
+    ));
+    assert!(!is_kanban_card_context(
+        "Kolom: in_progress\nJenis: manual_task"
     ));
     assert!(!is_kanban_card_context(
         "ORA-00942: table or view does not exist\nSBL-DAT-00225"

@@ -6,7 +6,7 @@ use fastembed::{
 };
 use moka::future::Cache;
 use sop_core::sha256_text;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -135,6 +135,12 @@ fn read_value_info_name<R: Read + Seek>(
         let tag = read_varint(reader, end, pos)?;
         let field = tag >> 3;
         let wire_type = tag & 0x7;
+        if field == 0 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::ModelLoadFailed,
+                "invalid protobuf field number 0 in ONNX ValueInfoProto",
+            ));
+        }
         if field == 1 && wire_type == 2 {
             let len = read_varint(reader, end, pos)?;
             if len > MAX_ONNX_OUTPUT_NAME_BYTES as u64 {
@@ -186,6 +192,12 @@ fn read_graph_outputs<R: Read + Seek>(
         let tag = read_varint(reader, end, pos)?;
         let field = tag >> 3;
         let wire_type = tag & 0x7;
+        if field == 0 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::ModelLoadFailed,
+                "invalid protobuf field number 0 in ONNX GraphProto",
+            ));
+        }
         if field == 12 && wire_type == 2 {
             if outputs.len() >= MAX_ONNX_OUTPUTS {
                 return Err(SopMemoryError::new(
@@ -224,6 +236,12 @@ pub(crate) fn inspect_onnx_output_names<R: Read + Seek>(
         let tag = read_varint(reader, total_len, &mut pos)?;
         let field = tag >> 3;
         let wire_type = tag & 0x7;
+        if field == 0 {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::ModelLoadFailed,
+                "invalid protobuf field number 0 in ONNX ModelProto",
+            ));
+        }
         if field == 7 && wire_type == 2 {
             let len = read_varint(reader, total_len, &mut pos)?;
             let sub_end = pos.checked_add(len).ok_or_else(|| {
@@ -250,7 +268,7 @@ pub(crate) fn inspect_onnx_output_names<R: Read + Seek>(
 }
 
 pub(crate) fn inspect_onnx_file_outputs(path: &Path) -> Result<Vec<String>, SopMemoryError> {
-    let mut file = std::fs::File::open(path).map_err(|e| {
+    let file = std::fs::File::open(path).map_err(|e| {
         SopMemoryError::new(
             SopMemoryErrorCode::ModelLoadFailed,
             format!("failed to open BGE-M3 ONNX file for inspection: {e}"),
@@ -265,7 +283,8 @@ pub(crate) fn inspect_onnx_file_outputs(path: &Path) -> Result<Vec<String>, SopM
             )
         })?
         .len();
-    inspect_onnx_output_names(&mut file, total_len)
+    let mut reader = BufReader::new(file);
+    inspect_onnx_output_names(&mut reader, total_len)
 }
 
 pub(crate) fn classify_onnx_outputs(outputs: &[String]) -> Result<Bgem3OnnxSchema, SopMemoryError> {
@@ -273,6 +292,12 @@ pub(crate) fn classify_onnx_outputs(outputs: &[String]) -> Result<Bgem3OnnxSchem
         return Err(SopMemoryError::new(
             SopMemoryErrorCode::ModelLoadFailed,
             "BGE-M3 ONNX graph declares 0 outputs",
+        ));
+    }
+    if outputs.iter().any(|name| name.trim().is_empty()) {
+        return Err(SopMemoryError::new(
+            SopMemoryErrorCode::ModelLoadFailed,
+            "BGE-M3 ONNX graph declares an empty output name",
         ));
     }
     let has_standard_dense_output = outputs.iter().any(|name| {
@@ -834,6 +859,34 @@ mod tests {
             inspect_onnx_output_names(&mut cur_tr, truncated.len() as u64)
                 .expect_err("truncated")
                 .code,
+            SopMemoryErrorCode::ModelLoadFailed
+        );
+
+        // Invalid protobuf field number 0 (tag = 0x00)
+        let field_zero = vec![0x00, 0x01];
+        let mut cur_zero = std::io::Cursor::new(&field_zero);
+        assert_eq!(
+            inspect_onnx_output_names(&mut cur_zero, field_zero.len() as u64)
+                .expect_err("field 0 rejected")
+                .code,
+            SopMemoryErrorCode::ModelLoadFailed
+        );
+
+        // Empty output name rejected by classify_onnx_outputs
+        assert_eq!(
+            classify_onnx_outputs(&["".to_string()])
+                .expect_err("empty output name")
+                .code,
+            SopMemoryErrorCode::ModelLoadFailed
+        );
+        assert_eq!(
+            classify_onnx_outputs(&[
+                "dense_vecs".to_string(),
+                "   ".to_string(),
+                "colbert_vecs".to_string()
+            ])
+            .expect_err("blank output name")
+            .code,
             SopMemoryErrorCode::ModelLoadFailed
         );
     }

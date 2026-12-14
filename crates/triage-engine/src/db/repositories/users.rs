@@ -88,19 +88,28 @@ impl UserRepository for SqlxUserRepository {
         &self,
         user_id: Uuid,
         max_failed_logins: u32,
+        now: DateTime<Utc>,
         lockout_until: DateTime<Utc>,
     ) -> Result<(u32, Option<DateTime<Utc>>), TriageError> {
         let row = sqlx::query(
             "UPDATE users \
-             SET failed_login_count = failed_login_count + 1, \
-                 locked_until = CASE WHEN failed_login_count + 1 >= $2 THEN $3 ELSE locked_until END, \
-                 updated_at = now() \
+             SET failed_login_count = CASE \
+                     WHEN locked_until IS NOT NULL AND locked_until <= $4 THEN 1 \
+                     ELSE failed_login_count + 1 \
+                 END, \
+                 locked_until = CASE \
+                     WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= $4 THEN 1 ELSE failed_login_count + 1 END) >= $2 THEN $3 \
+                     WHEN locked_until IS NOT NULL AND locked_until <= $4 THEN NULL \
+                     ELSE locked_until \
+                 END, \
+                 updated_at = $4 \
              WHERE user_id = $1 \
              RETURNING failed_login_count, locked_until",
         )
         .bind(user_id)
         .bind(i32::try_from(max_failed_logins).unwrap_or(i32::MAX))
         .bind(lockout_until)
+        .bind(now)
         .fetch_one(&self.pool)
         .await
         .map_err(|err| map_db_error("increment failed login", err))?;

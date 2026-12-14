@@ -94,6 +94,7 @@ async fn harness(dist: PathBuf) -> Harness {
             requests_per_minute: 500,
             login_per_minute: 50,
             max_open_sessions: 3,
+            ..RateLimitConfig::default()
         },
         audit_sink.clone(),
     );

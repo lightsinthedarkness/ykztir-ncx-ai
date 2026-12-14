@@ -73,6 +73,7 @@ fn ctx(requests_per_minute: u32) -> Ctx {
             requests_per_minute,
             login_per_minute: 10,
             max_open_sessions: 3,
+            ..RateLimitConfig::default()
         },
         audit.clone(),
     );
@@ -242,6 +243,7 @@ async fn inactive_accounts_and_role_mismatches_are_rejected() {
             requests_per_minute: 30,
             login_per_minute: 10,
             max_open_sessions: 3,
+            ..RateLimitConfig::default()
         },
         Arc::new(InMemoryAuditSink::new()),
     );

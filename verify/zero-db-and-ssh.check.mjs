@@ -38,8 +38,10 @@ const foundManifest = [];
 for (const rel of manifests) {
   const txt = readFileSync(join(root, rel), 'utf8');
   for (const pkg of BANNED) {
-    const re = new RegExp(`^\\s*${pkg.replace(/-/g, '[-_]')}\\s*=`, 'm');
-    if (re.test(txt)) foundManifest.push(`${rel}:${pkg}`);
+    const escaped = pkg.replace(/-/g, '[-_]');
+    const keyRe = new RegExp(`^\\s*${escaped}\\s*=`, 'm');
+    const renamedRe = new RegExp(`package\\s*=\\s*["']${escaped}["']`, 'm');
+    if (keyRe.test(txt) || renamedRe.test(txt)) foundManifest.push(`${rel}:${pkg}`);
   }
 }
 

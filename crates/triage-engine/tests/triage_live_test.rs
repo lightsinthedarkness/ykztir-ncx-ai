@@ -400,6 +400,7 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
         requests_per_minute: 240,
         login_per_minute: 30,
         max_open_sessions: 3,
+        ..RateLimitConfig::default()
     };
     let auth_service = Arc::new(
         AuthService::new(

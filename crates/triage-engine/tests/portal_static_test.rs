@@ -40,6 +40,7 @@ fn app(portal: Option<PathBuf>) -> axum::Router {
             requests_per_minute: 30,
             login_per_minute: 10,
             max_open_sessions: 3,
+            ..RateLimitConfig::default()
         },
         Arc::new(InMemoryAuditSink::new()),
     );

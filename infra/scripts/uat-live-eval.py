@@ -1050,8 +1050,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=120.0,
-        help="Per-request HTTP timeout in seconds (default: 120)",
+        default=185.0,
+        help="Per-request HTTP timeout in seconds (default: 185)",
     )
     parser.add_argument(
         "--output",

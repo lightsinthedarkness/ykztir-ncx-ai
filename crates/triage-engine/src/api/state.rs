@@ -45,6 +45,9 @@ pub const TURN_GUARD_TTL: Duration = Duration::from_secs(90);
 /// Maximum simultaneous in-flight LLM turns per authenticated user (OWASP LLM10 guard
 /// when `TRIAGE_MAX_OPEN_SESSIONS=0` allows unlimited idle sessions).
 pub const MAX_CONCURRENT_TURNS_PER_USER: usize = 3;
+/// Default global simultaneous in-flight LLM turns across all users (prevents cascading
+/// 504 timeouts on single/low-slot CPU or GPU inference servers).
+pub const DEFAULT_MAX_CONCURRENT_TURNS_GLOBAL: usize = 4;
 
 #[derive(Clone, Copy)]
 struct InFlightEntry {
@@ -99,6 +102,7 @@ pub struct ApiState {
     /// Optional thinking-mode toggle (`TRIAGE_MODEL_ENABLE_THINKING`).
     pub model_enable_thinking: Option<bool>,
     in_flight: InFlightMap,
+    max_concurrent_turns_global: usize,
     turn_timeout: Duration,
 }
 
@@ -143,6 +147,7 @@ impl ApiState {
             max_completion_tokens: crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
             model_enable_thinking: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            max_concurrent_turns_global: DEFAULT_MAX_CONCURRENT_TURNS_GLOBAL,
             turn_timeout: DEFAULT_TURN_TIMEOUT,
         }
     }
@@ -161,6 +166,11 @@ impl ApiState {
 
     pub fn with_hermes(mut self, hermes: Arc<dyn HermesRepository>) -> Self {
         self.hermes = hermes;
+        self
+    }
+
+    pub fn with_max_concurrent_turns_global(mut self, cap: usize) -> Self {
+        self.max_concurrent_turns_global = cap.max(1);
         self
     }
 
@@ -397,6 +407,16 @@ impl ApiState {
             )
             .with_details(serde_json::json!({ "reason": "USER_TURNS_IN_FLIGHT" })));
         }
+        if in_flight.len() >= self.max_concurrent_turns_global {
+            return Err(TriageError::new(
+                TriageErrorCode::RateLimited,
+                format!(
+                    "server is busy (at most {} concurrent turns globally); please retry shortly",
+                    self.max_concurrent_turns_global
+                ),
+            )
+            .with_details(serde_json::json!({ "reason": "GLOBAL_TURNS_IN_FLIGHT" })));
+        }
         in_flight.insert(
             session_id,
             InFlightEntry {
@@ -513,5 +533,9 @@ impl AuthContext for ApiState {
 
     fn audit(&self) -> &Arc<dyn AuditSink> {
         self.auth.audit()
+    }
+
+    fn refresh_tokens(&self) -> Option<&Arc<dyn crate::db::RefreshTokenRepository>> {
+        self.auth_service.as_ref().map(|svc| svc.refresh_tokens())
     }
 }

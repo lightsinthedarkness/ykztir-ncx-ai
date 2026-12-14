@@ -185,4 +185,33 @@ impl RefreshTokenRepository for SqlxRefreshTokenRepository {
             .map_err(|err| map_db_error("commit refresh rotation", err))?;
         Ok(true)
     }
+
+    async fn is_family_revoked(&self, user_id: Uuid, family_id: Uuid) -> Result<bool, TriageError> {
+        // Filtering on (user_id, family_id) uses the composite refresh_tokens_user_idx index.
+        let row = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM refresh_tokens WHERE user_id = $1 AND family_id = $2) \
+                AND NOT EXISTS(SELECT 1 FROM refresh_tokens WHERE user_id = $1 AND family_id = $2 AND revoked_at IS NULL) \
+             AS revoked",
+        )
+        .bind(user_id)
+        .bind(family_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| map_db_error("check refresh family revoked", err))?;
+        Ok(row.get::<bool, _>("revoked"))
+    }
+
+    async fn family_origin_issued_at(
+        &self,
+        family_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, TriageError> {
+        let row = sqlx::query(
+            "SELECT MIN(issued_at) AS origin_issued_at FROM refresh_tokens WHERE family_id = $1",
+        )
+        .bind(family_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| map_db_error("query refresh family origin", err))?;
+        Ok(row.get::<Option<DateTime<Utc>>, _>("origin_issued_at"))
+    }
 }

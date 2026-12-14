@@ -155,6 +155,17 @@ pub trait AssetRepository: Send + Sync {
         doc_version: i32,
         allowed_roles: &[String],
     ) -> Result<Vec<String>, TriageError>;
+
+    /// Lists up to `limit` asset IDs matching `content_sha256` (optionally scoped to `doc_id`)
+    /// so admins can bulk-review exact binary duplicates (e.g. repeated PPTX slide-master logos).
+    async fn list_ids_by_sha256(
+        &self,
+        _content_sha256: &str,
+        _doc_id: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<String>, TriageError> {
+        Ok(Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------- PostgreSQL
@@ -384,6 +395,33 @@ impl AssetRepository for SqlxAssetRepository {
             .map(|row| row.get::<String, _>("asset_id"))
             .collect())
     }
+
+    async fn list_ids_by_sha256(
+        &self,
+        content_sha256: &str,
+        doc_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, TriageError> {
+        let capped = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        let rows = sqlx::query(
+            "SELECT asset_id FROM sop_assets \
+             WHERE content_sha256 = $1 \
+               AND review_status = 'pending_review' \
+               AND ($2::text IS NULL OR doc_id = $2) \
+             ORDER BY asset_id ASC \
+             LIMIT $3",
+        )
+        .bind(content_sha256)
+        .bind(doc_id)
+        .bind(capped)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("list assets by sha256", err))?;
+        Ok(rows
+            .iter()
+            .map(|row| row.get::<String, _>("asset_id"))
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------- in-memory fake
@@ -565,5 +603,29 @@ impl AssetRepository for InMemoryAssetRepository {
             })
             .map(|asset| asset.asset_id.clone())
             .collect())
+    }
+
+    async fn list_ids_by_sha256(
+        &self,
+        content_sha256: &str,
+        doc_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, TriageError> {
+        let capped = limit.clamp(1, 500);
+        let mut ids: Vec<String> = self
+            .assets
+            .lock()
+            .await
+            .iter()
+            .filter(|asset| {
+                asset.content_sha256 == content_sha256
+                    && asset.review_status == AssetReviewStatus::PendingReview
+                    && doc_id.is_none_or(|d| asset.doc_id == d)
+            })
+            .map(|asset| asset.asset_id.clone())
+            .collect();
+        ids.sort();
+        ids.truncate(capped);
+        Ok(ids)
     }
 }

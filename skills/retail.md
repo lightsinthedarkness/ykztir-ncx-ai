@@ -6,6 +6,5 @@ updated_at: 2026-12-13
 
 # Konteks Segmen RETAIL
 
-- **Cakupan Transaksi & SOP:** `Activation Order`, `Modify Order`, `SORO` (Suspend/Resume), `Change Ownership`, `Change Number`, `Move`, `Service Request`, cek status paket NCX Retail, dan pembaruan tanggal aktif DO Eazy.
-- **Konteks Operasional:** Nomor order sintetis MYIR/SC, status provisioning, antarmuka EAI, dan komponen Siebel Object Manager.
-- **Fokus Jawaban:** Jawab langsung langkah teknis dari potongan SOP aktif RETAIL tanpa mengulang heading internal atau menyebut perintah CLI yang tidak tertera di potongan SOP.
+- **Paham Konteks:** Identifikasi transaksi RETAIL (`Activation Order`, `Modify Order`, `SORO` Suspend/Resume, `Change Ownership`, `Change Number`, `Move`, `Service Request`, cek status paket NCX Retail, pembaruan tanggal aktif DO Eazy), nomor order sintetis MYIR/SC, status provisioning, EAI, dan Siebel Object Manager.
+- **Baca SOP & Review:** Jawab langsung dari potongan SOP aktif RETAIL tanpa mengulang heading internal, pertahankan blok perintah/query dari SOP secara **verbatim**, dan tegaskan sifat **advisory** (eksekusi manual Engineer; jangan menyebut perintah CLI yang tidak tertera di SOP).

@@ -165,7 +165,8 @@ pub async fn run_api() -> Result<(), TriageError> {
         .with_agent_config(config.agent.clone())
         .with_max_completion_tokens(config.max_completion_tokens)
         .with_model_enable_thinking(config.model_enable_thinking)
-        .with_turn_timeout(std::time::Duration::from_millis(config.agent.wall_clock_ms));
+        .with_turn_timeout(std::time::Duration::from_millis(config.agent.wall_clock_ms))
+        .with_max_concurrent_turns_global(config.rate_limit.max_concurrent_llm_turns as usize);
     if let Some(tokenizer_path) = &config.tokenizer_path {
         let counter = HfTokenizerCounter::from_file(tokenizer_path)?;
         state = state.with_token_counter(Arc::new(counter));
@@ -613,39 +614,45 @@ pub(crate) fn build_retrieval_stack_from(
             "failed to configure the Qdrant gRPC transport",
         )
     })?);
-    let raw_embedder = LocalBgem3Embedder::try_new(LocalBgem3Config::new(
-        std::path::PathBuf::from(model),
-        std::path::PathBuf::from(tokenizer),
-    ))
-    .map_err(|_| {
-        TriageError::new(
-            TriageErrorCode::ConfigInvalid,
-            "failed to load the local BGE-M3 model",
-        )
-    })?;
-    let embedder = Arc::new(
-        CachedDenseEmbedder::new(raw_embedder, EmbeddingCacheConfig::default()).map_err(|_| {
+    let raw_embedder = Arc::new(
+        LocalBgem3Embedder::try_new(LocalBgem3Config::new(
+            std::path::PathBuf::from(model),
+            std::path::PathBuf::from(tokenizer),
+        ))
+        .map_err(|_| {
             TriageError::new(
                 TriageErrorCode::ConfigInvalid,
-                "failed to initialize embedding query cache",
+                "failed to load the local BGE-M3 model",
             )
         })?,
+    );
+    // Keep the query embedding cache strictly for live retrieval so bulk admin ingestion
+    // (including batch=1 long chunks) cannot evict hot user queries.
+    let cached_embedder = Arc::new(
+        CachedDenseEmbedder::new(raw_embedder.clone(), EmbeddingCacheConfig::default()).map_err(
+            |_| {
+                TriageError::new(
+                    TriageErrorCode::ConfigInvalid,
+                    "failed to initialize embedding query cache",
+                )
+            },
+        )?,
     );
     let retriever: Arc<dyn SopRetriever> = match reranker {
         Some(reranker) => Arc::new(hybrid_retriever(
             memory_config.clone(),
             transport.clone(),
-            embedder.clone(),
+            cached_embedder,
             Arc::new(reranker),
         )?),
         None => Arc::new(hybrid_retriever(
             memory_config.clone(),
             transport.clone(),
-            embedder.clone(),
+            cached_embedder,
             Arc::new(NoopReranker),
         )?),
     };
-    let store = QdrantSopStore::new(memory_config, transport, embedder)
+    let store = QdrantSopStore::new(memory_config, transport, raw_embedder)
         .map_err(|_| config_invalid("failed to build the Qdrant vector store"))?;
     Ok((retriever, Arc::new(store)))
 }

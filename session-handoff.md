@@ -1,8 +1,8 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-13T23:00:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **Wave 1 Expert RAG & AI Agentic Remediation (Option A — Guided RAG + Deterministic FSM Precision) COMPLETE & VERIFIED locally/VM (`558/558` Rust tests, `fmt`/`clippy -D warnings` exit `0`, `zero-db-and-ssh.check.mjs` PASS, `gitleaks` `0` leaks, independent `code-reviewer` fixes closed). Uncommitted in working tree (17 code/skill files + docs) awaiting Owner decision to commit/push/deploy to `lightvela-vm` and/or execute Wave 2 (honest A/B eval, concurrency semaphore, auth revocation, bulk asset review).**
-- **Active Branch:** `main` (Wave 1 uncommitted changes on top of `a47e370`)
+- **Last Updated:** `2026-12-14T10:35:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **Wave 1 (`cf1866f`) deployed & verified `17/17` live on `lightvela-vm`. Wave 2 (Global LLM concurrency cap, embedder cache isolation + single-flight `try_get_with`, SQL `LIMIT` recent messages, immediate access-JWT `fid` revocation + absolute refresh cap + lockout reset, audited `POST /api/v1/admin/assets/bulk-review`, `triage-automation` timeout, `restore-migration-bundle.sh` `llamacpp`, Nginx per-IP login limit & `210s` SSE timeout, vLLM `--enable-prefix-caching`, ADR-002 rename guard) COMPLETE & VERIFIED (`558/558` Rust tests, `48/48` pytest, `zero-db-and-ssh` PASS, `gitleaks` `0` leaks, `code-reviewer` fixes closed). Uncommitted in working tree (`31` files + docs) awaiting commit/push & VM release deploy.**
+- **Active Branch:** `main` (Wave 2 uncommitted on top of local `cf1866f`; `git push origin main` pending GitHub network recovery)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)
   - **Hardened Loopback Services:**

@@ -362,6 +362,21 @@ pub trait DenseEmbedder: Send + Sync {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError>;
 }
 
+#[async_trait::async_trait]
+impl<E: DenseEmbedder + ?Sized> DenseEmbedder for Arc<E> {
+    fn dimension(&self) -> usize {
+        (**self).dimension()
+    }
+
+    fn max_length(&self) -> usize {
+        (**self).max_length()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+        (**self).embed(texts).await
+    }
+}
+
 pub(crate) fn load_tokenizer_files(dir: &Path) -> Result<TokenizerFiles, SopMemoryError> {
     let read_file = |name: &str| -> Result<Vec<u8>, SopMemoryError> {
         let p = dir.join(name);
@@ -612,21 +627,27 @@ impl<E: DenseEmbedder> DenseEmbedder for CachedDenseEmbedder<E> {
         let dim = self.inner.dimension();
         let max_len = self.inner.max_length();
         let key = sha256_text(&format!("{dim}|{max_len}|{}", texts[0]));
-        if let Some(hit) = self.cache.get(&key).await {
+        let mut computed = false;
+        let vec = self
+            .cache
+            .try_get_with(key, async {
+                computed = true;
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                let mut out = self.inner.embed(texts).await?;
+                if out.len() != 1 || out[0].len() != dim || !out[0].iter().all(|v| v.is_finite()) {
+                    return Err(SopMemoryError::new(
+                        SopMemoryErrorCode::EmbeddingFailed,
+                        "inner embedder returned malformed vector for single query",
+                    ));
+                }
+                Ok(Arc::new(out.remove(0)))
+            })
+            .await
+            .map_err(|arc_err| SopMemoryError::new(arc_err.code, arc_err.message.clone()))?;
+        if !computed {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(vec![(*hit).clone()]);
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let mut out = self.inner.embed(texts).await?;
-        if out.len() != 1 || out[0].len() != dim || !out[0].iter().all(|v| v.is_finite()) {
-            return Err(SopMemoryError::new(
-                SopMemoryErrorCode::EmbeddingFailed,
-                "inner embedder returned malformed vector for single query",
-            ));
-        }
-        let vec = out.remove(0);
-        self.cache.insert(key, Arc::new(vec.clone())).await;
-        Ok(vec![vec])
+        Ok(vec![(*vec).clone()])
     }
 }
 

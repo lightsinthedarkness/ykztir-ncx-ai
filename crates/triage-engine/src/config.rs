@@ -176,12 +176,20 @@ impl AgentLoopConfig {
     }
 }
 
+pub const DEFAULT_MAX_CONCURRENT_LLM_TURNS: u32 = 4;
+
+fn default_max_concurrent_llm_turns() -> u32 {
+    DEFAULT_MAX_CONCURRENT_LLM_TURNS
+}
+
 /// In-memory rate limits (spec §3.3, infra §2b).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RateLimitConfig {
     pub requests_per_minute: u32,
     pub login_per_minute: u32,
     pub max_open_sessions: u32,
+    #[serde(default = "default_max_concurrent_llm_turns")]
+    pub max_concurrent_llm_turns: u32,
 }
 
 impl Default for RateLimitConfig {
@@ -191,6 +199,7 @@ impl Default for RateLimitConfig {
             login_per_minute: 10,
             // 0 = unlimited open sessions (no hard cap blocking multi-user teams).
             max_open_sessions: 0,
+            max_concurrent_llm_turns: DEFAULT_MAX_CONCURRENT_LLM_TURNS,
         }
     }
 }
@@ -206,6 +215,11 @@ impl RateLimitConfig {
         if self.max_open_sessions > 1000 {
             return Err(invalid_config(
                 "max_open_sessions must be 0 (unlimited) or within 1..=1000",
+            ));
+        }
+        if !(1..=64).contains(&self.max_concurrent_llm_turns) {
+            return Err(invalid_config(
+                "max_concurrent_llm_turns must be within 1..=64",
             ));
         }
         Ok(())
@@ -588,6 +602,11 @@ impl TriageConfig {
                 lk,
                 "TRIAGE_MAX_OPEN_SESSIONS",
                 default_rate.max_open_sessions,
+            )?,
+            max_concurrent_llm_turns: u32_value(
+                lk,
+                "TRIAGE_MAX_CONCURRENT_LLM_TURNS",
+                default_rate.max_concurrent_llm_turns,
             )?,
         };
 

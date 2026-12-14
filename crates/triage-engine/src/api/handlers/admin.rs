@@ -9,6 +9,7 @@ use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sop_core::ExtractedAsset;
 use sop_memory_rag::{SopMemoryErrorCode, UpsertOptions};
@@ -468,5 +469,168 @@ pub async fn review_asset(
         asset_id,
         review_status: review_status_label(stored.review_status).to_string(),
         reviewed_at: stored.reviewed_at,
+    }))
+}
+
+const MAX_BULK_REVIEW_ASSETS: usize = 500;
+const MAX_AUDIT_BULK_ASSET_IDS: usize = 20;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkReviewAssetsRequest {
+    pub decision: String,
+    #[serde(default)]
+    pub asset_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub content_sha256: Option<String>,
+    #[serde(default)]
+    pub doc_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkReviewAssetsResponse {
+    pub decision: String,
+    pub total: usize,
+    pub applied: usize,
+    pub unchanged: usize,
+    pub conflicts: usize,
+    pub missing: usize,
+}
+
+/// Audited bulk asset review endpoint (`POST /api/v1/admin/assets/bulk-review`) accepting
+/// either up to 500 explicit `asset_ids` or a 64-char hex `content_sha256` (optionally scoped
+/// by `doc_id`) to approve/reject duplicate or batched screenshots cleanly.
+pub async fn bulk_review_assets(
+    State(state): State<ApiState>,
+    RequireAdmin(principal): RequireAdmin,
+    headers: HeaderMap,
+    Json(request): Json<BulkReviewAssetsRequest>,
+) -> Result<Json<BulkReviewAssetsResponse>, TriageError> {
+    let decision = parse_review_decision(&request.decision)?;
+    let normalized_sha: Option<String>;
+    let target_ids: Vec<String> = match (request.asset_ids, request.content_sha256.as_deref()) {
+        (Some(ids), None) => {
+            normalized_sha = None;
+            if ids.is_empty() || ids.len() > MAX_BULK_REVIEW_ASSETS {
+                return Err(TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    format!("asset_ids must contain between 1 and {MAX_BULK_REVIEW_ASSETS} items"),
+                ));
+            }
+            let mut deduped = Vec::with_capacity(ids.len());
+            let mut seen = std::collections::HashSet::with_capacity(ids.len());
+            for id in ids {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Err(TriageError::new(
+                        TriageErrorCode::InvalidArgument,
+                        "asset_ids must not contain blank entries",
+                    ));
+                }
+                if seen.insert(trimmed.to_string()) {
+                    deduped.push(trimmed.to_string());
+                }
+            }
+            deduped
+        }
+        (None, Some(sha_raw)) => {
+            let sha = sha_raw.trim().to_ascii_lowercase();
+            if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "content_sha256 must be a 64-character lowercase hex digest",
+                ));
+            }
+            let doc_filter = request
+                .doc_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            normalized_sha = Some(sha.clone());
+            state
+                .assets
+                .list_ids_by_sha256(&sha, doc_filter, MAX_BULK_REVIEW_ASSETS)
+                .await?
+        }
+        _ => {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "provide exactly one of asset_ids or content_sha256",
+            ));
+        }
+    };
+
+    let reviewed_at = Utc::now();
+    let mut applied = 0usize;
+    let mut unchanged = 0usize;
+    let mut conflicts = 0usize;
+    let mut missing = 0usize;
+    let mut applied_sample: Vec<String> = Vec::new();
+    let mut loop_error: Option<TriageError> = None;
+
+    for asset_id in &target_ids {
+        match state
+            .assets
+            .decide_review(asset_id, decision, principal.user_id, reviewed_at)
+            .await
+        {
+            Ok(ReviewOutcome::Applied) => {
+                applied += 1;
+                if applied_sample.len() < MAX_AUDIT_BULK_ASSET_IDS {
+                    applied_sample.push(asset_id.clone());
+                }
+            }
+            Ok(ReviewOutcome::Unchanged) => unchanged += 1,
+            Ok(ReviewOutcome::Conflict) => conflicts += 1,
+            Err(err) if err.code == TriageErrorCode::AssetNotFound => missing += 1,
+            Err(err) => {
+                loop_error = Some(err);
+                break;
+            }
+        }
+    }
+
+    if applied > 0 {
+        let kind = match decision {
+            ReviewDecision::Approve => AuditEventKind::AssetApproved,
+            ReviewDecision::Reject => AuditEventKind::AssetRejected,
+        };
+        state
+            .auth
+            .audit
+            .append(
+                AuditEvent::new(
+                    kind,
+                    Some(principal.user_id),
+                    json!({
+                        "bulk": true,
+                        "applied_count": applied,
+                        "unchanged_count": unchanged,
+                        "conflict_count": conflicts,
+                        "missing_count": missing,
+                        "partial_error": loop_error.is_some(),
+                        "content_sha256": normalized_sha,
+                        "sample_asset_ids": applied_sample,
+                        "note_present": request.note.is_some(),
+                    }),
+                )
+                .with_request_id(request_id_from(&headers)),
+            )
+            .await?;
+    }
+
+    if let Some(err) = loop_error {
+        return Err(err);
+    }
+
+    Ok(Json(BulkReviewAssetsResponse {
+        decision: review_status_label(decision.status()).to_string(),
+        total: target_ids.len(),
+        applied,
+        unchanged,
+        conflicts,
+        missing,
     }))
 }

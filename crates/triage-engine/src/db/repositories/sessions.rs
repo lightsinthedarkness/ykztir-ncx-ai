@@ -165,6 +165,19 @@ pub trait SessionRepository: Send + Sync {
         session_id: Uuid,
         after_turn: Option<i32>,
     ) -> Result<Vec<StoredMessage>, TriageError>;
+    /// Most recent `limit` messages in chronological `(turn_index ASC, created_at ASC)` order.
+    async fn list_recent_messages(
+        &self,
+        session_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, TriageError> {
+        let mut all = self.list_messages(session_id, None).await?;
+        let drop_count = all.len().saturating_sub(limit);
+        if drop_count > 0 {
+            all.drain(..drop_count);
+        }
+        Ok(all)
+    }
     async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -428,6 +441,46 @@ impl SessionRepository for SqlxSessionRepository {
         .await
         .map_err(|err| map_db_error("insert handover", err))?;
         Ok(())
+    }
+
+    async fn list_recent_messages(
+        &self,
+        session_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, TriageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let capped = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let rows = sqlx::query(
+            "SELECT message_id, session_id, turn_index, role, content, citations, created_at \
+             FROM triage_messages \
+             WHERE session_id = $1 \
+             ORDER BY turn_index DESC, CASE role WHEN 'user' THEN 0 WHEN 'tool' THEN 1 WHEN 'assistant' THEN 2 ELSE 3 END DESC, created_at DESC, message_id DESC \
+             LIMIT $2",
+        )
+        .bind(session_id)
+        .bind(capped)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("list recent messages", err))?;
+        let mut out: Vec<StoredMessage> = rows
+            .into_iter()
+            .map(|row| {
+                let citations: Option<Json<Value>> = row.get("citations");
+                StoredMessage {
+                    message_id: row.get("message_id"),
+                    session_id: row.get("session_id"),
+                    turn_index: row.get("turn_index"),
+                    role: row.get("role"),
+                    content: row.get("content"),
+                    citations: citations.map(|c| c.0),
+                    created_at: row.get("created_at"),
+                }
+            })
+            .collect();
+        out.reverse();
+        Ok(out)
     }
 
     async fn list_messages(

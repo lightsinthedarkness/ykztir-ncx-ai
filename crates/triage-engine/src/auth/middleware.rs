@@ -31,6 +31,9 @@ pub trait AuthContext: Clone + Send + Sync + 'static {
     fn limiter(&self) -> &Arc<RateLimiter>;
     fn rate_limit(&self) -> &RateLimitConfig;
     fn audit(&self) -> &Arc<dyn AuditSink>;
+    fn refresh_tokens(&self) -> Option<&Arc<dyn crate::db::RefreshTokenRepository>> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -172,6 +175,14 @@ async fn authenticate_session<S: AuthContext>(
     let role = claims.role()?;
     if role != user.role {
         return Err(unauthorized("role claim does not match the account"));
+    }
+    if let Some(refresh_tokens) = state.refresh_tokens() {
+        if refresh_tokens
+            .is_family_revoked(claims.sub, claims.fid)
+            .await?
+        {
+            return Err(unauthorized("session has been revoked"));
+        }
     }
     let bucket = format!("user:{}", user.user_id);
     state

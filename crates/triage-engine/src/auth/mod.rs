@@ -126,6 +126,10 @@ impl AuthService {
         })
     }
 
+    pub fn refresh_tokens(&self) -> &Arc<dyn RefreshTokenRepository> {
+        &self.refresh_tokens
+    }
+
     async fn verify_password_offloaded(
         &self,
         password: &str,
@@ -242,6 +246,7 @@ impl AuthService {
                 .increment_failed_login(
                     user.user_id,
                     self.config.lockout.max_failed_logins,
+                    now,
                     candidate_lockout_until,
                 )
                 .await?;
@@ -336,7 +341,28 @@ impl AuthService {
         let new_raw = generate_refresh_token();
         let new_digest = hash_refresh_token(&new_raw);
         let new_token_id = Uuid::new_v4();
-        let expires_at = now + Duration::seconds(self.config.refresh_token_ttl_secs as i64);
+        let sliding_expires_at = now + Duration::seconds(self.config.refresh_token_ttl_secs as i64);
+        // Cap sliding refresh families at 3x refresh_token_ttl_secs (e.g. 24h for an 8h TTL)
+        // so a stolen refresh token cannot extend a session indefinitely.
+        let absolute_cap_secs = self
+            .config
+            .refresh_token_ttl_secs
+            .saturating_mul(3)
+            .min(i64::MAX as u64) as i64;
+        let expires_at = match self
+            .refresh_tokens
+            .family_origin_issued_at(stored.family_id)
+            .await?
+        {
+            Some(origin) => {
+                let hard_cap = origin + Duration::seconds(absolute_cap_secs);
+                if hard_cap <= now {
+                    return Err(invalid_refresh_token());
+                }
+                sliding_expires_at.min(hard_cap)
+            }
+            None => sliding_expires_at,
+        };
 
         // Single atomic compare-and-set: the insert and the revocation of the presented
         // token happen in one critical section, so two concurrent refreshes cannot both win.

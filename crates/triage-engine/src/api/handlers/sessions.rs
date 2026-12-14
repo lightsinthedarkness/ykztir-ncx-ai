@@ -700,7 +700,10 @@ async fn conversation_history(
     session_id: Uuid,
     stage: TriageStage,
 ) -> Result<Vec<ConversationTurn>, TriageError> {
-    let messages = state.sessions.list_messages(session_id, None).await?;
+    let messages = state
+        .sessions
+        .list_recent_messages(session_id, MAX_HISTORY_TURNS)
+        .await?;
     let start = messages.len().saturating_sub(MAX_HISTORY_TURNS);
     Ok(messages[start..]
         .iter()

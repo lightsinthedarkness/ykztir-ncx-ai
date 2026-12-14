@@ -180,6 +180,7 @@ fn harness(behaviour: VectorBehaviour, retriever: Arc<StaticRetriever>) -> Harne
             requests_per_minute: 100,
             login_per_minute: 20,
             max_open_sessions: 3,
+            ..RateLimitConfig::default()
         },
         audit.clone(),
     );

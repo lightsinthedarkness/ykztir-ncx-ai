@@ -182,6 +182,7 @@ async fn harness_with_agent(
         requests_per_minute: 500,
         login_per_minute: 50,
         max_open_sessions: 3,
+        ..RateLimitConfig::default()
     };
     let audit = Arc::new(InMemoryAuditSink::new());
     let app_state = AppState::new(
@@ -401,6 +402,8 @@ async fn login_refresh_and_logout_are_wired() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{:?}", body_json(&bytes));
 
+    // Refresh reuse revoked the entire token family, so the access token from that family
+    // is rejected immediately instead of remaining valid until expiry.
     let (status, _, _) = send(
         &harness.app,
         "POST",
@@ -409,7 +412,40 @@ async fn login_refresh_and_logout_are_wired() {
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Fresh login -> logout returns 204 and immediately revokes the access token family.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(json!({ "username": "engineer.sse", "password": PASSWORD })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    let fresh_access = body_json(&bytes)["access_token"]
+        .as_str()
+        .expect("fresh access")
+        .to_string();
+    let (status, _, _) = send(
+        &harness.app,
+        "POST",
+        "/api/v1/auth/logout",
+        Some(&fresh_access),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        &harness.app,
+        "GET",
+        "/api/v1/auth/me",
+        Some(&fresh_access),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

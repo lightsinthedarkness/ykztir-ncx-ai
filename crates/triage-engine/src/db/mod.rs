@@ -230,6 +230,7 @@ pub trait UserRepository: Send + Sync {
         &self,
         user_id: Uuid,
         max_failed_logins: u32,
+        now: DateTime<Utc>,
         lockout_until: DateTime<Utc>,
     ) -> Result<(u32, Option<DateTime<Utc>>), TriageError>;
     async fn reset_failures(&self, user_id: Uuid) -> Result<(), TriageError>;
@@ -278,6 +279,25 @@ pub trait RefreshTokenRepository: Send + Sync {
         family_id: Uuid,
         revoked_at: DateTime<Utc>,
     ) -> Result<u64, TriageError>;
+
+    /// Returns `true` when `family_id` exists in the store and every token in that family
+    /// has been revoked (logout or replay revocation). Returns `false` for unknown families
+    /// so stateless test tokens remain valid.
+    async fn is_family_revoked(
+        &self,
+        _user_id: Uuid,
+        _family_id: Uuid,
+    ) -> Result<bool, TriageError> {
+        Ok(false)
+    }
+
+    /// Earliest `issued_at` for `family_id`, used to cap sliding refresh lifetimes.
+    async fn family_origin_issued_at(
+        &self,
+        _family_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, TriageError> {
+        Ok(None)
+    }
 }
 
 fn not_found(message: &str) -> TriageError {
@@ -348,6 +368,7 @@ impl UserRepository for InMemoryUserRepository {
         &self,
         user_id: Uuid,
         max_failed_logins: u32,
+        now: DateTime<Utc>,
         lockout_until: DateTime<Utc>,
     ) -> Result<(u32, Option<DateTime<Utc>>), TriageError> {
         let mut users = self.users.lock().await;
@@ -355,7 +376,13 @@ impl UserRepository for InMemoryUserRepository {
             .iter_mut()
             .find(|user| user.user_id == user_id)
             .ok_or_else(|| not_found("user disappeared during failed-login update"))?;
-        user.failed_login_count = user.failed_login_count.saturating_add(1);
+        let lockout_expired = user.locked_until.is_some_and(|until| until <= now);
+        if lockout_expired {
+            user.failed_login_count = 1;
+            user.locked_until = None;
+        } else {
+            user.failed_login_count = user.failed_login_count.saturating_add(1);
+        }
         if user.failed_login_count >= max_failed_logins {
             user.locked_until = Some(lockout_until);
         }
@@ -490,5 +517,31 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
             }
         }
         Ok(revoked)
+    }
+
+    async fn is_family_revoked(&self, user_id: Uuid, family_id: Uuid) -> Result<bool, TriageError> {
+        let tokens = self.tokens.lock().await;
+        let mut saw_family = false;
+        for token in tokens.iter() {
+            if token.user_id == user_id && token.family_id == family_id {
+                saw_family = true;
+                if token.revoked_at.is_none() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(saw_family)
+    }
+
+    async fn family_origin_issued_at(
+        &self,
+        family_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, TriageError> {
+        let tokens = self.tokens.lock().await;
+        Ok(tokens
+            .iter()
+            .filter(|t| t.family_id == family_id)
+            .map(|t| t.issued_at)
+            .min())
     }
 }

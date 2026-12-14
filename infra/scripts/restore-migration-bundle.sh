@@ -23,7 +23,7 @@ Required:
 
 Options:
   --mode docker|native         Target PostgreSQL/Qdrant runtime mode (default: docker)
-  --llm-backend vllm|mistralrs Target local LLM backend label for readiness check (default: vllm)
+  --llm-backend vllm|mistralrs|llamacpp Target local LLM backend label for readiness check (default: vllm)
   --skip-smoke                 Skip running infra/scripts/onprem-uat-smoke.sh at the end
   -h, --help                   Show this help message
 
@@ -66,7 +66,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --llm-backend)
-      [ $# -ge 2 ] || { echo "[ERROR] --llm-backend requires vllm|mistralrs" >&2; exit 2; }
+      [ $# -ge 2 ] || { echo "[ERROR] --llm-backend requires vllm|mistralrs|llamacpp" >&2; exit 2; }
       LLM_BACKEND="$2"
       shift 2
       ;;
@@ -97,8 +97,8 @@ case "${MODE}" in
 esac
 
 case "${LLM_BACKEND}" in
-  vllm|mistralrs) ;;
-  *) echo "[ERROR] --llm-backend must be 'vllm' or 'mistralrs'" >&2; exit 2 ;;
+  vllm|mistralrs|llamacpp) ;;
+  *) echo "[ERROR] --llm-backend must be 'vllm', 'mistralrs', or 'llamacpp'" >&2; exit 2 ;;
 esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

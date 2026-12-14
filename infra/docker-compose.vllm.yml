@@ -52,6 +52,7 @@ services:
       - "${VLLM_LORA_NAME:-mo-ncx-qwen3-grpo-run2-lora}=/adapters/mo-ncx-qwen3-grpo-run2-lora"
       - "--max-model-len"
       - "${VLLM_MAX_MODEL_LEN:-8192}"
+      - "--enable-prefix-caching"
       - "--gpu-memory-utilization"
       - "${VLLM_GPU_MEM_UTIL:-0.85}"
     deploy:

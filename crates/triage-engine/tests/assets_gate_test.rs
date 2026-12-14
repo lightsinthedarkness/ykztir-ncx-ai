@@ -150,6 +150,7 @@ async fn harness() -> Harness {
             requests_per_minute: 200,
             login_per_minute: 20,
             max_open_sessions: 3,
+            ..RateLimitConfig::default()
         },
         audit.clone(),
     );

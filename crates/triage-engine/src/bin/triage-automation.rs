@@ -161,9 +161,23 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         temporal_memory,
         audit.clone(),
     ));
+    let mut outbound_cfg = OutboundClientConfig::default();
+    if let Ok(raw_ms) = std::env::var("TRIAGE_OUTBOUND_TIMEOUT_MS") {
+        let trimmed = raw_ms.trim();
+        if !trimmed.is_empty() {
+            let parsed = trimmed.parse::<u64>().map_err(|_| {
+                TriageError::new(
+                    TriageErrorCode::ConfigInvalid,
+                    "TRIAGE_OUTBOUND_TIMEOUT_MS must be an integer in 1000..=180000",
+                )
+            })?;
+            outbound_cfg.timeout_ms = parsed;
+            outbound_cfg.validate()?;
+        }
+    }
     let optional_model = triage_engine::api::build_model_with_http(
         &triage_engine::api::ModelEnv::from_process_env(),
-        &OutboundClientConfig::default(),
+        &outbound_cfg,
         audit.clone(),
     )?;
     let kanban_service = Arc::new(KanbanService::new(kanban_repo, audit.clone()));

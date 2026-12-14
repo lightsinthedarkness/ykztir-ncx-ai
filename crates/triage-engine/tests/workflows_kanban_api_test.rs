@@ -2139,3 +2139,1252 @@ async fn workflow_rag_sop_investigate_node_executes_and_returns_structured_outpu
     assert!(n2.output_json.get("citation_count").is_some());
     assert!(n2.output_json.get("summary").is_some());
 }
+
+struct InvestigationStubModel {
+    reply: String,
+    expect_xml_frame: bool,
+}
+
+#[async_trait]
+impl TriageModelClient for InvestigationStubModel {
+    fn provider_id(&self) -> &'static str {
+        "stub-investigate"
+    }
+
+    async fn health(&self) -> Result<(), TriageError> {
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        assert_eq!(request.enable_thinking, Some(false));
+        if self.expect_xml_frame {
+            let prompt = &request.messages[0].content;
+            assert!(
+                prompt.contains("<untrusted_card>"),
+                "prompt must wrap card title in <untrusted_card>: {prompt}"
+            );
+            assert!(
+                prompt.contains("<sop_chunk "),
+                "prompt must wrap SOP chunks in <sop_chunk>: {prompt}"
+            );
+            assert!(
+                !prompt.contains("secret_card_pw"),
+                "card title secret must be scrubbed before LLM prompt"
+            );
+            assert!(
+                !prompt.contains("chunk_secret_pw"),
+                "SOP chunk secret must be scrubbed before LLM prompt"
+            );
+        }
+        Ok(CompletionResponse {
+            provider_id: "stub-investigate".to_string(),
+            content: self.reply.clone(),
+            estimated_tokens: 24,
+            usage: None,
+            fallbacks: Vec::new(),
+        })
+    }
+}
+
+fn build_kanban_app_with_deps(
+    model: Option<Arc<dyn TriageModelClient>>,
+    retriever: Arc<dyn sop_memory_rag::SopRetriever>,
+) -> (
+    axum::Router,
+    ApiState,
+    Arc<InMemoryKanbanRepository>,
+    String,
+    String,
+) {
+    let pw = Argon2Config::fast();
+    let office = UserRecord::new(
+        Uuid::new_v4(),
+        "office.kb",
+        pw.hash_password("Pass123456!").expect("hash"),
+        Role::UserKantor,
+    );
+    let admin = UserRecord::new(
+        Uuid::new_v4(),
+        "admin.kb",
+        pw.hash_password("Pass123456!").expect("hash"),
+        Role::AdminSop,
+    );
+    let users = Arc::new(InMemoryUserRepository::new(vec![
+        office.clone(),
+        admin.clone(),
+    ]));
+    let jwt = Arc::new(
+        JwtSigner::new(JwtConfig {
+            secret: "k".repeat(32),
+            issuer: "ykztir-ncx-ai".to_string(),
+            audience: "triage-api".to_string(),
+            access_token_ttl_secs: 900,
+        })
+        .expect("jwt"),
+    );
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+    let audit = Arc::new(ChainedAuditSink::new(audit_store.clone()));
+    let limiter = Arc::new(RateLimiter::new());
+    let app_state = AppState::new(
+        jwt.clone(),
+        users,
+        limiter,
+        RateLimitConfig {
+            requests_per_minute: 600,
+            ..RateLimitConfig::default()
+        },
+        audit,
+    );
+    let kanban = Arc::new(InMemoryKanbanRepository::new());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = ApiState::new(app_state, tmp.path().to_path_buf())
+        .with_audit_store(audit_store)
+        .with_kanban(kanban.clone())
+        .with_retrieval(
+            retriever,
+            Arc::new(triage_engine::api::state::NoopVectorStore),
+        );
+    if let Some(m) = model {
+        state = state.with_model(m);
+    }
+    let (office_tok, _) = jwt
+        .issue_access_token(&office, Uuid::new_v4(), Utc::now())
+        .expect("office jwt");
+    let (admin_tok, _) = jwt
+        .issue_access_token(&admin, Uuid::new_v4(), Utc::now())
+        .expect("admin jwt");
+    let app = router(state.clone());
+    (app, state, kanban, office_tok, admin_tok)
+}
+
+#[tokio::test]
+async fn kanban_collaboration_labels_due_at_chat_session_and_validation() {
+    let (app, state, _kanban, office_tok, admin_tok) =
+        build_kanban_app_with_deps(None, Arc::new(triage_engine::StaticRetriever::default()));
+    let mut sse_rx = state.kanban_events.subscribe();
+
+    // Create default card -> empty labels, null due_at, null chat_session_id
+    let created: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Collaboration Metadata Card",
+                            "description": "Test labels, due date, chat link"
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert!(created.labels.is_empty());
+    assert!(created.due_at.is_none());
+    assert!(created.chat_session_id.is_none());
+    let ev = sse_rx.try_recv().expect("card_created event");
+    assert_eq!(ev.event_kind, "card_created");
+
+    // PATCH labels (deduplicated), due_at (RFC3339), chat_session_id (UUID)
+    let linked_session = Uuid::new_v4();
+    let patched: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/admin/kanban/cards/{}", created.card_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "labels": ["auto-triage", "ebis", "ebis"],
+                            "due_at": "2026-12-31T08:30:00Z",
+                            "chat_session_id": linked_session.to_string()
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(patched.labels, vec!["auto-triage", "ebis"]);
+    assert_eq!(
+        patched.due_at.expect("due_at").to_rfc3339(),
+        "2026-12-31T08:30:00+00:00"
+    );
+    assert_eq!(patched.chat_session_id, Some(linked_session));
+    assert_eq!(
+        sse_rx.try_recv().expect("card_updated").event_kind,
+        "card_updated"
+    );
+
+    // Partial PATCH omitting due_at/chat_session_id/labels must preserve them
+    let partial: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/admin/kanban/cards/{}", created.card_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Preserved Metadata Title" }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(partial.title, "Preserved Metadata Title");
+    assert_eq!(partial.labels, vec!["auto-triage", "ebis"]);
+    assert!(partial.due_at.is_some());
+    assert_eq!(partial.chat_session_id, Some(linked_session));
+    let _ = sse_rx.try_recv();
+
+    // Explicit null clears due_at and chat_session_id, empty vec clears labels
+    let cleared: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/admin/kanban/cards/{}", created.card_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "labels": [],
+                            "due_at": null,
+                            "chat_session_id": null
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert!(cleared.labels.is_empty());
+    assert!(cleared.due_at.is_none());
+    assert!(cleared.chat_session_id.is_none());
+
+    // Invalid labels, >8 labels, bad due_at, bad chat_session_id -> 400 INVALID_ARGUMENT
+    let bad_payloads = vec![
+        json!({ "labels": ["UPPERCASE"] }),
+        json!({ "labels": ["bad_underscore"] }),
+        json!({ "labels": ["-leading-dash"] }),
+        json!({ "labels": [""] }),
+        json!({ "labels": ["a".repeat(33)] }),
+        json!({ "labels": ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9"] }),
+        json!({ "due_at": "not-a-timestamp" }),
+        json!({ "due_at": "" }),
+        json!({ "chat_session_id": "not-a-uuid" }),
+    ];
+    for payload in bad_payloads {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/admin/kanban/cards/{}", created.card_id))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "payload={payload}");
+        let env: ErrorEnvelope = json_body(resp).await;
+        assert_eq!(env.error.code, TriageErrorCode::InvalidArgument);
+    }
+
+    // Non-admin receives 403 on PATCH
+    let forbid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/v1/admin/kanban/cards/{}", created.card_id))
+                .header(header::AUTHORIZATION, format!("Bearer {office_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "labels": ["ebis"] }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(forbid.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn kanban_comments_crud_scrubbing_rbac_and_audit() {
+    use triage_engine::kanban::{
+        KanbanCommentAuthorKind, KanbanCommentListResponse, KanbanCommentRecord,
+    };
+
+    let (app, state, _kanban, office_tok, admin_tok) =
+        build_kanban_app_with_deps(None, Arc::new(triage_engine::StaticRetriever::default()));
+    let mut sse_rx = state.kanban_events.subscribe();
+
+    let card: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "title": "Comment Card" }).to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    let _ = sse_rx.try_recv();
+
+    // Non-admin 403 on GET & POST comments
+    for (method, body) in [
+        ("GET", Body::empty()),
+        ("POST", Body::from(json!({ "body": "hi" }).to_string())),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/comments",
+                        card.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {office_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Unknown card returns 404
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/comments",
+                    Uuid::new_v4()
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // POST comment scrubs secrets and returns 201
+    let post_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/comments",
+                    card.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "body": "Cek keystore dengan password=topsecret99 dulu" }).to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(post_resp.status(), StatusCode::CREATED);
+    let created_comment: KanbanCommentRecord = json_body(post_resp).await;
+    assert_eq!(created_comment.card_id, card.card_id);
+    assert_eq!(created_comment.author_kind, KanbanCommentAuthorKind::Human);
+    assert!(created_comment.author_user_id.is_some());
+    assert!(!created_comment.body.contains("topsecret99"));
+    assert_eq!(
+        sse_rx.try_recv().expect("comment_added").event_kind,
+        "comment_added"
+    );
+
+    // Empty and >2000 char comments rejected with 400
+    for bad_body in ["   ".to_string(), "x".repeat(2_001)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/comments",
+                        card.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "body": bad_body }).to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // GET comments returns list
+    let list_resp: KanbanCommentListResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/comments",
+                        card.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(list_resp.items.len(), 1);
+    assert_eq!(list_resp.items[0].comment_id, created_comment.comment_id);
+
+    // Archive card -> POST comment returns 409 REVIEW_CONFLICT
+    let arch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/archive",
+                    card.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(arch_resp.status(), StatusCode::OK);
+
+    let post_archived = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/comments",
+                    card.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "body": "Late note" }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(post_archived.status(), StatusCode::CONFLICT);
+
+    // Audit chain stays unbroken
+    let verify_json: serde_json::Value = json_body(
+        app.oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/audit/verify")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp"),
+    )
+    .await;
+    assert_eq!(verify_json["first_broken_seq"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn kanban_checklist_crud_cap_rbac_and_cross_card_isolation() {
+    use triage_engine::kanban::{
+        KanbanChecklistItemRecord, KanbanChecklistListResponse, MAX_KANBAN_CHECKLIST_ITEMS,
+    };
+
+    let (app, state, _kanban, office_tok, admin_tok) =
+        build_kanban_app_with_deps(None, Arc::new(triage_engine::StaticRetriever::default()));
+    let mut sse_rx = state.kanban_events.subscribe();
+
+    let card_a: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Checklist Card A" }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    let card_b: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Checklist Card B" }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    let _ = sse_rx.try_recv();
+    let _ = sse_rx.try_recv();
+
+    // Create checklist item with secret -> scrubbed + 201 + SSE checklist_updated
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/checklist",
+                    card_a.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "text": "Verifikasi -storepass secretpw42 sebelum tutup" }).to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let item1: KanbanChecklistItemRecord = json_body(create_resp).await;
+    assert_eq!(item1.card_id, card_a.card_id);
+    assert!(!item1.done);
+    assert_eq!(item1.position, 0);
+    assert!(!item1.text.contains("secretpw42"));
+    assert_eq!(
+        sse_rx.try_recv().expect("checklist_updated").event_kind,
+        "checklist_updated"
+    );
+
+    // Non-admin 403 on GET/POST/PATCH/DELETE checklist
+    let rbac_cases = [
+        (
+            "GET",
+            format!("/api/v1/admin/kanban/cards/{}/checklist", card_a.card_id),
+            Body::empty(),
+        ),
+        (
+            "POST",
+            format!("/api/v1/admin/kanban/cards/{}/checklist", card_a.card_id),
+            Body::from(json!({ "text": "denied" }).to_string()),
+        ),
+        (
+            "PATCH",
+            format!(
+                "/api/v1/admin/kanban/cards/{}/checklist/{}",
+                card_a.card_id, item1.item_id
+            ),
+            Body::from(json!({ "done": true }).to_string()),
+        ),
+        (
+            "DELETE",
+            format!(
+                "/api/v1/admin/kanban/cards/{}/checklist/{}",
+                card_a.card_id, item1.item_id
+            ),
+            Body::empty(),
+        ),
+    ];
+    for (method, uri, body) in rbac_cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {office_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Cross-card PATCH & DELETE using card_b + card_a's item_id -> 404
+    let cross_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/checklist/{}",
+                    card_b.card_id, item1.item_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "done": true }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(cross_patch.status(), StatusCode::NOT_FOUND);
+
+    let cross_delete = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/checklist/{}",
+                    card_b.card_id, item1.item_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(cross_delete.status(), StatusCode::NOT_FOUND);
+
+    // PATCH checklist item toggles done, updates text and position
+    let patched: KanbanChecklistItemRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/checklist/{}",
+                        card_a.card_id, item1.item_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "done": true, "text": "Langkah selesai", "position": 3 })
+                            .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert!(patched.done);
+    assert_eq!(patched.text, "Langkah selesai");
+    assert_eq!(patched.position, 3);
+    assert_eq!(
+        sse_rx.try_recv().expect("checklist_updated").event_kind,
+        "checklist_updated"
+    );
+
+    // DELETE checklist item -> 204 NO_CONTENT, second delete -> 404
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/checklist/{}",
+                    card_a.card_id, item1.item_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        sse_rx.try_recv().expect("checklist_updated").event_kind,
+        "checklist_updated"
+    );
+
+    let del_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/checklist/{}",
+                    card_a.card_id, item1.item_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+
+    // Validation: empty text or >300 chars -> 400
+    for bad_text in ["   ".to_string(), "z".repeat(301)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/checklist",
+                        card_a.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "text": bad_text }).to_string()))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Max 50 items cap enforced
+    for idx in 0..MAX_KANBAN_CHECKLIST_ITEMS {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/checklist",
+                        card_b.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "text": format!("Item {idx}") }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let overflow = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/checklist",
+                    card_b.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "text": "Item 51 overflow" }).to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(overflow.status(), StatusCode::BAD_REQUEST);
+
+    let list_b: KanbanChecklistListResponse = json_body(
+        app.oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/checklist",
+                    card_b.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp"),
+    )
+    .await;
+    assert_eq!(list_b.items.len(), MAX_KANBAN_CHECKLIST_ITEMS);
+    assert_eq!(list_b.items[0].position, 0);
+    assert_eq!(list_b.items[49].position, 49);
+}
+
+#[tokio::test]
+async fn kanban_investigate_creates_ai_comment_enforces_xml_and_handles_outage() {
+    use sop_core::SopSegment;
+    use sop_memory_rag::{RetrievedChunk, ScoreKind, SopMemoryErrorCode};
+    use triage_engine::kanban::{
+        investigate::infer_card_segment, KanbanCommentAuthorKind, KanbanCommentListResponse,
+    };
+
+    let sample_hit = RetrievedChunk {
+        chunk_id: "chk-ebis-1".to_string(),
+        chunk_index: 0,
+        doc_id: "doc-ebis-sn".to_string(),
+        source_filename: "SOP_EBIS_LATE_SN.docx".to_string(),
+        segment: SopSegment::Ebis,
+        source_type: sop_core::SourceType::Sop,
+        doc_version: std::num::NonZeroU32::new(2).expect("v2"),
+        is_active: true,
+        valid_from: Utc::now(),
+        valid_until: None,
+        section_path: vec!["EBIS".to_string(), "Late Input SN".to_string()],
+        section_heading: "Validasi Late Input SN password=heading_secret_pw".to_string(),
+        content: "Cocokkan Order ID & pastikan tidak pakai password=chunk_secret_pw".to_string(),
+        content_sha256: "a".repeat(64),
+        has_code_or_cli: false,
+        asset_ids: Vec::new(),
+        asset_captions: Vec::new(),
+        score: 0.91,
+        score_kind: ScoreKind::Rrf,
+    };
+
+    // 1. Happy path with LLM: XML framing verified, description appendix AND ai comment created
+    let model: Arc<dyn TriageModelClient> = Arc::new(InvestigationStubModel {
+        reply: "<think>internal</think>- [ ] Verifikasi Order ID EBIS sesuai SOP_EBIS_LATE_SN.docx"
+            .to_string(),
+        expect_xml_frame: true,
+    });
+    let (app, _state, _kanban, _office_tok, admin_tok) = build_kanban_app_with_deps(
+        Some(model),
+        Arc::new(triage_engine::StaticRetriever::with_hits(vec![
+            sample_hit.clone()
+        ])),
+    );
+
+    let card: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "EBIS Late SN password=secret_card_pw",
+                            "description": "Order stuck di prod",
+                            "labels": ["ebis"]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(infer_card_segment(&card), Some(SopSegment::Ebis));
+
+    let inv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/investigate",
+                    card.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(inv_resp.status(), StatusCode::OK);
+    let inv_json: serde_json::Value = json_body(inv_resp).await;
+    assert_eq!(inv_json["used_llm"].as_bool(), Some(true));
+    assert_eq!(inv_json["citation_count"].as_u64(), Some(1));
+    assert_eq!(
+        inv_json["card"]["column_status"].as_str(),
+        Some("awaiting_approval")
+    );
+    let desc = inv_json["card"]["description"].as_str().unwrap_or("");
+    assert!(desc.contains("[AI Investigation"));
+    assert!(!desc.contains("<think>"));
+
+    // Verify AI comment was persisted alongside description appendix
+    let comments: KanbanCommentListResponse = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/comments",
+                        card.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(comments.items.len(), 1);
+    assert_eq!(comments.items[0].author_kind, KanbanCommentAuthorKind::Ai);
+    assert!(comments.items[0].author_user_id.is_none());
+    assert!(comments.items[0].body.contains("[AI Investigation"));
+    assert!(comments.items[0].body.contains("SOP_EBIS_LATE_SN.docx"));
+
+    // 2. ADR-002 direct-execution claim from LLM falls back to deterministic advisory checklist
+    let unsafe_model: Arc<dyn TriageModelClient> = Arc::new(InvestigationStubModel {
+        reply: "Saya sudah menjalankan sqlplus UPDATE ke database Oracle produksi.".to_string(),
+        expect_xml_frame: false,
+    });
+    let (app_unsafe, _, _, _, admin_tok_unsafe) = build_kanban_app_with_deps(
+        Some(unsafe_model),
+        Arc::new(triage_engine::StaticRetriever::with_hits(vec![sample_hit])),
+    );
+    let card2: KanbanCardRecord = json_body(
+        app_unsafe
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok_unsafe}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": "RETAIL Stuck Order" }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(infer_card_segment(&card2), Some(SopSegment::Retail));
+    let inv2: serde_json::Value = json_body(
+        app_unsafe
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/investigate",
+                        card2.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok_unsafe}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(inv2["used_llm"].as_bool(), Some(false));
+    let summary2 = inv2["summary"].as_str().unwrap_or("");
+    assert!(summary2.contains("Checklist verifikasi manual"));
+    assert!(
+        !summary2.contains("heading_secret_pw"),
+        "deterministic summary must scrub section_heading secrets: {summary2}"
+    );
+
+    // 2b. Unclosed oversized <think> block error falls back to deterministic advisory (never leaks raw <think>)
+    let bad_think_model: Arc<dyn TriageModelClient> = Arc::new(InvestigationStubModel {
+        reply: format!("<think>{}", "t".repeat(triage_engine::MAX_THINK_BYTES + 64)),
+        expect_xml_frame: false,
+    });
+    let (app_think, _, _, _, admin_tok_think) = build_kanban_app_with_deps(
+        Some(bad_think_model),
+        Arc::new(triage_engine::StaticRetriever::with_hits(vec![
+            RetrievedChunk {
+                chunk_id: "chk-think-1".to_string(),
+                chunk_index: 0,
+                doc_id: "doc-think".to_string(),
+                source_filename: "SOP_THINK.docx".to_string(),
+                segment: SopSegment::General,
+                source_type: sop_core::SourceType::Sop,
+                doc_version: std::num::NonZeroU32::new(1).expect("v1"),
+                is_active: true,
+                valid_from: Utc::now(),
+                valid_until: None,
+                section_path: vec!["General".to_string()],
+                section_heading: "Check".to_string(),
+                content: "Langkah aman".to_string(),
+                content_sha256: "b".repeat(64),
+                has_code_or_cli: false,
+                asset_ids: Vec::new(),
+                asset_captions: Vec::new(),
+                score: 0.88,
+                score_kind: ScoreKind::Rrf,
+            },
+        ])),
+    );
+    let card_think: KanbanCardRecord = json_body(
+        app_think
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok_think}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": "Think Overflow Guard" }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    let inv_think: serde_json::Value = json_body(
+        app_think
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/investigate",
+                        card_think.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok_think}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(inv_think["used_llm"].as_bool(), Some(false));
+    assert!(!inv_think["summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<think>"));
+    assert!(!inv_think["card"]["description"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<think>"));
+
+    // 3. Qdrant outage is NOT misreported as SOP-Gap
+    let (app_outage, _, _, _, admin_tok_outage) = build_kanban_app_with_deps(
+        None,
+        Arc::new(triage_engine::StaticRetriever::failing(
+            SopMemoryErrorCode::QdrantUnavailable,
+        )),
+    );
+    let card3: KanbanCardRecord = json_body(
+        app_outage
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok_outage}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "title": "WIBS Outage Check" }).to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(infer_card_segment(&card3), Some(SopSegment::Wibs));
+    let inv3: serde_json::Value = json_body(
+        app_outage
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v1/admin/kanban/cards/{}/investigate",
+                        card3.card_id
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok_outage}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    let desc3 = inv3["card"]["description"].as_str().unwrap_or("");
+    assert!(
+        !desc3.contains("SOP-Gap"),
+        "Qdrant outage must not claim SOP-Gap: {desc3}"
+    );
+    assert!(
+        desc3.contains("tidak tersedia"),
+        "expected outage notice: {desc3}"
+    );
+}
+
+#[tokio::test]
+async fn kanban_auto_triage_tick_claims_at_most_one_backlog_card_per_tick() {
+    use triage_engine::kanban::{
+        run_auto_triage_tick, CardInvestigationDeps, CreateKanbanCardInput,
+        KanbanCommentAuthorKind, KanbanService, UpdateCardInput, AUTO_TRIAGE_LABEL,
+    };
+    use triage_engine::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
+
+    let repo = Arc::new(InMemoryKanbanRepository::new());
+    let audit_store = Arc::new(InMemoryAuditStore::new());
+    let audit = Arc::new(ChainedAuditSink::new(audit_store.clone()));
+    let kanban = Arc::new(KanbanService::new(repo, audit.clone()));
+    let temporal_memory = Arc::new(TemporalMemoryService::new(
+        Arc::new(InMemoryTemporalMemoryRepository::new()),
+        audit,
+        None,
+    ));
+    let deps = CardInvestigationDeps {
+        kanban: kanban.clone(),
+        retriever: Arc::new(triage_engine::StaticRetriever::default()),
+        temporal_memory,
+        model: None,
+        turn_timeout: std::time::Duration::from_secs(10),
+    };
+
+    let now = Utc::now();
+    let actor = Uuid::new_v4();
+
+    // Helper to create + label a card
+    let make_card = |title: &str, priority: KanbanPriority, labels: Vec<&str>| {
+        let kanban = kanban.clone();
+        let title = title.to_string();
+        let labels: Vec<String> = labels.into_iter().map(str::to_string).collect();
+        async move {
+            let card = kanban
+                .create_card(CreateKanbanCardInput {
+                    title,
+                    description: "Auto-triage candidate".to_string(),
+                    column_status: KanbanColumn::Backlog,
+                    position: 0,
+                    priority,
+                    card_kind: KanbanCardKind::Manual,
+                    workflow_id: None,
+                    workflow_run_id: None,
+                    workflow_node_id: None,
+                    linked_gap_id: None,
+                    linked_job_id: None,
+                    assignee_user_id: None,
+                    actor_user_id: Some(actor),
+                    request_id: None,
+                    now,
+                })
+                .await
+                .expect("create");
+            kanban
+                .update_card(UpdateCardInput {
+                    card_id: card.card_id,
+                    title: None,
+                    description: None,
+                    priority: None,
+                    assignee_user_id: None,
+                    labels: Some(labels),
+                    due_at: None,
+                    chat_session_id: None,
+                    actor_user_id: Some(actor),
+                    request_id: None,
+                    now,
+                })
+                .await
+                .expect("label")
+        }
+    };
+
+    let card_medium = make_card(
+        "Medium Auto",
+        KanbanPriority::Medium,
+        vec![AUTO_TRIAGE_LABEL],
+    )
+    .await;
+    let card_urgent = make_card(
+        "Urgent Auto",
+        KanbanPriority::Urgent,
+        vec![AUTO_TRIAGE_LABEL],
+    )
+    .await;
+    let card_unlabelled =
+        make_card("Urgent Manual Only", KanbanPriority::Urgent, vec!["ebis"]).await;
+    let card_archived = make_card(
+        "Archived Auto",
+        KanbanPriority::Urgent,
+        vec![AUTO_TRIAGE_LABEL],
+    )
+    .await;
+    kanban
+        .archive_card(card_archived.card_id, actor, None, now)
+        .await
+        .expect("archive");
+
+    // Tick 1: claims ONLY card_urgent (highest priority non-archived auto-triage card)
+    let tick1 = run_auto_triage_tick(&deps, now)
+        .await
+        .expect("tick1")
+        .expect("claimed 1");
+    assert_eq!(tick1.card.card_id, card_urgent.card_id);
+    assert_eq!(tick1.card.column_status, KanbanColumn::AwaitingApproval);
+    assert_eq!(tick1.ai_comment.author_kind, KanbanCommentAuthorKind::Ai);
+    assert_eq!(
+        kanban
+            .get_card(card_medium.card_id)
+            .await
+            .expect("medium")
+            .column_status,
+        KanbanColumn::Backlog
+    );
+
+    // Tick 2: claims card_medium
+    let tick2 = run_auto_triage_tick(&deps, now)
+        .await
+        .expect("tick2")
+        .expect("claimed 2");
+    assert_eq!(tick2.card.card_id, card_medium.card_id);
+    assert_eq!(tick2.card.column_status, KanbanColumn::AwaitingApproval);
+
+    // Tick 3: nothing left (unlabelled and archived cards untouched)
+    let tick3 = run_auto_triage_tick(&deps, now).await.expect("tick3");
+    assert!(tick3.is_none());
+    assert_eq!(
+        kanban
+            .get_card(card_unlabelled.card_id)
+            .await
+            .expect("unlabelled")
+            .column_status,
+        KanbanColumn::Backlog
+    );
+    assert_eq!(
+        kanban
+            .get_card(card_archived.card_id)
+            .await
+            .expect("archived")
+            .column_status,
+        KanbanColumn::Backlog
+    );
+
+    // Domain validators unit checks
+    assert_eq!(
+        triage_engine::kanban::KanbanCommentAuthorKind::parse_str("ai")
+            .expect("ai")
+            .as_str(),
+        "ai"
+    );
+    assert_eq!(
+        triage_engine::kanban::KanbanCommentAuthorKind::parse_str("system")
+            .expect("system")
+            .as_str(),
+        "system"
+    );
+    assert!(triage_engine::kanban::KanbanCommentAuthorKind::parse_str("bot").is_err());
+}

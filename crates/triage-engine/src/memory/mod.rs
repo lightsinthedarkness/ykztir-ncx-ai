@@ -342,6 +342,14 @@ pub trait TemporalMemoryRepository: Send + Sync {
 
     async fn mark_sidecar_synced(&self, episode_id: Uuid) -> Result<(), TriageError>;
 
+    /// Soft-invalidates all active `temporal_edges` linked to any `incident_summary` episode
+    /// matching `source_ref` (e.g. `session:<uuid>`), preserving append-only provenance.
+    async fn invalidate_incident_edges_by_source_ref(
+        &self,
+        source_ref: &str,
+        invalidated_at: DateTime<Utc>,
+    ) -> Result<u64, TriageError>;
+
     async fn query_provenance(
         &self,
         filter: ProvenanceFilter,

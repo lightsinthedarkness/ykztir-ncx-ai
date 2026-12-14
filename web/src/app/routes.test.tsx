@@ -233,12 +233,16 @@ describe("routes", () => {
     renderAt("/triage");
     await screen.findByRole("heading", { name: "Mulai Triage SOP" });
 
-    fireEvent.click(screen.getByRole("button", { name: "Mode Gelap" }));
+    const darkButton = screen.getByRole("button", { name: "Mode Gelap" });
+    expect(darkButton.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(darkButton);
     expect(document.documentElement.dataset.theme).toBe("dark");
-    expect(screen.getByRole("button", { name: "Mode Terang" })).toBeTruthy();
+    const lightButton = screen.getByRole("button", { name: "Mode Terang" });
+    expect(lightButton.getAttribute("aria-pressed")).toBe("true");
 
-    fireEvent.click(screen.getByRole("button", { name: "Mode Terang" }));
+    fireEvent.click(lightButton);
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(screen.getByRole("button", { name: "Mode Gelap" }).getAttribute("aria-pressed")).toBe("false");
   });
 
   it("shows the not-found page for an unknown path", async () => {

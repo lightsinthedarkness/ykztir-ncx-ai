@@ -201,6 +201,29 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
         Ok(())
     }
 
+    async fn invalidate_incident_edges_by_source_ref(
+        &self,
+        source_ref: &str,
+        invalidated_at: DateTime<Utc>,
+    ) -> Result<u64, TriageError> {
+        let res = sqlx::query(
+            "UPDATE temporal_edges e
+             SET invalid_at = GREATEST(e.valid_at, $2)
+             FROM temporal_episodes ep
+             WHERE e.episode_id = ep.episode_id
+               AND ep.episode_kind = 'incident_summary'
+               AND ep.source_ref = $1
+               AND e.invalid_at IS NULL
+               AND e.expired_at IS NULL",
+        )
+        .bind(source_ref)
+        .bind(invalidated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_db_error("invalidate incident temporal_edges", e))?;
+        Ok(res.rows_affected())
+    }
+
     async fn query_provenance(
         &self,
         filter: ProvenanceFilter,

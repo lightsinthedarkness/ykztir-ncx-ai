@@ -16,6 +16,71 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ADMIN_ROLE: &str = "admin_sop";
+/// Strict upper bound on adjacent chunks appended for the top procedural SOP document.
+pub const MAX_ADJACENT_EXPANSION_CHUNKS: usize = 2;
+const MAX_ADJACENT_SCROLL_LIMIT: u32 = 16;
+
+/// Deterministically selects up to `max_adjacent` missing neighbor `chunk_index` values
+/// (`chunk_index ± 1`) for the top procedural document.
+///
+/// Priority order:
+/// 1. Exact 1-chunk interior bridges (`a + 1` where both `a` and `a + 2` are already matched).
+/// 2. Interior gap boundary neighbors (`a + 1`, `b - 1` where `b > a + 2`).
+/// 3. Immediate `± 1` neighbors of the highest-ranked hit(s) (`idx + 1`, then `idx - 1` if `idx > 0`).
+///
+/// When at least 3 chunks of the document are already contiguous with zero interior gaps,
+/// returns an empty vector to avoid unnecessary Qdrant round-trips.
+pub(crate) fn select_adjacent_chunk_indices(
+    top_doc_indices: &[usize],
+    max_adjacent: usize,
+) -> Vec<usize> {
+    let cap = max_adjacent.min(MAX_ADJACENT_EXPANSION_CHUNKS);
+    if top_doc_indices.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let existing: HashSet<usize> = top_doc_indices.iter().copied().collect();
+    let mut sorted: Vec<usize> = existing.iter().copied().collect();
+    sorted.sort_unstable();
+
+    let has_interior_gap = sorted.windows(2).any(|w| w[1] > w[0].saturating_add(1));
+    if !has_interior_gap && sorted.len() >= 3 {
+        return Vec::new();
+    }
+
+    let mut wanted: Vec<usize> = Vec::with_capacity(cap);
+    let mut push_candidate = |idx: usize| {
+        if wanted.len() < cap && !existing.contains(&idx) && !wanted.contains(&idx) {
+            wanted.push(idx);
+        }
+    };
+
+    // Pass 1: bridge exact 1-chunk gaps first (highest procedural continuity value).
+    for pair in sorted.windows(2) {
+        if pair[1] == pair[0].saturating_add(2) {
+            push_candidate(pair[0].saturating_add(1));
+        }
+    }
+
+    // Pass 2: interior gap boundaries (e.g. hits at 0 and 3 -> fetch 1 and 2).
+    for pair in sorted.windows(2) {
+        if pair[1] > pair[0].saturating_add(2) {
+            push_candidate(pair[0].saturating_add(1));
+            push_candidate(pair[1].saturating_sub(1));
+        }
+    }
+
+    // Pass 3: direct `chunk_index ± 1` around top-ranked hit(s) (continuing step first, then prior step).
+    for &idx in top_doc_indices {
+        if let Some(next) = idx.checked_add(1) {
+            push_candidate(next);
+        }
+        if idx > 0 {
+            push_candidate(idx - 1);
+        }
+    }
+
+    wanted
+}
 
 fn apply_per_doc_diversity_cap<T, F>(
     items: Vec<T>,
@@ -215,6 +280,11 @@ fn has_sufficient_bm25_lexical_coverage(
 #[async_trait::async_trait]
 pub trait SopRetriever: Send + Sync {
     async fn search(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError>;
+    /// Searches and, when `MatchStatus::Matched`, optionally expands bounded adjacent chunks
+    /// (`chunk_index ± 1`, up to `MAX_ADJACENT_EXPANSION_CHUNKS`) for the top procedural SOP doc.
+    async fn search_expanded(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+        self.search(req).await
+    }
     async fn find_similar_active_documents(
         &self,
         caller_role: &str,
@@ -229,6 +299,7 @@ pub struct HybridRetriever<T: QdrantTransport, E: DenseEmbedder, R: Reranker> {
     transport: Arc<T>,
     embedder: Arc<E>,
     reranker: Arc<R>,
+    expand_adjacent_chunks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -275,7 +346,176 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
             transport,
             embedder,
             reranker,
+            expand_adjacent_chunks: false,
         })
+    }
+
+    /// Enables or disables bounded adjacent-chunk expansion (`chunk_index ± 1`, max 2 chunks)
+    /// for the top procedural SOP document on matched searches. Defaults to `false`.
+    pub fn with_expand_adjacent_chunks(mut self, enabled: bool) -> Self {
+        self.expand_adjacent_chunks = enabled;
+        self
+    }
+
+    pub fn expand_adjacent_chunks_enabled(&self) -> bool {
+        self.expand_adjacent_chunks
+    }
+
+    /// Bounded, post-admission context-window expansion: given an already-admitted non-empty
+    /// hit list, fetches up to `MAX_ADJACENT_EXPANSION_CHUNKS` missing `chunk_index ± 1`
+    /// neighbor chunks for the top-ranked `SourceType::Sop` document under identical RBAC,
+    /// active-version, and segment constraints.
+    ///
+    /// Never weakens `NoSopMatch` gates (returns empty unchanged) and degrades gracefully to
+    /// the original `hits` if the neighbor scroll fails or times out.
+    pub async fn expand_adjacent_chunks(
+        &self,
+        req: &SearchRequest,
+        hits: Vec<RetrievedChunk>,
+    ) -> Result<Vec<RetrievedChunk>, SopMemoryError> {
+        if hits.is_empty() {
+            return Ok(hits);
+        }
+        let Some(top_sop) = hits.iter().find(|h| h.source_type == SourceType::Sop) else {
+            return Ok(hits);
+        };
+        let top_doc_id = top_sop.doc_id.clone();
+        let top_doc_version = top_sop.doc_version;
+        let top_score_kind = top_sop.score_kind;
+
+        let mut top_doc_indices: Vec<usize> = Vec::new();
+        let mut existing_indices: HashSet<usize> = HashSet::new();
+        let mut existing_chunk_ids: HashSet<String> = HashSet::new();
+        let mut min_top_doc_score = f32::INFINITY;
+        let mut last_top_doc_pos = 0usize;
+
+        for (pos, hit) in hits.iter().enumerate() {
+            if hit.doc_id == top_doc_id && hit.doc_version == top_doc_version {
+                top_doc_indices.push(hit.chunk_index);
+                existing_indices.insert(hit.chunk_index);
+                existing_chunk_ids.insert(hit.chunk_id.clone());
+                if hit.score.is_finite() {
+                    min_top_doc_score = min_top_doc_score.min(hit.score);
+                }
+                last_top_doc_pos = pos;
+            }
+        }
+
+        let wanted = select_adjacent_chunk_indices(&top_doc_indices, MAX_ADJACENT_EXPANSION_CHUNKS);
+        if wanted.is_empty() {
+            return Ok(hits);
+        }
+
+        let neighbor_filter = PointFilter {
+            doc_id: Some(top_doc_id.clone()),
+            doc_version_eq: Some(top_doc_version.get()),
+            is_active: if req.include_inactive {
+                None
+            } else {
+                Some(true)
+            },
+            role_acl_contains: Some(req.caller_role.clone()),
+            segments_in: Self::build_segments(req.segment, req.include_general),
+            source_type: Some(SourceType::Sop),
+            chunk_indices_in: Some(wanted.clone()),
+            ..Default::default()
+        };
+        let scroll_limit = u32::try_from(wanted.len())
+            .unwrap_or(1)
+            .clamp(1, MAX_ADJACENT_SCROLL_LIMIT);
+
+        let timeout = Duration::from_millis(self.config.query_timeout_ms);
+        let fetched = match tokio::time::timeout(
+            timeout,
+            self.transport
+                .scroll_chunks(&self.config.collection, &neighbor_filter, scroll_limit),
+        )
+        .await
+        {
+            Ok(Ok(payloads)) => payloads,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    doc_id = %top_doc_id,
+                    error_code = ?err.code,
+                    "adjacent chunk scroll failed; returning primary hits unchanged"
+                );
+                return Ok(hits);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    doc_id = %top_doc_id,
+                    "adjacent chunk scroll timed out; returning primary hits unchanged"
+                );
+                return Ok(hits);
+            }
+        };
+
+        let priority_by_idx: HashMap<usize, usize> = wanted
+            .iter()
+            .enumerate()
+            .map(|(prio, &idx)| (idx, prio))
+            .collect();
+        let allowed_segments = Self::build_segments(req.segment, req.include_general);
+        let mut neighbors: Vec<ChunkPayload> = fetched
+            .into_iter()
+            .filter(|p| {
+                p.doc_id == top_doc_id
+                    && p.doc_version == top_doc_version
+                    && p.source_type == SourceType::Sop
+                    && (req.include_inactive || p.is_active)
+                    && p.role_acl.iter().any(|r| r == &req.caller_role)
+                    && allowed_segments
+                        .as_ref()
+                        .is_none_or(|segs| segs.contains(&p.segment))
+                    && priority_by_idx.contains_key(&p.chunk_index)
+                    && !existing_indices.contains(&p.chunk_index)
+                    && !existing_chunk_ids.contains(&p.chunk_id)
+            })
+            .collect();
+
+        neighbors.sort_by_key(|p| {
+            (
+                priority_by_idx
+                    .get(&p.chunk_index)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                p.chunk_index,
+                p.chunk_id.clone(),
+            )
+        });
+        let mut seen_new_indices: HashSet<usize> = HashSet::new();
+        neighbors.retain(|p| seen_new_indices.insert(p.chunk_index));
+        neighbors.truncate(MAX_ADJACENT_EXPANSION_CHUNKS);
+
+        if neighbors.is_empty() {
+            return Ok(hits);
+        }
+
+        let base_score = if min_top_doc_score.is_finite() {
+            if min_top_doc_score > 0.0 {
+                min_top_doc_score * 0.99
+            } else {
+                min_top_doc_score - 0.01
+            }
+        } else {
+            0.0
+        };
+        let expanded_chunks: Vec<RetrievedChunk> = neighbors
+            .into_iter()
+            .enumerate()
+            .map(|(offset, payload)| {
+                let score = base_score - (offset as f32) * 0.0001;
+                Self::to_retrieved_chunk(payload, score, top_score_kind)
+            })
+            .collect();
+
+        let insert_at = last_top_doc_pos.saturating_add(1).min(hits.len());
+        let mut merged = Vec::with_capacity(hits.len().saturating_add(expanded_chunks.len()));
+        let mut iter = hits.into_iter();
+        merged.extend(iter.by_ref().take(insert_at));
+        merged.extend(expanded_chunks);
+        merged.extend(iter);
+        Ok(merged)
     }
 
     async fn embed_query_checked(&self, clean_query: &str) -> Result<Vec<f32>, SopMemoryError> {
@@ -571,7 +811,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             } else {
                 Some(true)
             },
-            role_acl_contains: Some(req.caller_role),
+            role_acl_contains: Some(req.caller_role.clone()),
             segments_in: Self::build_segments(req.segment, req.include_general),
             source_type: req.source_type,
             ..Default::default()
@@ -661,6 +901,11 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
         } else {
             MatchStatus::Matched
         };
+        let hits = if self.expand_adjacent_chunks && matches!(status, MatchStatus::Matched) {
+            self.expand_adjacent_chunks(&req, hits).await?
+        } else {
+            hits
+        };
         let top_score = hits.first().map(|h| h.score).unwrap_or(0.0);
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -677,6 +922,14 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             "hybrid_retrieval_completed"
         );
         Ok(SearchResponse { status, hits })
+    }
+
+    async fn search_expanded(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+        let mut resp = self.search(req.clone()).await?;
+        if !self.expand_adjacent_chunks && matches!(resp.status, MatchStatus::Matched) {
+            resp.hits = self.expand_adjacent_chunks(&req, resp.hits).await?;
+        }
+        Ok(resp)
     }
 
     async fn find_similar_active_documents(
@@ -753,5 +1006,36 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
         });
         out.truncate(clamped_limit);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod adjacent_window_tests {
+    use super::*;
+
+    #[test]
+    fn select_adjacent_chunk_indices_bridges_gaps_bounds_results_and_skips_contiguous() {
+        assert!(select_adjacent_chunk_indices(&[], 2).is_empty());
+        assert!(select_adjacent_chunk_indices(&[2], 0).is_empty());
+
+        // Single chunk at index 2 -> fetches 3 and 1 (capped at 2).
+        assert_eq!(select_adjacent_chunk_indices(&[2], 2), vec![3, 1]);
+
+        // Single chunk at index 0 -> no underflow, only fetches 1.
+        assert_eq!(select_adjacent_chunk_indices(&[0], 2), vec![1]);
+
+        // Exact 1-chunk gap [1, 3] -> bridges 2 first, then next neighbor.
+        let bridged = select_adjacent_chunk_indices(&[1, 3], 2);
+        assert_eq!(bridged.len(), 2);
+        assert_eq!(bridged[0], 2);
+
+        // 2-chunk gap [0, 3] -> bridges 1 and 2.
+        assert_eq!(select_adjacent_chunk_indices(&[0, 3], 2), vec![1, 2]);
+
+        // Multi-gap [0, 2, 4] -> bridges both 1 and 3, strictly capped at 2.
+        assert_eq!(select_adjacent_chunk_indices(&[0, 2, 4], 10), vec![1, 3]);
+
+        // Already contiguous 3-chunk window [0, 1, 2] -> zero extra fetches.
+        assert!(select_adjacent_chunk_indices(&[0, 1, 2], 2).is_empty());
     }
 }

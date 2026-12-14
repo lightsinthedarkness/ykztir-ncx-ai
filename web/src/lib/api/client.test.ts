@@ -2,8 +2,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "./client";
 import { clearSession, setSession } from "../auth/store";
-import { cleanupAll } from "../cleanup-registry";
-import { ApiError, type TokenResponse } from "./types";
+import { activeCounts, cleanupAll } from "../cleanup-registry";
+import { ApiError, type KanbanUpdateEvent, type TokenResponse } from "./types";
 
 const tokens: TokenResponse = {
   access_token: "access-1",
@@ -410,6 +410,186 @@ describe("api client hardening", () => {
     const archCardCalls = stubFetch(jsonOk({ card_id: "c1" }));
     await api.archiveKanbanCard("c1");
     expect(archCardCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c1/archive");
+
+    const updCardCalls = stubFetch(jsonOk({ card_id: "c1", labels: ["auto-triage"], due_at: null }));
+    await api.updateKanbanCard("c/1", {
+      title: "Updated",
+      labels: ["auto-triage"],
+      due_at: null,
+      chat_session_id: "sess-1",
+    });
+    expect(updCardCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1");
+    expect(updCardCalls[0]?.init.method).toBe("PATCH");
+    expect(bodyOf(updCardCalls[0]!)).toEqual({
+      title: "Updated",
+      labels: ["auto-triage"],
+      due_at: null,
+      chat_session_id: "sess-1",
+    });
+
+    const invCalls = stubFetch(jsonOk({ card: { card_id: "c1" }, citation_count: 2, summary: "ok", used_llm: false }));
+    await api.investigateKanbanCard("c/1");
+    expect(invCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1/investigate");
+    expect(invCalls[0]?.init.method).toBe("POST");
+
+    const listCmCalls = stubFetch(jsonOk({ items: [] }));
+    await api.listKanbanComments("c/1");
+    expect(listCmCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1/comments");
+
+    const addCmCalls = stubFetch(jsonOk({ comment_id: "cm-1", body: "Halo" }, 201));
+    await api.createKanbanComment("c/1", { body: "Halo" });
+    expect(addCmCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1/comments");
+    expect(addCmCalls[0]?.init.method).toBe("POST");
+    expect(bodyOf(addCmCalls[0]!)).toEqual({ body: "Halo" });
+
+    const listClCalls = stubFetch(jsonOk({ items: [] }));
+    await api.listKanbanChecklist("c/1");
+    expect(listClCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1/checklist");
+
+    const addClCalls = stubFetch(jsonOk({ item_id: "it-1", text: "Cek log", done: false }, 201));
+    await api.createKanbanChecklistItem("c/1", { text: "Cek log" });
+    expect(addClCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1/checklist");
+    expect(addClCalls[0]?.init.method).toBe("POST");
+    expect(bodyOf(addClCalls[0]!)).toEqual({ text: "Cek log" });
+
+    const patchClCalls = stubFetch(jsonOk({ item_id: "it-1", text: "Cek log", done: true }));
+    await api.updateKanbanChecklistItem("c/1", "it/1", { done: true });
+    expect(patchClCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1/checklist/it%2F1");
+    expect(patchClCalls[0]?.init.method).toBe("PATCH");
+    expect(bodyOf(patchClCalls[0]!)).toEqual({ done: true });
+
+    const delClCalls = stubFetch(new Response(null, { status: 204 }));
+    await expect(api.deleteKanbanChecklistItem("c/1", "it/1")).resolves.toBeUndefined();
+    expect(delClCalls[0]?.url).toBe("/api/v1/admin/kanban/cards/c%2F1/checklist/it%2F1");
+    expect(delClCalls[0]?.init.method).toBe("DELETE");
+
+    stubFetch(
+      new Response(
+        JSON.stringify({ error: { code: "KANBAN_CARD_NOT_FOUND", message: "missing" } }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await expect(api.deleteKanbanChecklistItem("c1", "missing")).rejects.toMatchObject({
+      code: "KANBAN_CARD_NOT_FOUND",
+      status: 404,
+    });
+  });
+
+  it("streams Kanban SSE updates with bearer header (never query JWT) and cleans up", async () => {
+    setSession(tokens, 0);
+    const encoder = new TextEncoder();
+    const ssePayload =
+      ": keep-alive\r\n\r\n" +
+      'event: other\r\ndata: {"ignored":true}\r\n\r\n' +
+      "event: kanban_update\r\ndata: not-json\r\n\r\n" +
+      'event: kanban_update\r\ndata: {"event_kind":123}\r\n\r\n' +
+      'event: kanban_update\r\ndata: {"event_kind":"card_updated","card_id":"c-1","column_status":"in_progress","at":"2026-12-14T10:00:00Z"}\r\n\r\n' +
+      'event: kanban_update\ndata: {"event_kind":"comment_added",\ndata: "card_id":"c-1","column_status":"in_progress","at":"2026-12-14T10:01:00Z"}';
+
+    const fetchMock = vi.fn(async () => {
+      const bytes = encoder.encode(ssePayload);
+      const mid = Math.floor(bytes.length / 2);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes.slice(0, mid));
+          controller.enqueue(bytes.slice(mid));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const opened = vi.fn();
+    const received: KanbanUpdateEvent[] = [];
+    await api.streamKanbanEvents({
+      onOpen: opened,
+      onUpdate: (ev) => received.push(ev),
+    });
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/v1/admin/kanban/events");
+    expect(url).not.toContain("access-1");
+    expect(url).not.toContain("token");
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer access-1");
+    expect(new Headers(init.headers).get("Accept")).toBe("text/event-stream");
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(received).toHaveLength(2);
+    expect(received[0]?.event_kind).toBe("card_updated");
+    expect(received[1]?.event_kind).toBe("comment_added");
+    expect(activeCounts().controllers).toBe(0);
+  });
+
+  it("handles Kanban SSE errors, null body, pre-aborted signal, and mid-stream abort", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const fetchNever = vi.fn();
+    vi.stubGlobal("fetch", fetchNever);
+    await expect(
+      api.streamKanbanEvents({ onUpdate: vi.fn() }, { signal: preAborted.signal }),
+    ).rejects.toThrow(/aborted/i);
+    expect(fetchNever).not.toHaveBeenCalled();
+    expect(activeCounts().controllers).toBe(0);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ error: { code: "FORBIDDEN", message: "admin only" } }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    await expect(api.streamKanbanEvents({ onUpdate: vi.fn() })).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      status: 403,
+    });
+    expect(activeCounts().controllers).toBe(0);
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 200 })));
+    await expect(api.streamKanbanEvents({ onUpdate: vi.fn() })).rejects.toMatchObject({
+      code: "INTERNAL",
+      status: 0,
+    });
+    expect(activeCounts().controllers).toBe(0);
+
+    const external = new AbortController();
+    const encoder = new TextEncoder();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: kanban_update\ndata: {"event_kind":"card_moved","card_id":"c-9","column_status":"done","at":"2026-12-14T10:02:00Z"}\n\n',
+              ),
+            );
+            external.signal.addEventListener("abort", () => {
+              controller.close();
+            });
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }),
+    );
+    const updates: KanbanUpdateEvent[] = [];
+    const running = api.streamKanbanEvents(
+      {
+        onUpdate: (ev) => {
+          updates.push(ev);
+          external.abort();
+        },
+      },
+      { signal: external.signal },
+    );
+    await expect(running).resolves.toBeUndefined();
+    expect(updates).toHaveLength(1);
+    expect(activeCounts().controllers).toBe(0);
   });
 });
 

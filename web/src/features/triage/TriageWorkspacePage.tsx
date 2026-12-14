@@ -3,7 +3,7 @@ import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { api } from "../../lib/api/client";
 import { byteLength, LOG_PASTE_MAX_BYTES } from "../../lib/api/limits";
 import { ApiError } from "../../lib/api/types";
-import type { SessionSummaryDto, SopSegment } from "../../lib/api/types";
+import type { SessionSummaryDto, SopSegment, TriageStage } from "../../lib/api/types";
 import { ChatComposer } from "./ChatComposer";
 import { GuidedEmptyState } from "./GuidedEmptyState";
 import { HandoverModal } from "./HandoverModal";
@@ -59,6 +59,33 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  return target.isContentEditable;
+}
+
+interface ContextStageClasses {
+  contextBarInterview: string;
+  contextBarAnalyze: string;
+  contextBarConfirm: string;
+  contextBarVerdict: string;
+}
+
+const stageClasses = styles as unknown as ContextStageClasses;
+
+const CONTEXT_STAGE_CLASS: Record<TriageStage, string> = {
+  INTERVIEW: stageClasses.contextBarInterview,
+  ANALYZE: stageClasses.contextBarAnalyze,
+  CONFIRM: stageClasses.contextBarConfirm,
+  VERDICT: stageClasses.contextBarVerdict,
+};
+
 function firstMessageFromState(state: unknown): string | undefined {
   if (state === null || typeof state !== "object") {
     return undefined;
@@ -87,6 +114,8 @@ export function TriageWorkspacePage() {
   const consumedRef = useRef<string | null>(null);
   const sessionsGeneration = useRef(0);
   const mountedRef = useRef(true);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const welcomePromptRef = useRef<HTMLTextAreaElement | null>(null);
   const logOverLimit = byteLength(logPaste) > LOG_PASTE_MAX_BYTES;
 
   useEffect(() => {
@@ -95,6 +124,30 @@ export function TriageWorkspacePage() {
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      if (isEditableTarget(event.target) || isEditableTarget(document.activeElement)) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+        return;
+      }
+      const target =
+        sessionId === undefined ? welcomePromptRef.current : composerRef.current;
+      if (target !== null && !target.disabled) {
+        event.preventDefault();
+        target.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [sessionId]);
 
   const loadSessions = useCallback(
     async (cursor: string | null, includeClosedValue: boolean) => {
@@ -330,6 +383,7 @@ export function TriageWorkspacePage() {
           <GuidedEmptyState
             busy={creating}
             limitNotice={limitNotice}
+            textareaRef={welcomePromptRef}
             onCreate={(segment, firstMessage) => void createSession(segment, firstMessage)}
           />
         ) : triage.loading ? (
@@ -343,7 +397,11 @@ export function TriageWorkspacePage() {
           </p>
         ) : (
           <div className={styles.chatShell}>
-            <header className={styles.contextBar} aria-label="Ringkasan tahap dan slot">
+            <header
+              className={styles.contextBar + " " + CONTEXT_STAGE_CLASS[triage.stage]}
+              data-stage={triage.stage}
+              aria-label="Ringkasan tahap dan slot"
+            >
               <div className={styles.contextBarTop}>
                 <StageProgressBar
                   stage={triage.stage}
@@ -384,9 +442,13 @@ export function TriageWorkspacePage() {
                   )
                 }
                 citations={triage.citations}
+                suggestions={triage.suggestions}
+                closed={triage.closedAt !== null}
+                blocked={logOverLimit}
                 verdictKind={triage.verdictKind}
                 feedbackByTurn={triage.feedbackByTurn}
                 onSubmitFeedback={triage.submitFeedback}
+                onSelectSuggestion={send}
                 onReload={triage.reload}
               />
             </div>
@@ -396,6 +458,7 @@ export function TriageWorkspacePage() {
                 value={logPaste}
                 disabled={triage.closedAt !== null || triage.streaming}
                 onToggle={() => setPasteOpen((previous) => !previous)}
+                onClose={() => setPasteOpen(false)}
                 onChange={setLogPaste}
                 onClear={() => setLogPaste("")}
               />
@@ -403,6 +466,7 @@ export function TriageWorkspacePage() {
                 disabled={triage.closedAt !== null}
                 streaming={triage.streaming}
                 blocked={logOverLimit}
+                textareaRef={composerRef}
                 onSend={send}
                 onStop={triage.stop}
               />

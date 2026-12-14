@@ -13,12 +13,33 @@ import type {
   KanbanCardKind,
   KanbanColumn,
   KanbanPriority,
+  KanbanUpdateEvent,
 } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
 import { BoardAssistantPane } from "./BoardAssistantPane";
+import { KanbanCardDrawer } from "./KanbanCardDrawer";
+import {
+  IN_PROGRESS_WIP_LIMIT,
+  formatShortTimestamp,
+  isCardOverdue,
+} from "./KanbanCardUtils";
+import type { ChecklistProgress } from "./KanbanCardUtils";
 import adminStyles from "./admin.module.css";
 import styles from "./KanbanBoardPage.module.css";
+
+const BASE_SSE_RECONNECT_MS = 1_500;
+const MAX_SSE_RECONNECT_MS = 30_000;
+const SSE_REFRESH_DEBOUNCE_MS = 150;
+
+type LiveState = "connecting" | "live" | "reconnecting" | "offline";
+
+const LIVE_LABEL: Record<LiveState, string> = {
+  connecting: "Menghubungkan...",
+  live: "Live",
+  reconnecting: "Menyambung ulang...",
+  offline: "Offline",
+};
 
 const AUTOMATION_TRIGGERS: ReadonlyArray<{ kind: AutomationWorkflowKind; label: string }> = [
   { kind: "sop_freshness_audit", label: "Audit SOP" },
@@ -73,6 +94,20 @@ function cardPriorityClass(priority: KanbanPriority): string {
   return styles.cardPrioLow ?? "";
 }
 
+function liveBadgeClass(liveState: LiveState): string {
+  const base = styles.liveBadge ?? "";
+  if (liveState === "live") {
+    return base + " " + (styles.liveBadgeLive ?? "");
+  }
+  if (liveState === "reconnecting") {
+    return base + " " + (styles.liveBadgeWarn ?? "");
+  }
+  if (liveState === "offline") {
+    return base + " " + (styles.liveBadgeOffline ?? "");
+  }
+  return base;
+}
+
 function columnDotClass(column: KanbanColumn): string {
   const base = styles.colDot ?? "";
   switch (column) {
@@ -106,10 +141,6 @@ export function KanbanBoardPage() {
   const [priorityFilter, setPriorityFilter] = useState<KanbanPriority | "">("");
   const [searchQuery, setSearchQuery] = useState("");
   const [includeArchived, setIncludeArchived] = useState(false);
-  const [editingCardId, setEditingCardId] = useState<string | null>(null);
-  const [editTitle, setEditTitle] = useState("");
-  const [editDesc, setEditDesc] = useState("");
-  const [editPriority, setEditPriority] = useState<KanbanPriority>("medium");
   const [cards, setCards] = useState<KanbanCardDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -127,47 +158,69 @@ export function KanbanBoardPage() {
   const [newKind, setNewKind] = useState<KanbanCardKind>("manual");
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [drawerCardId, setDrawerCardId] = useState<string | null>(null);
+  const [drawerSyncTick, setDrawerSyncTick] = useState(0);
+  const [checklistProgressByCard, setChecklistProgressByCard] = useState<
+    Record<string, ChecklistProgress>
+  >({});
   const [runningAuto, setRunningAuto] = useState<AutomationWorkflowKind | null>(null);
+  const [liveState, setLiveState] = useState<LiveState>("connecting");
 
   const generation = useRef(0);
   const mutatingRef = useRef<string | null>(null);
+  const drawerCardIdRef = useRef<string | null>(null);
 
-  const load = useCallback(async () => {
-    const reqGen = ++generation.current;
-    setLoading(true);
-    setFailure(null);
-    try {
-      const params: {
-        cardKind?: KanbanCardKind;
-        priority?: KanbanPriority;
-        includeArchived?: boolean;
-        limit: number;
-      } = { limit: 150 };
-      if (kindFilter !== "") {
-        params.cardKind = kindFilter;
+  useEffect(() => {
+    drawerCardIdRef.current = drawerCardId;
+  }, [drawerCardId]);
+
+  const load = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const silent = options?.silent === true;
+      const reqGen = ++generation.current;
+      if (!silent) {
+        setLoading(true);
+        setFailure(null);
       }
-      if (priorityFilter !== "") {
-        params.priority = priorityFilter;
+      try {
+        const params: {
+          cardKind?: KanbanCardKind;
+          priority?: KanbanPriority;
+          includeArchived?: boolean;
+          limit: number;
+        } = { limit: 150 };
+        if (kindFilter !== "") {
+          params.cardKind = kindFilter;
+        }
+        if (priorityFilter !== "") {
+          params.priority = priorityFilter;
+        }
+        if (includeArchived) {
+          params.includeArchived = true;
+        }
+        const page = await api.listKanbanCards(params);
+        if (generation.current !== reqGen) {
+          return;
+        }
+        setCards(page.items);
+        setNextCursor(page.next_cursor);
+      } catch (caught) {
+        if (!silent && generation.current === reqGen) {
+          setFailure(toFailure(caught));
+        }
+      } finally {
+        if (!silent && generation.current === reqGen) {
+          setLoading(false);
+        }
       }
-      if (includeArchived) {
-        params.includeArchived = true;
-      }
-      const page = await api.listKanbanCards(params);
-      if (generation.current !== reqGen) {
-        return;
-      }
-      setCards(page.items);
-      setNextCursor(page.next_cursor);
-    } catch (caught) {
-      if (generation.current === reqGen) {
-        setFailure(toFailure(caught));
-      }
-    } finally {
-      if (generation.current === reqGen) {
-        setLoading(false);
-      }
-    }
-  }, [kindFilter, priorityFilter, includeArchived]);
+    },
+    [kindFilter, priorityFilter, includeArchived],
+  );
+
+  const loadRef = useRef(load);
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
 
   const loadMore = async () => {
     if (nextCursor === null || loading) {
@@ -217,6 +270,106 @@ export function KanbanBoardPage() {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    let disposed = false;
+    let activeController: AbortController | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const handleSseUpdate = (event: KanbanUpdateEvent) => {
+      if (
+        drawerCardIdRef.current === event.card_id &&
+        (event.event_kind === "comment_added" ||
+          event.event_kind === "checklist_updated" ||
+          event.event_kind === "card_investigated")
+      ) {
+        setDrawerSyncTick((prev) => prev + 1);
+      }
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer);
+      }
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        if (!disposed) {
+          void loadRef.current({ silent: true });
+        }
+      }, SSE_REFRESH_DEBOUNCE_MS);
+    };
+
+    const connect = async () => {
+      if (disposed) {
+        return;
+      }
+      setLiveState(attempt === 0 ? "connecting" : "reconnecting");
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        await api.streamKanbanEvents(
+          {
+            onOpen: () => {
+              if (disposed) {
+                return;
+              }
+              attempt = 0;
+              setLiveState("live");
+            },
+            onUpdate: (ev) => {
+              if (!disposed) {
+                handleSseUpdate(ev);
+              }
+            },
+          },
+          { signal: controller.signal },
+        );
+      } catch (caught) {
+        if (disposed || controller.signal.aborted) {
+          return;
+        }
+        if (caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) {
+          setLiveState("offline");
+          return;
+        }
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
+      }
+      if (disposed) {
+        return;
+      }
+      attempt += 1;
+      const delay = Math.min(BASE_SSE_RECONNECT_MS * 2 ** (attempt - 1), MAX_SSE_RECONNECT_MS);
+      setLiveState("reconnecting");
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void connect();
+      }, delay);
+    };
+
+    void connect();
+
+    return () => {
+      disposed = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+      }
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer);
+      }
+      activeController?.abort();
+      activeController = null;
+    };
+  }, []);
+
+  const handleCardUpdated = useCallback((updated: KanbanCardDto) => {
+    setCards((prev) => prev.map((c) => (c.card_id === updated.card_id ? updated : c)));
+  }, []);
+
+  const handleChecklistProgress = useCallback((cardId: string, progress: ChecklistProgress) => {
+    setChecklistProgressByCard((prev) => ({ ...prev, [cardId]: progress }));
+  }, []);
+
   const moveCard = async (card: KanbanCardDto, target: KanbanColumn) => {
     if (mutatingRef.current !== null || card.column_status === target) {
       return;
@@ -261,6 +414,9 @@ export function KanbanBoardPage() {
     try {
       await api.archiveKanbanCard(card.card_id);
       setCards((prev) => prev.filter((c) => c.card_id !== card.card_id));
+      if (drawerCardId === card.card_id && !includeArchived) {
+        setDrawerCardId(null);
+      }
       setNotice("Kartu diarsipkan.");
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === "KANBAN_CARD_NOT_FOUND") {
@@ -344,42 +500,9 @@ export function KanbanBoardPage() {
     }
   };
 
-  const startEditCard = (card: KanbanCardDto) => {
-    setEditingCardId(card.card_id);
-    setEditTitle(card.title);
-    setEditDesc(card.description);
-    setEditPriority(card.priority);
-  };
-
-  const handleSaveEdit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (editingCardId === null || mutatingRef.current !== null || editTitle.trim().length === 0) {
-      return;
-    }
-    mutatingRef.current = editingCardId;
-    setMutatingId(editingCardId);
-    setFailure(null);
-    setNotice(null);
-    try {
-      const updated = await api.updateKanbanCard(editingCardId, {
-        title: editTitle.trim(),
-        description: editDesc.trim(),
-        priority: editPriority,
-      });
-      setCards((prev) => prev.map((c) => (c.card_id === updated.card_id ? updated : c)));
-      setEditingCardId(null);
-      setNotice("Kartu Kanban diperbarui.");
-    } catch (caught) {
-      setFailure(toFailure(caught));
-    } finally {
-      mutatingRef.current = null;
-      setMutatingId(null);
-    }
-  };
-
-  const handleInvestigateCard = async (card: KanbanCardDto) => {
+  const handleInvestigateCard = async (card: KanbanCardDto): Promise<StreamFailure | null> => {
     if (mutatingRef.current !== null) {
-      return;
+      return null;
     }
     mutatingRef.current = card.card_id;
     setMutatingId(card.card_id);
@@ -395,8 +518,11 @@ export function KanbanBoardPage() {
           COLUMN_LABEL[res.card.column_status] +
           ".",
       );
+      return null;
     } catch (caught) {
-      setFailure(toFailure(caught));
+      const err = toFailure(caught);
+      setFailure(err);
+      return err;
     } finally {
       mutatingRef.current = null;
       setMutatingId(null);
@@ -410,7 +536,8 @@ export function KanbanBoardPage() {
       : cards.filter(
           (c) =>
             c.title.toLowerCase().includes(normalizedQuery) ||
-            c.description.toLowerCase().includes(normalizedQuery),
+            c.description.toLowerCase().includes(normalizedQuery) ||
+            c.labels.some((lbl) => lbl.toLowerCase().includes(normalizedQuery)),
         );
 
   const openAssistantForCard = (card: KanbanCardDto) => {
@@ -420,12 +547,24 @@ export function KanbanBoardPage() {
 
   const selectedCard =
     selectedCardId === null ? null : (cards.find((c) => c.card_id === selectedCardId) ?? null);
+  const drawerCard =
+    drawerCardId === null ? null : (cards.find((c) => c.card_id === drawerCardId) ?? null);
 
   return (
     <section className={adminStyles.page}>
       <div className={styles.headerRow}>
         <div>
-          <h1>Papan Kanban</h1>
+          <div className={styles.titleHeadingRow}>
+            <h1>Papan Kanban</h1>
+            <span
+              className={liveBadgeClass(liveState)}
+              role="status"
+              aria-label={"Status sinkronisasi papan: " + LIVE_LABEL[liveState]}
+            >
+              <span className={styles.liveDot} aria-hidden="true" />
+              {LIVE_LABEL[liveState]}
+            </span>
+          </div>
           <p className={styles.subtitle}>
             Workspace operasi &amp; otomasi bergaya Vibe-Kanban (advisory-only).
           </p>
@@ -524,7 +663,7 @@ export function KanbanBoardPage() {
             id="kanban-search-filter"
             type="search"
             className={adminStyles.input}
-            placeholder="Judul atau deskripsi..."
+            placeholder="Judul, deskripsi, atau label..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -549,65 +688,6 @@ export function KanbanBoardPage() {
           {loading ? "Memuat..." : "Muat Ulang"}
         </button>
       </div>
-
-      {editingCardId !== null ? (
-        <form className={styles.createForm} onSubmit={(e) => void handleSaveEdit(e)}>
-          <div className={adminStyles.field}>
-            <label htmlFor="kanban-edit-title">Edit Judul Kartu</label>
-            <input
-              id="kanban-edit-title"
-              type="text"
-              required
-              maxLength={200}
-              className={adminStyles.input}
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-            />
-          </div>
-          <div className={adminStyles.field}>
-            <label htmlFor="kanban-edit-desc">Edit Deskripsi</label>
-            <textarea
-              id="kanban-edit-desc"
-              rows={3}
-              maxLength={4000}
-              className={adminStyles.input}
-              value={editDesc}
-              onChange={(e) => setEditDesc(e.target.value)}
-            />
-          </div>
-          <div className={adminStyles.field}>
-            <label htmlFor="kanban-edit-priority">Prioritas</label>
-            <select
-              id="kanban-edit-priority"
-              className={adminStyles.select}
-              value={editPriority}
-              onChange={(e) => setEditPriority(e.target.value as KanbanPriority)}
-            >
-              {KANBAN_PRIORITIES.map((prio) => (
-                <option key={prio} value={prio}>
-                  {PRIORITY_LABEL[prio]}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className={styles.cardActions}>
-            <button
-              type="submit"
-              className={adminStyles.buttonPrimary}
-              disabled={mutatingId !== null}
-            >
-              Simpan Perubahan
-            </button>
-            <button
-              type="button"
-              className={adminStyles.button}
-              onClick={() => setEditingCardId(null)}
-            >
-              Batal
-            </button>
-          </div>
-        </form>
-      ) : null}
 
       {showCreate ? (
         <form className={styles.createForm} onSubmit={(e) => void handleCreate(e)}>
@@ -701,10 +781,15 @@ export function KanbanBoardPage() {
                 const colCards = visibleCards
                   .filter((c) => c.column_status === column)
                   .sort((a, b) => a.position - b.position || b.updated_at.localeCompare(a.updated_at));
-                const colClass =
-                  dropColumn === column
-                    ? styles.column + " " + styles.columnDropActive
-                    : styles.column;
+                const wipExceeded =
+                  column === "in_progress" && colCards.length > IN_PROGRESS_WIP_LIMIT;
+                const colClass = [
+                  styles.column,
+                  dropColumn === column ? styles.columnDropActive : "",
+                  wipExceeded ? styles.columnWipWarn : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 return (
                   <div
                     key={column}
@@ -722,6 +807,20 @@ export function KanbanBoardPage() {
                         <span className={columnDotClass(column)} aria-hidden="true" />
                         <h2 className={styles.columnTitle}>{COLUMN_LABEL[column]}</h2>
                         <span className={styles.countBadge}>{colCards.length}</span>
+                        {wipExceeded ? (
+                          <span
+                            className={styles.wipWarnBadge}
+                            role="status"
+                            aria-label={
+                              "Peringatan batas WIP: " +
+                              String(colCards.length) +
+                              " kartu melebihi batas " +
+                              String(IN_PROGRESS_WIP_LIMIT)
+                            }
+                          >
+                            WIP &gt; {IN_PROGRESS_WIP_LIMIT}
+                          </span>
+                        ) : null}
                       </div>
                       <button
                         type="button"
@@ -745,6 +844,8 @@ export function KanbanBoardPage() {
                           card.workflow_run_id !== null;
                         const { prev, next } = adjacentColumns(card.column_status);
                         const isSelected = selectedCardId === card.card_id && assistantOpen;
+                        const overdue = isCardOverdue(card);
+                        const clProgress = checklistProgressByCard[card.card_id];
                         const cardClassName = [
                           styles.card,
                           cardPriorityClass(card.priority),
@@ -767,227 +868,303 @@ export function KanbanBoardPage() {
                             }}
                           >
                             <div className={styles.cardTopRow}>
-                              <h3 className={styles.cardTitle}>{card.title}</h3>
+                              <h3 className={styles.cardTitle}>
+                                <button
+                                  type="button"
+                                  className={styles.cardTitleButton}
+                                  onClick={() => setDrawerCardId(card.card_id)}
+                                >
+                                  {card.title}
+                                </button>
+                              </h3>
                               <button
                                 type="button"
-                                className={styles.askAiButton}
+                                className={
+                                  card.chat_session_id !== null
+                                    ? (styles.askAiButton ?? "") + " " + (styles.askAiActive ?? "")
+                                    : styles.askAiButton
+                                }
                                 aria-label={"Tanya AI untuk " + card.title}
                                 onClick={() => openAssistantForCard(card)}
                               >
                                 Tanya AI
                               </button>
                             </div>
-                        {card.description.length > 0 ? (
-                          <p className={styles.cardDesc}>{card.description}</p>
-                        ) : null}
-                        <div className={styles.metaRow}>
-                          <span className={adminStyles.badge}>{KIND_LABEL[card.card_kind]}</span>
-                          <span className={priorityBadgeClass(card.priority)}>
-                            {PRIORITY_LABEL[card.priority]}
-                          </span>
-                        </div>
-                        {isWorkflowApproval ? (
-                          <input
-                            type="text"
-                            className={styles.reviewInput}
-                            aria-label={"Catatan review untuk " + card.title}
-                            placeholder="Catatan persetujuan (opsional)"
-                            value={reviewNotes[card.card_id] ?? ""}
-                            onChange={(e) =>
-                              setReviewNotes((m) => ({ ...m, [card.card_id]: e.target.value }))
-                            }
-                          />
-                        ) : null}
-                        <div className={styles.cardActions}>
-                          {isWorkflowApproval ? (
-                            <>
-                              <button
-                                type="button"
-                                className={adminStyles.buttonPrimary}
-                                disabled={mutatingId !== null}
-                                aria-label={"Setujui & Lanjutkan: " + card.title}
-                                onClick={() => void moveCard(card, "done")}
-                              >
-                                Setujui &amp; Lanjutkan
-                              </button>
+                            {card.description.length > 0 ? (
+                              <p className={styles.cardDesc}>{card.description}</p>
+                            ) : null}
+                            <div className={styles.metaRow}>
+                              <span className={adminStyles.badge}>{KIND_LABEL[card.card_kind]}</span>
+                              <span className={priorityBadgeClass(card.priority)}>
+                                {PRIORITY_LABEL[card.priority]}
+                              </span>
+                              {overdue && card.due_at !== null ? (
+                                <span className={styles.dueOverdue}>
+                                  Terlambat · {formatShortTimestamp(card.due_at)}
+                                </span>
+                              ) : card.due_at !== null ? (
+                                <span className={styles.dueBadge}>
+                                  Tenggat · {formatShortTimestamp(card.due_at)}
+                                </span>
+                              ) : null}
+                              {clProgress !== undefined && clProgress.total > 0 ? (
+                                <span
+                                  className={
+                                    clProgress.done === clProgress.total
+                                      ? styles.checklistDoneBadge
+                                      : styles.checklistBadge
+                                  }
+                                  aria-label={
+                                    "Checklist " +
+                                    String(clProgress.done) +
+                                    " dari " +
+                                    String(clProgress.total) +
+                                    " selesai"
+                                  }
+                                >
+                                  ✓ {clProgress.done}/{clProgress.total}
+                                </span>
+                              ) : null}
+                            </div>
+                            {card.labels.length > 0 ? (
+                              <div className={styles.labelRow} aria-label="Label kartu">
+                                {card.labels.map((label) => (
+                                  <span key={label} className={styles.labelChip}>
+                                    #{label}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+                            {isWorkflowApproval ? (
+                              <input
+                                type="text"
+                                className={styles.reviewInput}
+                                aria-label={"Catatan review untuk " + card.title}
+                                placeholder="Catatan persetujuan (opsional)"
+                                value={reviewNotes[card.card_id] ?? ""}
+                                onChange={(e) =>
+                                  setReviewNotes((m) => ({ ...m, [card.card_id]: e.target.value }))
+                                }
+                              />
+                            ) : null}
+                            <div className={styles.cardActions}>
+                              {isWorkflowApproval ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className={adminStyles.buttonPrimary}
+                                    disabled={mutatingId !== null}
+                                    aria-label={"Setujui & Lanjutkan: " + card.title}
+                                    onClick={() => void moveCard(card, "done")}
+                                  >
+                                    Setujui &amp; Lanjutkan
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={adminStyles.button}
+                                    disabled={mutatingId !== null}
+                                    aria-label={"Tolak " + card.title}
+                                    onClick={() => void moveCard(card, "blocked_failed")}
+                                  >
+                                    Tolak
+                                  </button>
+                                </>
+                              ) : card.archived_at === null ? (
+                                <>
+                                  {prev !== null ? (
+                                    <button
+                                      type="button"
+                                      className={adminStyles.button}
+                                      disabled={mutatingId !== null}
+                                      aria-label={
+                                        "Pindah ke " + COLUMN_LABEL[prev] + " untuk " + card.title
+                                      }
+                                      onClick={() => void moveCard(card, prev)}
+                                    >
+                                      ← {COLUMN_LABEL[prev]}
+                                    </button>
+                                  ) : null}
+                                  {next !== null ? (
+                                    <button
+                                      type="button"
+                                      className={adminStyles.button}
+                                      disabled={mutatingId !== null}
+                                      aria-label={
+                                        "Pindah ke " + COLUMN_LABEL[next] + " untuk " + card.title
+                                      }
+                                      onClick={() => void moveCard(card, next)}
+                                    >
+                                      {COLUMN_LABEL[next]} →
+                                    </button>
+                                  ) : null}
+                                </>
+                              ) : null}
                               <button
                                 type="button"
                                 className={adminStyles.button}
-                                disabled={mutatingId !== null}
-                                aria-label={"Tolak " + card.title}
-                                onClick={() => void moveCard(card, "blocked_failed")}
+                                aria-label={"Detail " + card.title}
+                                onClick={() => setDrawerCardId(card.card_id)}
                               >
-                                Tolak
+                                Detail
                               </button>
-                            </>
-                          ) : card.archived_at === null ? (
-                            <>
-                              {prev !== null ? (
+                              {!isWorkflowApproval && card.archived_at === null ? (
                                 <button
                                   type="button"
                                   className={adminStyles.button}
                                   disabled={mutatingId !== null}
-                                  aria-label={"Pindah ke " + COLUMN_LABEL[prev] + " untuk " + card.title}
-                                  onClick={() => void moveCard(card, prev)}
+                                  aria-label={"Investigasi AI untuk " + card.title}
+                                  onClick={() => void handleInvestigateCard(card)}
                                 >
-                                  ← {COLUMN_LABEL[prev]}
+                                  Investigasi AI
                                 </button>
                               ) : null}
-                              {next !== null ? (
+                              {card.archived_at === null ? (
                                 <button
                                   type="button"
                                   className={adminStyles.button}
                                   disabled={mutatingId !== null}
-                                  aria-label={"Pindah ke " + COLUMN_LABEL[next] + " untuk " + card.title}
+                                  aria-label={"Arsipkan " + card.title}
+                                  onClick={() => void archiveCard(card)}
+                                >
+                                  Arsipkan
+                                </button>
+                              ) : (
+                                <span className={adminStyles.badge}>Diarsipkan</span>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className={adminStyles.tableWrap}>
+              <table className={adminStyles.table}>
+                <thead>
+                  <tr>
+                    <th scope="col">Judul</th>
+                    <th scope="col">Kolom</th>
+                    <th scope="col">Jenis</th>
+                    <th scope="col">Prioritas</th>
+                    <th scope="col">Label &amp; Tenggat</th>
+                    <th scope="col">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {!loading && visibleCards.length === 0 ? (
+                    <tr>
+                      <td colSpan={6}>Belum ada kartu Kanban.</td>
+                    </tr>
+                  ) : (
+                    visibleCards.map((card) => {
+                      const isWorkflowApproval =
+                        card.card_kind === "approval" &&
+                        card.column_status === "awaiting_approval" &&
+                        card.workflow_run_id !== null;
+                      const { next } = adjacentColumns(card.column_status);
+                      const overdue = isCardOverdue(card);
+                      return (
+                        <tr key={card.card_id}>
+                          <td>
+                            <button
+                              type="button"
+                              className={styles.cardTitleButton}
+                              onClick={() => setDrawerCardId(card.card_id)}
+                            >
+                              {card.title}
+                            </button>
+                          </td>
+                          <td>{COLUMN_LABEL[card.column_status]}</td>
+                          <td>{KIND_LABEL[card.card_kind]}</td>
+                          <td>{PRIORITY_LABEL[card.priority]}</td>
+                          <td>
+                            <div className={styles.metaRow}>
+                              {card.labels.map((label) => (
+                                <span key={label} className={styles.labelChip}>
+                                  #{label}
+                                </span>
+                              ))}
+                              {overdue && card.due_at !== null ? (
+                                <span className={styles.dueOverdue}>
+                                  Terlambat · {formatShortTimestamp(card.due_at)}
+                                </span>
+                              ) : card.due_at !== null ? (
+                                <span className={styles.dueBadge}>
+                                  {formatShortTimestamp(card.due_at)}
+                                </span>
+                              ) : null}
+                            </div>
+                          </td>
+                          <td>
+                            <div className={adminStyles.actions}>
+                              {isWorkflowApproval ? (
+                                <button
+                                  type="button"
+                                  className={adminStyles.buttonPrimary}
+                                  disabled={mutatingId !== null}
+                                  aria-label={"Setujui & Lanjutkan: " + card.title}
+                                  onClick={() => void moveCard(card, "done")}
+                                >
+                                  Setujui &amp; Lanjutkan
+                                </button>
+                              ) : next !== null ? (
+                                <button
+                                  type="button"
+                                  className={adminStyles.button}
+                                  disabled={mutatingId !== null}
+                                  aria-label={
+                                    "Pindah ke " + COLUMN_LABEL[next] + " untuk " + card.title
+                                  }
                                   onClick={() => void moveCard(card, next)}
                                 >
                                   {COLUMN_LABEL[next]} →
                                 </button>
                               ) : null}
-                            </>
-                          ) : null}
-                          {!isWorkflowApproval && card.archived_at === null ? (
-                            <>
                               <button
                                 type="button"
                                 className={adminStyles.button}
-                                disabled={mutatingId !== null}
-                                aria-label={"Investigasi AI untuk " + card.title}
-                                onClick={() => void handleInvestigateCard(card)}
+                                aria-label={"Detail " + card.title}
+                                onClick={() => setDrawerCardId(card.card_id)}
                               >
-                                Investigasi AI
+                                Detail
                               </button>
-                              <button
-                                type="button"
-                                className={adminStyles.button}
-                                disabled={mutatingId !== null}
-                                aria-label={"Edit " + card.title}
-                                onClick={() => startEditCard(card)}
-                              >
-                                Edit
-                              </button>
-                            </>
-                          ) : null}
-                          {card.archived_at === null ? (
-                            <button
-                              type="button"
-                              className={adminStyles.button}
-                              disabled={mutatingId !== null}
-                              aria-label={"Arsipkan " + card.title}
-                              onClick={() => void archiveCard(card)}
-                            >
-                              Arsipkan
-                            </button>
-                          ) : (
-                            <span className={adminStyles.badge}>Diarsipkan</span>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <div className={adminStyles.tableWrap}>
-          <table className={adminStyles.table}>
-            <thead>
-              <tr>
-                <th scope="col">Judul</th>
-                <th scope="col">Kolom</th>
-                <th scope="col">Jenis</th>
-                <th scope="col">Prioritas</th>
-                <th scope="col">Aksi</th>
-              </tr>
-            </thead>
-            <tbody>
-              {!loading && visibleCards.length === 0 ? (
-                <tr>
-                  <td colSpan={5}>Belum ada kartu Kanban.</td>
-                </tr>
-              ) : (
-                visibleCards.map((card) => {
-                  const isWorkflowApproval =
-                    card.card_kind === "approval" &&
-                    card.column_status === "awaiting_approval" &&
-                    card.workflow_run_id !== null;
-                  const { next } = adjacentColumns(card.column_status);
-                  return (
-                    <tr key={card.card_id}>
-                      <td>{card.title}</td>
-                      <td>{COLUMN_LABEL[card.column_status]}</td>
-                      <td>{KIND_LABEL[card.card_kind]}</td>
-                      <td>{PRIORITY_LABEL[card.priority]}</td>
-                      <td>
-                        <div className={adminStyles.actions}>
-                          {isWorkflowApproval ? (
-                            <button
-                              type="button"
-                              className={adminStyles.buttonPrimary}
-                              disabled={mutatingId !== null}
-                              aria-label={"Setujui & Lanjutkan: " + card.title}
-                              onClick={() => void moveCard(card, "done")}
-                            >
-                              Setujui &amp; Lanjutkan
-                            </button>
-                          ) : next !== null ? (
-                            <button
-                              type="button"
-                              className={adminStyles.button}
-                              disabled={mutatingId !== null}
-                              aria-label={"Pindah ke " + COLUMN_LABEL[next] + " untuk " + card.title}
-                              onClick={() => void moveCard(card, next)}
-                            >
-                              {COLUMN_LABEL[next]} →
-                            </button>
-                          ) : null}
-                          {!isWorkflowApproval && card.archived_at === null ? (
-                            <>
-                              <button
-                                type="button"
-                                className={adminStyles.button}
-                                disabled={mutatingId !== null}
-                                aria-label={"Investigasi AI untuk " + card.title}
-                                onClick={() => void handleInvestigateCard(card)}
-                              >
-                                Investigasi AI
-                              </button>
-                              <button
-                                type="button"
-                                className={adminStyles.button}
-                                disabled={mutatingId !== null}
-                                aria-label={"Edit " + card.title}
-                                onClick={() => startEditCard(card)}
-                              >
-                                Edit
-                              </button>
-                            </>
-                          ) : null}
-                          {card.archived_at === null ? (
-                            <button
-                              type="button"
-                              className={adminStyles.button}
-                              disabled={mutatingId !== null}
-                              aria-label={"Arsipkan " + card.title}
-                              onClick={() => void archiveCard(card)}
-                            >
-                              Arsipkan
-                            </button>
-                          ) : (
-                            <span className={adminStyles.badge}>Diarsipkan</span>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      )}
+                              {!isWorkflowApproval && card.archived_at === null ? (
+                                <button
+                                  type="button"
+                                  className={adminStyles.button}
+                                  disabled={mutatingId !== null}
+                                  aria-label={"Investigasi AI untuk " + card.title}
+                                  onClick={() => void handleInvestigateCard(card)}
+                                >
+                                  Investigasi AI
+                                </button>
+                              ) : null}
+                              {card.archived_at === null ? (
+                                <button
+                                  type="button"
+                                  className={adminStyles.button}
+                                  disabled={mutatingId !== null}
+                                  aria-label={"Arsipkan " + card.title}
+                                  onClick={() => void archiveCard(card)}
+                                >
+                                  Arsipkan
+                                </button>
+                              ) : (
+                                <span className={adminStyles.badge}>Diarsipkan</span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
           {nextCursor !== null ? (
             <div className={adminStyles.actions}>
               <button
@@ -1006,9 +1183,26 @@ export function KanbanBoardPage() {
             selectedCard={selectedCard}
             onClearCard={() => setSelectedCardId(null)}
             onClose={() => setAssistantOpen(false)}
+            onCardUpdated={handleCardUpdated}
           />
         ) : null}
       </div>
+
+      {drawerCard !== null ? (
+        <KanbanCardDrawer
+          key={drawerCard.card_id}
+          card={drawerCard}
+          columnLabel={COLUMN_LABEL[drawerCard.column_status]}
+          kindLabel={KIND_LABEL[drawerCard.card_kind]}
+          syncTick={drawerSyncTick}
+          mutating={mutatingId !== null}
+          onClose={() => setDrawerCardId(null)}
+          onCardUpdated={handleCardUpdated}
+          onInvestigate={handleInvestigateCard}
+          onOpenAssistant={openAssistantForCard}
+          onChecklistProgress={handleChecklistProgress}
+        />
+      ) : null}
     </section>
   );
 }

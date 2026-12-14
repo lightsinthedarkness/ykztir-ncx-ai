@@ -16,6 +16,7 @@ vi.mock("@xyflow/react", () => ({
   ReactFlow: ({
     nodes,
     edges,
+    forceColorMode,
     onNodesChange,
     onNodeClick,
     onNodeDragStop,
@@ -26,7 +27,8 @@ vi.mock("@xyflow/react", () => ({
     children,
   }: {
     nodes: Array<{ id: string; position: { x: number; y: number }; data: { label: React.ReactNode } }>;
-    edges: Array<{ id: string }>;
+    edges: Array<{ id: string; label?: string }>;
+    forceColorMode?: string;
     onNodesChange?: (changes: unknown) => void;
     onNodeClick?: (e: unknown, node: { id: string }) => void;
     onNodeDragStop?: (e: unknown, node: { id: string; position: { x: number; y: number } }) => void;
@@ -36,7 +38,7 @@ vi.mock("@xyflow/react", () => ({
     onPaneClick?: () => void;
     children?: React.ReactNode;
   }) => (
-    <div data-testid="mock-xyflow">
+    <div data-testid="mock-xyflow" data-color-mode={forceColorMode ?? "light"}>
       {nodes.map((n) => (
         <button key={n.id} type="button" onClick={() => onNodeClick?.({}, n)}>
           {n.data.label}
@@ -155,6 +157,17 @@ function sampleFixtures(): { savedWf: WorkflowDto; waitingRun: WorkflowRunDetail
         started_at: "2026-12-06T01:01:02Z",
         finished_at: "2026-12-06T01:01:02Z",
       },
+      {
+        node_run_id: "nr-4",
+        run_id: "run-1000-0000",
+        node_id: "n_trig",
+        node_kind: "manual_trigger",
+        status: "skipped",
+        output_json: { skipped: true },
+        error_code: null,
+        started_at: "2026-12-06T01:01:00Z",
+        finished_at: "2026-12-06T01:01:00Z",
+      },
     ],
   };
   return { savedWf, waitingRun };
@@ -168,7 +181,7 @@ describe("WorkflowsPage", () => {
     cleanup();
   });
 
-  it("loads templates, edits node palette & JSON config, and validates bad JSON", async () => {
+  it("edits schema-driven node config forms across common node kinds", async () => {
     mockedApi.listWorkflows.mockResolvedValue({ items: [], next_cursor: null });
     mockedApi.listWorkflowRuns.mockResolvedValue({ items: [], next_cursor: null });
 
@@ -176,27 +189,102 @@ describe("WorkflowsPage", () => {
     expect(await screen.findByText("Workflow Visual")).toBeTruthy();
 
     fireEvent.click(screen.getByText("Template: Laporan Periodik + Kanban"));
+
+    fireEvent.click(screen.getByText("+ Investigasi SOP RAG"));
+    fireEvent.change(screen.getByLabelText("Query Investigasi SOP"), {
+      target: { value: "SBL-EXL-00151" },
+    });
+    fireEvent.change(screen.getByLabelText("Filter Segmen SOP"), { target: { value: "EBIS" } });
+    fireEvent.change(screen.getByLabelText("Jumlah Referensi (top_k)"), {
+      target: { value: "7" },
+    });
+    fireEvent.change(screen.getByLabelText("Jumlah Referensi (top_k)"), { target: { value: "" } });
+
     fireEvent.click(screen.getByText("+ Ringkasan AI Lokal"));
+    fireEvent.change(screen.getByLabelText("Instruksi Ringkasan AI"), {
+      target: { value: "Ringkas singkat 3 poin" },
+    });
+    fireEvent.change(screen.getByLabelText("Maks Token Output"), { target: { value: "384" } });
+
     fireEvent.click(screen.getByText("+ Kondisi (IF/ELSE)"));
+    fireEvent.change(screen.getByLabelText("Field Path Output"), {
+      target: { value: "citation_count" },
+    });
+    const compareInput = screen.getByLabelText("Nilai Pembanding");
+    fireEvent.change(compareInput, { target: { value: "3" } });
+    fireEvent.change(compareInput, { target: { value: "true" } });
+    fireEvent.change(compareInput, { target: { value: "false" } });
+    fireEvent.change(compareInput, { target: { value: "EBIS" } });
+    fireEvent.change(compareInput, { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Operator Kondisi"), { target: { value: "non_empty" } });
+    expect(screen.queryByLabelText("Nilai Pembanding")).toBeNull();
+
     fireEvent.click(screen.getByText("+ Webhook Internal"));
+    fireEvent.change(screen.getByLabelText("URL Webhook Internal"), {
+      target: { value: "http://127.0.0.1:9000/hook" },
+    });
+
     fireEvent.click(screen.getByText("+ Trigger Jadwal"));
+    fireEvent.change(screen.getByLabelText("Interval Jadwal (detik)"), {
+      target: { value: "1800" },
+    });
+
     fireEvent.click(screen.getByText("+ Audit Kesegaran SOP"));
+    fireEvent.change(screen.getByLabelText("Batas Usang SOP (hari)"), {
+      target: { value: "90" },
+    });
+
+    fireEvent.click(screen.getByText("+ Trigger Manual"));
+    expect(screen.getByText(/tidak memerlukan konfigurasi tambahan/)).toBeTruthy();
+
     fireEvent.click(screen.getByText("+ Gerbang Approval"));
+    fireEvent.change(screen.getByLabelText("Judul Kartu Approval"), {
+      target: { value: "Setujui SOP" },
+    });
+  });
+
+  it("toggles between structured form and raw JSON mode with validation", async () => {
+    mockedApi.listWorkflows.mockResolvedValue({ items: [], next_cursor: null });
+    mockedApi.listWorkflowRuns.mockResolvedValue({ items: [], next_cursor: null });
+
+    render(<WorkflowsPage />);
+    expect(await screen.findByText("Workflow Visual")).toBeTruthy();
+
     fireEvent.click(screen.getByText("+ Buat Kartu Kanban"));
     fireEvent.change(screen.getByLabelText("Label Node"), { target: { value: "Kartu Baru" } });
+    fireEvent.change(screen.getByLabelText("Judul Kartu Kanban"), {
+      target: { value: "Kartu Form" },
+    });
+    fireEvent.change(screen.getByLabelText("Kolom Awal"), {
+      target: { value: "blocked_failed" },
+    });
+    fireEvent.change(screen.getByLabelText("Node Sumber (Opsional)"), {
+      target: { value: "n_trig" },
+    });
 
-    const configBox = screen.getByLabelText("Config JSON");
+    fireEvent.click(screen.getByRole("button", { name: "JSON Mentah" }));
+    const configBox = screen.getByLabelText("Config JSON") as HTMLTextAreaElement;
+    expect(configBox.value).toContain("Kartu Form");
+    expect(configBox.value).toContain("blocked_failed");
+
     fireEvent.change(configBox, { target: { value: "not-json" } });
     fireEvent.click(screen.getByText("Terapkan Config"));
     expect((await screen.findByRole("alert")).textContent).toContain("Format JSON");
+    fireEvent.click(screen.getByRole("button", { name: "Form Terstruktur" }));
+    expect(screen.getByLabelText("Config JSON")).toBeTruthy();
 
     fireEvent.change(configBox, { target: { value: "[]" } });
     fireEvent.click(screen.getByText("Terapkan Config"));
     expect((await screen.findByRole("alert")).textContent).toContain("objek JSON");
+    fireEvent.click(screen.getByRole("button", { name: "Form Terstruktur" }));
+    expect(screen.getByLabelText("Config JSON")).toBeTruthy();
 
-    fireEvent.change(configBox, { target: { value: '{"title":"Ok"}' } });
+    fireEvent.change(configBox, { target: { value: '{"title":"Ok","source_node_id":"ext_1"}' } });
     fireEvent.click(screen.getByText("Terapkan Config"));
     expect((await screen.findByRole("status")).textContent).toContain("Config node diperbarui");
+
+    fireEvent.click(screen.getByRole("button", { name: "Form Terstruktur" }));
+    expect((screen.getByLabelText("Judul Kartu Kanban") as HTMLInputElement).value).toBe("Ok");
     fireEvent.click(screen.getByText("Hapus Node"));
   });
 
@@ -217,7 +305,12 @@ describe("WorkflowsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Clear Select" }));
     fireEvent.click(screen.getByRole("button", { name: "Template: Audit + Approval + Kanban" }));
 
-    fireEvent.change(screen.getByLabelText("n_trig → n_audit"), { target: { value: "true" } });
+    fireEvent.change(screen.getByLabelText("n_trig → n_audit"), { target: { value: "on_error" } });
+    document.documentElement.dataset.theme = "dark";
+    await waitFor(() => {
+      expect(screen.getByTestId("mock-xyflow").getAttribute("data-color-mode")).toBe("dark");
+    });
+    document.documentElement.dataset.theme = "light";
     fireEvent.change(screen.getByLabelText("Nama Workflow"), { target: { value: "Audit Baru" } });
     fireEvent.change(screen.getByLabelText("Deskripsi"), { target: { value: "Desk" } });
     fireEvent.click(screen.getByLabelText("Aktif (jadwal otomatis)"));

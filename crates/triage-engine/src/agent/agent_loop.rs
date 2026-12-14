@@ -532,6 +532,7 @@ pub struct LoopOutcome {
     pub observations: Vec<ToolObservation>,
     pub compacted: bool,
     pub session_tokens: u32,
+    pub session_digest: Option<SessionDigest>,
     pub provider_id: String,
     pub usage: Option<TokenUsage>,
     pub ttft_ms: Option<u64>,
@@ -1006,6 +1007,35 @@ impl AgentLoop {
         self
     }
 
+    /// Seeds persisted cumulative session token count and compacted `SessionDigest` from
+    /// previous HTTP turns so `max_session_tokens` and folded context persist across turns.
+    pub fn with_initial_session_state(
+        mut self,
+        session_tokens: u32,
+        digest: Option<SessionDigest>,
+    ) -> Self {
+        self.session_tokens = session_tokens;
+        self.digest = digest.and_then(|d| {
+            let mut clean = Vec::with_capacity(d.bullets.len().min(MAX_DIGEST_BULLETS));
+            for bullet in d.bullets {
+                let scrubbed = scrub_secrets(&bullet).trim().to_string();
+                if !scrubbed.is_empty() && !clean.contains(&scrubbed) {
+                    clean.push(scrubbed);
+                }
+            }
+            if clean.len() > MAX_DIGEST_BULLETS {
+                let excess = clean.len() - MAX_DIGEST_BULLETS;
+                clean.drain(..excess);
+            }
+            if clean.is_empty() {
+                None
+            } else {
+                Some(SessionDigest { bullets: clean })
+            }
+        });
+        self
+    }
+
     /// Replays the persisted session turns before the next model call.
     pub fn seed_history(&mut self, turns: Vec<ConversationTurn>) {
         self.next_turn_index = turns.iter().map(|turn| turn.turn_index).max().unwrap_or(0);
@@ -1014,6 +1044,10 @@ impl AgentLoop {
 
     pub fn session_tokens(&self) -> u32 {
         self.session_tokens
+    }
+
+    pub fn session_digest(&self) -> Option<&SessionDigest> {
+        self.digest.as_ref()
     }
 
     pub fn history_len(&self) -> usize {
@@ -1110,13 +1144,19 @@ Also note honestly that no specific active SOP excerpt matched this card directl
         if self.tools_disabled || matches!(stage, TriageStage::Interview | TriageStage::Verdict) {
             return Vec::new();
         }
-        // Fail closed: advertise admin-only `document_list` only when explicitly AdminSop.
+        // Fail closed: advertise admin-only tools (`document_list`, `kanban_card_lookup`)
+        // only when explicitly AdminSop.
         let hide_admin_tools = self.caller_role != Some(crate::auth::rbac::Role::AdminSop);
         self.parser
             .specs()
             .iter()
             .filter(|spec| {
-                !(hide_admin_tools && spec.name == crate::mcp::registry::TOOL_DOCUMENT_LIST)
+                !(hide_admin_tools
+                    && matches!(
+                        spec.name.as_str(),
+                        crate::mcp::registry::TOOL_DOCUMENT_LIST
+                            | crate::mcp::registry::TOOL_KANBAN_CARD_LOOKUP
+                    ))
             })
             .map(|spec| {
                 OpenAiToolDef::function(
@@ -1278,6 +1318,12 @@ Also note honestly that no specific active SOP excerpt matched this card directl
                 )
                 .with_details(serde_json::json!({ "steps": steps })));
             }
+            if self.session_tokens >= self.config.max_session_tokens {
+                return Err(TriageError::new(
+                    TriageErrorCode::SessionTokenBudgetExhausted,
+                    "session exceeded max_session_tokens",
+                ));
+            }
             if self.compact_history(input).await? {
                 compacted = true;
             }
@@ -1393,6 +1439,7 @@ Also note honestly that no specific active SOP excerpt matched this card directl
                         observations,
                         compacted,
                         session_tokens: self.session_tokens,
+                        session_digest: self.digest.clone(),
                         provider_id,
                         usage: last_usage,
                         ttft_ms: first_ttft_ms,

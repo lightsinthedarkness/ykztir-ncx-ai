@@ -12,11 +12,16 @@ import type {
   TokenEvent,
 } from "./types";
 
+export interface SuggestionsEvent {
+  items: string[];
+}
+
 export interface SseHandlers {
   onStage?: (event: StageEvent) => void;
   onSlots?: (event: SlotsEvent) => void;
   onToken?: (event: TokenEvent) => void;
   onCitations?: (event: CitationsEvent) => void;
+  onSuggestions?: (event: SuggestionsEvent) => void;
   onNotice?: (event: NoticeEvent) => void;
   onError?: (event: ErrorEvent) => void;
   onDone?: (event: DoneEvent) => void;
@@ -120,6 +125,35 @@ export async function streamMessage(
   }
 }
 
+const MAX_SUGGESTIONS = 5;
+
+function parseSuggestionsEvent(payload: unknown): SuggestionsEvent | null {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  const rawItems = (payload as { items?: unknown }).items;
+  if (!Array.isArray(rawItems)) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const entry of rawItems) {
+    if (typeof entry !== "string") {
+      continue;
+    }
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    items.push(trimmed);
+    if (items.length >= MAX_SUGGESTIONS) {
+      break;
+    }
+  }
+  return items.length === 0 ? null : { items };
+}
+
 /** Returns true when the event was the terminal done. */
 function dispatchEvent(rawEvent: string, handlers: SseHandlers): boolean {
   let name = "message";
@@ -156,6 +190,13 @@ function dispatchEvent(rawEvent: string, handlers: SseHandlers): boolean {
     case "citations":
       handlers.onCitations?.(payload as CitationsEvent);
       return false;
+    case "suggestions": {
+      const parsed = parseSuggestionsEvent(payload);
+      if (parsed !== null) {
+        handlers.onSuggestions?.(parsed);
+      }
+      return false;
+    }
     case "notice":
       handlers.onNotice?.(payload as NoticeEvent);
       return false;

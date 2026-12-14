@@ -48,6 +48,7 @@ function recorder() {
     onSlots: () => events.push("slots"),
     onToken: (event) => events.push("token:" + event.delta),
     onCitations: (event) => events.push("citations:" + event.status),
+    onSuggestions: (event) => events.push("suggestions:" + event.items.join("|")),
     onNotice: (event) => events.push("notice:" + event.code),
     onError: (event) => events.push("error:" + event.code),
     onDone: (event) => events.push("done:partial=" + String(event.partial)),
@@ -61,6 +62,7 @@ const FULL_STREAM = [
   'event: slots\ndata: {"slots":{},"missing":["symptom"]}\n\n',
   'event: token\ndata: {"delta":"Halo"}\n\n',
   'event: citations\ndata: {"status":"matched","hits":[]}\n\n',
+  'event: suggestions\ndata: {"items":["Cek status OHS?","Periksa log Siebel?"]}\n\n',
   'event: notice\ndata: {"code":"ZERO_DB_REFUSAL","message":"no execution"}\n\n',
   'event: done\ndata: {"request_id":"r-1","trace_id":null,"stage":"VERDICT","verdict_kind":"grounded","audit_seq":null,"partial":false}\n\n',
 ].join("");
@@ -100,6 +102,7 @@ describe("streamMessage", () => {
       "slots",
       "token:Halo",
       "citations:matched",
+      "suggestions:Cek status OHS?|Periksa log Siebel?",
       "notice:ZERO_DB_REFUSAL",
       "done:partial=false",
     ]);
@@ -293,6 +296,28 @@ describe("streamMessage hardening", () => {
 
     await expect(streamMessage("s-1", { content: "halo" }, handlers)).rejects.toBeInstanceOf(ApiError);
     expect(activeCounts().controllers).toBe(0);
+  });
+
+  it("trims, deduplicates, caps suggestions and safely ignores malformed or empty payloads", async () => {
+    const text =
+      'event: suggestions\ndata: null\n\n' +
+      'event: suggestions\ndata: []\n\n' +
+      'event: suggestions\ndata: {}\n\n' +
+      'event: suggestions\ndata: {"items":"not-an-array"}\n\n' +
+      'event: suggestions\ndata: {"items":[]}\n\n' +
+      'event: suggestions\ndata: {"items":[123,null,"   ",""]}\n\n' +
+      'event: suggestions\ndata: {"items":[" Cek A ","Cek A",42,"Cek B","Cek C","Cek D","Cek E","Cek F"]}\n\n' +
+      'event: done\ndata: {"partial":false}\n\n';
+    vi.stubGlobal("fetch", vi.fn(async () => textStream(text)));
+    const { events, handlers } = recorder();
+
+    const result = await streamMessage("s-1", { content: "halo" }, handlers);
+
+    expect(result.sawDone).toBe(true);
+    expect(events).toEqual([
+      "suggestions:Cek A|Cek B|Cek C|Cek D|Cek E",
+      "done:partial=false",
+    ]);
   });
 });
 

@@ -187,6 +187,41 @@ impl TemporalMemoryRepository for InMemoryTemporalMemoryRepository {
         Ok(())
     }
 
+    async fn invalidate_incident_edges_by_source_ref(
+        &self,
+        source_ref: &str,
+        invalidated_at: DateTime<Utc>,
+    ) -> Result<u64, TriageError> {
+        let mut state = self.state.lock().await;
+        let matching_episodes: std::collections::HashSet<Uuid> = state
+            .episodes
+            .iter()
+            .filter(|ep| {
+                ep.episode_kind == EpisodeKind::IncidentSummary && ep.source_ref == source_ref
+            })
+            .map(|ep| ep.episode_id)
+            .collect();
+        if matching_episodes.is_empty() {
+            return Ok(0);
+        }
+        let mut invalidated = 0u64;
+        for edge in &mut state.edges {
+            if matching_episodes.contains(&edge.view.episode_id)
+                && edge.view.invalid_at.is_none()
+                && edge.expired_at.is_none()
+            {
+                let clamped = if invalidated_at < edge.view.valid_at {
+                    edge.view.valid_at
+                } else {
+                    invalidated_at
+                };
+                edge.view.invalid_at = Some(clamped);
+                invalidated = invalidated.saturating_add(1);
+            }
+        }
+        Ok(invalidated)
+    }
+
     async fn query_provenance(
         &self,
         filter: ProvenanceFilter,

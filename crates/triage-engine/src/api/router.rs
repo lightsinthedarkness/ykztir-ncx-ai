@@ -179,6 +179,18 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/kanban/cards/{card_id}/archive",
             post(kanban::archive_card),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards/{card_id}/comments",
+            get(kanban::list_comments).post(kanban::create_comment),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards/{card_id}/checklist",
+            get(kanban::list_checklist_items).post(kanban::create_checklist_item),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards/{card_id}/checklist/{item_id}",
+            patch(kanban::update_checklist_item).delete(kanban::delete_checklist_item),
         );
     // Module #4 portal: mounted only when the operator points `TRIAGE_PORTAL_STATIC_DIR`
     // at an absolute `web/dist` (spec S1–S5). API routes above are untouched.

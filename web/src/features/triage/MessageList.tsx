@@ -1,4 +1,6 @@
+import { useEffect, useRef, useState } from "react";
 import { SafeMarkdown } from "../../components/SafeMarkdown";
+import { copyText } from "../../lib/clipboard";
 import type {
   CitationsEvent,
   FeedbackDto,
@@ -19,6 +21,7 @@ const ERROR_LABEL: Record<string, string> = {
   STAGE_STALLED: "Tahap tidak berkembang",
   SLOT_INCOMPLETE: "Slot wajib belum lengkap",
   LOOP_BUDGET_EXHAUSTED: "Batas putaran habis",
+  SESSION_TOKEN_BUDGET_EXHAUSTED: "Batas token sesi tercapai — mulai sesi baru",
   NO_PROGRESS: "Tidak ada kemajuan",
   SESSION_CLOSED: "Sesi sudah ditutup",
   TURN_IN_FLIGHT: "Giliran sebelumnya masih diproses",
@@ -32,6 +35,7 @@ const NOTICE_LABEL: Record<string, string> = {
   PROVIDER_FALLBACK: "Model fallback dipakai",
   CONTEXT_COMPACTED: "Konteks diringkas",
   GROUNDING_UNVERIFIED: "Verifikasi grounding tidak selesai",
+  REPLY_SANITIZED: "Jawaban disanitasi",
 };
 
 function withRequestId(label: string, failure: StreamFailure): string {
@@ -56,6 +60,67 @@ function describeFailure(failure: StreamFailure): string {
   return label + suffix;
 }
 
+const COPY_RESET_MS = 2000;
+
+interface CopyAnswerButtonProps {
+  content: string;
+}
+
+function CopyAnswerButton({ content }: CopyAnswerButtonProps) {
+  const [copied, setCopied] = useState(false);
+  const mountedRef = useRef(true);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopy = () => {
+    void copyText(content).then((ok) => {
+      if (!mountedRef.current || !ok) {
+        return;
+      }
+      setCopied(true);
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+      }
+      timerRef.current = setTimeout(() => {
+        if (mountedRef.current) {
+          setCopied(false);
+        }
+        timerRef.current = null;
+      }, COPY_RESET_MS);
+    });
+  };
+
+  return (
+    <span className={styles.copyAnswerWrap}>
+      <button
+        type="button"
+        className={
+          copied
+            ? styles.copyAnswerButton + " " + styles.copyAnswerButtonCopied
+            : styles.copyAnswerButton
+        }
+        aria-label={copied ? "Jawaban tersalin" : "Salin jawaban"}
+        onClick={handleCopy}
+      >
+        {copied ? "Tersalin" : "Salin"}
+      </button>
+      <span className="sr-only" aria-live="polite" aria-atomic="true">
+        {copied ? "Jawaban berhasil disalin" : ""}
+      </span>
+    </span>
+  );
+}
+
 interface MessageListProps {
   messages: MessageDto[];
   notices: Notice[];
@@ -64,9 +129,13 @@ interface MessageListProps {
   streaming: boolean;
   hasStreamedTokens?: boolean;
   citations: CitationsEvent | null;
+  suggestions?: string[];
+  closed?: boolean;
+  blocked?: boolean;
   verdictKind?: VerdictKind | null;
   feedbackByTurn?: Record<number, FeedbackDto>;
   onSubmitFeedback?: (payload: SubmitFeedbackRequest) => Promise<FeedbackDto>;
+  onSelectSuggestion?: (prompt: string) => void;
   onReload?: () => void;
 }
 
@@ -102,12 +171,21 @@ export function MessageList({
   streaming,
   hasStreamedTokens,
   citations,
+  suggestions = [],
+  closed = false,
+  blocked = false,
   verdictKind = null,
   feedbackByTurn,
   onSubmitFeedback,
+  onSelectSuggestion,
   onReload,
 }: MessageListProps) {
   const tokensStarted = hasStreamedTokens ?? hasActiveAssistantTokens(messages);
+  const streamStep = tokensStarted
+    ? 3
+    : citations !== null && citations.hits.length > 0
+      ? 2
+      : 1;
   const hasGapBanner =
     citations?.status === "no_sop_match" ||
     messages.some((message) => message.citations?.status === "no_sop_match");
@@ -156,6 +234,11 @@ export function MessageList({
                 <div className={styles.messageHeader}>
                   {assistant ? <span className={styles.avatarAssistant} aria-hidden="true">AI</span> : null}
                   <span className={styles.messageRole}>{assistant ? "Asisten" : "Anda"}</span>
+                  {assistant &&
+                  !(streaming && message.persisted === false) &&
+                  message.content.trim().length > 0 ? (
+                    <CopyAnswerButton content={message.content} />
+                  ) : null}
                 </div>
                 {assistant ? (
                   <div className={styles.assistantBody}>
@@ -183,13 +266,61 @@ export function MessageList({
         </ol>
       </div>
       {streaming ? (
-        <p role="status" className={styles.streamingIndicator}>
-          <span className={styles.streamingDot} aria-hidden="true" />
-          {streamingStatusText(citations, tokensStarted)}
-        </p>
+        <div role="status" className={styles.streamingCard}>
+          <div className={styles.streamingHeader}>
+            <span className={styles.streamingDots} aria-hidden="true">
+              <span className={styles.streamingDot} />
+              <span className={styles.streamingDot} />
+              <span className={styles.streamingDot} />
+            </span>
+            <span className={styles.streamingPhase}>
+              {streamStep === 3
+                ? "Menyusun jawaban"
+                : streamStep === 2
+                  ? "Menganalisa SOP"
+                  : "Pencarian SOP"}
+            </span>
+            <span className={styles.streamingText}>
+              {streamingStatusText(citations, tokensStarted)}
+            </span>
+          </div>
+          <span className={styles.streamingTrack} aria-hidden="true">
+            <span
+              className={
+                streamStep === 3
+                  ? styles.streamingFill + " " + styles.streamingFillStep3
+                  : streamStep === 2
+                    ? styles.streamingFill + " " + styles.streamingFillStep2
+                    : styles.streamingFill + " " + styles.streamingFillStep1
+              }
+            />
+          </span>
+        </div>
       ) : null}
       {!streaming && verdictKind === "no_sop_match" && !hasGapBanner ? <GapBanner gap={null} /> : null}
       {!streaming && citations !== null ? <CitationCardList citations={citations} /> : null}
+      {suggestions.length > 0 ? (
+        <div
+          className={styles.suggestionsRegion}
+          role="group"
+          aria-label="Saran pertanyaan lanjutan"
+        >
+          <span className={styles.suggestionsLabel}>Lanjutkan pertanyaan</span>
+          <div className={styles.suggestionsList}>
+            {suggestions.map((item) => (
+              <button
+                key={item}
+                type="button"
+                className={styles.suggestionChip}
+                disabled={streaming || closed || blocked}
+                onClick={() => onSelectSuggestion?.(item)}
+              >
+                {item}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

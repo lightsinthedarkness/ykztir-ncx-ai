@@ -939,6 +939,42 @@ impl TemporalMemoryService {
         Ok(outcome)
     }
 
+    /// Soft-invalidates active `incident_summary` edges previously distilled from `session_id`
+    /// (for example, when an operator rates a turn `unhelpful`) so flawed episodic recalls no
+    /// longer pollute `prompt_provenance_lines` while preserving append-only audit history.
+    pub async fn invalidate_incident_for_session(
+        &self,
+        session_id: Uuid,
+        reason_code: Option<&str>,
+        invalidated_at: DateTime<Utc>,
+        actor_user_id: Option<Uuid>,
+        request_id: Option<String>,
+    ) -> Result<u64, TriageError> {
+        let source_ref = truncate_chars(&format!("session:{session_id}"), MAX_SOURCE_REF_CHARS);
+        let invalidated_edges = self
+            .repo
+            .invalidate_incident_edges_by_source_ref(&source_ref, invalidated_at)
+            .await?;
+        if invalidated_edges > 0 {
+            let safe_reason = reason_code.map(|r| truncate_chars(&scrub_secrets(r), 64));
+            let _ = self
+                .audit
+                .append(AuditEvent {
+                    kind: AuditEventKind::TemporalEpisodeRecorded,
+                    actor_user_id,
+                    request_id,
+                    detail: json!({
+                        "action": "incident_edges_invalidated",
+                        "session_id": session_id,
+                        "reason_code": safe_reason,
+                        "invalidated_edges": invalidated_edges,
+                    }),
+                })
+                .await;
+        }
+        Ok(invalidated_edges)
+    }
+
     /// Centralized RBAC-enforced provenance query used by both REST API and MCP tool #6.
     pub async fn query_provenance(
         &self,
@@ -1341,5 +1377,67 @@ mod tests {
             .prompt_provenance_lines(SopSegment::Wibs, Some("unmatched free text"), now)
             .await;
         assert!(fallback.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidate_incident_for_session_scopes_to_session_incident_edges_and_is_idempotent() {
+        let repo = Arc::new(InMemoryTemporalMemoryRepository::new());
+        let audit = Arc::new(InMemoryAuditSink::default());
+        let svc = TemporalMemoryService::new(repo.clone(), audit.clone(), None);
+        let now = Utc::now();
+        let sid_bad = Uuid::new_v4();
+        let sid_good = Uuid::new_v4();
+
+        svc.sync_incident_summary(IncidentSummarySyncInput {
+            session_id: sid_bad,
+            segment: SopSegment::Ebis,
+            verdict_kind: crate::state::VerdictKind::Grounded,
+            symptom: Some("Error ORA-01017 pada login".to_string()),
+            component: Some("EAIObjMgr".to_string()),
+            error_codes: vec!["ORA-01017".to_string()],
+            cited_docs: vec![("doc-ebis-1".to_string(), 1)],
+            reply_excerpt: "Ringkasan buruk".to_string(),
+            valid_at: now - Duration::minutes(2),
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("sync bad");
+
+        svc.sync_incident_summary(IncidentSummarySyncInput {
+            session_id: sid_good,
+            segment: SopSegment::Ebis,
+            verdict_kind: crate::state::VerdictKind::Grounded,
+            symptom: Some("Error ORA-01017 pada sesi lain".to_string()),
+            component: None,
+            error_codes: vec!["ORA-01017".to_string()],
+            cited_docs: vec![("doc-ebis-2".to_string(), 1)],
+            reply_excerpt: "Ringkasan baik".to_string(),
+            valid_at: now - Duration::minutes(1),
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("sync good");
+
+        let invalidated = svc
+            .invalidate_incident_for_session(sid_bad, Some("inaccurate"), now, None, None)
+            .await
+            .expect("invalidate");
+        assert!(invalidated >= 2);
+
+        // Idempotent second call invalidates 0 additional edges.
+        let second = svc
+            .invalidate_incident_for_session(sid_bad, Some("inaccurate"), now, None, None)
+            .await
+            .expect("second invalidate");
+        assert_eq!(second, 0);
+
+        // Good session edges remain active in recall; bad session edges are excluded.
+        let recall = svc
+            .prompt_provenance_lines(SopSegment::Ebis, Some("ORA-01017"), now)
+            .await;
+        assert!(recall.iter().any(|line| line.contains("doc-ebis-2")));
+        assert!(!recall.iter().any(|line| line.contains("doc-ebis-1")));
     }
 }

@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::agent::agent_loop::{
     bound_log_paste_for_prompt, AgentLoop, LoopOutcome, PromptChunk, TokenSink, TurnInput,
 };
-use crate::agent::compaction::{ConversationTurn, TurnRole};
+use crate::agent::compaction::{ConversationTurn, SessionDigest, TurnRole};
 use crate::agent::parser::ToolCallParser;
 use crate::api::handlers::request_id_from;
 use crate::api::models::{
@@ -37,7 +37,7 @@ use crate::api::models::{
 };
 use crate::api::sse::{
     CitationHit, CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent, SseEvent,
-    StageEvent, TokenEvent, SSE_KEEPALIVE_SECS,
+    StageEvent, SuggestionsEvent, TokenEvent, SSE_KEEPALIVE_SECS,
 };
 use crate::api::state::{ApiState, InFlightTurnGuard};
 use crate::audit::{AuditEvent, AuditEventKind};
@@ -45,7 +45,8 @@ use crate::auth::middleware::AuthUser;
 use crate::auth::rbac::Principal;
 use crate::config::AgentLoopConfig;
 use crate::db::repositories::sessions::{
-    NewHandover, NewMessage, NewSession, SessionRecord, StageAdvance, StoredMessage,
+    NewHandover, NewMessage, NewSession, SessionBudgetState, SessionRecord, StageAdvance,
+    StoredMessage,
 };
 use crate::error::{TriageError, TriageErrorCode};
 use crate::mcp::{tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry};
@@ -59,6 +60,9 @@ pub const MAX_CONTENT_BYTES: usize = 16 * 1024;
 pub const MAX_LOG_PASTE_BYTES: usize = 200 * 1024;
 pub const MAX_OPEN_SESSIONS: i64 = 3;
 pub const DEFAULT_TURN_TOP_K: usize = 5;
+pub const MAX_SUGGESTION_ITEMS: usize = 3;
+pub const MAX_SUGGESTION_CHARS: usize = 120;
+const MAX_SUGGESTION_HEADING_CHARS: usize = 56;
 
 fn not_found() -> TriageError {
     TriageError::new(TriageErrorCode::SessionNotFound, "session not found")
@@ -763,6 +767,8 @@ struct AgentTurnContext<'a> {
     tools_disabled: bool,
     fresh_topic_retrieval: bool,
     elapsed: std::time::Duration,
+    initial_session_tokens: u32,
+    initial_session_digest: Option<SessionDigest>,
 }
 
 async fn run_agent_turn(
@@ -786,7 +792,8 @@ async fn run_agent_turn(
             state.auth.audit.clone(),
             config.max_tool_result_bytes,
         )?
-        .with_temporal_memory(state.temporal_memory.clone()),
+        .with_temporal_memory(state.temporal_memory.clone())
+        .with_kanban(state.kanban.clone()),
     );
     let executor = Arc::new(RegistryToolExecutor::new(
         registry.clone(),
@@ -810,7 +817,8 @@ async fn run_agent_turn(
     .with_tools_disabled(ctx.tools_disabled)
     .with_max_completion_tokens(state.max_completion_tokens())
     .with_enable_thinking(state.model_enable_thinking())
-    .with_token_counter(state.token_counter());
+    .with_token_counter(state.token_counter())
+    .with_initial_session_state(ctx.initial_session_tokens, ctx.initial_session_digest);
     if let Some(loader) = &state.skill_loader {
         let seg = ctx
             .triage
@@ -1540,6 +1548,24 @@ async fn run_turn(
         // never hallucinate procedures, and never echo internal prompt tags.
         let mut tokens_streamed = false;
         let mut verification_outcome: Option<crate::agent::VerificationOutcome> = None;
+        let mut persisted_session_tokens: i64 = session.session_tokens.max(0);
+        let mut persisted_session_digest: Option<serde_json::Value> =
+            session.session_digest.clone();
+        let initial_session_tokens = u32::try_from(persisted_session_tokens).unwrap_or(u32::MAX);
+        let initial_session_digest: Option<SessionDigest> =
+            persisted_session_digest.as_ref().and_then(|raw| {
+                match serde_json::from_value(raw.clone()) {
+                    Ok(digest) => Some(digest),
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session.session_id,
+                            error = %err,
+                            "ignoring malformed persisted session_digest"
+                        );
+                        None
+                    }
+                }
+            });
         let skip_llm = triage.stage == TriageStage::Interview
             || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty())
             || (previous_stage == TriageStage::Confirm
@@ -1648,6 +1674,8 @@ async fn run_turn(
                     tools_disabled,
                     fresh_topic_retrieval,
                     elapsed: turn_started.elapsed(),
+                    initial_session_tokens,
+                    initial_session_digest,
                 },
                 input,
                 stream_sink,
@@ -1676,6 +1704,13 @@ async fn run_turn(
                 span.end();
             }
             tokens_streamed = streamed;
+            persisted_session_tokens =
+                persisted_session_tokens.max(i64::from(outcome.session_tokens));
+            if let Some(digest) = &outcome.session_digest {
+                if let Ok(serialized) = serde_json::to_value(digest) {
+                    persisted_session_digest = Some(serialized);
+                }
+            }
             reply = outcome.reply;
 
             if should_verify {
@@ -1791,9 +1826,13 @@ async fn run_turn(
                 created_at: now,
             },
         ];
+        let budget = SessionBudgetState {
+            session_tokens: persisted_session_tokens,
+            session_digest: persisted_session_digest,
+        };
         state
             .sessions
-            .apply_turn(session.session_id, &advance, &messages)
+            .apply_turn_with_budget(session.session_id, &advance, Some(&budget), &messages)
             .await?;
         state
             .auth
@@ -1986,6 +2025,17 @@ async fn run_turn(
                         code: code.to_string(),
                         message: reply.clone(),
                     }))
+                    .await;
+            }
+            let suggestions = build_follow_up_suggestions(
+                &triage,
+                &citations,
+                retrieval_status.as_deref(),
+                decision.refusal.is_some(),
+            );
+            if !suggestions.is_empty() {
+                emitter
+                    .emit(SseEvent::Suggestions(SuggestionsEvent { items: suggestions }))
                     .await;
             }
             emitter
@@ -2246,6 +2296,260 @@ fn format_segment_label(segment: Option<SopSegment>) -> &'static str {
         Some(SopSegment::General) => "GENERAL",
         None => "-",
     }
+}
+
+fn sanitize_suggestion_item(raw: &str) -> Option<String> {
+    let scrubbed = scrub_secrets(raw);
+    let collapsed = scrubbed
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_SUGGESTION_CHARS {
+        return Some(trimmed.to_string());
+    }
+    let preserve_question_mark = trimmed.ends_with('?');
+    let limit = if preserve_question_mark {
+        MAX_SUGGESTION_CHARS.saturating_sub(1)
+    } else {
+        MAX_SUGGESTION_CHARS
+    };
+    let sliced: String = trimmed.chars().take(limit).collect();
+    let snapped = match sliced.rfind(' ') {
+        Some(pos) if pos >= sliced.len() / 2 => sliced[..pos].trim_end(),
+        _ => sliced.trim_end(),
+    };
+    let mut bounded = snapped.to_string();
+    if preserve_question_mark && !bounded.ends_with('?') {
+        bounded.push('?');
+    }
+    if bounded.trim().is_empty() {
+        None
+    } else {
+        Some(bounded)
+    }
+}
+
+fn clean_suggestion_snippet(raw: &str, max_chars: usize) -> Option<String> {
+    let scrubbed = scrub_secrets(raw);
+    let collapsed = scrubbed
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | '"' | '\'') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '-' | '/' | '.' | ',' | ';')
+    });
+    if trimmed.chars().count() < 2 || trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if trimmed.chars().count() <= max_chars {
+        return Some(trimmed.to_string());
+    }
+    let sliced: String = trimmed.chars().take(max_chars).collect();
+    let snapped = match sliced.rfind(' ') {
+        Some(pos) if pos >= sliced.len() / 2 => sliced[..pos].trim_end(),
+        _ => sliced.trim_end(),
+    };
+    if snapped.chars().count() < 2 {
+        None
+    } else {
+        Some(snapped.to_string())
+    }
+}
+
+fn push_unique_suggestion(out: &mut Vec<String>, candidate: &str) {
+    if out.len() >= MAX_SUGGESTION_ITEMS {
+        return;
+    }
+    if let Some(clean) = sanitize_suggestion_item(candidate) {
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&clean))
+        {
+            out.push(clean);
+        }
+    }
+}
+
+fn extract_cited_headings(citations: &[Citation]) -> Vec<String> {
+    let mut headings = Vec::new();
+    for citation in citations {
+        let candidate =
+            clean_suggestion_snippet(&citation.section_heading, MAX_SUGGESTION_HEADING_CHARS)
+                .or_else(|| {
+                    let stem = citation
+                        .source_filename
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                        .unwrap_or(&citation.source_filename);
+                    clean_suggestion_snippet(stem, MAX_SUGGESTION_HEADING_CHARS)
+                });
+        if let Some(h) = candidate {
+            if !headings.iter().any(|e: &String| e.eq_ignore_ascii_case(&h)) {
+                headings.push(h);
+                if headings.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    headings
+}
+
+/// Deterministically derives 0..=3 concise Bahasa Indonesia follow-up suggestions
+/// (each <= 120 chars, secret-scrubbed) from triage stage, missing slots, segment,
+/// and cited SOP headings — zero extra LLM calls.
+fn build_follow_up_suggestions(
+    triage: &crate::state::TriageState,
+    citations: &[Citation],
+    retrieval_status: Option<&str>,
+    has_refusal: bool,
+) -> Vec<String> {
+    if has_refusal {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(MAX_SUGGESTION_ITEMS);
+    let headings = extract_cited_headings(citations);
+    let seg_label = format_segment_label(triage.slots.segment);
+
+    match triage.stage {
+        TriageStage::Interview => {
+            if retrieval_status == Some("no_sop_match") {
+                push_unique_suggestion(
+                    &mut out,
+                    "Kendala order gagal submit di Production segmen EBIS",
+                );
+                push_unique_suggestion(
+                    &mut out,
+                    "Error ORA- atau SBL- pada workflow Siebel di Production",
+                );
+            } else {
+                let missing = triage.missing_slots();
+                if missing.contains(&crate::state::SlotName::Segment) {
+                    push_unique_suggestion(&mut out, "Segmen EBIS di environment Production");
+                    push_unique_suggestion(&mut out, "Segmen RETAIL di environment Production");
+                    push_unique_suggestion(&mut out, "Segmen WIBS di environment Production");
+                } else if missing.contains(&crate::state::SlotName::Environment) {
+                    push_unique_suggestion(&mut out, "Di environment Production (Prod)");
+                    push_unique_suggestion(&mut out, "Di environment Consolidation (Cons)");
+                    push_unique_suggestion(&mut out, "Di environment SIT/UAT");
+                } else if missing.contains(&crate::state::SlotName::Symptom) {
+                    push_unique_suggestion(
+                        &mut out,
+                        "Order gagal submit dengan error Siebel di NCX",
+                    );
+                    push_unique_suggestion(&mut out, "Workflow tidak bisa dibuka di Production");
+                    push_unique_suggestion(
+                        &mut out,
+                        "Muncul error ORA- atau SBL- saat proses order",
+                    );
+                }
+            }
+        }
+        TriageStage::Analyze => {
+            push_unique_suggestion(&mut out, "Lanjutkan analisa referensi SOP terkait");
+        }
+        TriageStage::Confirm => {
+            let is_miss = retrieval_status == Some("no_sop_match")
+                || (citations.is_empty() && triage.pending_gap.is_some());
+            if is_miss {
+                push_unique_suggestion(&mut out, "Ya, catat sebagai SOP gap dan siapkan handover");
+                push_unique_suggestion(
+                    &mut out,
+                    "Belum sesuai, saya lengkapi detail error atau komponen lain",
+                );
+            } else {
+                push_unique_suggestion(&mut out, "Ya, analisis SOP ini sudah sesuai");
+                if let Some(h1) = headings.first() {
+                    push_unique_suggestion(
+                        &mut out,
+                        &format!("Jelaskan detail langkah pada bagian {h1}"),
+                    );
+                }
+                if let Some(h2) = headings.get(1) {
+                    push_unique_suggestion(
+                        &mut out,
+                        &format!("Bagaimana kaitan dengan bagian {h2}?"),
+                    );
+                } else if let Some(comp) = triage
+                    .slots
+                    .component
+                    .as_deref()
+                    .and_then(|c| clean_suggestion_snippet(c, 48))
+                {
+                    push_unique_suggestion(
+                        &mut out,
+                        &format!("Apa prasyarat verifikasi manual untuk {comp}?"),
+                    );
+                } else {
+                    push_unique_suggestion(
+                        &mut out,
+                        "Belum sesuai, saya ingin perbaiki gejala atau kode error",
+                    );
+                }
+            }
+        }
+        TriageStage::Verdict => {
+            let is_miss = triage.verdict_kind == Some(VerdictKind::NoSopMatch)
+                || retrieval_status == Some("no_sop_match");
+            if is_miss {
+                push_unique_suggestion(
+                    &mut out,
+                    "Data apa yang perlu disertakan di handover note ke L2/DBA?",
+                );
+                push_unique_suggestion(
+                    &mut out,
+                    "Coba cari dengan kode error atau komponen Siebel lain",
+                );
+            } else {
+                if let Some(h1) = headings.first() {
+                    push_unique_suggestion(
+                        &mut out,
+                        &format!("Ringkas checklist verifikasi manual untuk {h1}"),
+                    );
+                }
+                if let Some(h2) = headings.get(1) {
+                    push_unique_suggestion(
+                        &mut out,
+                        &format!("Jelaskan langkah lanjutan pada bagian {h2}"),
+                    );
+                }
+                if seg_label != "-" {
+                    push_unique_suggestion(
+                        &mut out,
+                        &format!("Apakah ada prasyarat khusus SOP di segmen {seg_label}?"),
+                    );
+                }
+                push_unique_suggestion(
+                    &mut out,
+                    "Apa indikator pemulihan setelah langkah manual dijalankan?",
+                );
+            }
+        }
+    }
+    out.truncate(MAX_SUGGESTION_ITEMS);
+    out
 }
 
 fn strip_refusal_prefix(raw: &str) -> String {
@@ -2534,5 +2838,85 @@ mod refusal_prefix_tests {
             "assistant",
             "Langkah membuat Order AO adalah buka menu Quote lalu Sales Order."
         ));
+    }
+
+    #[test]
+    fn build_follow_up_suggestions_covers_stages_scrubs_secrets_and_caps_length() {
+        use crate::state::{Citation, Environment, TriageStage, VerdictKind};
+        use sop_core::SopSegment;
+        use std::num::NonZeroU32;
+
+        // 1. Missing segment in INTERVIEW
+        let mut s = TriageState::default();
+        let seg_items = super::build_follow_up_suggestions(&s, &[], None, false);
+        assert_eq!(seg_items.len(), 3);
+        assert!(seg_items
+            .iter()
+            .all(|item| item.chars().count() <= super::MAX_SUGGESTION_CHARS));
+
+        // 2. Missing environment only
+        s.slots.segment = Some(SopSegment::Ebis);
+        let env_items = super::build_follow_up_suggestions(&s, &[], None, false);
+        assert_eq!(env_items.len(), 3);
+        assert!(env_items.iter().any(|item| item.contains("Production")));
+
+        // 3. Missing symptom only
+        s.slots.environment = Some(Environment::Prod);
+        let sym_items = super::build_follow_up_suggestions(&s, &[], None, false);
+        assert_eq!(sym_items.len(), 3);
+
+        // 4. Refusal always yields empty suggestions
+        assert!(super::build_follow_up_suggestions(&s, &[], None, true).is_empty());
+
+        // 5. CONFIRM matched with 2 cited headings (one containing secret + XML tags + long title)
+        s.stage = TriageStage::Confirm;
+        let c1 = Citation {
+            doc_id: "doc-1".to_string(),
+            source_filename: "sop.docx".to_string(),
+            segment: SopSegment::Ebis,
+            doc_version: NonZeroU32::new(1).expect("nz"),
+            section_heading: "<script>Reset</script> password=SecretVal123 Langkah Konfigurasi Gateway Siebel Sangat Panjang"
+                .to_string(),
+            content_sha256: "a".repeat(64),
+            asset_ids: Vec::new(),
+        };
+        let c2 = Citation {
+            doc_id: "doc-2".to_string(),
+            source_filename: "sop2.docx".to_string(),
+            segment: SopSegment::Ebis,
+            doc_version: NonZeroU32::new(1).expect("nz"),
+            section_heading: "Verifikasi Rollback".to_string(),
+            content_sha256: "b".repeat(64),
+            asset_ids: Vec::new(),
+        };
+        let confirm_items = super::build_follow_up_suggestions(
+            &s,
+            &[c1.clone(), c2.clone()],
+            Some("matched"),
+            false,
+        );
+        assert_eq!(confirm_items.len(), 3);
+        for item in &confirm_items {
+            assert!(
+                item.chars().count() <= super::MAX_SUGGESTION_CHARS,
+                "{item}"
+            );
+            assert!(!item.contains("SecretVal123"), "{item}");
+            assert!(!item.contains('<') && !item.contains('>'), "{item}");
+        }
+
+        // 6. VERDICT grounded & no_sop_match
+        s.stage = TriageStage::Verdict;
+        s.verdict_kind = Some(VerdictKind::Grounded);
+        let verdict_items =
+            super::build_follow_up_suggestions(&s, &[c1, c2], Some("matched"), false);
+        assert_eq!(verdict_items.len(), 3);
+        assert!(verdict_items
+            .iter()
+            .all(|item| item.chars().count() <= super::MAX_SUGGESTION_CHARS));
+
+        s.verdict_kind = Some(VerdictKind::NoSopMatch);
+        let miss_items = super::build_follow_up_suggestions(&s, &[], Some("no_sop_match"), false);
+        assert_eq!(miss_items.len(), 2);
     }
 }

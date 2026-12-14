@@ -9,11 +9,13 @@ use uuid::Uuid;
 use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::{
-    scrub_and_bound_text, validate_position, KanbanCardFilter, KanbanCardKind, KanbanCardPage,
-    KanbanCardPatch, KanbanCardRecord, KanbanColumn, KanbanPriority, KanbanRepository,
-    KanbanResumeRequest, NewKanbanCard, WorkflowResumeDecision, WorkflowResumer,
-    MAX_KANBAN_DESC_CHARS, MAX_KANBAN_NODE_ID_CHARS, MAX_KANBAN_REVIEW_NOTE_CHARS,
-    MAX_KANBAN_TITLE_CHARS,
+    scrub_and_bound_text, scrub_and_validate_checklist_text, scrub_and_validate_comment_body,
+    validate_labels, validate_position, KanbanCardExtendedPatch, KanbanCardFilter, KanbanCardKind,
+    KanbanCardPage, KanbanCardRecord, KanbanChecklistItemPatch, KanbanChecklistItemRecord,
+    KanbanColumn, KanbanCommentAuthorKind, KanbanCommentRecord, KanbanPriority, KanbanRepository,
+    KanbanResumeRequest, NewKanbanCard, NewKanbanChecklistItem, NewKanbanComment,
+    WorkflowResumeDecision, WorkflowResumer, MAX_KANBAN_COMMENT_CHARS, MAX_KANBAN_DESC_CHARS,
+    MAX_KANBAN_NODE_ID_CHARS, MAX_KANBAN_REVIEW_NOTE_CHARS, MAX_KANBAN_TITLE_CHARS,
 };
 
 #[derive(Debug, Clone)]
@@ -42,7 +44,10 @@ pub struct UpdateCardInput {
     pub description: Option<String>,
     pub priority: Option<KanbanPriority>,
     pub assignee_user_id: Option<Option<Uuid>>,
-    pub actor_user_id: Uuid,
+    pub labels: Option<Vec<String>>,
+    pub due_at: Option<Option<DateTime<Utc>>>,
+    pub chat_session_id: Option<Option<Uuid>>,
+    pub actor_user_id: Option<Uuid>,
     pub request_id: Option<String>,
     pub now: DateTime<Utc>,
 }
@@ -53,6 +58,38 @@ pub struct MoveCardInput {
     pub target_column: KanbanColumn,
     pub position: Option<i32>,
     pub review_note: Option<String>,
+    pub actor_user_id: Option<Uuid>,
+    pub request_id: Option<String>,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddCommentInput {
+    pub card_id: Uuid,
+    pub author_user_id: Option<Uuid>,
+    pub author_kind: KanbanCommentAuthorKind,
+    pub body: String,
+    pub request_id: Option<String>,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddChecklistItemInput {
+    pub card_id: Uuid,
+    pub text: String,
+    pub position: Option<i32>,
+    pub actor_user_id: Uuid,
+    pub request_id: Option<String>,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateChecklistItemInput {
+    pub card_id: Uuid,
+    pub item_id: Uuid,
+    pub text: Option<String>,
+    pub done: Option<bool>,
+    pub position: Option<i32>,
     pub actor_user_id: Uuid,
     pub request_id: Option<String>,
     pub now: DateTime<Utc>,
@@ -194,16 +231,26 @@ impl KanbanService {
         let description = input
             .description
             .map(|raw| scrub_and_bound_text(&raw, MAX_KANBAN_DESC_CHARS));
+        let labels = match input.labels {
+            Some(raw_labels) => Some(validate_labels(&raw_labels)?),
+            None => None,
+        };
+        let labels_updated = labels.is_some();
+        let due_at_updated = input.due_at.is_some();
+        let chat_session_updated = input.chat_session_id.is_some();
 
         let updated = self
             .repo
-            .update_fields(
+            .update_fields_extended(
                 input.card_id,
-                KanbanCardPatch {
+                KanbanCardExtendedPatch {
                     title,
                     description,
                     priority: input.priority,
                     assignee_user_id: input.assignee_user_id,
+                    labels,
+                    due_at: input.due_at,
+                    chat_session_id: input.chat_session_id,
                     now: input.now,
                 },
             )
@@ -214,12 +261,15 @@ impl KanbanService {
 
         let mut ev = AuditEvent::new(
             AuditEventKind::KanbanCardMoved,
-            Some(input.actor_user_id),
+            input.actor_user_id,
             json!({
                 "card_id": updated.card_id,
                 "action": "fields_updated",
                 "column_status": updated.column_status.as_str(),
                 "priority": updated.priority.as_str(),
+                "labels_updated": labels_updated,
+                "due_at_updated": due_at_updated,
+                "chat_session_updated": chat_session_updated,
             }),
         );
         if let Some(req_id) = input.request_id {
@@ -254,6 +304,12 @@ impl KanbanService {
             && existing.column_status == KanbanColumn::AwaitingApproval
         {
             if let Some(run_id) = existing.workflow_run_id {
+                let actor_user_id = input.actor_user_id.ok_or_else(|| {
+                    TriageError::new(
+                        TriageErrorCode::Forbidden,
+                        "approval-gated card requires an authenticated admin actor",
+                    )
+                })?;
                 let decision = match input.target_column {
                     KanbanColumn::Done => WorkflowResumeDecision::Approve,
                     KanbanColumn::BlockedFailed => WorkflowResumeDecision::Reject,
@@ -278,7 +334,7 @@ impl KanbanService {
                         run_id,
                         expected_node_id: existing.workflow_node_id.clone(),
                         decision,
-                        actor_user_id: input.actor_user_id,
+                        actor_user_id,
                         review_note: scrubbed_note.clone(),
                         request_id: input.request_id.clone(),
                         now: input.now,
@@ -304,7 +360,7 @@ impl KanbanService {
                 }
                 let mut ev = AuditEvent::new(
                     AuditEventKind::KanbanCardMoved,
-                    Some(input.actor_user_id),
+                    Some(actor_user_id),
                     json!({
                         "card_id": refreshed.card_id,
                         "from_column": existing.column_status.as_str(),
@@ -338,7 +394,7 @@ impl KanbanService {
 
         let mut ev = AuditEvent::new(
             AuditEventKind::KanbanCardMoved,
-            Some(input.actor_user_id),
+            input.actor_user_id,
             json!({
                 "card_id": moved.card_id,
                 "from_column": existing.column_status.as_str(),
@@ -377,5 +433,236 @@ impl KanbanService {
         }
         self.audit.append(ev).await?;
         Ok(archived)
+    }
+
+    pub async fn list_comments(
+        &self,
+        card_id: Uuid,
+    ) -> Result<Vec<KanbanCommentRecord>, TriageError> {
+        let _ = self.get_card(card_id).await?;
+        self.repo.list_comments(card_id).await
+    }
+
+    pub async fn add_comment(
+        &self,
+        input: AddCommentInput,
+    ) -> Result<(KanbanCardRecord, KanbanCommentRecord), TriageError> {
+        let card = self.get_card(input.card_id).await?;
+        if card.archived_at.is_some() {
+            return Err(TriageError::new(
+                TriageErrorCode::ReviewConflict,
+                "cannot comment on an archived kanban card",
+            ));
+        }
+        let body = match input.author_kind {
+            KanbanCommentAuthorKind::Human => scrub_and_validate_comment_body(&input.body)?,
+            KanbanCommentAuthorKind::Ai | KanbanCommentAuthorKind::System => {
+                let bounded = scrub_and_bound_text(&input.body, MAX_KANBAN_COMMENT_CHARS);
+                if bounded.is_empty() {
+                    return Err(TriageError::new(
+                        TriageErrorCode::InvalidArgument,
+                        "comment body must not be empty",
+                    ));
+                }
+                bounded
+            }
+        };
+
+        let comment = self
+            .repo
+            .add_comment(NewKanbanComment {
+                comment_id: Uuid::new_v4(),
+                card_id: input.card_id,
+                author_user_id: input.author_user_id,
+                author_kind: input.author_kind,
+                body,
+                now: input.now,
+            })
+            .await?;
+
+        let mut ev = AuditEvent::new(
+            AuditEventKind::KanbanCardMoved,
+            input.author_user_id,
+            json!({
+                "card_id": card.card_id,
+                "action": "comment_added",
+                "comment_id": comment.comment_id,
+                "author_kind": comment.author_kind.as_str(),
+            }),
+        );
+        if let Some(req_id) = input.request_id {
+            ev = ev.with_request_id(req_id);
+        }
+        self.audit.append(ev).await?;
+        Ok((card, comment))
+    }
+
+    pub async fn list_checklist_items(
+        &self,
+        card_id: Uuid,
+    ) -> Result<Vec<KanbanChecklistItemRecord>, TriageError> {
+        let _ = self.get_card(card_id).await?;
+        self.repo.list_checklist_items(card_id).await
+    }
+
+    pub async fn add_checklist_item(
+        &self,
+        input: AddChecklistItemInput,
+    ) -> Result<(KanbanCardRecord, KanbanChecklistItemRecord), TriageError> {
+        let card = self.get_card(input.card_id).await?;
+        if card.archived_at.is_some() {
+            return Err(TriageError::new(
+                TriageErrorCode::ReviewConflict,
+                "cannot modify checklist of an archived kanban card",
+            ));
+        }
+        let text = scrub_and_validate_checklist_text(&input.text)?;
+        let position = input.position.map(validate_position).transpose()?;
+
+        let item = self
+            .repo
+            .add_checklist_item(NewKanbanChecklistItem {
+                item_id: Uuid::new_v4(),
+                card_id: input.card_id,
+                text,
+                position,
+                now: input.now,
+            })
+            .await?;
+
+        let mut ev = AuditEvent::new(
+            AuditEventKind::KanbanCardMoved,
+            Some(input.actor_user_id),
+            json!({
+                "card_id": card.card_id,
+                "action": "checklist_item_added",
+                "item_id": item.item_id,
+            }),
+        );
+        if let Some(req_id) = input.request_id {
+            ev = ev.with_request_id(req_id);
+        }
+        self.audit.append(ev).await?;
+        Ok((card, item))
+    }
+
+    pub async fn update_checklist_item(
+        &self,
+        input: UpdateChecklistItemInput,
+    ) -> Result<(KanbanCardRecord, KanbanChecklistItemRecord), TriageError> {
+        let card = self.get_card(input.card_id).await?;
+        if card.archived_at.is_some() {
+            return Err(TriageError::new(
+                TriageErrorCode::ReviewConflict,
+                "cannot modify checklist of an archived kanban card",
+            ));
+        }
+        let text = match input.text {
+            Some(raw) => Some(scrub_and_validate_checklist_text(&raw)?),
+            None => None,
+        };
+        let position = input.position.map(validate_position).transpose()?;
+
+        let updated = self
+            .repo
+            .update_checklist_item(
+                input.card_id,
+                input.item_id,
+                KanbanChecklistItemPatch {
+                    text,
+                    done: input.done,
+                    position,
+                    now: input.now,
+                },
+            )
+            .await?
+            .ok_or_else(|| {
+                TriageError::new(
+                    TriageErrorCode::KanbanCardNotFound,
+                    "kanban checklist item not found",
+                )
+            })?;
+
+        let mut ev = AuditEvent::new(
+            AuditEventKind::KanbanCardMoved,
+            Some(input.actor_user_id),
+            json!({
+                "card_id": card.card_id,
+                "action": "checklist_item_updated",
+                "item_id": updated.item_id,
+                "done": updated.done,
+            }),
+        );
+        if let Some(req_id) = input.request_id {
+            ev = ev.with_request_id(req_id);
+        }
+        self.audit.append(ev).await?;
+        Ok((card, updated))
+    }
+
+    pub async fn delete_checklist_item(
+        &self,
+        card_id: Uuid,
+        item_id: Uuid,
+        actor_user_id: Uuid,
+        request_id: Option<String>,
+    ) -> Result<KanbanCardRecord, TriageError> {
+        let card = self.get_card(card_id).await?;
+        if card.archived_at.is_some() {
+            return Err(TriageError::new(
+                TriageErrorCode::ReviewConflict,
+                "cannot modify checklist of an archived kanban card",
+            ));
+        }
+        let deleted = self.repo.delete_checklist_item(card_id, item_id).await?;
+        if !deleted {
+            return Err(TriageError::new(
+                TriageErrorCode::KanbanCardNotFound,
+                "kanban checklist item not found",
+            ));
+        }
+        let mut ev = AuditEvent::new(
+            AuditEventKind::KanbanCardMoved,
+            Some(actor_user_id),
+            json!({
+                "card_id": card.card_id,
+                "action": "checklist_item_deleted",
+                "item_id": item_id,
+            }),
+        );
+        if let Some(req_id) = request_id {
+            ev = ev.with_request_id(req_id);
+        }
+        self.audit.append(ev).await?;
+        Ok(card)
+    }
+
+    pub async fn claim_auto_triage_card(
+        &self,
+        label: &str,
+        review_note: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<KanbanCardRecord>, TriageError> {
+        let cleaned_note = scrub_and_bound_text(review_note, MAX_KANBAN_REVIEW_NOTE_CHARS);
+        let Some(card) = self
+            .repo
+            .claim_backlog_card_by_label(label, &cleaned_note, now)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ev = AuditEvent::new(
+            AuditEventKind::KanbanCardMoved,
+            None,
+            json!({
+                "card_id": card.card_id,
+                "action": "auto_triage_claimed",
+                "from_column": KanbanColumn::Backlog.as_str(),
+                "to_column": card.column_status.as_str(),
+                "label": label,
+            }),
+        );
+        self.audit.append(ev).await?;
+        Ok(Some(card))
     }
 }

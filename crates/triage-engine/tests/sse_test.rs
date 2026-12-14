@@ -469,7 +469,14 @@ async fn session_turn_streams_stage_token_citations_done() {
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "slots", "citations", "token", "done"]
+        vec![
+            "stage",
+            "slots",
+            "citations",
+            "token",
+            "suggestions",
+            "done"
+        ]
     );
     assert!(!body.contains("event: error"));
     assert!(body.contains("matched"));
@@ -488,7 +495,14 @@ async fn session_turn_streams_stage_token_citations_done() {
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "slots", "citations", "token", "done"]
+        vec![
+            "stage",
+            "slots",
+            "citations",
+            "token",
+            "suggestions",
+            "done"
+        ]
     );
     assert!(body.contains("grounded"));
 
@@ -1534,7 +1548,14 @@ async fn portal_readiness_segment_seeding_citations_notice_and_ambiguous_loopbac
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "slots", "citations", "token", "done"]
+        vec![
+            "stage",
+            "slots",
+            "citations",
+            "token",
+            "suggestions",
+            "done"
+        ]
     );
     assert!(body.contains(r#""stage":"CONFIRM""#));
     assert!(body.contains(r#""segment":"EBIS""#));
@@ -1739,7 +1760,7 @@ async fn seed_turn_messages(
     let batch_count = i32::try_from(batches.len()).unwrap_or(i32::MAX);
     for (batch_index, batch) in batches.iter().enumerate() {
         let offset = i32::try_from(batch_index).unwrap_or(0);
-        let turn_index = final_turn_count - (batch_count - offset - 1);
+        let turn_index = (final_turn_count - (batch_count - offset)).max(0);
         let stored: Vec<NewMessage> = batch
             .iter()
             .map(|(role, content)| NewMessage {
@@ -2568,7 +2589,14 @@ async fn no_sop_match_short_circuits_llm_deterministically() {
     let body = String::from_utf8(bytes).expect("sse");
     assert_eq!(
         event_names(&body),
-        vec!["stage", "slots", "citations", "token", "done"]
+        vec![
+            "stage",
+            "slots",
+            "citations",
+            "token",
+            "suggestions",
+            "done"
+        ]
     );
     assert!(body.contains("no_sop_match"));
     assert!(body.contains("Tidak ada SOP yang cocok"));
@@ -3587,4 +3615,519 @@ async fn handover_markdown_formats_segment_cleanly_without_rust_debug_wrapper() 
         !md.contains("Some("),
         "must never leak Rust Debug `Some(...)` in handover markdown: {md}"
     );
+}
+
+struct TokenAccountingModel {
+    tokens_per_call: u32,
+    calls: Arc<AtomicUsize>,
+    captured_prompts: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl TriageModelClient for TokenAccountingModel {
+    fn provider_id(&self) -> &'static str {
+        "token-accounting-test"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let joined = request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        if let Ok(mut guard) = self.captured_prompts.lock() {
+            guard.push(joined);
+        }
+        Ok(CompletionResponse {
+            provider_id: "token-accounting-test".to_string(),
+            content: "Panduan manual: periksa grant tabel sesuai SOP aktif.".to_string(),
+            estimated_tokens: self.tokens_per_call,
+            usage: None,
+            fallbacks: Vec::new(),
+        })
+    }
+
+    async fn health(&self) -> Result<(), TriageError> {
+        Ok(())
+    }
+}
+
+fn parse_sse_event_data(body: &str, event_name: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut current: Option<&str> = None;
+    for line in body.lines() {
+        if let Some(name) = line.strip_prefix("event: ") {
+            current = Some(name.trim());
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            if current.take() == Some(event_name) {
+                if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    out.push(val);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Wave 4 Deliverable 1: `session_tokens` persists across HTTP turns in `SessionRepository`
+/// and seeds into `AgentLoop` so `max_session_tokens` is enforced across turns (and an
+/// already-exhausted session fails fast with 0 LLM calls).
+#[tokio::test]
+async fn session_token_budget_persists_across_http_turns_and_blocks_exhausted_session() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model = Arc::new(TokenAccountingModel {
+        tokens_per_call: 700,
+        calls: calls.clone(),
+        captured_prompts: prompts,
+    });
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+        AgentLoopConfig {
+            max_session_tokens: 1_200,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1 uses 700 tokens (700 <= 1_200) -> succeeds and persists session_tokens = 700.
+    let (st1, _, bytes1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{:?}", body_json(&bytes1));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let stored = harness
+        .session_repo
+        .load(session_id)
+        .await
+        .expect("load")
+        .expect("session");
+    assert_eq!(stored.session_tokens, 700);
+
+    // Turn 2 substantive follow-up in CONFIRM: 700 + 700 = 1_400 > 1_200 -> rejected!
+    let (st2, _, bytes2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana cara cek workflow dan order di siebel?" })),
+    )
+    .await;
+    assert_ne!(st2, StatusCode::OK, "{:?}", body_json(&bytes2));
+    assert_eq!(
+        body_json(&bytes2)["error"]["code"],
+        "SESSION_TOKEN_BUDGET_EXHAUSTED"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Pre-exhausted session (session_tokens == max_session_tokens) fails fast with 0 LLM calls.
+    let exhausted_session = create_session(&harness).await;
+    harness
+        .session_repo
+        .apply_turn_with_budget(
+            exhausted_session,
+            &StageAdvance {
+                stage: "ANALYZE".to_string(),
+                fast_path: false,
+                verdict_kind: None,
+                slots: complete_analyze_slots(),
+                turn_count: 1,
+                hops: 0,
+                ambiguous_confirmations: 0,
+                updated_at: Utc::now(),
+            },
+            Some(
+                &triage_engine::db::repositories::sessions::SessionBudgetState {
+                    session_tokens: 1_200,
+                    session_digest: None,
+                },
+            ),
+            &[],
+        )
+        .await
+        .expect("seed exhausted session");
+    let calls_before = calls.load(Ordering::SeqCst);
+    let (st3, _, bytes3) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{exhausted_session}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lanjutkan analisa workflow ORA-00942" })),
+    )
+    .await;
+    assert_ne!(st3, StatusCode::OK, "{:?}", body_json(&bytes3));
+    assert_eq!(
+        body_json(&bytes3)["error"]["code"],
+        "SESSION_TOKEN_BUDGET_EXHAUSTED"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_before,
+        "already-exhausted session must fail before invoking the LLM"
+    );
+}
+
+/// Wave 4 Deliverable 1: `SessionDigest` created by context compaction persists to
+/// `SessionRepository` and is re-seeded into `<session_digest>` on subsequent HTTP turns.
+#[tokio::test]
+async fn session_digest_persists_across_http_turns_and_is_replayed_to_model() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model = Arc::new(TokenAccountingModel {
+        tokens_per_call: 50,
+        calls: calls.clone(),
+        captured_prompts: prompts.clone(),
+    });
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+        AgentLoopConfig {
+            context_window_tokens: 2_048,
+            compaction_ratio: 0.5,
+            keep_recent_turns: 6,
+            max_session_tokens: 32_768,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Seed 8 prior messages (> keep_recent_turns = 6) so Turn 1 compacts the oldest messages
+    // into a persistent SessionDigest.
+    seed_turn_messages(
+        &harness,
+        session_id,
+        "ANALYZE",
+        4,
+        complete_analyze_slots(),
+        &[
+            ("user", "riwayat awal kendala Siebel EBIS-DIGEST-SENTINEL"),
+            ("assistant", "Langkah awal periksa status gateway Siebel."),
+            ("user", "gateway masih merah pada node 1"),
+            ("assistant", "Periksa log EAIObjMgr untuk ORA-00942."),
+            ("user", "log menunjukkan tabel tidak ditemukan"),
+            ("assistant", "Konfirmasi grant SELECT di schema terkait."),
+            ("user", "sudah cek schema dan grant"),
+            ("assistant", "Lanjutkan verifikasi SOP aktif."),
+        ],
+    )
+    .await;
+
+    let (st1, _, bytes1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lanjutkan analisa workflow ORA-00942" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{:?}", body_json(&bytes1));
+
+    let after_turn1 = harness
+        .session_repo
+        .load(session_id)
+        .await
+        .expect("load")
+        .expect("session");
+    let digest_json = after_turn1
+        .session_digest
+        .as_ref()
+        .expect("compaction must persist session_digest");
+    let bullets = digest_json["bullets"]
+        .as_array()
+        .expect("digest bullets array");
+    assert!(
+        !bullets.is_empty(),
+        "persisted session_digest must contain folded bullets: {digest_json}"
+    );
+    assert!(
+        bullets
+            .iter()
+            .any(|b| b.as_str().unwrap_or("").contains("EBIS-DIGEST-SENTINEL")),
+        "folded Turn 1 sentinel must be preserved in session_digest: {bullets:?}"
+    );
+
+    // Turn 2: substantive same-topic follow-up in CONFIRM must receive the persisted
+    // `<session_digest>` block in its prompt.
+    let (st2, _, bytes2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana langkah verifikasi workflow setelah grant?" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{:?}", body_json(&bytes2));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let captured = prompts.lock().expect("lock").clone();
+    assert_eq!(captured.len(), 2);
+    assert!(
+        captured[1].contains("<session_digest>"),
+        "Turn 2 prompt must include persisted <session_digest>: {}",
+        captured[1]
+    );
+    assert!(
+        captured[1].contains("EBIS-DIGEST-SENTINEL"),
+        "Turn 2 prompt must carry folded bullets from Turn 1: {}",
+        captured[1]
+    );
+}
+
+/// Wave 4 Deliverable 2: `event: suggestions` emits 0..=3 deterministic, scrubbed Indonesian
+/// follow-up items (<= 120 chars each) after `citations` and before `done`, and is omitted on
+/// refusals.
+#[tokio::test]
+async fn sse_suggestions_are_deterministic_scrubbed_bounded_and_absent_on_refusal() {
+    let mut secret_chunk = chunk(vec![ASSET_ID.to_string()]);
+    secret_chunk.section_heading =
+        "Prosedur Reset Keystore -storepass SuperSecretHeading999 Dengan Judul Sangat Panjang Sekali Untuk Menguji Pemotongan Batas Karakter"
+            .to_string();
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![secret_chunk])),
+        60_000,
+        None,
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // 1. INTERVIEW missing environment -> emits environment quick-reply suggestions before done.
+    let (st1, _, bytes1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow tidak bisa dibuka error ORA-00942" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let body1 = String::from_utf8(bytes1).expect("sse1");
+    let names1 = event_names(&body1);
+    assert_eq!(names1.last().copied(), Some("done"));
+    assert!(names1.contains(&"suggestions"));
+    let sug1 = parse_sse_event_data(&body1, "suggestions");
+    assert_eq!(sug1.len(), 1);
+    let items1 = sug1[0]["items"].as_array().expect("items1");
+    assert!((1..=3).contains(&items1.len()));
+    assert!(items1.iter().all(|v| v
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 120)));
+
+    // 2. Complete slot -> CONFIRM matched: suggestions appear strictly after citations & before done,
+    //    scrubbing secrets from section_heading and bounding length <= 120 chars.
+    let (st2, _, bytes2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "di environment production" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let body2 = String::from_utf8(bytes2).expect("sse2");
+    let names2 = event_names(&body2);
+    let cit_pos = names2
+        .iter()
+        .position(|n| *n == "citations")
+        .expect("citations present");
+    let sug_pos = names2
+        .iter()
+        .position(|n| *n == "suggestions")
+        .expect("suggestions present");
+    let done_pos = names2
+        .iter()
+        .position(|n| *n == "done")
+        .expect("done present");
+    assert!(cit_pos < sug_pos && sug_pos < done_pos, "{names2:?}");
+    assert!(
+        !body2.contains("SuperSecretHeading999"),
+        "secret in heading must be scrubbed from suggestions: {body2}"
+    );
+    let sug2 = parse_sse_event_data(&body2, "suggestions");
+    assert_eq!(sug2.len(), 1);
+    let items2 = sug2[0]["items"].as_array().expect("items2");
+    assert!((1..=3).contains(&items2.len()));
+    for item in items2 {
+        let text = item.as_str().expect("string");
+        assert!(
+            text.chars().count() <= 120,
+            "suggestion exceeded 120 chars: {text}"
+        );
+        assert!(!text.contains("SuperSecretHeading999"));
+    }
+
+    // 3. Zero-DB refusal -> NO suggestions event emitted.
+    let (st3, _, bytes3) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "tolong jalankan query SELECT di Oracle prod" })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+    let body3 = String::from_utf8(bytes3).expect("sse3");
+    assert!(
+        !event_names(&body3).contains(&"suggestions"),
+        "refusal turn must not emit suggestions: {body3}"
+    );
+}
+
+/// Wave 4 Deliverable 4: Submitting `rating == unhelpful` feedback softly invalidates any
+/// `incident_summary` temporal memory edges distilled for that `session_id` (without deleting
+/// append-only history or touching unrelated `sop_revision` edges) and stays non-fatal when no
+/// episode exists.
+#[tokio::test]
+async fn unhelpful_feedback_invalidates_session_incident_memory_non_fatally() {
+    let harness = harness().await;
+    let session_id = create_session(&harness).await;
+
+    // Seed an unrelated SOP revision edge for ORA-00942 to prove it is NOT affected.
+    harness
+        .state
+        .temporal_memory
+        .record_sop_revision(triage_engine::memory::SopRevisionSyncInput {
+            doc_id: "unrelated-sop-doc".to_string(),
+            doc_version: 1,
+            source_filename: "SOP-Unrelated.docx".to_string(),
+            segment: SopSegment::Ebis,
+            valid_from: Utc::now() - chrono::Duration::minutes(5),
+            allow_rollback: false,
+            chunk_texts: vec!["Referensi resmi ORA-00942".to_string()],
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("seed unrelated sop revision");
+
+    // Drive session to VERDICT so `sync_incident_summary` records an incident_summary episode.
+    let (st1, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let (st2, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    // Before unhelpful feedback: active recall includes the session's incident summary edge.
+    let before = harness
+        .state
+        .temporal_memory
+        .prompt_provenance_lines(SopSegment::Ebis, Some("ORA-00942"), Utc::now())
+        .await;
+    assert!(
+        before.iter().any(|line| line.contains("Incident")),
+        "expected distilled incident edge before feedback: {before:?}"
+    );
+
+    // Submit unhelpful feedback on turn 1 (VERDICT turn).
+    let (st_fb, _, fb_bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/feedback"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "turn_index": 1,
+            "rating": "unhelpful",
+            "reason_code": "inaccurate",
+            "note": "Langkah kurang sesuai"
+        })),
+    )
+    .await;
+    assert_eq!(st_fb, StatusCode::OK, "{:?}", body_json(&fb_bytes));
+
+    // After unhelpful feedback: incident edges are invalidated and excluded from active recall,
+    // while unrelated SOP revision provenance remains active.
+    let after = harness
+        .state
+        .temporal_memory
+        .prompt_provenance_lines(SopSegment::Ebis, Some("ORA-00942"), Utc::now())
+        .await;
+    assert!(
+        !after.iter().any(|line| line.contains("Incident")),
+        "invalidated incident edge must not pollute future recalls: {after:?}"
+    );
+    assert!(
+        after.iter().any(|line| line.contains("unrelated-sop-doc")),
+        "unrelated sop_revision edges must remain active: {after:?}"
+    );
+
+    // Append-only provenance history is still preserved when `include_invalid = true`.
+    let hist = harness
+        .state
+        .temporal_memory
+        .query_provenance(
+            Role::AdminSop,
+            triage_engine::memory::ProvenanceQueryInput {
+                q: Some("ORA-00942".to_string()),
+                segment: Some(SopSegment::Ebis),
+                doc_id: None,
+                as_of: Utc::now(),
+                include_invalid: true,
+                limit: 20,
+                cursor: None,
+            },
+        )
+        .await
+        .expect("historical provenance");
+    assert!(
+        hist.items
+            .iter()
+            .any(|e| e.fact.contains("Incident") && e.invalid_at.is_some()),
+        "append-only invalidated edge must remain auditable: {:?}",
+        hist.items
+    );
+
+    // Submitting unhelpful feedback on a session with NO incident episode succeeds cleanly.
+    let fresh_session = create_session(&harness).await;
+    let (st_m, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{fresh_session}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "halo" })),
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::OK);
+    let (st_fb2, _, fb2_bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{fresh_session}/feedback"),
+        Some(&harness.engineer_token),
+        Some(json!({
+            "turn_index": 0,
+            "rating": "unhelpful",
+            "reason_code": "incomplete"
+        })),
+    )
+    .await;
+    assert_eq!(st_fb2, StatusCode::OK, "{:?}", body_json(&fb2_bytes));
 }

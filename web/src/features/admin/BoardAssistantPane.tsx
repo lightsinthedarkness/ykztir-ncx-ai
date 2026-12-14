@@ -11,20 +11,28 @@ interface BoardAssistantPaneProps {
   selectedCard: KanbanCardDto | null;
   onClearCard: () => void;
   onClose: () => void;
+  onCardUpdated?: (card: KanbanCardDto) => void;
 }
 
 /**
  * Vibe-Kanban inspired side-panel AI chat for admin_sop operations.
- * Lazily creates a GENERAL triage session on the first message and streams grounded answers.
+ * Lazily creates a GENERAL triage session on the first message, persists its
+ * `chat_session_id` onto the active Kanban card, and restores persisted card
+ * sessions across page refreshes.
  */
 export function BoardAssistantPane({
   selectedCard,
   onClearCard,
   onClose,
+  onCardUpdated,
 }: BoardAssistantPaneProps) {
   const scopeKey = selectedCard === null ? "__board__" : selectedCard.card_id;
   const [sessionsByScope, setSessionsByScope] = useState<Record<string, string>>({});
-  const sessionId = sessionsByScope[scopeKey];
+  const persistedCardSessionId =
+    selectedCard !== null && selectedCard.chat_session_id !== null
+      ? selectedCard.chat_session_id
+      : undefined;
+  const sessionId = sessionsByScope[scopeKey] ?? persistedCardSessionId;
   const [pendingPrompt, setPendingPrompt] = useState<{
     targetSessionId: string;
     content: string;
@@ -35,6 +43,14 @@ export function BoardAssistantPane({
   const [createFailure, setCreateFailure] = useState<StreamFailure | null>(null);
   const triage = useTriageSession(sessionId);
   const sentPendingRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const { loadedSessionId, failure: sessionFailure, sendTurn } = triage;
   useEffect(() => {
@@ -60,7 +76,7 @@ export function BoardAssistantPane({
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim();
-    if (text.length === 0 || creating || triage.streaming) {
+    if (text.length === 0 || creating || triage.loading || triage.streaming) {
       return;
     }
     setCreateFailure(null);
@@ -82,19 +98,38 @@ export function BoardAssistantPane({
 
     if (sessionId === undefined) {
       setCreating(true);
+      const cardAtCreate = selectedCard;
+      const createScopeKey = scopeKey;
       try {
         const created = await api.createSession("GENERAL");
+        if (!mountedRef.current) {
+          return;
+        }
         setDraft("");
         setPendingPrompt({
           targetSessionId: created.session_id,
           content: text,
           logPaste: cardContext,
         });
-        setSessionsByScope((prev) => ({ ...prev, [scopeKey]: created.session_id }));
+        setSessionsByScope((prev) => ({ ...prev, [createScopeKey]: created.session_id }));
+        if (cardAtCreate !== null) {
+          void api
+            .updateKanbanCard(cardAtCreate.card_id, { chat_session_id: created.session_id })
+            .then((updated) => {
+              if (mountedRef.current) {
+                onCardUpdated?.(updated);
+              }
+            })
+            .catch(() => undefined);
+        }
       } catch (caught) {
-        setCreateFailure(toFailure(caught));
+        if (mountedRef.current) {
+          setCreateFailure(toFailure(caught));
+        }
       } finally {
-        setCreating(false);
+        if (mountedRef.current) {
+          setCreating(false);
+        }
       }
       return;
     }
@@ -102,7 +137,7 @@ export function BoardAssistantPane({
     void sendTurn(text, cardContext);
   };
 
-  const busy = creating || triage.streaming;
+  const busy = creating || triage.loading || triage.streaming;
   const activeFailure = createFailure ?? triage.failure;
 
   return (
@@ -202,7 +237,11 @@ export function BoardAssistantPane({
         </ol>
       </div>
 
-      {triage.streaming ? (
+      {triage.loading ? (
+        <p role="status" className={styles.assistantStatus}>
+          Memuat riwayat sesi...
+        </p>
+      ) : triage.streaming ? (
         <p role="status" className={styles.assistantStatus}>
           Asisten sedang menjawab...
         </p>

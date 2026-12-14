@@ -8,14 +8,16 @@ use std::fmt;
 
 use serde::Deserialize;
 use serde_json::json;
-use sop_core::SopSegment;
 use triage_engine::{
     build_pinned_https_client, read_bounded_body, OutboundClientConfig, TriageError,
     TriageErrorCode,
 };
 
-use crate::proposal::engine::{validate_branch_name, validate_proposed_skill_content};
-use crate::proposal::{GitPrSink, PrSubmission};
+use crate::proposal::engine::{
+    regression_proposal_path_for_branch, validate_branch_name, validate_proposed_skill_content,
+    validate_regression_case_yaml,
+};
+use crate::proposal::{GitPrSink, PrSubmission, ProposalSubmission};
 
 pub const MAX_GIT_PR_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -76,15 +78,25 @@ struct DraftPrResponse {
 impl GitPrSink for HttpGitPrSink {
     async fn submit_proposal(
         &self,
-        segment: SopSegment,
-        target_path: &str,
-        branch_name: &str,
-        title: &str,
-        diff_summary: &str,
-        proposed_content: &str,
+        proposal: &ProposalSubmission<'_>,
     ) -> Result<PrSubmission, TriageError> {
-        validate_branch_name(branch_name)?;
-        let _ = validate_proposed_skill_content(target_path, segment, proposed_content)?;
+        validate_branch_name(proposal.branch_name)?;
+        let _ = validate_proposed_skill_content(
+            proposal.target_path,
+            proposal.segment,
+            proposal.proposed_content,
+        )?;
+        let regression_case_path = match proposal
+            .regression_case_yaml
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_yaml) => {
+                let _ = validate_regression_case_yaml(raw_yaml)?;
+                Some(regression_proposal_path_for_branch(proposal.branch_name)?)
+            }
+            None => None,
+        };
 
         let url = format!(
             "{}/repos/{}/{}/pulls",
@@ -92,11 +104,19 @@ impl GitPrSink for HttpGitPrSink {
             self.cfg.owner,
             self.cfg.repo
         );
+        let reg_line = regression_case_path
+            .as_deref()
+            .map(|p| format!("\nRegression case: `{p}`"))
+            .unwrap_or_default();
         let payload = json!({
-            "title": title,
-            "head": branch_name,
+            "title": proposal.title,
+            "head": proposal.branch_name,
             "base": self.cfg.base_branch,
-            "body": format!("{diff_summary}\n\nTarget: `{target_path}`\nAuto-merge: DISABLED (requires Golden Benchmark + Admin Approval)."),
+            "body": format!(
+                "{}\n\nTarget: `{}`{reg_line}\nAuto-merge: DISABLED (requires Golden Benchmark + Admin Approval).",
+                proposal.diff_summary,
+                proposal.target_path
+            ),
             "draft": true
         });
         let mut resp = self
@@ -126,9 +146,10 @@ impl GitPrSink for HttpGitPrSink {
             )
         })?;
         Ok(PrSubmission {
-            branch_name: branch_name.to_string(),
+            branch_name: proposal.branch_name.to_string(),
             pr_url: parsed.html_url,
             commit_sha: None,
+            regression_case_path,
         })
     }
 }
@@ -136,6 +157,7 @@ impl GitPrSink for HttpGitPrSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sop_core::SopSegment;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -163,22 +185,28 @@ mod tests {
         let sink = HttpGitPrSink::new(cfg).expect("sink");
         let content = "---\nsegment: EBIS\nversion: 2\nupdated_at: 2026-12-04\n---\n# EBIS\nOK.\n";
         let sub = sink
-            .submit_proposal(
-                SopSegment::Ebis,
-                "skills/ebis.md",
-                "hermes/skill-ebis-20261204-deadbeef",
-                "chore(skills): update",
-                "summary",
-                content,
-            )
+            .submit_proposal(&ProposalSubmission {
+                segment: SopSegment::Ebis,
+                target_path: "skills/ebis.md",
+                branch_name: "hermes/skill-ebis-20261204-deadbeef",
+                title: "chore(skills): update",
+                diff_summary: "summary",
+                proposed_content: content,
+                regression_case_yaml: Some("- id: \"NCX-HERMES-EBIS-20261204-deadbeef\"\n"),
+            })
             .await
             .expect("submit");
         assert_eq!(
             sub.pr_url.as_deref(),
             Some("https://git.internal/org/ncx/pulls/42")
         );
+        assert_eq!(
+            sub.regression_case_path.as_deref(),
+            Some("evals/golden_dataset/proposals/skill-ebis-20261204-deadbeef.yaml")
+        );
         let reqs = server.received_requests().await.expect("reqs");
         let body = String::from_utf8_lossy(&reqs[0].body);
         assert!(body.contains("\"draft\":true"));
+        assert!(body.contains("evals/golden_dataset/proposals/skill-ebis-20261204-deadbeef.yaml"));
     }
 }

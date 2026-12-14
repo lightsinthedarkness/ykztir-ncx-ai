@@ -11,7 +11,7 @@ pub use embedder::{
     Bgem3OnnxSchema, CachedDenseEmbedder, DenseEmbedder, EmbeddingCacheConfig, EmbeddingCacheStats,
     LocalBgem3Embedder, DEFAULT_EMBEDDING_CACHE_CAPACITY, DEFAULT_EMBEDDING_CACHE_TTL_SECS,
 };
-pub use engine::{HybridRetriever, SopRetriever};
+pub use engine::{HybridRetriever, SopRetriever, MAX_ADJACENT_EXPANSION_CHUNKS};
 pub use error::{PartialUpsertReport, SopMemoryError, SopMemoryErrorCode};
 pub use models::{
     LocalBgem3Config, LocalRerankerConfig, MatchStatus, RetrievedChunk, ScoreKind, SearchRequest,

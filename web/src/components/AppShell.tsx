@@ -140,10 +140,20 @@ export function AppShell() {
         <div className={styles.user}>
           <span className={styles.username}>{session.user?.username}</span>
           <span className={styles.badge}>{session.user?.role}</span>
-          <button type="button" className={styles.action} onClick={toggleTheme}>
+          <button
+            type="button"
+            className={styles.action}
+            aria-pressed={theme === "dark"}
+            onClick={toggleTheme}
+          >
             {theme === "dark" ? "Mode Terang" : "Mode Gelap"}
           </button>
-          <button type="button" className={styles.action} onClick={() => void logout()}>
+          <button
+            type="button"
+            className={styles.action}
+            aria-busy={loggingOut}
+            onClick={() => void logout()}
+          >
             {loggingOut ? "Keluar..." : "Keluar"}
           </button>
         </div>

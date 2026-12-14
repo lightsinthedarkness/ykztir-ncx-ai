@@ -169,6 +169,24 @@ pub async fn submit_session_feedback(
         .await?;
 
     if rating == FeedbackRating::Unhelpful {
+        if let Err(err) = state
+            .temporal_memory
+            .invalidate_incident_for_session(
+                session_id,
+                reason_code.map(FeedbackReasonCode::as_str),
+                record.updated_at,
+                Some(principal.user_id),
+                Some(request_id.clone()),
+            )
+            .await
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                feedback_id = %record.feedback_id,
+                code = ?err.code,
+                "best-effort temporal memory invalidation on unhelpful feedback failed"
+            );
+        }
         escalate_unhelpful_feedback_to_kanban(
             &state,
             principal.user_id,

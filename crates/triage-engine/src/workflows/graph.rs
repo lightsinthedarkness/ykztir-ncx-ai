@@ -81,6 +81,7 @@ pub enum EdgeBranch {
     Always,
     True,
     False,
+    OnError,
 }
 
 impl EdgeBranch {
@@ -89,6 +90,7 @@ impl EdgeBranch {
             EdgeBranch::Always => "always",
             EdgeBranch::True => "true",
             EdgeBranch::False => "false",
+            EdgeBranch::OnError => "on_error",
         }
     }
 }
@@ -142,6 +144,9 @@ pub struct WorkflowGraph {
 pub struct ValidatedGraph {
     pub graph: WorkflowGraph,
     pub topo_order: Vec<String>,
+    /// Level-by-level topological waves: nodes within the same wave share no direct or
+    /// transitive edge and may be executed concurrently in a bounded wave.
+    pub topo_waves: Vec<Vec<String>>,
     pub trigger_kind: WorkflowNodeKind,
     pub schedule_interval_secs: Option<i32>,
 }
@@ -280,15 +285,26 @@ pub fn validate_and_scrub_graph(raw: WorkflowGraph) -> Result<ValidatedGraph, Tr
                 edge.target
             )));
         }
-        if edge.condition_branch != EdgeBranch::Always
-            && nodes[src_idx].kind != WorkflowNodeKind::ConditionBranch
-        {
-            return Err(invalid(format!(
-                "edge '{}' uses conditional branch '{}' from non-condition node '{}'",
-                edge.id,
-                edge.condition_branch.as_str(),
-                edge.source
-            )));
+        match edge.condition_branch {
+            EdgeBranch::Always => {}
+            EdgeBranch::True | EdgeBranch::False => {
+                if nodes[src_idx].kind != WorkflowNodeKind::ConditionBranch {
+                    return Err(invalid(format!(
+                        "edge '{}' uses conditional branch '{}' from non-condition node '{}'",
+                        edge.id,
+                        edge.condition_branch.as_str(),
+                        edge.source
+                    )));
+                }
+            }
+            EdgeBranch::OnError => {
+                if nodes[src_idx].kind.is_trigger() {
+                    return Err(invalid(format!(
+                        "edge '{}' uses 'on_error' branch from trigger node '{}'",
+                        edge.id, edge.source
+                    )));
+                }
+            }
         }
         if !edge_tuples.insert((
             edge.source.clone(),
@@ -345,24 +361,32 @@ pub fn validate_and_scrub_graph(raw: WorkflowGraph) -> Result<ValidatedGraph, Tr
     };
     let trigger_kind = root.kind;
 
-    // Deterministic Kahn topological sort (BTreeSet breaks ties lexicographically by node_id).
+    // Deterministic level-by-level Kahn topological sort (BTreeSet breaks ties lexicographically
+    // within each wave so parallel execution order & summaries remain deterministic).
     let mut ready: BTreeSet<String> = BTreeSet::new();
     ready.insert(root.id.clone());
     let mut remaining_in = in_degree;
     let mut topo_order: Vec<String> = Vec::with_capacity(nodes.len());
+    let mut topo_waves: Vec<Vec<String>> = Vec::new();
 
-    while let Some(curr) = ready.pop_first() {
-        topo_order.push(curr.clone());
-        if let Some(neighbors) = outgoing.get(&curr) {
-            for next in neighbors {
-                if let Some(deg) = remaining_in.get_mut(next) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 {
-                        ready.insert(next.clone());
+    while !ready.is_empty() {
+        let wave: Vec<String> = ready.into_iter().collect();
+        let mut next_ready: BTreeSet<String> = BTreeSet::new();
+        for curr in &wave {
+            topo_order.push(curr.clone());
+            if let Some(neighbors) = outgoing.get(curr) {
+                for next in neighbors {
+                    if let Some(deg) = remaining_in.get_mut(next) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            next_ready.insert(next.clone());
+                        }
                     }
                 }
             }
         }
+        topo_waves.push(wave);
+        ready = next_ready;
     }
 
     if topo_order.len() != nodes.len() {
@@ -396,6 +420,7 @@ pub fn validate_and_scrub_graph(raw: WorkflowGraph) -> Result<ValidatedGraph, Tr
     Ok(ValidatedGraph {
         graph: WorkflowGraph { nodes, edges },
         topo_order,
+        topo_waves,
         trigger_kind,
         schedule_interval_secs,
     })
@@ -820,4 +845,115 @@ pub fn is_url_origin_allowed(url: &Url, allowlist: &[AllowedOrigin]) -> bool {
     allowlist
         .iter()
         .any(|o| o.scheme == url.scheme() && o.host == host && o.port == port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, kind: WorkflowNodeKind, config: serde_json::Value) -> WorkflowNode {
+        WorkflowNode {
+            id: id.to_string(),
+            kind,
+            label: id.to_string(),
+            position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+            config,
+        }
+    }
+
+    fn edge(id: &str, source: &str, target: &str, branch: EdgeBranch) -> WorkflowEdge {
+        WorkflowEdge {
+            id: id.to_string(),
+            source: source.to_string(),
+            target: target.to_string(),
+            condition_branch: branch,
+        }
+    }
+
+    #[test]
+    fn on_error_branch_serializes_validates_non_triggers_and_rejects_triggers() {
+        assert_eq!(EdgeBranch::OnError.as_str(), "on_error");
+        let parsed: EdgeBranch = serde_json::from_str("\"on_error\"").expect("parse on_error");
+        assert_eq!(parsed, EdgeBranch::OnError);
+
+        // Allowed from any non-trigger node (e.g. internal_webhook -> create_kanban_card)
+        let ok_graph = WorkflowGraph {
+            nodes: vec![
+                node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                node(
+                    "w1",
+                    WorkflowNodeKind::InternalWebhook,
+                    json!({ "url": "http://127.0.0.1:9000/hook" }),
+                ),
+                node(
+                    "k1",
+                    WorkflowNodeKind::CreateKanbanCard,
+                    json!({ "title": "Webhook gagal", "description": "{{summary}}" }),
+                ),
+            ],
+            edges: vec![
+                edge("e1", "t1", "w1", EdgeBranch::Always),
+                edge("e2", "w1", "k1", EdgeBranch::OnError),
+            ],
+        };
+        let validated = validate_and_scrub_graph(ok_graph).expect("on_error valid");
+        assert_eq!(
+            validated.topo_waves,
+            vec![vec!["t1"], vec!["w1"], vec!["k1"]]
+        );
+
+        // Disallowed from trigger node
+        let bad_graph = WorkflowGraph {
+            nodes: vec![
+                node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                node("a1", WorkflowNodeKind::KnowledgeConsistencySync, json!({})),
+            ],
+            edges: vec![edge("e1", "t1", "a1", EdgeBranch::OnError)],
+        };
+        assert_eq!(
+            validate_and_scrub_graph(bad_graph)
+                .expect_err("trigger on_error rejected")
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn topo_waves_groups_independent_fanout_nodes_deterministically() {
+        let graph = WorkflowGraph {
+            nodes: vec![
+                node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                node("b_node", WorkflowNodeKind::SopFreshnessAudit, json!({})),
+                node(
+                    "a_node",
+                    WorkflowNodeKind::KnowledgeConsistencySync,
+                    json!({}),
+                ),
+                node(
+                    "c_node",
+                    WorkflowNodeKind::PeriodicTriageReportDraft,
+                    json!({}),
+                ),
+                node(
+                    "join",
+                    WorkflowNodeKind::CreateKanbanCard,
+                    json!({ "title": "Gabungan", "source_node_id": "a_node" }),
+                ),
+            ],
+            edges: vec![
+                edge("e1", "t1", "b_node", EdgeBranch::Always),
+                edge("e2", "t1", "a_node", EdgeBranch::Always),
+                edge("e3", "t1", "c_node", EdgeBranch::Always),
+                edge("e4", "a_node", "join", EdgeBranch::Always),
+                edge("e5", "b_node", "join", EdgeBranch::Always),
+                edge("e6", "c_node", "join", EdgeBranch::Always),
+            ],
+        };
+        let validated = validate_and_scrub_graph(graph).expect("valid fanout");
+        assert_eq!(
+            validated.topo_waves,
+            vec![vec!["t1"], vec!["a_node", "b_node", "c_node"], vec!["join"],]
+        );
+    }
 }

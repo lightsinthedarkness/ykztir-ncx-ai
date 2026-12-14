@@ -903,4 +903,100 @@ test.describe("Chat Core Flows E2E (GapBanner, Citations, Abort, PasteLog, Feedb
 
     guard.assertClean();
   });
+
+  test("Follow-up suggestions chips, Copy Answer, / composer focus, and Escape closes PasteLogDrawer", async ({
+    page,
+  }) => {
+    const guard = await attachSecurityGuard(page);
+    let callIndex = 0;
+
+    const state = await installChatApiMock(page, {
+      role: "user_kantor",
+      onMessagePost: async (payload) => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          state.stage = "CONFIRM";
+          state.verdictKind = "grounded";
+          state.messages.push(
+            {
+              turn_index: 1,
+              role: "user",
+              content: payload.content,
+              citations: null,
+              created_at: "2026-12-10T10:30:00Z",
+            },
+            {
+              turn_index: 1,
+              role: "assistant",
+              content: "Periksa konfigurasi Quote sebelum submit Order AO.",
+              citations: { status: "grounded", hits: [], gap: null },
+              created_at: "2026-12-10T10:30:01Z",
+            },
+          );
+          return (
+            buildSseFrame("stage", { stage: "CONFIRM", turn_index: 1 }) +
+            buildSseFrame("token", {
+              delta: "Periksa konfigurasi Quote sebelum submit Order AO.",
+            }) +
+            buildSseFrame("suggestions", {
+              items: ["Cek status provisioning order?", "Lihat langkah validasi Quote?"],
+            }) +
+            buildSseFrame("done", { stage: "CONFIRM", verdict_kind: "grounded", partial: false })
+          );
+        }
+
+        state.stage = "VERDICT";
+        state.verdictKind = "grounded";
+        state.messages.push(
+          {
+            turn_index: 2,
+            role: "user",
+            content: payload.content,
+            citations: null,
+            created_at: "2026-12-10T10:31:00Z",
+          },
+          {
+            turn_index: 2,
+            role: "assistant",
+            content: "Validasi Quote selesai sesuai SOP EBIS.",
+            citations: { status: "grounded", hits: [], gap: null },
+            created_at: "2026-12-10T10:31:01Z",
+          },
+        );
+        return (
+          buildSseFrame("stage", { stage: "VERDICT", turn_index: 2 }) +
+          buildSseFrame("token", { delta: "Validasi Quote selesai sesuai SOP EBIS." }) +
+          buildSseFrame("done", { stage: "VERDICT", verdict_kind: "grounded", partial: false })
+        );
+      },
+    });
+
+    await loginMocked(page, "e2e_user");
+    await openMockedSession(page, state.sessionId);
+
+    const composer = page.getByLabel("Pesan triage");
+    // Open PasteLogDrawer and close it via Escape.
+    await page.getByRole("button", { name: "Buka Paste Log" }).click();
+    await expect(page.getByLabel("Paste log")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByLabel("Paste log")).toHaveCount(0);
+
+    // Press / outside inputs to focus composer, then submit via Ctrl+Enter.
+    await page.locator("main").click();
+    await page.keyboard.press("/");
+    await expect(composer).toBeFocused();
+    await composer.fill("Cek langkah Order AO EBIS");
+    await composer.press("Control+Enter");
+    await expect(composer).toBeEnabled();
+
+    await expect(page.getByRole("button", { name: "Salin jawaban" })).toBeVisible();
+    const chip = page.getByRole("button", { name: "Lihat langkah validasi Quote?" });
+    await expect(chip).toBeVisible();
+    await chip.click();
+    await expect(composer).toBeEnabled();
+    expect(state.lastMessageRequest?.content).toBe("Lihat langkah validasi Quote?");
+    await expect(page.getByRole("log")).toContainText("Validasi Quote selesai sesuai SOP EBIS.");
+
+    guard.assertClean();
+  });
 });

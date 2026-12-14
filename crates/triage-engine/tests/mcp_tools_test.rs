@@ -14,8 +14,8 @@ use triage_engine::db::repositories::sessions::{NewSession, StageAdvance};
 use triage_engine::db::InMemoryUserRepository;
 use triage_engine::mcp::{
     McpPrincipal, ToolRegistry, TOOL_ASSET_METADATA, TOOL_DOCUMENT_LIST,
-    TOOL_HANDOVER_NOTE_GENERATE, TOOL_SOP_GAP_RECORD, TOOL_SOP_SEARCH, TOOL_TEMPORAL_PROVENANCE,
-    TOOL_WHITELIST,
+    TOOL_HANDOVER_NOTE_GENERATE, TOOL_KANBAN_CARD_LOOKUP, TOOL_SOP_GAP_RECORD, TOOL_SOP_SEARCH,
+    TOOL_TEMPORAL_PROVENANCE, TOOL_WHITELIST,
 };
 use triage_engine::{
     AuditEventKind, DocumentRepository, InMemoryAssetRepository, InMemoryAuditSink,
@@ -783,7 +783,8 @@ async fn mcp_tool_definitions_match_the_whitelist() {
             TOOL_HANDOVER_NOTE_GENERATE,
             TOOL_DOCUMENT_LIST,
             TOOL_ASSET_METADATA,
-            TOOL_TEMPORAL_PROVENANCE
+            TOOL_TEMPORAL_PROVENANCE,
+            TOOL_KANBAN_CARD_LOOKUP,
         ]
     );
     for banned in ["shell", "sqlplus", "ssh", "oracle", "siebel"] {

@@ -16,6 +16,7 @@ use crate::db::PageCursor;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::WorkflowResumeDecision;
 
+pub use executor::MAX_WAVE_CONCURRENCY;
 pub use graph::{
     evaluate_condition, is_url_origin_allowed, parse_webhook_allowlist, validate_and_scrub_graph,
     AllowedOrigin, ConditionOperator, EdgeBranch, ValidatedGraph, WorkflowEdge, WorkflowGraph,

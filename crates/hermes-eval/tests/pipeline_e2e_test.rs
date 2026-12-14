@@ -214,6 +214,16 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
         "expected anonymized regression case ID in diff_summary"
     );
 
+    // Closed-loop regression writer must also commit the anonymized YAML file on the isolated branch
+    let branch_name = &proposals.items[0].branch_name;
+    let reg_path = hermes_eval::regression_proposal_path_for_branch(branch_name)
+        .expect("regression proposal path");
+    let committed_yaml = git(&repo_dir, &["show", &format!("{branch_name}:{reg_path}")]);
+    assert!(committed_yaml.contains("NCX-HERMES-EBIS-"));
+    assert!(committed_yaml.contains("category: \"hermes_regression_draft\""));
+    assert!(!hermes_eval::contains_forbidden_ip(&committed_yaml));
+    assert!(!repo_dir.join(&reg_path).exists());
+
     let admin_id = Uuid::new_v4();
     let err = repo
         .review_proposal(pid, ProposalDecision::Approved, admin_id, None, Utc::now())

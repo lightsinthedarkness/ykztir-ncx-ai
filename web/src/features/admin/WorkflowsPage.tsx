@@ -18,8 +18,10 @@ import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
 import adminStyles from "./admin.module.css";
 import { WorkflowCanvas } from "./WorkflowCanvas";
+import { WorkflowNodeConfigForm } from "./WorkflowsPage.configForm";
 import {
   defaultConfigFor,
+  EDGE_BRANCH_LABEL,
   nextUniqueEdgeId,
   nextUniqueNodeId,
   NODE_KIND_LABEL,
@@ -44,6 +46,7 @@ export function WorkflowsPage() {
   const [isActive, setIsActive] = useState(true);
   const [graph, setGraph] = useState<WorkflowGraphDto>(initialTemplate.graph);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [configMode, setConfigMode] = useState<"form" | "json">("form");
   const [configDraft, setConfigDraft] = useState<string>("{}");
   const [runs, setRuns] = useState<WorkflowRunDto[]>([]);
   const [runsNextCursor, setRunsNextCursor] = useState<string | null>(null);
@@ -209,6 +212,47 @@ export function WorkflowsPage() {
     }));
   };
 
+  const updateSelectedNodeConfig = useCallback(
+    (nextConfig: Record<string, JsonValue>) => {
+      if (selectedNodeId === null) {
+        return;
+      }
+      setFailure(null);
+      setGraph((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) => (n.id === selectedNodeId ? { ...n, config: nextConfig } : n)),
+      }));
+      setConfigDraft(JSON.stringify(nextConfig, null, 2));
+    },
+    [selectedNodeId],
+  );
+
+  const switchConfigMode = (nextMode: "form" | "json") => {
+    if (nextMode === configMode) {
+      return;
+    }
+    if (nextMode === "form" && selectedNodeId !== null) {
+      try {
+        const parsed: unknown = JSON.parse(configDraft);
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setFailure({ code: "INVALID_ARGUMENT", message: "Config node harus berupa objek JSON." });
+          return;
+        }
+        setFailure(null);
+        setGraph((prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((n) =>
+            n.id === selectedNodeId ? { ...n, config: parsed as Record<string, JsonValue> } : n,
+          ),
+        }));
+      } catch {
+        setFailure({ code: "INVALID_ARGUMENT", message: "Format JSON config node tidak valid." });
+        return;
+      }
+    }
+    setConfigMode(nextMode);
+  };
+
   const applyNodeConfigDraft = () => {
     if (selectedNodeId === null) {
       return;
@@ -255,7 +299,7 @@ export function WorkflowsPage() {
       return;
     }
     let graphToSave = graph;
-    if (selectedNodeId !== null) {
+    if (selectedNodeId !== null && configMode === "json") {
       try {
         const parsed: unknown = JSON.parse(configDraft);
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -551,23 +595,63 @@ export function WorkflowsPage() {
                   onChange={(e) => updateSelectedNodeLabel(e.target.value)}
                 />
               </div>
-              <div className={adminStyles.field}>
-                <label htmlFor="wf-node-config">Config JSON</label>
-                <textarea
-                  id="wf-node-config"
-                  className={styles.textarea}
-                  value={configDraft}
-                  onChange={(e) => setConfigDraft(e.target.value)}
-                />
-              </div>
-              <div className={adminStyles.actions}>
+              <div
+                className={styles.modeToggle}
+                role="group"
+                aria-label="Mode editor konfigurasi node"
+              >
                 <button
                   type="button"
-                  className={adminStyles.buttonPrimary}
-                  onClick={applyNodeConfigDraft}
+                  aria-pressed={configMode === "form"}
+                  className={
+                    configMode === "form"
+                      ? styles.modeBtn + " " + styles.modeBtnActive
+                      : styles.modeBtn
+                  }
+                  onClick={() => switchConfigMode("form")}
                 >
-                  Terapkan Config
+                  Form Terstruktur
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={configMode === "json"}
+                  className={
+                    configMode === "json"
+                      ? styles.modeBtn + " " + styles.modeBtnActive
+                      : styles.modeBtn
+                  }
+                  onClick={() => switchConfigMode("json")}
+                >
+                  JSON Mentah
+                </button>
+              </div>
+              {configMode === "form" ? (
+                <WorkflowNodeConfigForm
+                  node={selectedNode}
+                  allNodes={graph.nodes}
+                  onChangeConfig={updateSelectedNodeConfig}
+                />
+              ) : (
+                <div className={adminStyles.field}>
+                  <label htmlFor="wf-node-config">Config JSON</label>
+                  <textarea
+                    id="wf-node-config"
+                    className={styles.textarea}
+                    value={configDraft}
+                    onChange={(e) => setConfigDraft(e.target.value)}
+                  />
+                </div>
+              )}
+              <div className={adminStyles.actions}>
+                {configMode === "json" ? (
+                  <button
+                    type="button"
+                    className={adminStyles.buttonPrimary}
+                    onClick={applyNodeConfigDraft}
+                  >
+                    Terapkan Config
+                  </button>
+                ) : null}
                 <button type="button" className={adminStyles.button} onClick={deleteSelectedNode}>
                   Hapus Node
                 </button>
@@ -593,7 +677,7 @@ export function WorkflowsPage() {
                   >
                     {WORKFLOW_EDGE_BRANCHES.map((br) => (
                       <option key={br} value={br}>
-                        {br}
+                        {EDGE_BRANCH_LABEL[br] ?? br}
                       </option>
                     ))}
                   </select>

@@ -119,6 +119,16 @@ impl QueryFakeTransport {
                 return false;
             }
         }
+        if let Some(ver) = f.doc_version_eq {
+            if p.doc_version.get() != ver {
+                return false;
+            }
+        }
+        if let Some(indices) = &f.chunk_indices_in {
+            if !indices.contains(&p.chunk_index) {
+                return false;
+            }
+        }
         if let Some(role) = &f.role_acl_contains {
             if !p.role_acl.contains(role) {
                 return false;
@@ -322,6 +332,23 @@ impl QdrantTransport for QueryFakeTransport {
             results.push(std::mem::take(&mut hits));
         }
         Ok(results)
+    }
+
+    async fn scroll_chunks(
+        &self,
+        _collection: &str,
+        filter: &PointFilter,
+        limit: u32,
+    ) -> Result<Vec<ChunkPayload>, SopMemoryError> {
+        let pts = self.points.lock().expect("lock");
+        let mut out: Vec<ChunkPayload> = pts
+            .iter()
+            .filter(|pt| Self::matches(pt, filter))
+            .map(|pt| pt.payload.clone())
+            .collect();
+        out.sort_by_key(|p| p.chunk_index);
+        out.truncate(limit as usize);
+        Ok(out)
     }
 }
 
@@ -1478,4 +1505,301 @@ async fn order_ao_query_ranks_ao_activation_qao_ahead_of_modify_agreement_withou
     let mod_res = retriever.search(mod_req).await.expect("modify search");
     assert_eq!(mod_res.status, MatchStatus::Matched);
     assert_eq!(mod_res.hits[0].doc_id, "doc_modify_agreement");
+}
+
+struct FailingScrollTransport {
+    inner: Arc<QueryFakeTransport>,
+}
+
+#[async_trait::async_trait]
+impl QdrantTransport for FailingScrollTransport {
+    async fn health_check(&self, c: &str) -> Result<(), SopMemoryError> {
+        self.inner.health_check(c).await
+    }
+    async fn collection_schema(
+        &self,
+        c: &str,
+    ) -> Result<Option<CollectionSchemaInfo>, SopMemoryError> {
+        self.inner.collection_schema(c).await
+    }
+    async fn create_collection(&self, c: &str, d: u64) -> Result<(), SopMemoryError> {
+        self.inner.create_collection(c, d).await
+    }
+    async fn create_payload_index(
+        &self,
+        c: &str,
+        s: PayloadIndexSpec,
+    ) -> Result<(), SopMemoryError> {
+        self.inner.create_payload_index(c, s).await
+    }
+    async fn max_doc_version(
+        &self,
+        c: &str,
+        d: &str,
+        a: bool,
+    ) -> Result<Option<NonZeroU32>, SopMemoryError> {
+        self.inner.max_doc_version(c, d, a).await
+    }
+    async fn upsert_points(&self, c: &str, pts: Vec<StoredPoint>) -> Result<(), SopMemoryError> {
+        self.inner.upsert_points(c, pts).await
+    }
+    async fn count_points(&self, c: &str, f: &PointFilter) -> Result<u64, SopMemoryError> {
+        self.inner.count_points(c, f).await
+    }
+    async fn set_payload(
+        &self,
+        c: &str,
+        f: &PointFilter,
+        u: &PayloadUpdate,
+    ) -> Result<(), SopMemoryError> {
+        self.inner.set_payload(c, f, u).await
+    }
+    async fn delete_points(&self, c: &str, f: &PointFilter) -> Result<(), SopMemoryError> {
+        self.inner.delete_points(c, f).await
+    }
+    async fn query_batch(
+        &self,
+        c: &str,
+        legs: Vec<QueryLeg>,
+    ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError> {
+        self.inner.query_batch(c, legs).await
+    }
+    async fn scroll_chunks(
+        &self,
+        _collection: &str,
+        _filter: &PointFilter,
+        _limit: u32,
+    ) -> Result<Vec<ChunkPayload>, SopMemoryError> {
+        Err(SopMemoryError::new(
+            SopMemoryErrorCode::QdrantUnavailable,
+            "simulated scroll outage",
+        ))
+    }
+}
+
+/// Wave 4 Deliverable 3: Bounded optional `expand_adjacent_chunks` fills procedural gaps
+/// (`chunk_index ± 1`, max 2 chunks) for the top `SourceType::Sop` doc without breaking ACL,
+/// active-version isolation, `NoSopMatch` gates, or degrading on scroll failure.
+#[tokio::test]
+async fn adjacent_chunk_expansion_fills_procedural_gap_within_bounds_and_preserves_acl_and_no_sop_match(
+) {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(64));
+
+    let add_chunk = |doc_id: &str,
+                     ver: u32,
+                     chunk_index: usize,
+                     is_active: bool,
+                     roles: &[&str],
+                     text: &str| {
+        let mut pt = make_stored_point(
+            &emb,
+            (doc_id, ver, &format!("{doc_id}:v{ver}:{chunk_index}")),
+            SopSegment::Ebis,
+            is_active,
+            roles,
+            text,
+        );
+        pt.payload.chunk_index = chunk_index;
+        transport.add_point(pt);
+    };
+
+    // Procedural SOP v2 with 5 chunks (0..=4):
+    // - chunk 1 & chunk 3 directly match the query ("SBL-EAI-04117 gateway restart")
+    // - chunk 2 is the missing middle step (no strict token, low cosine on its own)
+    // - chunk 0 is prerequisite step, chunk 4 is admin-only
+    add_chunk(
+        "sop_proc",
+        2,
+        0,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Prasyarat persiapan sebelum eksekusi manual.",
+    );
+    add_chunk(
+        "sop_proc",
+        2,
+        1,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Langkah 1: cek error SBL-EAI-04117 pada gateway restart EBIS.",
+    );
+    add_chunk(
+        "sop_proc",
+        2,
+        2,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Langkah 2: jalankan validasi manual alias service sebelum lanjut.",
+    );
+    add_chunk(
+        "sop_proc",
+        2,
+        3,
+        true,
+        &["user_kantor", "admin_sop"],
+        "Langkah 3: konfirmasi SBL-EAI-04117 hilang setelah gateway restart.",
+    );
+    add_chunk(
+        "sop_proc",
+        2,
+        4,
+        true,
+        &["admin_sop"],
+        "Langkah 4 rahasia khusus admin_sop saja.",
+    );
+    // Archived v1 chunk 2 must NEVER be fetched during v2 expansion.
+    add_chunk(
+        "sop_proc",
+        1,
+        2,
+        false,
+        &["user_kantor", "admin_sop"],
+        "Langkah usang versi 1 yang sudah diarsipkan.",
+    );
+
+    let default_retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("default retriever");
+    assert!(!default_retriever.expand_adjacent_chunks_enabled());
+
+    let mut req = SearchRequest::new("SBL-EAI-04117 gateway restart", "user_kantor");
+    req.segment = Some(SopSegment::Ebis);
+    req.top_k = 5;
+
+    // 1. Default search leaves behavior unchanged (only directly matched chunks 1 & 3).
+    let base_res = default_retriever.search(req.clone()).await.expect("base");
+    assert_eq!(base_res.status, MatchStatus::Matched);
+    let base_indices: Vec<usize> = base_res.hits.iter().map(|h| h.chunk_index).collect();
+    assert!(base_indices.contains(&1) && base_indices.contains(&3));
+    assert!(!base_indices.contains(&2), "{base_indices:?}");
+
+    // 2. Opt-in `with_expand_adjacent_chunks(true)` bridges the gap (chunk 2) within max 2 extra,
+    //    preserves rank #1, never pulls v1 archived chunk, and never leaks admin-only chunk 4.
+    let expanded_retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(NoopReranker),
+    )
+    .expect("expanded retriever")
+    .with_expand_adjacent_chunks(true);
+    assert!(expanded_retriever.expand_adjacent_chunks_enabled());
+
+    let exp_res = expanded_retriever
+        .search(req.clone())
+        .await
+        .expect("expanded");
+    assert_eq!(exp_res.status, MatchStatus::Matched);
+    assert_eq!(
+        exp_res.hits[0].chunk_id, base_res.hits[0].chunk_id,
+        "top-ranked hit must remain rank #1"
+    );
+    assert!(
+        exp_res.hits.len() <= base_res.hits.len() + sop_memory_rag::MAX_ADJACENT_EXPANSION_CHUNKS
+    );
+    assert!(
+        exp_res
+            .hits
+            .iter()
+            .any(|h| h.chunk_index == 2 && h.doc_version.get() == 2 && h.is_active),
+        "missing middle step chunk_index=2 (v2) must be bridged: {:?}",
+        exp_res.hits
+    );
+    assert!(
+        !exp_res.hits.iter().any(|h| h.chunk_index == 4),
+        "admin_sop-only chunk 4 must never leak to user_kantor"
+    );
+    assert!(
+        exp_res
+            .hits
+            .iter()
+            .all(|h| h.doc_version.get() == 2 && h.is_active),
+        "archived v1 chunk must never be mixed into v2 expansion"
+    );
+
+    // 3. `SopRetriever::search_expanded` produces identical expansion on default retriever.
+    let trait_res = default_retriever
+        .search_expanded(req.clone())
+        .await
+        .expect("search_expanded");
+    assert!(trait_res.hits.iter().any(|h| h.chunk_index == 2));
+
+    // 4. NoSopMatch gate is NEVER weakened by `expand_adjacent_chunks = true`.
+    let mut oos_req = SearchRequest::new("jadwal cuti tahunan karyawan dan parkir", "user_kantor");
+    oos_req.segment = Some(SopSegment::Ebis);
+    let oos_res = expanded_retriever.search(oos_req).await.expect("oos");
+    assert_eq!(oos_res.status, MatchStatus::NoSopMatch);
+    assert!(oos_res.hits.is_empty());
+
+    // 5. Scroll outage degrades gracefully to primary hits rather than failing search.
+    let resilient = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        Arc::new(FailingScrollTransport {
+            inner: transport.clone(),
+        }),
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("resilient")
+    .with_expand_adjacent_chunks(true);
+    let fallback_res = resilient.search(req).await.expect("graceful fallback");
+    assert_eq!(fallback_res.status, MatchStatus::Matched);
+    assert_eq!(fallback_res.hits.len(), base_res.hits.len());
+}
+
+/// Regression (Wave 4 wide-gap review): when a long SOP has hits separated by a wide gap
+/// (e.g. chunk_index 2 and 30, span 27 > 16), exact `chunk_indices_in` filtering fetches
+/// both target neighbors (`3` and `29`) with `limit == wanted.len()` without losing them to
+/// arbitrary point-ID ordering inside a broad range scroll.
+#[tokio::test]
+async fn adjacent_chunk_expansion_handles_wide_gap_with_exact_chunk_indices_filter() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(64));
+
+    for idx in 0..32usize {
+        let text = match idx {
+            2 => "Langkah awal error SBL-EAI-09876 widegap prosedur EBIS.".to_string(),
+            3 => "Langkah lanjutan tepat setelah chunk 2 wide-gap neighbor.".to_string(),
+            29 => "Langkah persiapan tepat sebelum chunk 30 wide-gap neighbor.".to_string(),
+            30 => "Langkah penutup error SBL-EAI-09876 widegap prosedur EBIS.".to_string(),
+            _ => format!("Bagian isi dokumen panjang urutan ke-{idx} tanpa kode khusus."),
+        };
+        let mut pt = make_stored_point(
+            &emb,
+            ("sop_long", 1, &format!("sop_long:v1:{idx}")),
+            SopSegment::Ebis,
+            true,
+            &["user_kantor", "admin_sop"],
+            &text,
+        );
+        pt.payload.chunk_index = idx;
+        transport.add_point(pt);
+    }
+
+    let retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport,
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .expect("retriever")
+    .with_expand_adjacent_chunks(true);
+
+    let mut req = SearchRequest::new("SBL-EAI-09876 widegap", "user_kantor");
+    req.segment = Some(SopSegment::Ebis);
+    req.top_k = 5;
+
+    let res = retriever.search(req).await.expect("wide-gap search");
+    assert_eq!(res.status, MatchStatus::Matched);
+    let indices: Vec<usize> = res.hits.iter().map(|h| h.chunk_index).collect();
+    assert!(indices.contains(&2) && indices.contains(&30), "{indices:?}");
+    assert!(
+        indices.contains(&3) && indices.contains(&29),
+        "exact chunk_indices_in must fetch both 3 and 29 across a 28-chunk gap: {indices:?}"
+    );
 }

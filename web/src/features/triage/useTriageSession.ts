@@ -28,6 +28,7 @@ interface TriageState {
   verdictKind: VerdictKind | null;
   closedAt: string | null;
   citations: CitationsEvent | null;
+  suggestions: string[];
   notices: Notice[];
   streaming: boolean;
   partial: boolean;
@@ -47,6 +48,7 @@ type Action =
   | { type: "slots"; slots: JsonValue; missing: string[] }
   | { type: "token"; delta: string }
   | { type: "citations"; citations: CitationsEvent }
+  | { type: "suggestions"; items: string[] }
   | { type: "notice"; notice: Notice }
   | { type: "error"; failure: StreamFailure }
   | { type: "done"; stage: TriageStage; verdictKind: VerdictKind | null; partial: boolean }
@@ -66,6 +68,7 @@ const initialState = (): TriageState => ({
   verdictKind: null,
   closedAt: null,
   citations: null,
+  suggestions: [],
   notices: [],
   streaming: false,
   partial: false,
@@ -136,6 +139,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         notices: [],
         partial: false,
         citations: null,
+        suggestions: [],
         activeTurnIndex: null,
         draftTurn: null,
         messages: [
@@ -203,10 +207,49 @@ function reducer(state: TriageState, action: Action): TriageState {
     }
     case "citations":
       return { ...state, citations: action.citations };
-    case "notice":
+    case "suggestions":
+      return { ...state, suggestions: action.items };
+    case "notice": {
+      if (action.notice.code === "REPLY_SANITIZED") {
+        const sanitizedNotice: Notice = {
+          code: "REPLY_SANITIZED",
+          message: "Jawaban disesuaikan agar sesuai kebijakan keamanan & advisory-only.",
+        };
+        if (state.draftTurn === null) {
+          const turn = state.activeTurnIndex ?? nextTurn(state.messages);
+          return {
+            ...state,
+            draftTurn: turn,
+            notices: [...state.notices, sanitizedNotice],
+            messages: [
+              ...state.messages,
+              {
+                turn_index: turn,
+                role: "assistant",
+                content: action.notice.message,
+                citations: null,
+                created_at: new Date().toISOString(),
+                persisted: false,
+              },
+            ],
+          };
+        }
+        return {
+          ...state,
+          notices: [...state.notices, sanitizedNotice],
+          messages: state.messages.map((message) =>
+            message.turn_index === state.draftTurn &&
+            message.role === "assistant" &&
+            message.persisted === false
+              ? { ...message, content: action.notice.message }
+              : message,
+          ),
+        };
+      }
       return { ...state, notices: [...state.notices, action.notice] };
+    }
     case "error":
-      return { ...state, failure: action.failure };
+      return { ...state, failure: action.failure, suggestions: [] };
     case "done": {
       let attachedCitations = false;
       const messages =
@@ -242,7 +285,7 @@ function reducer(state: TriageState, action: Action): TriageState {
     case "partial":
       return { ...state, partial: true };
     case "closed":
-      return { ...state, closedAt: new Date().toISOString() };
+      return { ...state, closedAt: new Date().toISOString(), suggestions: [] };
     case "finish":
       return { ...state, streaming: false };
   }
@@ -287,6 +330,7 @@ export interface TriageSession {
   verdictKind: VerdictKind | null;
   closedAt: string | null;
   citations: CitationsEvent | null;
+  suggestions: string[];
   notices: Notice[];
   streaming: boolean;
   partial: boolean;
@@ -394,6 +438,9 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
             },
             onCitations: (event) => {
               guarded({ type: "citations", citations: event });
+            },
+            onSuggestions: (event) => {
+              guarded({ type: "suggestions", items: event.items });
             },
             onNotice: (event) => {
               guarded({ type: "notice", notice: toNotice(event) });

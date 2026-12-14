@@ -15,7 +15,9 @@ use triage_engine::{
 use uuid::Uuid;
 
 use crate::evaluator::TraceEvaluator;
-use crate::proposal::{GitPrSink, SkillProposalEngine, SkillProposalSynthesizer};
+use crate::proposal::{
+    GitPrSink, ProposalSubmission, SkillProposalEngine, SkillProposalSynthesizer,
+};
 use crate::sampler::TraceSampler;
 use crate::source::TraceSource;
 
@@ -142,16 +144,19 @@ impl HermesPipeline {
                         continue;
                     }
                 };
+                let regression_yaml = (!change.regression_case_yaml.trim().is_empty())
+                    .then_some(change.regression_case_yaml.as_str());
                 match self
                     .pr_sink
-                    .submit_proposal(
-                        change.segment,
-                        &change.target_path,
-                        &change.branch_name,
-                        &change.title,
-                        &change.diff_summary,
-                        &change.proposed_content,
-                    )
+                    .submit_proposal(&ProposalSubmission {
+                        segment: change.segment,
+                        target_path: &change.target_path,
+                        branch_name: &change.branch_name,
+                        title: &change.title,
+                        diff_summary: &change.diff_summary,
+                        proposed_content: &change.proposed_content,
+                        regression_case_yaml: regression_yaml,
+                    })
                     .await
                 {
                     Ok(sub) => {

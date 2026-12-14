@@ -54,10 +54,10 @@ impl From<&Citation> for CitationHit {
     fn from(citation: &Citation) -> Self {
         Self {
             doc_id: citation.doc_id.clone(),
-            source_filename: citation.source_filename.clone(),
+            source_filename: sop_core::scrub_secrets(&citation.source_filename),
             segment: segment_label(citation.segment).to_string(),
             doc_version: citation.doc_version.get(),
-            section_heading: citation.section_heading.clone(),
+            section_heading: sop_core::scrub_secrets(&citation.section_heading),
             content_sha256: citation.content_sha256.clone(),
             asset_ids: citation.asset_ids.clone(),
         }
@@ -78,6 +78,12 @@ fn segment_label(segment: SopSegment) -> &'static str {
 pub struct CitationsEvent {
     pub status: String,
     pub hits: Vec<CitationHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestionsEvent {
+    pub items: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -133,6 +139,7 @@ pub enum SseEvent {
     ToolCall(ToolCallEvent),
     ToolResult(ToolResultEvent),
     Citations(CitationsEvent),
+    Suggestions(SuggestionsEvent),
     Notice(NoticeEvent),
     Done(DoneEvent),
     Error(ErrorEvent),
@@ -147,6 +154,7 @@ impl SseEvent {
             SseEvent::ToolCall(_) => "tool_call",
             SseEvent::ToolResult(_) => "tool_result",
             SseEvent::Citations(_) => "citations",
+            SseEvent::Suggestions(_) => "suggestions",
             SseEvent::Notice(_) => "notice",
             SseEvent::Done(_) => "done",
             SseEvent::Error(_) => "error",
@@ -161,6 +169,7 @@ impl SseEvent {
             SseEvent::ToolCall(data) => serde_json::to_value(data),
             SseEvent::ToolResult(data) => serde_json::to_value(data),
             SseEvent::Citations(data) => serde_json::to_value(data),
+            SseEvent::Suggestions(data) => serde_json::to_value(data),
             SseEvent::Notice(data) => serde_json::to_value(data),
             SseEvent::Done(data) => serde_json::to_value(data),
             SseEvent::Error(data) => serde_json::to_value(data),
@@ -226,12 +235,13 @@ mod tests {
             source_filename: "sop.docx".to_string(),
             segment: SopSegment::Wibs,
             doc_version: NonZeroU32::new(2).expect("nz"),
-            section_heading: "BAB 2".to_string(),
+            section_heading: "BAB 2 password=SecretInHeading".to_string(),
             content_sha256: "a".repeat(64),
             asset_ids: vec!["asset-1".to_string()],
         };
         let hit = CitationHit::from(&citation);
         assert_eq!(hit.segment, "WIBS");
+        assert!(!hit.section_heading.contains("SecretInHeading"));
         assert_eq!(segment_label(SopSegment::Ebis), "EBIS");
         assert_eq!(segment_label(SopSegment::Retail), "RETAIL");
         assert_eq!(segment_label(SopSegment::General), "GENERAL");
@@ -275,6 +285,9 @@ mod tests {
                 status: "grounded".to_string(),
                 hits: vec![hit],
             }),
+            SseEvent::Suggestions(SuggestionsEvent {
+                items: vec!["Ya, analisis SOP ini sudah sesuai".to_string()],
+            }),
             SseEvent::Notice(NoticeEvent {
                 code: "ZERO_DB_REFUSAL".to_string(),
                 message: "advisory only".to_string(),
@@ -295,6 +308,7 @@ mod tests {
             "tool_call",
             "tool_result",
             "citations",
+            "suggestions",
             "notice",
             "error",
             "done",

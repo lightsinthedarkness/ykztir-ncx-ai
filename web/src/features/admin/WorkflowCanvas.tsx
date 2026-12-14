@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Background, Controls, MiniMap, ReactFlow, useNodesState } from "@xyflow/react";
-import type { Connection, Edge, Node } from "@xyflow/react";
+import type { ColorMode, Connection, Edge, Node } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import type {
   WorkflowEdgeDto,
@@ -29,6 +29,9 @@ function statusClass(status: WorkflowNodeStatus | undefined): string {
   }
   if (status === "failed") {
     return base + " " + (styles.nodeFailed ?? "");
+  }
+  if (status === "skipped") {
+    return base + " " + (styles.nodeSkipped ?? "");
   }
   return base;
 }
@@ -69,8 +72,18 @@ function toFlowEdges(edges: WorkflowEdgeDto[]): Edge[] {
     if (e.condition_branch !== "always") {
       base.label = e.condition_branch;
     }
+    if (e.condition_branch === "on_error" && styles.edgeOnError !== undefined) {
+      base.className = styles.edgeOnError;
+    }
     return base;
   });
+}
+
+function readDocumentColorMode(): ColorMode {
+  if (typeof document === "undefined") {
+    return "light";
+  }
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
 export function WorkflowCanvas({
@@ -81,6 +94,21 @@ export function WorkflowCanvas({
   onChangeGraph,
 }: WorkflowCanvasProps) {
   const edgeSeqRef = useRef(0);
+  const [colorMode, setColorMode] = useState<ColorMode>(readDocumentColorMode);
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      setColorMode(readDocumentColorMode());
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
   const [flowNodes, setFlowNodes, handleNodesChange] = useNodesState<Node>(
     toFlowNodes(graph.nodes, selectedNodeId, nodeStatuses),
   );
@@ -160,6 +188,7 @@ export function WorkflowCanvas({
       <ReactFlow
         nodes={flowNodes}
         edges={flowEdges}
+        forceColorMode={colorMode}
         onNodesChange={handleNodesChange}
         onNodeDragStop={handleNodeDragStop}
         onNodesDelete={handleNodesDelete}

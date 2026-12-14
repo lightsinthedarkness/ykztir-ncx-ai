@@ -9,9 +9,12 @@
   left: -9999px;
   top: var(--space-2);
   padding: var(--space-2) var(--space-3);
+  color: var(--text-primary);
   background: var(--surface-raised);
   border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
+  text-decoration: none;
+  font-weight: 600;
   z-index: 20;
 }
 
@@ -23,7 +26,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-4);
+  gap: var(--space-3) var(--space-4);
   padding: var(--space-3) var(--space-5);
   background: var(--surface-raised);
   border-bottom: 1px solid var(--border-subtle);
@@ -31,22 +34,32 @@
 }
 
 .brand {
-  font-weight: 600;
-  margin-right: var(--space-4);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  margin-right: var(--space-3);
+  color: var(--text-primary);
+  white-space: nowrap;
 }
 
 .nav {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-2);
-  flex: 1;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .navLink {
-  padding: var(--space-2) var(--space-3);
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: var(--space-1) var(--space-3);
   color: var(--text-secondary);
   text-decoration: none;
   border-radius: var(--radius-sm);
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .navLink:hover {
@@ -60,6 +73,11 @@
   font-weight: 600;
 }
 
+.active:hover {
+  background: var(--info-bg);
+  color: var(--accent-hover);
+}
+
 .user {
   display: flex;
   flex-wrap: wrap;
@@ -70,24 +88,37 @@
 
 .username {
   font-weight: 600;
+  color: var(--text-primary);
 }
 
 .badge {
   padding: 2px var(--space-2);
   font-size: var(--text-xs);
+  font-weight: 600;
   color: var(--info-fg);
   background: var(--info-bg);
   border-radius: var(--radius-sm);
 }
 
 .action {
-  padding: var(--space-2) var(--space-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: var(--space-1) var(--space-3);
   font: inherit;
   color: var(--text-primary);
   background: var(--surface-canvas);
   border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.action:hover:not(:disabled) {
+  background: var(--surface-sunken);
+  border-color: var(--accent);
 }
 
 .action:disabled {
@@ -103,6 +134,7 @@
 .subNavInner {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--space-1);
   width: min(100%, 1280px);
   margin: 0 auto;
@@ -110,11 +142,16 @@
 }
 
 .subNavLink {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
   padding: var(--space-1) var(--space-3);
   font-size: var(--text-sm);
   color: var(--text-secondary);
   text-decoration: none;
   border-radius: 999px;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .subNavLink:hover {
@@ -128,9 +165,56 @@
   font-weight: 600;
 }
 
+.subNavActive:hover {
+  background: var(--accent-hover);
+  color: var(--accent-fg);
+}
+
 .main {
   flex: 1;
   width: min(100%, 1280px);
   margin: 0 auto;
   padding: var(--space-6) var(--space-5);
+}
+
+@media (max-width: 768px) {
+  .header {
+    padding: var(--space-2) var(--space-3);
+    gap: var(--space-2);
+  }
+
+  .brand {
+    flex: 1 0 100%;
+    margin-right: 0;
+    font-size: var(--text-base);
+    white-space: normal;
+  }
+
+  .nav {
+    flex: 1 0 100%;
+  }
+
+  .user {
+    flex: 1 0 100%;
+    padding-top: var(--space-1);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .subNavInner {
+    padding: var(--space-2) var(--space-3);
+    gap: var(--space-1);
+  }
+
+  .main {
+    padding: var(--space-4) var(--space-3);
+  }
+}
+
+@media (max-width: 480px) {
+  .navLink,
+  .subNavLink,
+  .action {
+    font-size: var(--text-xs);
+    padding: var(--space-1) var(--space-2);
+  }
 }

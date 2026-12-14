@@ -12,6 +12,8 @@ import type {
   GapStatus,
   KanbanCardKind,
   KanbanColumn,
+  KanbanCommentAuthorKind,
+  KanbanEventKind,
   KanbanPriority,
   Role,
   SkillProposalStatus,
@@ -40,6 +42,8 @@ export type {
   GapStatus,
   KanbanCardKind,
   KanbanColumn,
+  KanbanCommentAuthorKind,
+  KanbanEventKind,
   KanbanPriority,
   Role,
   SkillProposalStatus,
@@ -644,6 +648,9 @@ export interface KanbanCardDto {
   assignee_user_id: string | null;
   created_by: string | null;
   review_note: string | null;
+  labels: string[];
+  due_at: string | null;
+  chat_session_id: string | null;
   archived_at: string | null;
   created_at: string;
   updated_at: string;
@@ -672,6 +679,9 @@ export interface UpdateKanbanCardRequest {
   title?: string;
   description?: string;
   priority?: KanbanPriority;
+  labels?: string[];
+  due_at?: string | null;
+  chat_session_id?: string | null;
 }
 
 export interface InvestigateKanbanCardResponse {
@@ -679,4 +689,53 @@ export interface InvestigateKanbanCardResponse {
   citation_count: number;
   summary: string;
   used_llm: boolean;
+}
+
+export interface KanbanCommentDto {
+  comment_id: string;
+  card_id: string;
+  author_user_id: string | null;
+  author_kind: KanbanCommentAuthorKind;
+  body: string;
+  created_at: string;
+}
+
+export interface KanbanCommentListResponse {
+  items: KanbanCommentDto[];
+}
+
+export interface CreateKanbanCommentRequest {
+  body: string;
+}
+
+export interface KanbanChecklistItemDto {
+  item_id: string;
+  card_id: string;
+  text: string;
+  done: boolean;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KanbanChecklistListResponse {
+  items: KanbanChecklistItemDto[];
+}
+
+export interface CreateKanbanChecklistItemRequest {
+  text: string;
+  position?: number;
+}
+
+export interface UpdateKanbanChecklistItemRequest {
+  text?: string;
+  done?: boolean;
+  position?: number;
+}
+
+export interface KanbanUpdateEvent {
+  event_kind: KanbanEventKind | string;
+  card_id: string;
+  column_status: KanbanColumn | string;
+  at: string;
 }

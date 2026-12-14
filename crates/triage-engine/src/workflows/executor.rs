@@ -4,13 +4,14 @@
 //! secret scrubbing, bounded outputs (`<= 32 KiB`), fail-closed SSRF-pinned webhooks,
 //! and atomic pause/resume on `human_approval_gate` nodes (ADR-002).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde_json::json;
 use sop_core::scrub_secrets;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::agent::{CompletionRequest, TriageModelClient};
@@ -37,7 +38,11 @@ use crate::workflows::{
 
 const WEBHOOK_TIMEOUT_MS: u64 = 10_000;
 const WEBHOOK_MAX_RESPONSE_BYTES: usize = 65_536;
+/// Maximum independent DAG nodes allowed to run concurrently inside a single topological wave
+/// (bounded for CPU-only safety and predictable resource consumption).
+pub const MAX_WAVE_CONCURRENCY: usize = 4;
 
+#[derive(Clone)]
 pub struct DagExecutorDeps {
     pub workflows: Arc<dyn WorkflowRepository>,
     pub automation: Arc<AutomationService>,
@@ -47,6 +52,7 @@ pub struct DagExecutorDeps {
     pub webhook_allowlist: Vec<AllowedOrigin>,
 }
 
+#[derive(Clone)]
 pub struct RunExecutionContext {
     pub actor_user_id: Option<Uuid>,
     pub request_id: Option<String>,
@@ -116,7 +122,7 @@ fn interpolate_with_outputs(
 fn extract_upstream_summary(
     node: &WorkflowNode,
     outputs: &HashMap<String, serde_json::Value>,
-    incoming: &[&WorkflowEdge],
+    active_incoming: &[WorkflowEdge],
 ) -> String {
     let source_id = node
         .config
@@ -124,7 +130,7 @@ fn extract_upstream_summary(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| incoming.first().map(|e| e.source.as_str()));
+        .or_else(|| active_incoming.first().map(|e| e.source.as_str()));
     let Some(src) = source_id else {
         return String::new();
     };
@@ -142,29 +148,76 @@ fn edge_is_active(
     statuses: &HashMap<String, WorkflowNodeStatus>,
     outputs: &HashMap<String, serde_json::Value>,
 ) -> bool {
-    if statuses.get(&edge.source) != Some(&WorkflowNodeStatus::Completed) {
-        return false;
-    }
     match edge.condition_branch {
-        EdgeBranch::Always => true,
+        EdgeBranch::Always => statuses.get(&edge.source) == Some(&WorkflowNodeStatus::Completed),
         EdgeBranch::True => {
-            outputs
-                .get(&edge.source)
-                .and_then(|v| v.get("matched"))
-                .and_then(|v| v.as_bool())
-                == Some(true)
+            statuses.get(&edge.source) == Some(&WorkflowNodeStatus::Completed)
+                && outputs
+                    .get(&edge.source)
+                    .and_then(|v| v.get("matched"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
         }
         EdgeBranch::False => {
-            outputs
-                .get(&edge.source)
-                .and_then(|v| v.get("matched"))
-                .and_then(|v| v.as_bool())
-                == Some(false)
+            statuses.get(&edge.source) == Some(&WorkflowNodeStatus::Completed)
+                && outputs
+                    .get(&edge.source)
+                    .and_then(|v| v.get("matched"))
+                    .and_then(|v| v.as_bool())
+                    == Some(false)
         }
+        EdgeBranch::OnError => statuses.get(&edge.source) == Some(&WorkflowNodeStatus::Failed),
     }
 }
 
-/// Executes (or resumes) a workflow run strictly from `run.graph_snapshot`.
+async fn execute_node_with_retries(
+    deps: &DagExecutorDeps,
+    run: &WorkflowRunRecord,
+    node: &WorkflowNode,
+    active_incoming: &[WorkflowEdge],
+    outputs: &HashMap<String, serde_json::Value>,
+    ctx: &RunExecutionContext,
+) -> Result<NodeExecOutcome, TriageError> {
+    let max_retries = if node.kind == WorkflowNodeKind::HumanApprovalGate {
+        0usize
+    } else {
+        node.config
+            .get("max_retries")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(3) as usize
+    };
+    let mut attempt = 0usize;
+    loop {
+        let res = execute_single_node(deps, run, node, active_incoming, outputs, ctx).await;
+        let retryable = matches!(
+            &res,
+            Err(err)
+                if matches!(
+                    err.code,
+                    TriageErrorCode::DependencyUnavailable
+                        | TriageErrorCode::ModelUnavailable
+                        | TriageErrorCode::TurnTimeout
+                )
+        );
+        if !retryable || attempt >= max_retries {
+            break res;
+        }
+        attempt += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64)).await;
+    }
+}
+
+struct WaveNodeOutcome {
+    idx: usize,
+    node: WorkflowNode,
+    step_started: DateTime<Utc>,
+    res: Result<NodeExecOutcome, TriageError>,
+}
+
+/// Executes (or resumes) a workflow run strictly from `run.graph_snapshot` in deterministic
+/// level-by-level topological waves (bounded to `MAX_WAVE_CONCURRENCY = 4` parallel nodes;
+/// `HumanApprovalGate` nodes always run serialized to preserve deterministic pause semantics).
 pub async fn execute_run(
     deps: &DagExecutorDeps,
     run: WorkflowRunRecord,
@@ -178,11 +231,15 @@ pub async fn execute_run(
         .map(|n| (n.id.as_str(), n))
         .collect();
     let mut incoming_map: HashMap<&str, Vec<&WorkflowEdge>> = HashMap::new();
+    let mut nodes_with_on_error: HashSet<&str> = HashSet::new();
     for edge in &validated.graph.edges {
         incoming_map
             .entry(edge.target.as_str())
             .or_default()
             .push(edge);
+        if edge.condition_branch == EdgeBranch::OnError {
+            nodes_with_on_error.insert(edge.source.as_str());
+        }
     }
 
     let existing_node_runs = deps.workflows.list_node_runs(run.run_id).await?;
@@ -193,201 +250,300 @@ pub async fn execute_run(
         outputs.insert(nr.node_id.clone(), nr.output_json.clone());
     }
 
+    let run_arc = Arc::new(run);
+    let ctx_arc = Arc::new(ctx);
+
     let mut completed_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut handled_error_count = 0usize;
     let mut last_summary = String::new();
 
-    for node_id in &validated.topo_order {
-        if let Some(&prev_status) = statuses.get(node_id) {
-            match prev_status {
-                WorkflowNodeStatus::Completed => {
-                    completed_count += 1;
-                    if let Some(s) = outputs
-                        .get(node_id)
-                        .and_then(|v| v.get("summary"))
-                        .and_then(|v| v.as_str())
-                    {
-                        last_summary = s.to_string();
+    for wave in &validated.topo_waves {
+        let mut parallel_batch: Vec<(usize, WorkflowNode, Vec<WorkflowEdge>)> = Vec::new();
+        let mut approval_batch: Vec<(WorkflowNode, Vec<WorkflowEdge>)> = Vec::new();
+
+        for node_id in wave {
+            if let Some(&prev_status) = statuses.get(node_id) {
+                match prev_status {
+                    WorkflowNodeStatus::Completed => {
+                        completed_count += 1;
+                        if let Some(s) = outputs
+                            .get(node_id)
+                            .and_then(|v| v.get("summary"))
+                            .and_then(|v| v.as_str())
+                        {
+                            last_summary = s.to_string();
+                        }
+                        continue;
                     }
-                    continue;
+                    WorkflowNodeStatus::Skipped => {
+                        skipped_count += 1;
+                        continue;
+                    }
+                    WorkflowNodeStatus::Failed => {
+                        if nodes_with_on_error.contains(node_id.as_str()) {
+                            handled_error_count += 1;
+                        }
+                        continue;
+                    }
+                    WorkflowNodeStatus::WaitingApproval => {
+                        continue;
+                    }
+                    WorkflowNodeStatus::Pending | WorkflowNodeStatus::Running => {}
                 }
-                WorkflowNodeStatus::Skipped => {
-                    skipped_count += 1;
-                    continue;
-                }
-                WorkflowNodeStatus::Failed | WorkflowNodeStatus::WaitingApproval => {
-                    continue;
-                }
-                WorkflowNodeStatus::Pending | WorkflowNodeStatus::Running => {}
             }
-        }
 
-        let Some(&node) = node_map.get(node_id.as_str()) else {
-            continue;
-        };
-        let incoming = incoming_map
-            .get(node_id.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
-        if !node.kind.is_trigger()
-            && !incoming
-                .iter()
-                .any(|e| edge_is_active(e, &statuses, &outputs))
-        {
-            let skipped = WorkflowNodeRunRecord {
-                node_run_id: Uuid::new_v4(),
-                run_id: run.run_id,
-                node_id: node.id.clone(),
-                node_kind: node.kind,
-                status: WorkflowNodeStatus::Skipped,
-                output_json: json!({ "skipped": true }),
-                error_code: None,
-                started_at: Some(ctx.now),
-                finished_at: Some(ctx.now),
+            let Some(&node) = node_map.get(node_id.as_str()) else {
+                continue;
             };
-            deps.workflows.upsert_node_run(skipped).await?;
-            statuses.insert(node.id.clone(), WorkflowNodeStatus::Skipped);
-            skipped_count += 1;
-            continue;
+            let incoming = incoming_map
+                .get(node_id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let active_incoming: Vec<WorkflowEdge> = incoming
+                .iter()
+                .filter(|e| edge_is_active(e, &statuses, &outputs))
+                .map(|e| (*e).clone())
+                .collect();
+
+            if !node.kind.is_trigger() && active_incoming.is_empty() {
+                let skipped = WorkflowNodeRunRecord {
+                    node_run_id: Uuid::new_v4(),
+                    run_id: run_arc.run_id,
+                    node_id: node.id.clone(),
+                    node_kind: node.kind,
+                    status: WorkflowNodeStatus::Skipped,
+                    output_json: json!({ "skipped": true }),
+                    error_code: None,
+                    started_at: Some(ctx_arc.now),
+                    finished_at: Some(ctx_arc.now),
+                };
+                deps.workflows.upsert_node_run(skipped).await?;
+                statuses.insert(node.id.clone(), WorkflowNodeStatus::Skipped);
+                skipped_count += 1;
+                continue;
+            }
+
+            if node.kind == WorkflowNodeKind::HumanApprovalGate {
+                approval_batch.push((node.clone(), active_incoming));
+            } else {
+                let idx = parallel_batch.len();
+                parallel_batch.push((idx, node.clone(), active_incoming));
+            }
         }
 
-        let step_started = Utc::now();
-        deps.workflows
-            .upsert_node_run(WorkflowNodeRunRecord {
-                node_run_id: Uuid::new_v4(),
-                run_id: run.run_id,
-                node_id: node.id.clone(),
-                node_kind: node.kind,
-                status: WorkflowNodeStatus::Running,
-                output_json: json!({}),
-                error_code: None,
-                started_at: Some(step_started),
-                finished_at: None,
-            })
-            .await?;
+        // 1. Run independent non-approval nodes in this wave (bounded JoinSet <= MAX_WAVE_CONCURRENCY).
+        if !parallel_batch.is_empty() {
+            let outputs_snapshot = Arc::new(outputs.clone());
+            let mut results: Vec<WaveNodeOutcome> = Vec::with_capacity(parallel_batch.len());
 
-        let max_retries = if node.kind == WorkflowNodeKind::HumanApprovalGate {
-            0usize
-        } else {
-            node.config
-                .get("max_retries")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(3) as usize
-        };
-        let mut attempt = 0usize;
-        let exec_res = loop {
-            let res = execute_single_node(deps, &run, node, incoming, &outputs, &ctx).await;
-            let retryable = matches!(
-                &res,
-                Err(err)
-                    if matches!(
-                        err.code,
-                        TriageErrorCode::DependencyUnavailable
-                            | TriageErrorCode::ModelUnavailable
-                            | TriageErrorCode::TurnTimeout
+            if parallel_batch.len() == 1 {
+                if let Some((idx, node, active_incoming)) = parallel_batch.into_iter().next() {
+                    let step_started = Utc::now();
+                    deps.workflows
+                        .upsert_node_run(WorkflowNodeRunRecord {
+                            node_run_id: Uuid::new_v4(),
+                            run_id: run_arc.run_id,
+                            node_id: node.id.clone(),
+                            node_kind: node.kind,
+                            status: WorkflowNodeStatus::Running,
+                            output_json: json!({}),
+                            error_code: None,
+                            started_at: Some(step_started),
+                            finished_at: None,
+                        })
+                        .await?;
+                    let res = execute_node_with_retries(
+                        deps,
+                        run_arc.as_ref(),
+                        &node,
+                        &active_incoming,
+                        outputs_snapshot.as_ref(),
+                        ctx_arc.as_ref(),
                     )
-            );
-            if !retryable || attempt >= max_retries {
-                break res;
-            }
-            attempt += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64)).await;
-        };
-
-        match exec_res {
-            Ok(NodeExecOutcome::Completed(raw_output)) => {
-                let output = bound_and_scrub_output(raw_output);
-                if let Some(s) = output.get("summary").and_then(|v| v.as_str()) {
-                    last_summary = s.to_string();
+                    .await;
+                    results.push(WaveNodeOutcome {
+                        idx,
+                        node,
+                        step_started,
+                        res,
+                    });
                 }
-                deps.workflows
-                    .upsert_node_run(WorkflowNodeRunRecord {
-                        node_run_id: Uuid::new_v4(),
-                        run_id: run.run_id,
-                        node_id: node.id.clone(),
-                        node_kind: node.kind,
-                        status: WorkflowNodeStatus::Completed,
-                        output_json: output.clone(),
-                        error_code: None,
-                        started_at: Some(step_started),
-                        finished_at: Some(Utc::now()),
-                    })
-                    .await?;
-                statuses.insert(node.id.clone(), WorkflowNodeStatus::Completed);
-                outputs.insert(node.id.clone(), output);
-                completed_count += 1;
+            } else {
+                let mut join_set: JoinSet<WaveNodeOutcome> = JoinSet::new();
+                let mut pending = parallel_batch.into_iter();
+
+                for _ in 0..MAX_WAVE_CONCURRENCY {
+                    let Some((idx, node, active_incoming)) = pending.next() else {
+                        break;
+                    };
+                    let step_started = Utc::now();
+                    deps.workflows
+                        .upsert_node_run(WorkflowNodeRunRecord {
+                            node_run_id: Uuid::new_v4(),
+                            run_id: run_arc.run_id,
+                            node_id: node.id.clone(),
+                            node_kind: node.kind,
+                            status: WorkflowNodeStatus::Running,
+                            output_json: json!({}),
+                            error_code: None,
+                            started_at: Some(step_started),
+                            finished_at: None,
+                        })
+                        .await?;
+                    let deps_cl = deps.clone();
+                    let run_cl = Arc::clone(&run_arc);
+                    let ctx_cl = Arc::clone(&ctx_arc);
+                    let outputs_cl = Arc::clone(&outputs_snapshot);
+                    join_set.spawn(async move {
+                        let res = execute_node_with_retries(
+                            &deps_cl,
+                            run_cl.as_ref(),
+                            &node,
+                            &active_incoming,
+                            outputs_cl.as_ref(),
+                            ctx_cl.as_ref(),
+                        )
+                        .await;
+                        WaveNodeOutcome {
+                            idx,
+                            node,
+                            step_started,
+                            res,
+                        }
+                    });
+                }
+
+                while let Some(joined) = join_set.join_next().await {
+                    match joined {
+                        Ok(outcome) => results.push(outcome),
+                        Err(join_err) => {
+                            return Err(TriageError::new(
+                                TriageErrorCode::Internal,
+                                format!("workflow parallel wave task failed: {join_err}"),
+                            ));
+                        }
+                    }
+                    if let Some((idx, node, active_incoming)) = pending.next() {
+                        let step_started = Utc::now();
+                        deps.workflows
+                            .upsert_node_run(WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::Running,
+                                output_json: json!({}),
+                                error_code: None,
+                                started_at: Some(step_started),
+                                finished_at: None,
+                            })
+                            .await?;
+                        let deps_cl = deps.clone();
+                        let run_cl = Arc::clone(&run_arc);
+                        let ctx_cl = Arc::clone(&ctx_arc);
+                        let outputs_cl = Arc::clone(&outputs_snapshot);
+                        join_set.spawn(async move {
+                            let res = execute_node_with_retries(
+                                &deps_cl,
+                                run_cl.as_ref(),
+                                &node,
+                                &active_incoming,
+                                outputs_cl.as_ref(),
+                                ctx_cl.as_ref(),
+                            )
+                            .await;
+                            WaveNodeOutcome {
+                                idx,
+                                node,
+                                step_started,
+                                res,
+                            }
+                        });
+                    }
+                }
+                results.sort_by_key(|outcome| outcome.idx);
             }
-            Ok(NodeExecOutcome::WaitingApproval { card_id, title }) => {
-                let output = bound_and_scrub_output(json!({
-                    "waiting_approval": true,
-                    "card_id": card_id,
-                    "summary": format!("Menunggu persetujuan admin: {title}"),
-                }));
-                deps.workflows
-                    .upsert_node_run(WorkflowNodeRunRecord {
-                        node_run_id: Uuid::new_v4(),
-                        run_id: run.run_id,
-                        node_id: node.id.clone(),
-                        node_kind: node.kind,
-                        status: WorkflowNodeStatus::WaitingApproval,
-                        output_json: output,
-                        error_code: None,
-                        started_at: Some(step_started),
-                        finished_at: None,
-                    })
-                    .await?;
+
+            let mut first_unhandled_error: Option<(String, String, String)> = None;
+            for WaveNodeOutcome {
+                idx: _,
+                node,
+                step_started,
+                res: exec_res,
+            } in results
+            {
+                match exec_res {
+                    Ok(NodeExecOutcome::Completed(raw_output)) => {
+                        let output = bound_and_scrub_output(raw_output);
+                        if let Some(s) = output.get("summary").and_then(|v| v.as_str()) {
+                            last_summary = s.to_string();
+                        }
+                        deps.workflows
+                            .upsert_node_run(WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::Completed,
+                                output_json: output.clone(),
+                                error_code: None,
+                                started_at: Some(step_started),
+                                finished_at: Some(Utc::now()),
+                            })
+                            .await?;
+                        statuses.insert(node.id.clone(), WorkflowNodeStatus::Completed);
+                        outputs.insert(node.id.clone(), output);
+                        completed_count += 1;
+                    }
+                    Ok(NodeExecOutcome::WaitingApproval { .. }) => {
+                        // Non-approval nodes never pause for human approval.
+                    }
+                    Err(err) => {
+                        let code_str = err.code.as_str().to_string();
+                        let safe_msg = scrub_secrets(&err.message);
+                        let err_summary =
+                            format!("Node '{}' gagal ({code_str}): {safe_msg}", node.id);
+                        let err_output = bound_and_scrub_output(json!({
+                            "error_code": code_str,
+                            "error": safe_msg,
+                            "summary": err_summary,
+                        }));
+                        deps.workflows
+                            .upsert_node_run(WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::Failed,
+                                output_json: err_output.clone(),
+                                error_code: Some(code_str.clone()),
+                                started_at: Some(step_started),
+                                finished_at: Some(Utc::now()),
+                            })
+                            .await?;
+                        statuses.insert(node.id.clone(), WorkflowNodeStatus::Failed);
+                        outputs.insert(node.id.clone(), err_output);
+                        if nodes_with_on_error.contains(node.id.as_str()) {
+                            handled_error_count += 1;
+                            last_summary = err_summary;
+                        } else if first_unhandled_error.is_none() {
+                            first_unhandled_error = Some((node.id.clone(), code_str, safe_msg));
+                        }
+                    }
+                }
+            }
+
+            if let Some((err_node_id, code_str, safe_msg)) = first_unhandled_error {
                 let summary: String =
-                    format!("Menunggu persetujuan pada node '{}': {title}", node.id)
+                    format!("Node '{err_node_id}' gagal ({code_str}): {safe_msg}")
                         .chars()
                         .take(MAX_RUN_SUMMARY_CHARS)
                         .collect();
                 let updated_run = deps
                     .workflows
                     .update_run(UpdateRunState {
-                        run_id: run.run_id,
-                        status: WorkflowRunStatus::WaitingApproval,
-                        paused_node_id: Some(node.id.clone()),
-                        summary,
-                        error_code: None,
-                        finished_at: None,
-                        now: Utc::now(),
-                    })
-                    .await?;
-                let node_runs = deps.workflows.list_node_runs(run.run_id).await?;
-                return Ok(WorkflowRunDetail {
-                    run: updated_run,
-                    node_runs,
-                });
-            }
-            Err(err) => {
-                let code_str = err.code.as_str().to_string();
-                let safe_msg = scrub_secrets(&err.message);
-                deps.workflows
-                    .upsert_node_run(WorkflowNodeRunRecord {
-                        node_run_id: Uuid::new_v4(),
-                        run_id: run.run_id,
-                        node_id: node.id.clone(),
-                        node_kind: node.kind,
-                        status: WorkflowNodeStatus::Failed,
-                        output_json: bound_and_scrub_output(json!({
-                            "error_code": code_str,
-                            "error": safe_msg,
-                        })),
-                        error_code: Some(code_str.clone()),
-                        started_at: Some(step_started),
-                        finished_at: Some(Utc::now()),
-                    })
-                    .await?;
-                let summary: String = format!("Node '{}' gagal ({code_str}): {safe_msg}", node.id)
-                    .chars()
-                    .take(MAX_RUN_SUMMARY_CHARS)
-                    .collect();
-                let updated_run = deps
-                    .workflows
-                    .update_run(UpdateRunState {
-                        run_id: run.run_id,
+                        run_id: run_arc.run_id,
                         status: WorkflowRunStatus::Failed,
                         paused_node_id: None,
                         summary,
@@ -396,19 +552,168 @@ pub async fn execute_run(
                         now: Utc::now(),
                     })
                     .await?;
-                let node_runs = deps.workflows.list_node_runs(run.run_id).await?;
+                let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
                 return Ok(WorkflowRunDetail {
                     run: updated_run,
                     node_runs,
                 });
             }
         }
+
+        // 2. Execute HumanApprovalGate nodes strictly serialized to preserve deterministic pauses.
+        for (node, active_incoming) in approval_batch {
+            let step_started = Utc::now();
+            deps.workflows
+                .upsert_node_run(WorkflowNodeRunRecord {
+                    node_run_id: Uuid::new_v4(),
+                    run_id: run_arc.run_id,
+                    node_id: node.id.clone(),
+                    node_kind: node.kind,
+                    status: WorkflowNodeStatus::Running,
+                    output_json: json!({}),
+                    error_code: None,
+                    started_at: Some(step_started),
+                    finished_at: None,
+                })
+                .await?;
+            match execute_single_node(
+                deps,
+                run_arc.as_ref(),
+                &node,
+                &active_incoming,
+                &outputs,
+                ctx_arc.as_ref(),
+            )
+            .await
+            {
+                Ok(NodeExecOutcome::WaitingApproval { card_id, title }) => {
+                    let output = bound_and_scrub_output(json!({
+                        "waiting_approval": true,
+                        "card_id": card_id,
+                        "summary": format!("Menunggu persetujuan admin: {title}"),
+                    }));
+                    deps.workflows
+                        .upsert_node_run(WorkflowNodeRunRecord {
+                            node_run_id: Uuid::new_v4(),
+                            run_id: run_arc.run_id,
+                            node_id: node.id.clone(),
+                            node_kind: node.kind,
+                            status: WorkflowNodeStatus::WaitingApproval,
+                            output_json: output,
+                            error_code: None,
+                            started_at: Some(step_started),
+                            finished_at: None,
+                        })
+                        .await?;
+                    let summary: String =
+                        format!("Menunggu persetujuan pada node '{}': {title}", node.id)
+                            .chars()
+                            .take(MAX_RUN_SUMMARY_CHARS)
+                            .collect();
+                    let updated_run = deps
+                        .workflows
+                        .update_run(UpdateRunState {
+                            run_id: run_arc.run_id,
+                            status: WorkflowRunStatus::WaitingApproval,
+                            paused_node_id: Some(node.id.clone()),
+                            summary,
+                            error_code: None,
+                            finished_at: None,
+                            now: Utc::now(),
+                        })
+                        .await?;
+                    let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
+                    return Ok(WorkflowRunDetail {
+                        run: updated_run,
+                        node_runs,
+                    });
+                }
+                Ok(NodeExecOutcome::Completed(raw_output)) => {
+                    let output = bound_and_scrub_output(raw_output);
+                    if let Some(s) = output.get("summary").and_then(|v| v.as_str()) {
+                        last_summary = s.to_string();
+                    }
+                    deps.workflows
+                        .upsert_node_run(WorkflowNodeRunRecord {
+                            node_run_id: Uuid::new_v4(),
+                            run_id: run_arc.run_id,
+                            node_id: node.id.clone(),
+                            node_kind: node.kind,
+                            status: WorkflowNodeStatus::Completed,
+                            output_json: output.clone(),
+                            error_code: None,
+                            started_at: Some(step_started),
+                            finished_at: Some(Utc::now()),
+                        })
+                        .await?;
+                    statuses.insert(node.id.clone(), WorkflowNodeStatus::Completed);
+                    outputs.insert(node.id.clone(), output);
+                    completed_count += 1;
+                }
+                Err(err) => {
+                    let code_str = err.code.as_str().to_string();
+                    let safe_msg = scrub_secrets(&err.message);
+                    let err_summary = format!("Node '{}' gagal ({code_str}): {safe_msg}", node.id);
+                    let err_output = bound_and_scrub_output(json!({
+                        "error_code": code_str,
+                        "error": safe_msg,
+                        "summary": err_summary,
+                    }));
+                    deps.workflows
+                        .upsert_node_run(WorkflowNodeRunRecord {
+                            node_run_id: Uuid::new_v4(),
+                            run_id: run_arc.run_id,
+                            node_id: node.id.clone(),
+                            node_kind: node.kind,
+                            status: WorkflowNodeStatus::Failed,
+                            output_json: err_output.clone(),
+                            error_code: Some(code_str.clone()),
+                            started_at: Some(step_started),
+                            finished_at: Some(Utc::now()),
+                        })
+                        .await?;
+                    statuses.insert(node.id.clone(), WorkflowNodeStatus::Failed);
+                    outputs.insert(node.id.clone(), err_output);
+                    if nodes_with_on_error.contains(node.id.as_str()) {
+                        handled_error_count += 1;
+                        last_summary = err_summary;
+                    } else {
+                        let summary: String =
+                            err_summary.chars().take(MAX_RUN_SUMMARY_CHARS).collect();
+                        let updated_run = deps
+                            .workflows
+                            .update_run(UpdateRunState {
+                                run_id: run_arc.run_id,
+                                status: WorkflowRunStatus::Failed,
+                                paused_node_id: None,
+                                summary,
+                                error_code: Some(code_str),
+                                finished_at: Some(Utc::now()),
+                                now: Utc::now(),
+                            })
+                            .await?;
+                        let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
+                        return Ok(WorkflowRunDetail {
+                            run: updated_run,
+                            node_runs,
+                        });
+                    }
+                }
+            }
+        }
     }
 
-    let summary_raw = if last_summary.is_empty() {
-        format!("Selesai: {completed_count} node selesai, {skipped_count} dilewati")
+    let counts_suffix = if handled_error_count > 0 {
+        format!(
+            "{completed_count} selesai, {handled_error_count} error ditangani, {skipped_count} dilewati"
+        )
     } else {
-        format!("{last_summary} ({completed_count} selesai, {skipped_count} dilewati)")
+        format!("{completed_count} selesai, {skipped_count} dilewati")
+    };
+    let summary_raw = if last_summary.is_empty() {
+        format!("Selesai: {counts_suffix}")
+    } else {
+        format!("{last_summary} ({counts_suffix})")
     };
     let summary: String = scrub_secrets(&summary_raw)
         .chars()
@@ -417,7 +722,7 @@ pub async fn execute_run(
     let updated_run = deps
         .workflows
         .update_run(UpdateRunState {
-            run_id: run.run_id,
+            run_id: run_arc.run_id,
             status: WorkflowRunStatus::Completed,
             paused_node_id: None,
             summary,
@@ -426,7 +731,7 @@ pub async fn execute_run(
             now: Utc::now(),
         })
         .await?;
-    let node_runs = deps.workflows.list_node_runs(run.run_id).await?;
+    let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
     Ok(WorkflowRunDetail {
         run: updated_run,
         node_runs,
@@ -442,7 +747,7 @@ async fn execute_single_node(
     deps: &DagExecutorDeps,
     run: &WorkflowRunRecord,
     node: &WorkflowNode,
-    incoming: &[&WorkflowEdge],
+    incoming: &[WorkflowEdge],
     outputs: &HashMap<String, serde_json::Value>,
     ctx: &RunExecutionContext,
 ) -> Result<NodeExecOutcome, TriageError> {
@@ -610,7 +915,25 @@ async fn execute_single_node(
             req.max_tokens = max_tokens;
             req.temperature = 0.0;
             let resp = model.complete(req).await?;
-            let clean_text = scrub_secrets(&resp.content);
+            let stripped = crate::agent::strip_think_blocks(&resp.content).map_err(|_| {
+                TriageError::new(
+                    TriageErrorCode::ModelUnavailable,
+                    "local_ai_summarize returned malformed or oversized reasoning block",
+                )
+            })?;
+            let clean_text = scrub_secrets(stripped.trim());
+            if clean_text.is_empty() {
+                return Err(TriageError::new(
+                    TriageErrorCode::ModelUnavailable,
+                    "local_ai_summarize returned an empty summary after stripping reasoning blocks",
+                ));
+            }
+            if crate::agent::claims_direct_execution(&clean_text) {
+                return Err(TriageError::new(
+                    TriageErrorCode::ToolValidationFailed,
+                    "local_ai_summarize output violated Zero-DB advisory policy",
+                ));
+            }
             Ok(NodeExecOutcome::Completed(json!({
                 "provider_id": resp.provider_id,
                 "summary": clean_text,
@@ -899,4 +1222,636 @@ fn escape_untrusted_close_tag(input: &str) -> String {
     }
     out.push_str(&input[cursor..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::agent::{CompletionResponse, TriageModelClient};
+    use crate::api::state::NoopVectorStore;
+    use crate::audit::InMemoryAuditSink;
+    use crate::automation::InMemoryAutomationRepository;
+    use crate::db::repositories::documents::InMemoryDocumentRepository;
+    use crate::db::repositories::gaps::InMemoryGapRepository;
+    use crate::db::repositories::hermes::InMemoryHermesRepository;
+    use crate::kanban::{InMemoryKanbanRepository, KanbanCardFilter, KanbanRepository};
+    use crate::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
+    use crate::workflows::{
+        CreateWorkflowInput, InMemoryWorkflowRepository, ResumeWorkflowRunInput,
+        TriggerWorkflowRunInput, WorkflowGraph, WorkflowNodePosition, WorkflowService,
+    };
+
+    struct SlowConcurrencyModel {
+        in_flight: Arc<AtomicUsize>,
+        max_seen: Arc<AtomicUsize>,
+        delay_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl TriageModelClient for SlowConcurrencyModel {
+        fn provider_id(&self) -> &'static str {
+            "slow-test-model"
+        }
+
+        async fn health(&self) -> Result<(), TriageError> {
+            Ok(())
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, TriageError> {
+            let now_running = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_seen.fetch_max(now_running, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(CompletionResponse {
+                provider_id: "slow-test-model".to_string(),
+                content: "Ringkasan paralel selesai".to_string(),
+                estimated_tokens: 12,
+                usage: None,
+                fallbacks: Vec::new(),
+            })
+        }
+    }
+
+    fn build_service(
+        model: Option<Arc<dyn TriageModelClient>>,
+    ) -> (Arc<WorkflowService>, Arc<InMemoryKanbanRepository>) {
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let workflows = Arc::new(InMemoryWorkflowRepository::new());
+        let kanban_repo = Arc::new(InMemoryKanbanRepository::new());
+        let kanban_svc = Arc::new(KanbanService::new(kanban_repo.clone(), audit.clone()));
+        let temporal = Arc::new(TemporalMemoryService::new(
+            Arc::new(InMemoryTemporalMemoryRepository::new()),
+            audit.clone(),
+            None,
+        ));
+        let automation = Arc::new(AutomationService::new(
+            Arc::new(InMemoryAutomationRepository::new()),
+            Arc::new(InMemoryDocumentRepository::new()),
+            Arc::new(InMemoryGapRepository::new()),
+            Arc::new(InMemoryHermesRepository::new()),
+            Arc::new(NoopVectorStore),
+            temporal,
+            audit.clone(),
+        ));
+        let service = Arc::new(WorkflowService::new(
+            workflows,
+            automation,
+            kanban_svc,
+            model,
+            Vec::new(),
+            audit,
+        ));
+        (service, kanban_repo)
+    }
+
+    fn mk_node(id: &str, kind: WorkflowNodeKind, config: serde_json::Value) -> WorkflowNode {
+        WorkflowNode {
+            id: id.to_string(),
+            kind,
+            label: id.to_string(),
+            position: WorkflowNodePosition { x: 0.0, y: 0.0 },
+            config,
+        }
+    }
+
+    fn mk_edge(id: &str, source: &str, target: &str, branch: EdgeBranch) -> WorkflowEdge {
+        WorkflowEdge {
+            id: id.to_string(),
+            source: source.to_string(),
+            target: target.to_string(),
+            condition_branch: branch,
+        }
+    }
+
+    #[tokio::test]
+    async fn on_error_branch_recovers_failed_node_to_kanban_card_and_skips_happy_path() {
+        let (wf_svc, kanban_repo) = build_service(None);
+        let admin_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let wf = wf_svc
+            .create_workflow(CreateWorkflowInput {
+                name: "Webhook with OnError Recovery".to_string(),
+                description: "Routes webhook failure to fallback Kanban card".to_string(),
+                is_active: true,
+                graph: WorkflowGraph {
+                    nodes: vec![
+                        mk_node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                        mk_node(
+                            "w1",
+                            WorkflowNodeKind::InternalWebhook,
+                            json!({ "url": "http://127.0.0.1:19999/hook" }),
+                        ),
+                        mk_node(
+                            "ok_card",
+                            WorkflowNodeKind::CreateKanbanCard,
+                            json!({ "title": "Happy Path Card" }),
+                        ),
+                        mk_node(
+                            "err_card",
+                            WorkflowNodeKind::CreateKanbanCard,
+                            json!({
+                                "title": "Fallback Alert: {{nodes.w1.error_code}}",
+                                "description": "{{summary}}",
+                                "column_status": "blocked_failed",
+                                "priority": "urgent"
+                            }),
+                        ),
+                    ],
+                    edges: vec![
+                        mk_edge("e1", "t1", "w1", EdgeBranch::Always),
+                        mk_edge("e2", "w1", "ok_card", EdgeBranch::Always),
+                        mk_edge("e3", "w1", "err_card", EdgeBranch::OnError),
+                    ],
+                },
+                actor_user_id: admin_id,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("create wf");
+
+        let detail = wf_svc
+            .trigger_run(TriggerWorkflowRunInput {
+                workflow_id: wf.workflow_id,
+                trigger_source: WorkflowTriggerSource::ManualAdmin,
+                triggered_by: Some(admin_id),
+                durable_job_id: None,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("trigger run");
+
+        assert_eq!(detail.run.status, WorkflowRunStatus::Completed);
+        assert!(detail.run.error_code.is_none());
+
+        let by_id: HashMap<&str, &WorkflowNodeRunRecord> = detail
+            .node_runs
+            .iter()
+            .map(|nr| (nr.node_id.as_str(), nr))
+            .collect();
+        assert_eq!(by_id["w1"].status, WorkflowNodeStatus::Failed);
+        assert_eq!(by_id["w1"].error_code.as_deref(), Some("TOOL_NOT_ALLOWED"));
+        assert_eq!(by_id["ok_card"].status, WorkflowNodeStatus::Skipped);
+        assert_eq!(by_id["err_card"].status, WorkflowNodeStatus::Completed);
+
+        let cards = kanban_repo
+            .list(KanbanCardFilter {
+                column_status: Some(KanbanColumn::BlockedFailed),
+                limit: 10,
+                ..KanbanCardFilter::default()
+            })
+            .await
+            .expect("list cards");
+        assert_eq!(cards.items.len(), 1);
+        assert_eq!(cards.items[0].title, "Fallback Alert: TOOL_NOT_ALLOWED");
+        assert!(cards.items[0].description.contains("TOOL_NOT_ALLOWED"));
+    }
+
+    #[tokio::test]
+    async fn on_error_branch_is_skipped_when_upstream_node_succeeds() {
+        let (wf_svc, kanban_repo) = build_service(None);
+        let admin_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let wf = wf_svc
+            .create_workflow(CreateWorkflowInput {
+                name: "Success skips OnError".to_string(),
+                description: String::new(),
+                is_active: true,
+                graph: WorkflowGraph {
+                    nodes: vec![
+                        mk_node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                        mk_node(
+                            "audit1",
+                            WorkflowNodeKind::SopFreshnessAudit,
+                            json!({ "stale_days": 180 }),
+                        ),
+                        mk_node(
+                            "ok_card",
+                            WorkflowNodeKind::CreateKanbanCard,
+                            json!({ "title": "Audit OK" }),
+                        ),
+                        mk_node(
+                            "err_card",
+                            WorkflowNodeKind::CreateKanbanCard,
+                            json!({ "title": "Should Not Create" }),
+                        ),
+                    ],
+                    edges: vec![
+                        mk_edge("e1", "t1", "audit1", EdgeBranch::Always),
+                        mk_edge("e2", "audit1", "ok_card", EdgeBranch::Always),
+                        mk_edge("e3", "audit1", "err_card", EdgeBranch::OnError),
+                    ],
+                },
+                actor_user_id: admin_id,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("create wf");
+
+        let detail = wf_svc
+            .trigger_run(TriggerWorkflowRunInput {
+                workflow_id: wf.workflow_id,
+                trigger_source: WorkflowTriggerSource::ManualAdmin,
+                triggered_by: Some(admin_id),
+                durable_job_id: None,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("run");
+        assert_eq!(detail.run.status, WorkflowRunStatus::Completed);
+        let by_id: HashMap<&str, &WorkflowNodeRunRecord> = detail
+            .node_runs
+            .iter()
+            .map(|nr| (nr.node_id.as_str(), nr))
+            .collect();
+        assert_eq!(by_id["ok_card"].status, WorkflowNodeStatus::Completed);
+        assert_eq!(by_id["err_card"].status, WorkflowNodeStatus::Skipped);
+
+        let cards = kanban_repo
+            .list(KanbanCardFilter {
+                limit: 10,
+                ..KanbanCardFilter::default()
+            })
+            .await
+            .expect("cards");
+        assert_eq!(cards.items.len(), 1);
+        assert_eq!(cards.items[0].title, "Audit OK");
+    }
+
+    #[tokio::test]
+    async fn parallel_wave_executes_concurrently_and_bounds_to_max_4() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let model = Arc::new(SlowConcurrencyModel {
+            in_flight: in_flight.clone(),
+            max_seen: max_seen.clone(),
+            delay_ms: 40,
+        });
+        let (wf_svc, kanban_repo) = build_service(Some(model));
+        let admin_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let mut nodes = vec![mk_node("t1", WorkflowNodeKind::ManualTrigger, json!({}))];
+        let mut edges = Vec::new();
+        for i in 1..=6 {
+            let nid = format!("ai_{i}");
+            nodes.push(mk_node(
+                &nid,
+                WorkflowNodeKind::LocalAiSummarize,
+                json!({
+                    "source_node_id": "t1",
+                    "instruction": "Ringkas paralel",
+                    "max_tokens": 128
+                }),
+            ));
+            edges.push(mk_edge(
+                &format!("e_in_{i}"),
+                "t1",
+                &nid,
+                EdgeBranch::Always,
+            ));
+            edges.push(mk_edge(
+                &format!("e_out_{i}"),
+                &nid,
+                "join_card",
+                EdgeBranch::Always,
+            ));
+        }
+        nodes.push(mk_node(
+            "join_card",
+            WorkflowNodeKind::CreateKanbanCard,
+            json!({
+                "title": "Hasil 6 Cabang Paralel",
+                "source_node_id": "ai_1",
+                "description": "{{summary}}"
+            }),
+        ));
+
+        let wf = wf_svc
+            .create_workflow(CreateWorkflowInput {
+                name: "Parallel Wave Bounded".to_string(),
+                description: String::new(),
+                is_active: true,
+                graph: WorkflowGraph { nodes, edges },
+                actor_user_id: admin_id,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("create wf");
+
+        let detail = wf_svc
+            .trigger_run(TriggerWorkflowRunInput {
+                workflow_id: wf.workflow_id,
+                trigger_source: WorkflowTriggerSource::ManualAdmin,
+                triggered_by: Some(admin_id),
+                durable_job_id: None,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("run");
+
+        assert_eq!(detail.run.status, WorkflowRunStatus::Completed);
+        let observed = max_seen.load(Ordering::SeqCst);
+        assert!(
+            observed >= 2,
+            "expected independent wave nodes to execute concurrently, observed max={observed}"
+        );
+        assert!(
+            observed <= MAX_WAVE_CONCURRENCY,
+            "expected wave concurrency <= {MAX_WAVE_CONCURRENCY}, observed max={observed}"
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+        let cards = kanban_repo
+            .list(KanbanCardFilter {
+                limit: 10,
+                ..KanbanCardFilter::default()
+            })
+            .await
+            .expect("cards");
+        assert_eq!(cards.items.len(), 1);
+        assert_eq!(cards.items[0].title, "Hasil 6 Cabang Paralel");
+    }
+
+    #[tokio::test]
+    async fn human_approval_gates_in_same_wave_stay_serialized_across_resume() {
+        let (wf_svc, _) = build_service(None);
+        let admin_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        let wf = wf_svc
+            .create_workflow(CreateWorkflowInput {
+                name: "Serialized Approval Wave".to_string(),
+                description: String::new(),
+                is_active: true,
+                graph: WorkflowGraph {
+                    nodes: vec![
+                        mk_node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                        mk_node(
+                            "a_sync",
+                            WorkflowNodeKind::KnowledgeConsistencySync,
+                            json!({}),
+                        ),
+                        mk_node(
+                            "g1",
+                            WorkflowNodeKind::HumanApprovalGate,
+                            json!({ "title": "Gate Pertama" }),
+                        ),
+                        mk_node(
+                            "g2",
+                            WorkflowNodeKind::HumanApprovalGate,
+                            json!({ "title": "Gate Kedua" }),
+                        ),
+                    ],
+                    edges: vec![
+                        mk_edge("e1", "t1", "a_sync", EdgeBranch::Always),
+                        mk_edge("e2", "t1", "g1", EdgeBranch::Always),
+                        mk_edge("e3", "t1", "g2", EdgeBranch::Always),
+                    ],
+                },
+                actor_user_id: admin_id,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("create wf");
+
+        let first = wf_svc
+            .trigger_run(TriggerWorkflowRunInput {
+                workflow_id: wf.workflow_id,
+                trigger_source: WorkflowTriggerSource::ManualAdmin,
+                triggered_by: Some(admin_id),
+                durable_job_id: None,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("run");
+        assert_eq!(first.run.status, WorkflowRunStatus::WaitingApproval);
+        assert_eq!(first.run.paused_node_id.as_deref(), Some("g1"));
+        assert!(first
+            .node_runs
+            .iter()
+            .any(|nr| nr.node_id == "a_sync" && nr.status == WorkflowNodeStatus::Completed));
+        assert!(!first.node_runs.iter().any(|nr| nr.node_id == "g2"));
+
+        let second = wf_svc
+            .resume_run(ResumeWorkflowRunInput {
+                run_id: first.run.run_id,
+                expected_node_id: Some("g1".to_string()),
+                decision: crate::kanban::WorkflowResumeDecision::Approve,
+                review_note: Some("OK 1".to_string()),
+                actor_user_id: admin_id,
+                request_id: None,
+                now: Utc::now(),
+            })
+            .await
+            .expect("resume g1");
+        assert_eq!(second.run.status, WorkflowRunStatus::WaitingApproval);
+        assert_eq!(second.run.paused_node_id.as_deref(), Some("g2"));
+
+        let third = wf_svc
+            .resume_run(ResumeWorkflowRunInput {
+                run_id: first.run.run_id,
+                expected_node_id: Some("g2".to_string()),
+                decision: crate::kanban::WorkflowResumeDecision::Approve,
+                review_note: Some("OK 2".to_string()),
+                actor_user_id: admin_id,
+                request_id: None,
+                now: Utc::now(),
+            })
+            .await
+            .expect("resume g2");
+        assert_eq!(third.run.status, WorkflowRunStatus::Completed);
+    }
+
+    struct FixedReplyModel {
+        reply: String,
+    }
+
+    #[async_trait::async_trait]
+    impl TriageModelClient for FixedReplyModel {
+        fn provider_id(&self) -> &'static str {
+            "fixed-reply-model"
+        }
+
+        async fn health(&self) -> Result<(), TriageError> {
+            Ok(())
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, TriageError> {
+            Ok(CompletionResponse {
+                provider_id: "fixed-reply-model".to_string(),
+                content: self.reply.clone(),
+                estimated_tokens: 16,
+                usage: None,
+                fallbacks: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn local_ai_summarize_strips_think_blocks_and_blocks_direct_execution_claims() {
+        let admin_id = Uuid::new_v4();
+        let now = Utc::now();
+
+        // 1. <think> block is stripped cleanly before output
+        let (wf_ok, _) = build_service(Some(Arc::new(FixedReplyModel {
+            reply: "<think>internal chain</think>Ringkasan manual sesuai SOP.".to_string(),
+        })));
+        let wf = wf_ok
+            .create_workflow(CreateWorkflowInput {
+                name: "Think Strip Test".to_string(),
+                description: String::new(),
+                is_active: true,
+                graph: WorkflowGraph {
+                    nodes: vec![
+                        mk_node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                        mk_node(
+                            "ai1",
+                            WorkflowNodeKind::LocalAiSummarize,
+                            json!({
+                                "source_node_id": "t1",
+                                "instruction": "Ringkas",
+                                "max_tokens": 128
+                            }),
+                        ),
+                    ],
+                    edges: vec![mk_edge("e1", "t1", "ai1", EdgeBranch::Always)],
+                },
+                actor_user_id: admin_id,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("wf");
+        let detail = wf_ok
+            .trigger_run(TriggerWorkflowRunInput {
+                workflow_id: wf.workflow_id,
+                trigger_source: WorkflowTriggerSource::ManualAdmin,
+                triggered_by: Some(admin_id),
+                durable_job_id: None,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("run");
+        assert_eq!(detail.run.status, WorkflowRunStatus::Completed);
+        let ai_nr = detail
+            .node_runs
+            .iter()
+            .find(|n| n.node_id == "ai1")
+            .expect("ai1");
+        assert_eq!(ai_nr.output_json["summary"], "Ringkasan manual sesuai SOP.");
+
+        // 2. Direct DB/SSH execution claim fails closed (Zero-DB ADR-002)
+        let (wf_bad, _) = build_service(Some(Arc::new(FixedReplyModel {
+            reply: "Saya sudah menjalankan query UPDATE di database Oracle produksi.".to_string(),
+        })));
+        let wf2 = wf_bad
+            .create_workflow(CreateWorkflowInput {
+                name: "Zero DB Claim Block".to_string(),
+                description: String::new(),
+                is_active: true,
+                graph: WorkflowGraph {
+                    nodes: vec![
+                        mk_node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                        mk_node(
+                            "ai1",
+                            WorkflowNodeKind::LocalAiSummarize,
+                            json!({
+                                "source_node_id": "t1",
+                                "instruction": "Ringkas",
+                                "max_tokens": 128
+                            }),
+                        ),
+                    ],
+                    edges: vec![mk_edge("e1", "t1", "ai1", EdgeBranch::Always)],
+                },
+                actor_user_id: admin_id,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("wf2");
+        let bad_detail = wf_bad
+            .trigger_run(TriggerWorkflowRunInput {
+                workflow_id: wf2.workflow_id,
+                trigger_source: WorkflowTriggerSource::ManualAdmin,
+                triggered_by: Some(admin_id),
+                durable_job_id: None,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("run bad");
+        assert_eq!(bad_detail.run.status, WorkflowRunStatus::Failed);
+        assert_eq!(
+            bad_detail.run.error_code.as_deref(),
+            Some("TOOL_VALIDATION_FAILED")
+        );
+
+        // 3. All-<think> response (empty after stripping) fails closed with ModelUnavailable
+        let (wf_empty, _) = build_service(Some(Arc::new(FixedReplyModel {
+            reply: "<think>only internal reasoning</think>   ".to_string(),
+        })));
+        let wf3 = wf_empty
+            .create_workflow(CreateWorkflowInput {
+                name: "Empty After Think Strip".to_string(),
+                description: String::new(),
+                is_active: true,
+                graph: WorkflowGraph {
+                    nodes: vec![
+                        mk_node("t1", WorkflowNodeKind::ManualTrigger, json!({})),
+                        mk_node(
+                            "ai1",
+                            WorkflowNodeKind::LocalAiSummarize,
+                            json!({
+                                "source_node_id": "t1",
+                                "instruction": "Ringkas",
+                                "max_tokens": 128
+                            }),
+                        ),
+                    ],
+                    edges: vec![mk_edge("e1", "t1", "ai1", EdgeBranch::Always)],
+                },
+                actor_user_id: admin_id,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("wf3");
+        let empty_detail = wf_empty
+            .trigger_run(TriggerWorkflowRunInput {
+                workflow_id: wf3.workflow_id,
+                trigger_source: WorkflowTriggerSource::ManualAdmin,
+                triggered_by: Some(admin_id),
+                durable_job_id: None,
+                request_id: None,
+                now,
+            })
+            .await
+            .expect("run empty");
+        assert_eq!(empty_detail.run.status, WorkflowRunStatus::Failed);
+        assert_eq!(
+            empty_detail.run.error_code.as_deref(),
+            Some("MODEL_UNAVAILABLE")
+        );
+    }
 }

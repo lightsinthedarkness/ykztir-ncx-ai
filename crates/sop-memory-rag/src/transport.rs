@@ -95,6 +95,8 @@ pub struct PointFilter {
     pub segments_in: Option<Vec<SopSegment>>,
     pub source_type: Option<SourceType>,
     pub strict_tokens_any: Option<Vec<String>>,
+    /// Exact `chunk_index` allow-list filter (`MatchValue::Integers`) for bounded adjacent-chunk reads.
+    pub chunk_indices_in: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +181,17 @@ pub trait QdrantTransport: Send + Sync {
         collection: &str,
         legs: Vec<QueryLeg>,
     ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError>;
+
+    /// Bounded payload scroll used by optional adjacent-chunk context expansion.
+    /// Defaults to an empty result so lightweight test mocks need not implement scrolling.
+    async fn scroll_chunks(
+        &self,
+        _collection: &str,
+        _filter: &PointFilter,
+        _limit: u32,
+    ) -> Result<Vec<ChunkPayload>, SopMemoryError> {
+        Ok(Vec::new())
+    }
 }
 
 pub fn segment_as_keyword(seg: SopSegment) -> &'static str {
@@ -260,6 +273,24 @@ fn range_lt(field: &str, upper_exclusive: u32) -> Condition {
     }
 }
 
+fn match_integers(field: &str, values: &[usize]) -> Condition {
+    let integers: Vec<i64> = values
+        .iter()
+        .map(|&v| i64::try_from(v).unwrap_or(i64::MAX))
+        .collect();
+    Condition {
+        condition_one_of: Some(ConditionOneOf::Field(FieldCondition {
+            key: field.to_string(),
+            r#match: Some(Match {
+                match_value: Some(MatchValue::Integers(
+                    qdrant_client::qdrant::RepeatedIntegers { integers },
+                )),
+            }),
+            ..Default::default()
+        })),
+    }
+}
+
 pub fn build_qdrant_filter(filter: &PointFilter) -> Filter {
     let mut must = Vec::new();
     let mut must_not = Vec::new();
@@ -297,6 +328,11 @@ pub fn build_qdrant_filter(filter: &PointFilter) -> Filter {
     }
     if let Some(tokens) = &filter.strict_tokens_any {
         must.push(match_keywords("strict_tokens", tokens.clone()));
+    }
+    if let Some(indices) = &filter.chunk_indices_in {
+        if !indices.is_empty() {
+            must.push(match_integers("chunk_index", indices));
+        }
     }
 
     Filter {
@@ -835,6 +871,44 @@ impl QdrantTransport for QdrantGrpcTransport {
         }
         Ok(out)
     }
+
+    async fn scroll_chunks(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+        limit: u32,
+    ) -> Result<Vec<ChunkPayload>, SopMemoryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let resp = tokio::time::timeout(
+            self.query_timeout,
+            self.client.scroll(
+                ScrollPointsBuilder::new(collection)
+                    .filter(build_qdrant_filter(filter))
+                    .limit(limit.min(32))
+                    .with_payload(true),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                "Qdrant scroll_chunks timed out",
+            )
+        })?
+        .map_err(|e| {
+            SopMemoryError::new(
+                SopMemoryErrorCode::QdrantUnavailable,
+                format!("Qdrant scroll_chunks failed: {e}"),
+            )
+        })?;
+        let mut out = Vec::with_capacity(resp.result.len());
+        for pt in resp.result {
+            out.push(qdrant_to_chunk_payload(pt.payload)?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -921,9 +995,10 @@ mod tests {
             segments_in: Some(vec![SopSegment::Ebis, SopSegment::General]),
             source_type: Some(SourceType::Sop),
             strict_tokens_any: Some(vec!["ora-01017".to_string()]),
+            chunk_indices_in: Some(vec![3, 29]),
         };
         let qf = build_qdrant_filter(&filter);
-        assert_eq!(qf.must.len(), 7);
+        assert_eq!(qf.must.len(), 8);
         assert_eq!(qf.must_not.len(), 2);
 
         let bm25 = build_qdrant_query_leg(
@@ -1315,12 +1390,25 @@ mod tests {
                         },
                         QueryLeg::Bm25 {
                             text: "ORA-01017".to_string(),
-                            filter,
+                            filter: filter.clone(),
                             limit: 5,
                             return_dense_vector: true,
                         },
                     ],
                 )
+                .await
+                .unwrap_err()
+                .code,
+            SopMemoryErrorCode::QdrantUnavailable
+        );
+        assert!(transport
+            .scroll_chunks("sop_chunks_v1", &filter, 0)
+            .await
+            .expect("zero limit returns empty")
+            .is_empty());
+        assert_eq!(
+            transport
+                .scroll_chunks("sop_chunks_v1", &filter, 4)
                 .await
                 .unwrap_err()
                 .code,

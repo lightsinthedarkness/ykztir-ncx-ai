@@ -73,6 +73,8 @@ pub struct SessionRecord {
     pub turn_count: i32,
     pub hops: i32,
     pub ambiguous_confirmations: i32,
+    pub session_tokens: i64,
+    pub session_digest: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
@@ -120,6 +122,31 @@ pub struct StageAdvance {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Persisted cumulative token count and compacted `SessionDigest` JSONB for one session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionBudgetState {
+    pub session_tokens: i64,
+    pub session_digest: Option<Value>,
+}
+
+fn validate_budget(budget: &SessionBudgetState) -> Result<(), TriageError> {
+    if budget.session_tokens < 0 {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "session_tokens must be >= 0",
+        ));
+    }
+    if let Some(digest) = &budget.session_digest {
+        if !digest.is_object() {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "session_digest must be a JSON object when present",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// One persisted message returned by `list_messages`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredMessage {
@@ -149,11 +176,23 @@ pub trait SessionRepository: Send + Sync {
     async fn count_open(&self, user_id: Uuid) -> Result<i64, TriageError>;
     /// Applies the stage transition and appends the turn's messages in one unit of work.
     /// A duplicate user message for the same turn surfaces as `409 STAGE_CONFLICT`
-    /// (`reason = TURN_IN_FLIGHT`).
+    /// (`reason = TURN_IN_FLIGHT`). Preserves existing `session_tokens` and `session_digest`.
     async fn apply_turn(
         &self,
         session_id: Uuid,
         advance: &StageAdvance,
+        messages: &[NewMessage],
+    ) -> Result<(), TriageError> {
+        self.apply_turn_with_budget(session_id, advance, None, messages)
+            .await
+    }
+    /// Atomically applies the stage transition, optional cumulative session token/digest state,
+    /// and turn messages in one unit of work.
+    async fn apply_turn_with_budget(
+        &self,
+        session_id: Uuid,
+        advance: &StageAdvance,
+        budget: Option<&SessionBudgetState>,
         messages: &[NewMessage],
     ) -> Result<(), TriageError>;
     /// Sets `closed_at` once; returns `false` when the session was already closed.
@@ -224,6 +263,7 @@ impl SqlxSessionRepository {
             None => None,
         };
         let slots: Json<Value> = row.get("slots");
+        let session_digest: Option<Json<Value>> = row.get("session_digest");
         Ok(SessionRecord {
             session_id: row.get("session_id"),
             user_id: row.get("user_id"),
@@ -235,6 +275,8 @@ impl SqlxSessionRepository {
             turn_count: row.get("turn_count"),
             hops: row.get("hops"),
             ambiguous_confirmations: row.get("ambiguous_confirmations"),
+            session_tokens: row.get("session_tokens"),
+            session_digest: session_digest.map(|value| value.0),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
             closed_at: row.get("closed_at"),
@@ -297,7 +339,7 @@ impl SessionRepository for SqlxSessionRepository {
     }
 
     async fn load(&self, session_id: Uuid) -> Result<Option<SessionRecord>, TriageError> {
-        let row = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, ambiguous_confirmations, created_at, updated_at, closed_at FROM triage_sessions WHERE session_id = $1")
+        let row = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, ambiguous_confirmations, session_tokens, session_digest, created_at, updated_at, closed_at FROM triage_sessions WHERE session_id = $1")
         .bind(session_id)
         .fetch_optional(&self.pool)
         .await
@@ -320,13 +362,17 @@ impl SessionRepository for SqlxSessionRepository {
         Ok(row.get::<i64, _>("open_sessions"))
     }
 
-    async fn apply_turn(
+    async fn apply_turn_with_budget(
         &self,
         session_id: Uuid,
         advance: &StageAdvance,
+        budget: Option<&SessionBudgetState>,
         messages: &[NewMessage],
     ) -> Result<(), TriageError> {
         validate_stage(&advance.stage)?;
+        if let Some(budget) = budget {
+            validate_budget(budget)?;
+        }
         if messages.len() > MAX_MESSAGES_PER_TURN {
             return Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
@@ -375,24 +421,47 @@ impl SessionRepository for SqlxSessionRepository {
             })?;
         }
 
-        let updated = sqlx::query(
-            "UPDATE triage_sessions \
-             SET stage = $2, fast_path = $3, verdict_kind = $4, slots = $5, turn_count = $6, hops = $7, ambiguous_confirmations = $8, updated_at = $9 \
-             WHERE session_id = $1",
-        )
-        .bind(session_id)
-        .bind(&advance.stage)
-        .bind(advance.fast_path)
-        .bind(advance.verdict_kind.as_deref())
-        .bind(Json(&advance.slots))
-        .bind(advance.turn_count)
-        .bind(advance.hops)
-        .bind(advance.ambiguous_confirmations)
-        .bind(advance.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| map_db_error("advance session", err))?
-        .rows_affected();
+        let updated = if let Some(budget) = budget {
+            sqlx::query(
+                "UPDATE triage_sessions \
+                 SET stage = $2, fast_path = $3, verdict_kind = $4, slots = $5, turn_count = $6, hops = $7, ambiguous_confirmations = $8, updated_at = $9, session_tokens = $10, session_digest = $11 \
+                 WHERE session_id = $1",
+            )
+            .bind(session_id)
+            .bind(&advance.stage)
+            .bind(advance.fast_path)
+            .bind(advance.verdict_kind.as_deref())
+            .bind(Json(&advance.slots))
+            .bind(advance.turn_count)
+            .bind(advance.hops)
+            .bind(advance.ambiguous_confirmations)
+            .bind(advance.updated_at)
+            .bind(budget.session_tokens)
+            .bind(budget.session_digest.as_ref().map(Json))
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("advance session", err))?
+            .rows_affected()
+        } else {
+            sqlx::query(
+                "UPDATE triage_sessions \
+                 SET stage = $2, fast_path = $3, verdict_kind = $4, slots = $5, turn_count = $6, hops = $7, ambiguous_confirmations = $8, updated_at = $9 \
+                 WHERE session_id = $1",
+            )
+            .bind(session_id)
+            .bind(&advance.stage)
+            .bind(advance.fast_path)
+            .bind(advance.verdict_kind.as_deref())
+            .bind(Json(&advance.slots))
+            .bind(advance.turn_count)
+            .bind(advance.hops)
+            .bind(advance.ambiguous_confirmations)
+            .bind(advance.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_db_error("advance session", err))?
+            .rows_affected()
+        };
         if updated == 0 {
             return Err(TriageError::new(
                 TriageErrorCode::SessionNotFound,
@@ -602,6 +671,8 @@ impl SessionRepository for InMemorySessionRepository {
             turn_count: 0,
             hops: 0,
             ambiguous_confirmations: 0,
+            session_tokens: 0,
+            session_digest: None,
             created_at: session.created_at,
             updated_at: session.created_at,
             closed_at: None,
@@ -629,13 +700,17 @@ impl SessionRepository for InMemorySessionRepository {
             .count() as i64)
     }
 
-    async fn apply_turn(
+    async fn apply_turn_with_budget(
         &self,
         session_id: Uuid,
         advance: &StageAdvance,
+        budget: Option<&SessionBudgetState>,
         messages: &[NewMessage],
     ) -> Result<(), TriageError> {
         validate_stage(&advance.stage)?;
+        if let Some(budget) = budget {
+            validate_budget(budget)?;
+        }
         if messages.len() > MAX_MESSAGES_PER_TURN {
             return Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
@@ -684,6 +759,10 @@ impl SessionRepository for InMemorySessionRepository {
         session.turn_count = advance.turn_count;
         session.hops = advance.hops;
         session.ambiguous_confirmations = advance.ambiguous_confirmations;
+        if let Some(budget) = budget {
+            session.session_tokens = budget.session_tokens;
+            session.session_digest = budget.session_digest.clone();
+        }
         session.updated_at = advance.updated_at;
         stored.extend(messages.iter().cloned());
         Ok(())
@@ -809,5 +888,95 @@ impl SessionRepository for InMemorySessionRepository {
             None
         };
         Ok(Page::new(items, next_cursor))
+    }
+}
+
+#[cfg(test)]
+mod budget_persistence_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn in_memory_session_repository_persists_and_validates_budget_and_digest() {
+        let repo = InMemorySessionRepository::new();
+        let session_id = Uuid::new_v4();
+        let user_id = Uuid::new_v4();
+        let now = Utc::now();
+        repo.create(&NewSession {
+            session_id,
+            user_id,
+            segment: Some(SopSegment::Ebis),
+            created_at: now,
+        })
+        .await
+        .expect("create");
+
+        let created = repo.load(session_id).await.expect("load").expect("row");
+        assert_eq!(created.session_tokens, 0);
+        assert_eq!(created.session_digest, None);
+
+        let advance = StageAdvance {
+            stage: "CONFIRM".to_string(),
+            fast_path: false,
+            verdict_kind: None,
+            slots: json!({ "segment": "EBIS" }),
+            turn_count: 1,
+            hops: 0,
+            ambiguous_confirmations: 0,
+            updated_at: now,
+        };
+        let digest = json!({ "bullets": ["turn 1 (INTERVIEW): user - error ORA-00942"] });
+        repo.apply_turn_with_budget(
+            session_id,
+            &advance,
+            Some(&SessionBudgetState {
+                session_tokens: 1_234,
+                session_digest: Some(digest.clone()),
+            }),
+            &[],
+        )
+        .await
+        .expect("apply_turn_with_budget");
+
+        let loaded = repo.load(session_id).await.expect("load").expect("row");
+        assert_eq!(loaded.session_tokens, 1_234);
+        assert_eq!(loaded.session_digest, Some(digest.clone()));
+
+        // Calling apply_turn (budget = None) preserves existing session_tokens & session_digest.
+        repo.apply_turn(session_id, &advance, &[])
+            .await
+            .expect("apply_turn");
+        let preserved = repo.load(session_id).await.expect("load").expect("row");
+        assert_eq!(preserved.session_tokens, 1_234);
+        assert_eq!(preserved.session_digest, Some(digest));
+
+        // Negative session_tokens or non-object session_digest fail validation.
+        let neg_err = repo
+            .apply_turn_with_budget(
+                session_id,
+                &advance,
+                Some(&SessionBudgetState {
+                    session_tokens: -1,
+                    session_digest: None,
+                }),
+                &[],
+            )
+            .await
+            .expect_err("negative tokens");
+        assert_eq!(neg_err.code, TriageErrorCode::InvalidArgument);
+
+        let bad_digest = repo
+            .apply_turn_with_budget(
+                session_id,
+                &advance,
+                Some(&SessionBudgetState {
+                    session_tokens: 10,
+                    session_digest: Some(json!(["not-an-object"])),
+                }),
+                &[],
+            )
+            .await
+            .expect_err("non-object digest");
+        assert_eq!(bad_digest.code, TriageErrorCode::InvalidArgument);
     }
 }

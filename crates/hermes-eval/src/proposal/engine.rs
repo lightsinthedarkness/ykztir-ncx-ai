@@ -20,6 +20,8 @@ use crate::proposal::synthesizer::{
 };
 
 pub const MAX_DIFF_SUMMARY_CHARS: usize = 4_000;
+pub const MAX_REGRESSION_CASE_BYTES: usize = 8 * 1024;
+pub const REGRESSION_PROPOSAL_DIR: &str = "evals/golden_dataset/proposals";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposalCluster {
@@ -77,6 +79,64 @@ pub fn validate_branch_name(branch: &str) -> Result<(), TriageError> {
         ));
     }
     Ok(())
+}
+
+/// Derives the strictly allowlisted regression proposal YAML path from a validated Hermes branch name:
+/// `evals/golden_dataset/proposals/<proposal_slug>.yaml`.
+pub fn regression_proposal_path_for_branch(branch_name: &str) -> Result<String, TriageError> {
+    validate_branch_name(branch_name)?;
+    let slug = branch_name.strip_prefix("hermes/").ok_or_else(|| {
+        TriageError::new(
+            TriageErrorCode::ProposalTargetForbidden,
+            "branch_name must start with hermes/",
+        )
+    })?;
+    if slug.is_empty()
+        || slug.len() > 64
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(TriageError::new(
+            TriageErrorCode::ProposalTargetForbidden,
+            "invalid proposal slug derived from branch_name",
+        ));
+    }
+    Ok(format!("{REGRESSION_PROPOSAL_DIR}/{slug}.yaml"))
+}
+
+/// Validates and scrubs an anonymized regression case YAML candidate before committing it to an
+/// isolated proposal branch (zero secrets, zero literal IPs, bounded size).
+pub fn validate_regression_case_yaml(content: &str) -> Result<String, TriageError> {
+    if content.trim().is_empty() {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "regression_case_yaml must not be empty",
+        ));
+    }
+    if content.len() > MAX_REGRESSION_CASE_BYTES {
+        return Err(TriageError::new(
+            TriageErrorCode::PayloadTooLarge,
+            "regression_case_yaml exceeds 8 KiB limit",
+        ));
+    }
+    if content.bytes().any(|b| b == 0) {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "regression_case_yaml must not contain NUL bytes",
+        ));
+    }
+    let mut scrubbed = scrub_secrets(content);
+    if contains_forbidden_ip(&scrubbed) {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "regression_case_yaml contains a forbidden literal IP address",
+        ));
+    }
+    if !scrubbed.ends_with('\n') {
+        scrubbed.push('\n');
+    }
+    Ok(scrubbed)
 }
 
 fn compressed_ipv6_regex() -> &'static Regex {
@@ -777,5 +837,53 @@ mod tests {
         assert!(yaml.contains("<HOST_REDACTED>"));
         assert!(yaml.contains("\\\"OHS\\\""));
         assert!(yaml.contains("MATCH\\\\tanpa"));
+    }
+
+    #[test]
+    fn regression_proposal_path_and_yaml_validator_enforce_bounds_and_privacy() {
+        let path = regression_proposal_path_for_branch("hermes/skill-ebis-20261206-deadbeef")
+            .expect("valid path");
+        assert_eq!(
+            path,
+            "evals/golden_dataset/proposals/skill-ebis-20261206-deadbeef.yaml"
+        );
+        assert_eq!(
+            regression_proposal_path_for_branch("../soul.md")
+                .expect_err("bad branch")
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+
+        let clean = validate_regression_case_yaml(
+            "- id: \"NCX-HERMES-EBIS-20261206-deadbeef\"\n  notes: \"password=supersecret\"",
+        )
+        .expect("scrubbed");
+        assert!(!clean.contains("supersecret"));
+        assert!(clean.ends_with('\n'));
+
+        assert_eq!(
+            validate_regression_case_yaml("   ")
+                .expect_err("empty")
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_regression_case_yaml(&"a".repeat(MAX_REGRESSION_CASE_BYTES + 1))
+                .expect_err("too big")
+                .code,
+            TriageErrorCode::PayloadTooLarge
+        );
+        assert_eq!(
+            validate_regression_case_yaml("- user: \"cek server 192.168.10.22\"\n")
+                .expect_err("ipv4")
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_regression_case_yaml("- user: \"cek host fe80::1\"\n")
+                .expect_err("ipv6")
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
     }
 }

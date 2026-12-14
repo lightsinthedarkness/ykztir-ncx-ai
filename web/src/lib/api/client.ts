@@ -1,4 +1,6 @@
+import { registerAbort } from "../cleanup-registry";
 import { authFetch, parseErrorEnvelope } from "./auth-fetch";
+import { ApiError } from "./types";
 import type {
   AdminFeedbackResponse,
   ApprovalStatus,
@@ -15,6 +17,8 @@ import type {
   CloseSessionResponse,
   ConsistencyResponse,
   CreateKanbanCardRequest,
+  CreateKanbanChecklistItemRequest,
+  CreateKanbanCommentRequest,
   DocumentListResponse,
   DurableJobDto,
   DurableJobKind,
@@ -27,12 +31,18 @@ import type {
   GapStatus,
   HandoverResponse,
   UpdateKanbanCardRequest,
+  UpdateKanbanChecklistItemRequest,
   InvestigateKanbanCardResponse,
   KanbanCardDto,
   KanbanCardKind,
   KanbanCardListResponse,
+  KanbanChecklistItemDto,
+  KanbanChecklistListResponse,
   KanbanColumn,
+  KanbanCommentDto,
+  KanbanCommentListResponse,
   KanbanPriority,
+  KanbanUpdateEvent,
   MeResponse,
   MemoryHealthReportDto,
   MoveKanbanCardRequest,
@@ -61,6 +71,51 @@ import type {
   WorkflowRunListResponse,
   WorkflowRunStatus,
 } from "./types";
+
+export interface KanbanStreamHandlers {
+  onOpen?: () => void;
+  onUpdate: (event: KanbanUpdateEvent) => void;
+}
+
+function isKanbanUpdateEvent(value: unknown): value is KanbanUpdateEvent {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec["event_kind"] === "string" &&
+    typeof rec["card_id"] === "string" &&
+    typeof rec["column_status"] === "string" &&
+    typeof rec["at"] === "string"
+  );
+}
+
+function dispatchKanbanSseFrame(rawEvent: string, handlers: KanbanStreamHandlers): void {
+  let name = "message";
+  const data: string[] = [];
+  for (const line of rawEvent.split("\n")) {
+    if (line.startsWith(":")) {
+      continue;
+    }
+    if (line.startsWith("event:")) {
+      name = line.slice(6).trim();
+    } else if (line.startsWith("data:")) {
+      data.push(line.slice(5).replace(/^ /, ""));
+    }
+  }
+  if (name !== "kanban_update" || data.length === 0) {
+    return;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(data.join("\n"));
+  } catch {
+    return;
+  }
+  if (isKanbanUpdateEvent(payload)) {
+    handlers.onUpdate(payload);
+  }
+}
 
 type QueryValue = string | number | boolean | undefined;
 
@@ -603,6 +658,146 @@ export const api = {
       "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/archive",
       { method: "POST", headers: { Accept: "application/json" } },
     );
+  },
+
+  listKanbanComments(cardId: string): Promise<KanbanCommentListResponse> {
+    return requestJson<KanbanCommentListResponse>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/comments",
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  createKanbanComment(
+    cardId: string,
+    payload: CreateKanbanCommentRequest,
+  ): Promise<KanbanCommentDto> {
+    return requestJson<KanbanCommentDto>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/comments",
+      jsonInit("POST", payload),
+    );
+  },
+
+  listKanbanChecklist(cardId: string): Promise<KanbanChecklistListResponse> {
+    return requestJson<KanbanChecklistListResponse>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/checklist",
+      { headers: { Accept: "application/json" } },
+    );
+  },
+
+  createKanbanChecklistItem(
+    cardId: string,
+    payload: CreateKanbanChecklistItemRequest,
+  ): Promise<KanbanChecklistItemDto> {
+    return requestJson<KanbanChecklistItemDto>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/checklist",
+      jsonInit("POST", payload),
+    );
+  },
+
+  updateKanbanChecklistItem(
+    cardId: string,
+    itemId: string,
+    payload: UpdateKanbanChecklistItemRequest,
+  ): Promise<KanbanChecklistItemDto> {
+    return requestJson<KanbanChecklistItemDto>(
+      "/api/v1/admin/kanban/cards/" +
+        encodeURIComponent(cardId) +
+        "/checklist/" +
+        encodeURIComponent(itemId),
+      jsonInit("PATCH", payload),
+    );
+  },
+
+  async deleteKanbanChecklistItem(cardId: string, itemId: string): Promise<void> {
+    const response = await authFetch(
+      "/api/v1/admin/kanban/cards/" +
+        encodeURIComponent(cardId) +
+        "/checklist/" +
+        encodeURIComponent(itemId),
+      { method: "DELETE", headers: { Accept: "application/json" } },
+    );
+    if (!response.ok) {
+      throw await parseErrorEnvelope(response);
+    }
+    await response.body?.cancel().catch(() => undefined);
+  },
+
+  /**
+   * Authenticated fetch-based SSE reader for `/api/v1/admin/kanban/events`.
+   * Sends the bearer token via `Authorization` header (never in URL query params)
+   * and registers with `cleanup-registry` so logout/revocation aborts immediately.
+   */
+  async streamKanbanEvents(
+    handlers: KanbanStreamHandlers,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const controller = new AbortController();
+    if (options.signal?.aborted === true) {
+      controller.abort();
+    }
+    const unregister = registerAbort(controller);
+    const forwardAbort = () => {
+      controller.abort();
+    };
+    options.signal?.addEventListener("abort", forwardAbort, { once: true });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      if (controller.signal.aborted) {
+        throw new DOMException("the stream was aborted before it started", "AbortError");
+      }
+      const response = await authFetch("/api/v1/admin/kanban/events", {
+        method: "GET",
+        headers: { Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw await parseErrorEnvelope(response);
+      }
+      const stream = response.body;
+      if (stream === null) {
+        throw new ApiError({
+          status: 0,
+          code: "INTERNAL",
+          message: "this browser cannot stream responses",
+        });
+      }
+      handlers.onOpen?.();
+      reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (controller.signal.aborted) {
+          await reader.cancel().catch(() => undefined);
+          return;
+        }
+        if (chunk.done) {
+          buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+          if (buffer.trim().length > 0) {
+            dispatchKanbanSseFrame(buffer, handlers);
+          }
+          return;
+        }
+        buffer = (buffer + decoder.decode(chunk.value, { stream: true })).replace(/\r\n/g, "\n");
+        let separator = buffer.indexOf("\n\n");
+        while (separator >= 0) {
+          const rawEvent = buffer.slice(0, separator);
+          buffer = buffer.slice(separator + 2);
+          dispatchKanbanSseFrame(rawEvent, handlers);
+          separator = buffer.indexOf("\n\n");
+        }
+      }
+    } finally {
+      options.signal?.removeEventListener("abort", forwardAbort);
+      if (reader !== null) {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Best-effort lock release when stream is already cancelled/closed.
+        }
+      }
+      unregister();
+    }
   },
 };
 

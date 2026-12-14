@@ -755,4 +755,150 @@ describe("TriageWorkspacePage", () => {
     expect(alert.textContent).toContain("INTERNAL");
     expect(alert.textContent).toContain("req-close-err");
   });
+
+  it("renders SSE suggestions chips after a turn and sends follow-up in 1 click", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByRole("list", { name: "Slot terisi" });
+
+    streamMock
+      .mockImplementationOnce(async (_id, _body, handlers) => {
+        handlers.onStage?.({ stage: "CONFIRM", previous_stage: "ANALYZE", fast_path: false, turn_index: 2 });
+        handlers.onToken?.({ delta: "Langkah cek Quote EBIS." });
+        handlers.onCitations?.({ status: "matched", hits: [hit] });
+        handlers.onSuggestions?.({
+          items: ["Cek status Order AO di Siebel?", "Periksa log error OHS?"],
+        });
+        handlers.onDone?.({
+          request_id: "r-sug-1",
+          trace_id: null,
+          stage: "CONFIRM",
+          verdict_kind: "grounded",
+          audit_seq: null,
+          partial: false,
+        });
+        return { sawDone: true };
+      })
+      .mockImplementationOnce(async (_id, _body, handlers) => {
+        handlers.onStage?.({ stage: "VERDICT", previous_stage: "CONFIRM", fast_path: false, turn_index: 3 });
+        handlers.onToken?.({ delta: "Order AO selesai diverifikasi." });
+        handlers.onDone?.({
+          request_id: "r-sug-2",
+          trace_id: null,
+          stage: "VERDICT",
+          verdict_kind: "grounded",
+          audit_seq: null,
+          partial: false,
+        });
+        return { sawDone: true };
+      });
+
+    await sendMessage("Cara buat Quote EBIS");
+    const chip = await screen.findByRole("button", { name: "Cek status Order AO di Siebel?" });
+    expect(screen.getByLabelText("Ringkasan tahap dan slot").getAttribute("data-stage")).toBe("CONFIRM");
+
+    fireEvent.click(chip);
+    await screen.findByText("Order AO selesai diverifikasi.");
+    expect(streamMock).toHaveBeenNthCalledWith(
+      2,
+      SESSION_ID,
+      { content: "Cek status Order AO di Siebel?" },
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(screen.queryByRole("button", { name: "Cek status Order AO di Siebel?" })).toBeNull();
+    expect(screen.getByLabelText("Ringkasan tahap dan slot").getAttribute("data-stage")).toBe("VERDICT");
+  });
+
+  it("replaces streamed assistant draft on REPLY_SANITIZED notice without leaking raw reply into banner", async () => {
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByLabelText("Pesan triage");
+
+    streamMock
+      .mockImplementationOnce(async (_id, _body, handlers) => {
+        handlers.onStage?.({ stage: "CONFIRM", previous_stage: "ANALYZE", fast_path: false, turn_index: 2 });
+        handlers.onToken?.({ delta: "DRAFT UNSANITIZED LEAK" });
+        handlers.onNotice?.({
+          code: "REPLY_SANITIZED",
+          message: "Jawaban aman sesuai SOP (advisory-only).",
+        });
+        handlers.onDone?.({
+          request_id: "r-san-1",
+          trace_id: null,
+          stage: "CONFIRM",
+          verdict_kind: "grounded",
+          audit_seq: null,
+          partial: false,
+        });
+        return { sawDone: true };
+      })
+      .mockImplementationOnce(async (_id, _body, handlers) => {
+        handlers.onStage?.({ stage: "VERDICT", previous_stage: "CONFIRM", fast_path: false, turn_index: 3 });
+        // REPLY_SANITIZED arriving before any token event also creates the sanitized message cleanly.
+        handlers.onNotice?.({
+          code: "REPLY_SANITIZED",
+          message: "Jawaban aman tanpa token awal.",
+        });
+        handlers.onDone?.({
+          request_id: "r-san-2",
+          trace_id: null,
+          stage: "VERDICT",
+          verdict_kind: "grounded",
+          audit_seq: null,
+          partial: false,
+        });
+        return { sawDone: true };
+      });
+
+    await sendMessage("uji sanitasi");
+    expect(await screen.findByText("Jawaban aman sesuai SOP (advisory-only).")).toBeTruthy();
+    expect(screen.queryByText("DRAFT UNSANITIZED LEAK")).toBeNull();
+    expect(
+      screen.getByText(/Jawaban disanitasi: Jawaban disesuaikan agar sesuai kebijakan keamanan/),
+    ).toBeTruthy();
+
+    await sendMessage("uji sanitasi tanpa token");
+    expect(await screen.findByText("Jawaban aman tanpa token awal.")).toBeTruthy();
+  });
+
+  it("supports / shortcut to focus composer and Escape to close PasteLogDrawer", async () => {
+    renderAt("/triage");
+    const welcomePrompt = await screen.findByLabelText("Tanya SOP atau tulis gejala");
+    expect(document.activeElement).not.toBe(welcomePrompt);
+
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(document.activeElement).toBe(welcomePrompt);
+    cleanup();
+
+    renderAt("/triage/" + SESSION_ID);
+    const composer = await screen.findByLabelText("Pesan triage");
+    expect(document.activeElement).not.toBe(composer);
+
+    // Pressing / with modifier key does not focus composer.
+    fireEvent.keyDown(document.body, { key: "/", ctrlKey: true });
+    expect(document.activeElement).not.toBe(composer);
+
+    // Pressing / when not focused on an input focuses the chat composer.
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(document.activeElement).toBe(composer);
+
+    // Pressing / while a modal dialog is open does not steal focus back to composer.
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    composer.blur();
+    fireEvent.keyDown(document.body, { key: "/" });
+    expect(document.activeElement).not.toBe(composer);
+    document.body.removeChild(modal);
+
+    // Open PasteLogDrawer, focus its textarea, verify / does NOT steal focus, and Escape closes drawer.
+    fireEvent.click(screen.getByRole("button", { name: "Buka Paste Log" }));
+    const pasteArea = screen.getByLabelText("Paste log");
+    pasteArea.focus();
+    fireEvent.keyDown(pasteArea, { key: "/" });
+    expect(document.activeElement).toBe(pasteArea);
+
+    fireEvent.keyDown(pasteArea, { key: "Escape" });
+    expect(screen.queryByLabelText("Paste log")).toBeNull();
+  });
 });

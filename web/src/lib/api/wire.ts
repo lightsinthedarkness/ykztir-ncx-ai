@@ -62,6 +62,16 @@ export const KANBAN_CARD_KINDS = [
   "dead_letter",
   "manual",
 ] as const;
+export const KANBAN_COMMENT_AUTHOR_KINDS = ["human", "ai", "system"] as const;
+export const KANBAN_EVENT_KINDS = [
+  "card_created",
+  "card_updated",
+  "card_moved",
+  "card_archived",
+  "card_investigated",
+  "comment_added",
+  "checklist_updated",
+] as const;
 export const WORKFLOW_NODE_KINDS = [
   "manual_trigger",
   "schedule_trigger",
@@ -75,7 +85,7 @@ export const WORKFLOW_NODE_KINDS = [
   "create_kanban_card",
   "internal_webhook",
 ] as const;
-export const WORKFLOW_EDGE_BRANCHES = ["always", "true", "false"] as const;
+export const WORKFLOW_EDGE_BRANCHES = ["always", "true", "false", "on_error"] as const;
 export const WORKFLOW_RUN_STATUSES = [
   "queued",
   "running",
@@ -160,6 +170,8 @@ export type DurableJobStatus = (typeof DURABLE_JOB_STATUSES)[number];
 export type KanbanColumn = (typeof KANBAN_COLUMNS)[number];
 export type KanbanPriority = (typeof KANBAN_PRIORITIES)[number];
 export type KanbanCardKind = (typeof KANBAN_CARD_KINDS)[number];
+export type KanbanCommentAuthorKind = (typeof KANBAN_COMMENT_AUTHOR_KINDS)[number];
+export type KanbanEventKind = (typeof KANBAN_EVENT_KINDS)[number];
 export type WorkflowNodeKind = (typeof WORKFLOW_NODE_KINDS)[number];
 export type WorkflowEdgeBranch = (typeof WORKFLOW_EDGE_BRANCHES)[number];
 export type WorkflowRunStatus = (typeof WORKFLOW_RUN_STATUSES)[number];

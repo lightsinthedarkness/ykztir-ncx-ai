@@ -21,10 +21,11 @@ use crate::db::repositories::documents::DocumentRepository;
 use crate::db::repositories::gaps::GapRepository;
 use crate::db::repositories::sessions::SessionRepository;
 use crate::error::{TriageError, TriageErrorCode};
+use crate::kanban::{InMemoryKanbanRepository, KanbanRepository};
 use crate::mcp::tools::{
-    asset_metadata, document_list, handover_note_generate, sop_gap_record, sop_search,
-    temporal_provenance_query, AssetMetadataArgs, DocumentListArgs, HandoverArgs, SopGapArgs,
-    SopSearchArgs, TemporalProvenanceArgs,
+    asset_metadata, document_list, handover_note_generate, kanban_card_lookup, sop_gap_record,
+    sop_search, temporal_provenance_query, AssetMetadataArgs, DocumentListArgs, HandoverArgs,
+    KanbanCardLookupArgs, SopGapArgs, SopSearchArgs, TemporalProvenanceArgs,
 };
 use crate::mcp::McpPrincipal;
 use crate::memory::{InMemoryTemporalMemoryRepository, TemporalMemoryService};
@@ -36,15 +37,17 @@ pub const TOOL_HANDOVER_NOTE_GENERATE: &str = "handover_note_generate";
 pub const TOOL_DOCUMENT_LIST: &str = "document_list";
 pub const TOOL_ASSET_METADATA: &str = "asset_metadata";
 pub const TOOL_TEMPORAL_PROVENANCE: &str = "temporal_provenance_query";
+pub const TOOL_KANBAN_CARD_LOOKUP: &str = "kanban_card_lookup";
 
-/// Exactly six non-DB tools; there is no shell, Oracle or SSH tool (ADR-002).
-pub const TOOL_WHITELIST: [&str; 6] = [
+/// Exactly seven non-DB tools; there is no shell, Oracle or SSH tool (ADR-002).
+pub const TOOL_WHITELIST: [&str; 7] = [
     TOOL_SOP_SEARCH,
     TOOL_SOP_GAP_RECORD,
     TOOL_HANDOVER_NOTE_GENERATE,
     TOOL_DOCUMENT_LIST,
     TOOL_ASSET_METADATA,
     TOOL_TEMPORAL_PROVENANCE,
+    TOOL_KANBAN_CARD_LOOKUP,
 ];
 
 pub const MIN_RESULT_BYTES: usize = 1_024;
@@ -63,6 +66,7 @@ pub struct ToolContext<'a> {
     pub documents: &'a Arc<dyn DocumentRepository>,
     pub assets: &'a Arc<dyn AssetRepository>,
     pub temporal_memory: &'a Arc<TemporalMemoryService>,
+    pub kanban: &'a Arc<dyn KanbanRepository>,
     pub now: DateTime<Utc>,
 }
 
@@ -81,6 +85,7 @@ pub struct ToolRegistry {
     documents: Arc<dyn DocumentRepository>,
     assets: Arc<dyn AssetRepository>,
     temporal_memory: Arc<TemporalMemoryService>,
+    kanban: Arc<dyn KanbanRepository>,
     receipts: Mutex<ReceiptChain>,
     max_result_bytes: usize,
 }
@@ -106,6 +111,7 @@ impl ToolRegistry {
             audit.clone(),
             None,
         ));
+        let kanban: Arc<dyn KanbanRepository> = Arc::new(InMemoryKanbanRepository::new());
         Ok(Self {
             retrieval,
             gaps,
@@ -113,6 +119,7 @@ impl ToolRegistry {
             documents,
             assets,
             temporal_memory,
+            kanban,
             receipts: Mutex::new(ReceiptChain::new(audit)),
             max_result_bytes,
         })
@@ -120,6 +127,11 @@ impl ToolRegistry {
 
     pub fn with_temporal_memory(mut self, temporal_memory: Arc<TemporalMemoryService>) -> Self {
         self.temporal_memory = temporal_memory;
+        self
+    }
+
+    pub fn with_kanban(mut self, kanban: Arc<dyn KanbanRepository>) -> Self {
+        self.kanban = kanban;
         self
     }
 
@@ -159,6 +171,11 @@ impl ToolRegistry {
                 TOOL_TEMPORAL_PROVENANCE,
                 "Query bi-temporal SOP version history and provenance facts (RBAC-filtered, read-only, non-DB).",
                 schema_object(serde_json::to_value(schemars::schema_for!(TemporalProvenanceArgs)).unwrap_or(Value::Null)),
+            ),
+            tool_definition(
+                TOOL_KANBAN_CARD_LOOKUP,
+                "Read-only lookup of active Operations Kanban cards (admin_sop only, advisory-only, non-DB).",
+                schema_object(serde_json::to_value(schemars::schema_for!(KanbanCardLookupArgs)).unwrap_or(Value::Null)),
             ),
         ]
     }
@@ -335,6 +352,7 @@ impl ToolRegistry {
             documents: &self.documents,
             assets: &self.assets,
             temporal_memory: &self.temporal_memory,
+            kanban: &self.kanban,
             now,
         };
         match name {
@@ -347,6 +365,9 @@ impl ToolRegistry {
             TOOL_ASSET_METADATA => asset_metadata(&context, parse_arguments(arguments)?).await,
             TOOL_TEMPORAL_PROVENANCE => {
                 temporal_provenance_query(&context, parse_arguments(arguments)?).await
+            }
+            TOOL_KANBAN_CARD_LOOKUP => {
+                kanban_card_lookup(&context, parse_arguments(arguments)?).await
             }
             _ => Err(TriageError::new(
                 TriageErrorCode::ToolNotAllowed,

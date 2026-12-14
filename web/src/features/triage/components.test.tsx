@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatComposer } from "./ChatComposer";
 import { GuidedEmptyState } from "./GuidedEmptyState";
@@ -23,10 +23,12 @@ const summary = (over: Partial<SessionSummaryDto> = {}): SessionSummaryDto => ({
 });
 
 describe("StageProgressBar", () => {
-  it("marks the current stage and shows fast path plus verdict badge", () => {
+  it("marks the current stage, completed steps, hint, and shows fast path plus verdict badge", () => {
     render(<StageProgressBar stage="CONFIRM" fastPath verdictKind="grounded" />);
     const current = screen.getByText("Konfirmasi").closest("li");
     expect(current?.getAttribute("aria-current")).toBe("step");
+    expect(screen.getAllByText("✓")).toHaveLength(2);
+    expect(screen.getByText(/Konfirmasi kecocokan langkah SOP/)).toBeTruthy();
     expect(screen.getByText("Fast Path")).toBeTruthy();
     expect(screen.getByText("Bersitasi SOP")).toBeTruthy();
   });
@@ -82,6 +84,14 @@ describe("ChatComposer", () => {
     expect(onSend).not.toHaveBeenCalled();
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith("gejala");
+
+    fireEvent.change(textarea, { target: { value: "gejala ctrl" } });
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    expect(onSend).toHaveBeenCalledWith("gejala ctrl");
+
+    fireEvent.change(textarea, { target: { value: "gejala meta" } });
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    expect(onSend).toHaveBeenCalledWith("gejala meta");
   });
 
   it("refuses an empty message and blocks over-limit input", () => {
@@ -152,6 +162,29 @@ describe("PasteLogDrawer", () => {
     render(<PasteLogDrawer {...base} open={false} />);
     expect(screen.getByRole("button", { name: "Buka Paste Log" })).toBeTruthy();
     expect(screen.queryByLabelText("Paste log")).toBeNull();
+  });
+
+  it("closes on Escape and restores focus unless a modal dialog is open on top", () => {
+    const onClose = vi.fn();
+    render(
+      <div>
+        <PasteLogDrawer {...base} open onClose={onClose} />
+        <div role="dialog" aria-modal="true" aria-label="Top modal" />
+      </div>,
+    );
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
+    cleanup();
+    render(<PasteLogDrawer {...base} open onClose={onClose} />);
+    const pasteArea = screen.getByLabelText("Paste log");
+    pasteArea.focus();
+    fireEvent.keyDown(pasteArea, { key: "a" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(pasteArea, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Tutup Paste Log" }));
   });
 });
 
@@ -416,6 +449,133 @@ describe("MessageList", () => {
       />,
     );
     expect(screen.getByRole("alert").textContent).toBe("Konflik tahap: x");
+
+    rerender(
+      <MessageList
+        messages={[]}
+        notices={[{ code: "REPLY_SANITIZED", message: "disesuaikan" }]}
+        failure={{ code: "SESSION_TOKEN_BUDGET_EXHAUSTED", message: "budget habis" }}
+        partial={false}
+        streaming={false}
+        citations={null}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("Batas token sesi tercapai");
+    expect(screen.getByText(/Jawaban disanitasi: disesuaikan/)).toBeTruthy();
+  });
+
+  it("copies assistant answers with Tersalin feedback and hides Copy on streaming drafts", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      const { rerender, unmount } = render(
+        <MessageList
+          messages={[
+            message({ turn_index: 1, role: "user", content: "Cek OHS" }),
+            message({ turn_index: 1, role: "assistant", content: "Langkah **restart OHS**", persisted: false }),
+          ]}
+          notices={[]}
+          failure={null}
+          partial={false}
+          streaming
+          citations={null}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: "Salin jawaban" })).toBeNull();
+
+      rerender(
+        <MessageList
+          messages={[
+            message({ turn_index: 1, role: "user", content: "Cek OHS" }),
+            message({ turn_index: 1, role: "assistant", content: "Langkah **restart OHS**", persisted: true }),
+          ]}
+          notices={[]}
+          failure={null}
+          partial={false}
+          streaming={false}
+          citations={null}
+        />,
+      );
+      const copyBtn = screen.getByRole("button", { name: "Salin jawaban" });
+      await act(async () => {
+        fireEvent.click(copyBtn);
+        await Promise.resolve();
+      });
+      expect(screen.getByText("Tersalin")).toBeTruthy();
+      expect(writeText).toHaveBeenCalledWith("Langkah **restart OHS**");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      expect(screen.getByRole("button", { name: "Salin jawaban" }).textContent).toBe("Salin");
+
+      // Click again and unmount immediately to confirm timer cleanup never throws.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Salin jawaban" }));
+        await Promise.resolve();
+      });
+      expect(screen.getByText("Tersalin")).toBeTruthy();
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders follow-up suggestion chips, sends on click, and disables while streaming or closed", () => {
+    const onSelectSuggestion = vi.fn();
+    const { rerender } = render(
+      <MessageList
+        messages={[message({ turn_index: 1, role: "assistant", content: "Cek quote dulu." })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={null}
+        suggestions={["Bagaimana cara verifikasi Quote?", "Cek log error OHS?"]}
+        onSelectSuggestion={onSelectSuggestion}
+      />,
+    );
+    const chip = screen.getByRole("button", { name: "Bagaimana cara verifikasi Quote?" }) as HTMLButtonElement;
+    expect(chip.disabled).toBe(false);
+    fireEvent.click(chip);
+    expect(onSelectSuggestion).toHaveBeenCalledWith("Bagaimana cara verifikasi Quote?");
+
+    rerender(
+      <MessageList
+        messages={[message({ turn_index: 1, role: "assistant", content: "Cek quote dulu." })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={null}
+        suggestions={["Bagaimana cara verifikasi Quote?"]}
+        onSelectSuggestion={onSelectSuggestion}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Bagaimana cara verifikasi Quote?" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    rerender(
+      <MessageList
+        messages={[message({ turn_index: 1, role: "assistant", content: "Cek quote dulu." })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        closed
+        citations={null}
+        suggestions={["Bagaimana cara verifikasi Quote?"]}
+        onSelectSuggestion={onSelectSuggestion}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: "Bagaimana cara verifikasi Quote?" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 });
 
@@ -558,5 +718,39 @@ describe("GuidedEmptyState", () => {
     fireEvent.change(prompt, { target: { value: "Error ORA-01407 di prod" } });
     fireEvent.click(screen.getByRole("button", { name: "Tanya AI" }));
     expect(onCreate).toHaveBeenCalledWith("EBIS", "Error ORA-01407 di prod");
+
+    fireEvent.change(prompt, { target: { value: "Error SBL-DAT-00225 via ctrl" } });
+    fireEvent.keyDown(prompt, { key: "Enter", ctrlKey: true });
+    expect(onCreate).toHaveBeenCalledWith("EBIS", "Error SBL-DAT-00225 via ctrl");
+  });
+
+  it("shows categorized quick starters by default, filters by category, and displays segment hints", () => {
+    const onCreate = vi.fn();
+    render(<GuidedEmptyState busy={false} limitNotice={null} onCreate={onCreate} />);
+
+    // Default cross-segment starters are immediately visible without picking a segment first.
+    expect(screen.getByLabelText("Contoh gejala")).toBeTruthy();
+    expect(screen.getByText(/Pilih segmen cepat/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Kode Error" }));
+    expect(
+      screen.getByRole("button", { name: "Error ORA-00942 saat membuka form EBIS di prod" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Sinkronisasi retail berhenti di tengah antrean" }),
+    ).toBeNull();
+
+    // Clicking a cross-segment starter uses its tagged segment.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Error ORA-00942 saat membuka form EBIS di prod" }),
+    );
+    expect(onCreate).toHaveBeenCalledWith("EBIS", "Error ORA-00942 saat membuka form EBIS di prod");
+
+    // Picking a segment pill displays its domain description and resets category filter.
+    fireEvent.click(screen.getByRole("button", { name: "WIBS" }));
+    expect(screen.getByText(/Wholesale & Carrier/)).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Workflow WIBS tidak berpindah status" }),
+    ).toBeTruthy();
   });
 });

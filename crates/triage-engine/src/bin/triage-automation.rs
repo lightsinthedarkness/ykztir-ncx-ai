@@ -10,11 +10,13 @@ use std::time::Duration;
 
 use chrono::Utc;
 use clap::Parser;
+use triage_engine::api::RetrievalStack;
 use triage_engine::automation::{
     AutomationService, AutomationWorkflowKind, SqlxAutomationRepository, TriggerSource,
     TriggerWorkflowInput, DEFAULT_STALE_DAYS, MAX_STALE_DAYS, MIN_STALE_DAYS,
 };
 use triage_engine::db::pool::{DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
+use triage_engine::kanban::{run_auto_triage_tick, CardInvestigationDeps};
 use triage_engine::memory::{
     GraphitiSidecarClient, SqlxTemporalMemoryRepository, TemporalMemoryService,
 };
@@ -22,7 +24,7 @@ use triage_engine::{
     AuditSink, AutomationConfig, ChainedAuditSink, Database, DurableJobKind, DurableJobRepository,
     DurableJobStatus, EnqueueJobInput, KanbanService, OutboundClientConfig, PostgresAuditStore,
     SqlxDocumentRepository, SqlxDurableJobRepository, SqlxGapRepository, SqlxHermesRepository,
-    SqlxKanbanRepository, SqlxWorkflowRepository, TriageError, TriageErrorCode,
+    SqlxKanbanRepository, SqlxWorkflowRepository, StaticRetriever, TriageError, TriageErrorCode,
     TriggerWorkflowRunInput, WorkflowRunStatus, WorkflowService, WorkflowTriggerSource,
     DEFAULT_JOB_LEASE_SECS, DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
 };
@@ -99,6 +101,28 @@ fn validated_stale_days_from_payload(payload: &serde_json::Value, fallback: u32)
         .unwrap_or(fallback)
 }
 
+fn has_full_retrieval_env(
+    qdrant_url: Option<&str>,
+    bge_model_path: Option<&str>,
+    bge_tokenizer_dir: Option<&str>,
+) -> bool {
+    [qdrant_url, bge_model_path, bge_tokenizer_dir]
+        .into_iter()
+        .all(|v| v.is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn build_daemon_retrieval_and_store() -> Result<RetrievalStack, TriageError> {
+    let qdrant = std::env::var(triage_engine::api::QDRANT_URL_ENV).ok();
+    let bge_model = std::env::var(triage_engine::api::BGE_MODEL_PATH_ENV).ok();
+    let bge_tok = std::env::var(triage_engine::api::BGE_TOKENIZER_DIR_ENV).ok();
+    if has_full_retrieval_env(qdrant.as_deref(), bge_model.as_deref(), bge_tok.as_deref()) {
+        triage_engine::api::build_retrieval_stack()
+    } else {
+        let store = triage_engine::api::build_qdrant_version_store()?;
+        Ok((Arc::new(StaticRetriever::default()), store))
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), TriageError> {
     if !cli.once && cli.interval_secs < 300 {
         return Err(TriageError::new(
@@ -150,7 +174,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         audit.clone(),
         sidecar,
     ));
-    let vector_store = triage_engine::api::build_qdrant_version_store()?;
+    let (retriever, vector_store) = build_daemon_retrieval_and_store()?;
 
     let service = Arc::new(AutomationService::new(
         automation_repo,
@@ -158,7 +182,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         gaps,
         hermes,
         vector_store,
-        temporal_memory,
+        temporal_memory.clone(),
         audit.clone(),
     ));
     let mut outbound_cfg = OutboundClientConfig::default();
@@ -181,14 +205,24 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         audit.clone(),
     )?;
     let kanban_service = Arc::new(KanbanService::new(kanban_repo, audit.clone()));
-    let workflow_service = Arc::new(WorkflowService::new(
-        workflow_repo,
-        service.clone(),
-        kanban_service.clone(),
-        optional_model,
-        webhook_allowlist,
-        audit,
-    ));
+    let workflow_service = Arc::new(
+        WorkflowService::new(
+            workflow_repo,
+            service.clone(),
+            kanban_service.clone(),
+            optional_model.clone(),
+            webhook_allowlist,
+            audit,
+        )
+        .with_retriever(retriever.clone()),
+    );
+    let auto_triage_deps = CardInvestigationDeps {
+        kanban: kanban_service.clone(),
+        retriever,
+        temporal_memory,
+        model: optional_model,
+        turn_timeout: Duration::from_millis(outbound_cfg.timeout_ms),
+    };
     let resumer: Arc<dyn triage_engine::WorkflowResumer> = workflow_service.clone();
     kanban_service.set_workflow_resumer(Arc::downgrade(&resumer));
 
@@ -455,6 +489,29 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                 }
             }
         }
+        if include_visual_workflows {
+            match run_auto_triage_tick(&auto_triage_deps, Utc::now()).await {
+                Ok(Some(outcome)) => {
+                    tracing::info!(
+                        card_id = %outcome.card.card_id,
+                        citation_count = outcome.citation_count,
+                        used_llm = outcome.used_llm,
+                        retrieval_unavailable = outcome.retrieval_unavailable,
+                        "triage-automation auto-triage investigated kanban card"
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if cli.once {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        code = err.code.as_str(),
+                        "triage-automation auto-triage pass failed"
+                    );
+                }
+            }
+        }
         if cli.once {
             return Ok(());
         }
@@ -551,6 +608,22 @@ mod tests {
             validated_stale_days_from_payload(&serde_json::json!({}), 90),
             90
         );
+
+        assert!(has_full_retrieval_env(
+            Some("http://127.0.0.1:6334"),
+            Some("/models/bge.onnx"),
+            Some("/models/tok"),
+        ));
+        assert!(!has_full_retrieval_env(
+            Some("http://127.0.0.1:6334"),
+            None,
+            None,
+        ));
+        assert!(!has_full_retrieval_env(
+            Some("http://127.0.0.1:6334"),
+            Some("  "),
+            Some("/models/tok"),
+        ));
     }
 
     #[tokio::test]

@@ -230,7 +230,10 @@ pub(crate) fn join_lexical_text(
     let non_empty_captions: Vec<&str> = asset_captions
         .iter()
         .map(String::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("[NOOP_VISION]")
+        })
         .collect();
     if !non_empty_captions.is_empty() {
         parts.push(non_empty_captions.join("\n"));

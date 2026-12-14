@@ -19,10 +19,11 @@ use crate::agent::think_filter::strip_think_blocks;
 use crate::agent::PromptChunk;
 use crate::state::{Citation, TriageStage};
 
-pub const MAX_VERIFIER_DRAFT_CHARS: usize = 6_000;
+pub const MAX_VERIFIER_DRAFT_CHARS: usize = 2_400;
 pub const MAX_VERIFIER_CHUNKS: usize = 5;
-pub const MAX_VERIFIER_CHUNK_CHARS: usize = 4_800;
-pub const MAX_VERIFIER_ANALYSIS_CHARS: usize = 4_000;
+pub const MAX_VERIFIER_CHUNK_CHARS: usize = 1_200;
+pub const MAX_VERIFIER_TOTAL_CHUNK_CHARS: usize = 3_600;
+pub const MAX_VERIFIER_ANALYSIS_CHARS: usize = 1_500;
 pub const MAX_VERIFIER_CITATIONS: usize = 8;
 pub const MAX_UNSUPPORTED_CLAIMS: usize = 8;
 pub const MAX_UNSUPPORTED_CLAIM_CHARS: usize = 240;
@@ -89,21 +90,36 @@ pub trait GroundingVerifier: Send + Sync {
     ) -> VerificationOutcome;
 }
 
-/// Strips fenced code blocks (``` ... ```) so advisory SQL/CLI reference blocks are never
-/// mistaken for first-person prose execution claims.
+/// Strips properly closed fenced code blocks (``` ... ```) so advisory SQL/CLI reference blocks
+/// are never mistaken for first-person prose execution claims, while an unclosed fence cannot
+/// hide subsequent prose claims from Zero-DB detection.
 fn strip_fenced_code_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut pending_fence = String::new();
     let mut in_fence = false;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            out.push('\n');
+        let trimmed = line.trim();
+        if in_fence {
+            if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '`') {
+                pending_fence.clear();
+                in_fence = false;
+                out.push('\n');
+            } else {
+                pending_fence.push_str(line);
+                pending_fence.push('\n');
+            }
             continue;
         }
-        if !in_fence {
-            out.push_str(line);
-            out.push('\n');
+        if line.trim_start().starts_with("```") {
+            in_fence = true;
+            pending_fence.clear();
+            continue;
         }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if in_fence && !pending_fence.is_empty() {
+        out.push_str(&pending_fence);
     }
     out
 }
@@ -130,6 +146,11 @@ const FIRST_PERSON_EXECUTION_CLAIMS: &[&str] = &[
     "saya telah mengeksekusi",
     "saya jalankan query",
     "saya mengeksekusi query",
+    "query sudah saya jalankan",
+    "sudah saya jalankan",
+    "telah saya jalankan",
+    "saya sudah cek langsung di tabel",
+    "saya telah cek langsung di database",
     "berhasil saya eksekusi",
     "sudah saya eksekusi",
     "telah saya eksekusi",
@@ -249,13 +270,17 @@ fn render_evidence_blocks(req: &VerificationRequest) -> String {
     let mut out = String::new();
     if !req.chunks.is_empty() {
         out.push_str("<sop_chunks>\n");
+        let mut total_chars = 0usize;
         for chunk in req.chunks.iter().take(MAX_VERIFIER_CHUNKS) {
+            if total_chars >= MAX_VERIFIER_TOTAL_CHUNK_CHARS {
+                break;
+            }
+            let remaining = MAX_VERIFIER_TOTAL_CHUNK_CHARS.saturating_sub(total_chars);
+            let cap = MAX_VERIFIER_CHUNK_CHARS.min(remaining);
             let safe_doc = escape_angles(&scrub_secrets(&chunk.doc_id));
             let safe_id = escape_angles(&scrub_secrets(&chunk.chunk_id));
-            let body = escape_angles(&truncate_chars(
-                &scrub_secrets(&chunk.content),
-                MAX_VERIFIER_CHUNK_CHARS,
-            ));
+            let body = escape_angles(&truncate_chars(&scrub_secrets(&chunk.content), cap));
+            total_chars = total_chars.saturating_add(body.chars().count());
             out.push_str(&format!(
                 "- [{safe_doc} v{} #{safe_id}]: {body}\n",
                 chunk.doc_version
@@ -484,7 +509,7 @@ impl GroundingVerifier for LlmGroundingVerifier {
             format!("{evidence}{claims_xml}<draft_reply>\n{safe_draft}\n</draft_reply>");
         let mut repair_req = CompletionRequest::new(VERIFIER_REPAIR_SYSTEM_PROMPT, repair_prompt)
             .with_enable_thinking(false);
-        repair_req.max_tokens = 1_536;
+        repair_req.max_tokens = 640;
         repair_req.temperature = 0.0;
 
         let repaired_text =

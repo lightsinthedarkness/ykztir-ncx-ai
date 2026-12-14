@@ -34,21 +34,19 @@ enum LifecycleIntent {
 
 fn extract_lifecycle_intents(terms: &HashSet<String>, is_query: bool) -> HashSet<LifecycleIntent> {
     let mut intents = HashSet::new();
-    const CREATE_AO_COMMON: [&str; 7] = [
+    const CREATE_AO_COMMON: [&str; 6] = [
         "ao",
         "qao",
         "activation",
         "aktivasi",
         "onboarding",
         "create",
-        "new",
     ];
     const CREATE_AO_QUERY_ONLY: [&str; 4] = ["membuat", "buat", "baru", "pasang"];
-    const MODIFY_TERMS: [&str; 9] = [
+    const MODIFY_TERMS: [&str; 8] = [
         "modify",
         "ubah",
         "perubahan",
-        "change",
         "upgrade",
         "downgrade",
         "migrasi",
@@ -68,12 +66,6 @@ fn extract_lifecycle_intents(terms: &HashSet<String>, is_query: bool) -> HashSet
         ["suspend", "isolir", "resume", "reaktivasi", "unsuspend"];
     const RENEWAL_TERMS: [&str; 4] = ["renew", "renewal", "perpanjangan", "extend"];
 
-    if terms.iter().any(|t| {
-        CREATE_AO_COMMON.contains(&t.as_str())
-            || (is_query && CREATE_AO_QUERY_ONLY.contains(&t.as_str()))
-    }) {
-        intents.insert(LifecycleIntent::CreateAo);
-    }
     if terms.iter().any(|t| MODIFY_TERMS.contains(&t.as_str())) {
         intents.insert(LifecycleIntent::Modify);
     }
@@ -88,6 +80,15 @@ fn extract_lifecycle_intents(terms: &HashSet<String>, is_query: bool) -> HashSet
     }
     if terms.iter().any(|t| RENEWAL_TERMS.contains(&t.as_str())) {
         intents.insert(LifecycleIntent::Renewal);
+    }
+    if terms.iter().any(|t| CREATE_AO_COMMON.contains(&t.as_str()))
+        || (is_query
+            && intents.is_empty()
+            && terms
+                .iter()
+                .any(|t| CREATE_AO_QUERY_ONLY.contains(&t.as_str())))
+    {
+        intents.insert(LifecycleIntent::CreateAo);
     }
     intents
 }
@@ -128,15 +129,15 @@ fn title_and_intent_multiplier(
         })
         .count();
     let title_coverage = matched_title_terms as f32 / query_terms.len() as f32;
-    let mut multiplier = 1.0 + 0.25 * title_coverage;
+    let mut multiplier = 1.0 + 0.08 * title_coverage;
 
     if !query_intents.is_empty() {
         let title_intents = extract_lifecycle_intents(&title_terms, false);
         if !title_intents.is_empty() {
             if query_intents.iter().any(|qi| title_intents.contains(qi)) {
-                multiplier += 0.15;
+                multiplier += 0.06;
             } else {
-                multiplier -= 0.18;
+                multiplier -= 0.08;
             }
         }
     }
@@ -515,7 +516,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
 
         let clean_query = scrub_secrets(req.query.trim());
         let top_k = req.top_k.clamp(1, 20);
-        let prefetch_limit = (top_k * 4).max(20) as u64;
+        let prefetch_limit = (top_k * 10).max(50) as u64;
 
         let base_filter = PointFilter {
             is_active: if req.include_inactive {
@@ -588,8 +589,35 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
                 .map(|(p, s)| Self::to_retrieved_chunk(p, s, ScoreKind::Reranker))
                 .collect()
         } else {
-            admitted.truncate(top_k);
-            admitted
+            // Apply a soft per-document diversity cap (max 2 chunks per doc_id when top_k >= 3)
+            // so a single large SOP cannot monopolize all slots when companion SOPs also matched,
+            // while backfilling if fewer than top_k distinct-doc chunks are available.
+            let selected = if top_k >= 3 {
+                let max_per_doc = 2usize;
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                let mut primary = Vec::with_capacity(top_k);
+                let mut overflow = Vec::new();
+                for cand in admitted {
+                    let count = counts.entry(cand.payload.doc_id.clone()).or_insert(0);
+                    if *count < max_per_doc && primary.len() < top_k {
+                        *count += 1;
+                        primary.push(cand);
+                    } else {
+                        overflow.push(cand);
+                    }
+                }
+                for cand in overflow {
+                    if primary.len() >= top_k {
+                        break;
+                    }
+                    primary.push(cand);
+                }
+                primary
+            } else {
+                admitted.truncate(top_k);
+                admitted
+            };
+            selected
                 .into_iter()
                 .map(|c| Self::to_retrieved_chunk(c.payload, c.rrf_score, ScoreKind::Rrf))
                 .collect()

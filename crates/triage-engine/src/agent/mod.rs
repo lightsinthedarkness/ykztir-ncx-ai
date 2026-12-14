@@ -23,6 +23,7 @@ use sop_core::{scrub_secrets, sha256_bytes};
 
 use crate::error::TriageErrorCode;
 
+pub(crate) use agent_loop::escape_for_frame;
 pub use agent_loop::{
     frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, LoopClock, LoopOutcome,
     LoopToolExecutor, LoopToolResult, MonotonicClock, PromptChunk, TokenSink, TurnInput,

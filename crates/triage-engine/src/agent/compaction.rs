@@ -183,12 +183,21 @@ impl ContextCompactor {
             let max_chars = per_turn_tokens.saturating_mul(3);
             let mut trimmed_any = false;
             let mut turns: Vec<ConversationTurn> = Vec::with_capacity(input.turns.len());
-            for turn in input.turns {
+            for (idx, turn) in input.turns.iter().enumerate() {
+                let is_active_sop_turn =
+                    idx + 1 == input.turns.len() && turn.content.contains("<sop_chunk ");
                 let char_len = turn.content.chars().count();
-                if char_len > max_chars && max_chars > 64 {
+                // Avoid bisecting the active turn's `<sop_chunk>` XML frames unless it is
+                // dramatically over budget (>2x per-turn char budget); trim prior turns first.
+                let effective_limit = if is_active_sop_turn {
+                    max_chars.saturating_mul(2)
+                } else {
+                    max_chars
+                };
+                if char_len > effective_limit && max_chars > 64 {
                     trimmed_any = true;
-                    let head_len = max_chars / 2;
-                    let tail_len = max_chars.saturating_sub(head_len).saturating_sub(32);
+                    let head_len = effective_limit / 2;
+                    let tail_len = effective_limit.saturating_sub(head_len).saturating_sub(32);
                     let head: String = turn.content.chars().take(head_len).collect();
                     let tail: String = turn
                         .content

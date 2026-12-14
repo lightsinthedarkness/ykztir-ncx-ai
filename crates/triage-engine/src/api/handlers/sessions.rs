@@ -715,12 +715,14 @@ async fn conversation_history(
                 _ => TurnRole::User,
             },
             // A prior user turn may contain a large pasted log, so bound it to a 1,000-char
-            // diagnostic excerpt inside the same untrusted-data frame to prevent context overflow.
+            // excerpt inside a `<user_message>` frame (preserving KV-cache framing parity with
+            // active user turns and avoiding `<untrusted_log_paste>` overhead in compaction).
             content: match message.role.as_str() {
-                "user" => crate::agent::frame_untrusted_log_paste(
-                    &bound_log_paste_for_prompt(&message.content, 1_000),
-                    "prior_turn",
-                ),
+                "user" => {
+                    let bounded = bound_log_paste_for_prompt(&message.content, 1_000);
+                    let safe = crate::agent::escape_for_frame(&bounded);
+                    format!("<user_message>\n{safe}\n</user_message>")
+                }
                 _ => scrub_secrets(&message.content),
             },
             tool_name: None,
@@ -1543,7 +1545,7 @@ async fn run_turn(
                 && !is_kanban_context)
             || (state.agent_config().short_circuit_no_sop_match
                 && !is_kanban_context
-                && ((triage.stage == TriageStage::Confirm
+                && ((matches!(triage.stage, TriageStage::Confirm | TriageStage::Verdict)
                     && retrieval_status.as_deref() == Some("no_sop_match"))
                     || (previous_stage == TriageStage::Confirm
                         && triage.stage == TriageStage::Verdict)));
@@ -1570,9 +1572,14 @@ async fn run_turn(
                         .slots
                         .segment
                         .unwrap_or(sop_core::SopSegment::General);
+                    let provenance_hint = triage
+                        .slots
+                        .component
+                        .as_deref()
+                        .or_else(|| citations.first().map(|c| c.doc_id.as_str()));
                     state
                         .temporal_memory
-                        .prompt_provenance_lines(seg, triage.slots.component.as_deref(), now)
+                        .prompt_provenance_lines(seg, provenance_hint, now)
                         .await
                 } else {
                     Vec::new()
@@ -1618,11 +1625,9 @@ async fn run_turn(
             let current_top_doc_id = input.citations.first().map(|c| c.doc_id.as_str());
             let topic_doc_shifted = prior_top_doc_id.as_deref().is_some()
                 && current_top_doc_id != prior_top_doc_id.as_deref();
-            let fresh_topic_retrieval = (matches!(
-                previous_stage,
-                TriageStage::Confirm | TriageStage::Verdict
-            ) || topic_doc_shifted)
-                && !input.chunks.is_empty();
+            // Only skip prior session history when the retrieved top SOP document actually
+            // shifted to a different topic; keep history on same-topic CONFIRM/VERDICT follow-ups.
+            let fresh_topic_retrieval = topic_doc_shifted && !input.chunks.is_empty();
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
@@ -1718,7 +1723,13 @@ async fn run_turn(
                 }
             }
         }
+        let pre_sanitize_reply = reply.clone();
         reply = sanitize_prompt_leak(scrub_secrets(&reply), &triage);
+        let post_stream_replaced = tokens_streamed
+            && (reply != pre_sanitize_reply.trim()
+                || verification_outcome
+                    .as_ref()
+                    .is_some_and(|v| v.zero_db_blocked));
         triage.turn_count = triage.turn_count.saturating_add(1);
 
         let stage = triage.stage;
@@ -1822,15 +1833,33 @@ async fn run_turn(
                             )
                         })
                         .collect();
+                    let mut session_error_codes = decision.error_codes.clone();
+                    if let Some(sym) = triage.slots.symptom.as_deref() {
+                        for code in crate::state::router::extract_error_codes(sym) {
+                            if !session_error_codes.contains(&code) {
+                                session_error_codes.push(code);
+                            }
+                        }
+                    }
+                    let reply_is_unverified = verification_outcome
+                        .as_ref()
+                        .is_some_and(|v| v.unverified_fallback || v.zero_db_blocked);
+                    let incident_excerpt = if reply_is_unverified {
+                        String::new()
+                    } else if is_deterministic_status_message("assistant", &reply) {
+                        confirmed_analysis_excerpt.clone().unwrap_or_default()
+                    } else {
+                        reply.clone()
+                    };
                     let sync_input = crate::memory::IncidentSummarySyncInput {
                         session_id: session.session_id,
                         segment: triage.slots.segment.unwrap_or(SopSegment::General),
                         verdict_kind: vk,
                         symptom: triage.slots.symptom.clone(),
                         component: triage.slots.component.clone(),
-                        error_codes: decision.error_codes.clone(),
+                        error_codes: session_error_codes,
                         cited_docs,
-                        reply_excerpt: reply.clone(),
+                        reply_excerpt: incident_excerpt,
                         valid_at: now,
                         actor_user_id: Some(principal.user_id),
                         request_id: Some(request_id.to_string()),
@@ -1899,6 +1928,15 @@ async fn run_turn(
                 emitter
                     .emit(SseEvent::Token(TokenEvent {
                         delta: reply.clone(),
+                    }))
+                    .await;
+            } else if post_stream_replaced && !reply.is_empty() {
+                // Close SSE-vs-DB divergence when post-stream Zero-DB or prompt-leak guards
+                // replaced a live-streamed reply.
+                emitter
+                    .emit(SseEvent::Notice(NoticeEvent {
+                        code: "REPLY_SANITIZED".to_string(),
+                        message: reply.clone(),
                     }))
                     .await;
             }

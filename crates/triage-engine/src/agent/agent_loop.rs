@@ -539,7 +539,7 @@ pub struct LoopOutcome {
 
 /// Escapes angle brackets that could terminate a data frame early, while preserving plain
 /// ASCII arrows (`->`, but not XML comment closers `-->`) so SOP/prose arrows never leak as `-&gt;`.
-fn escape_for_frame(text: &str) -> String {
+pub(crate) fn escape_for_frame(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -704,7 +704,14 @@ pub fn frame_sop_chunk(chunk: &PromptChunk) -> String {
 pub fn frame_sop_chunk_bounded(chunk: &PromptChunk, max_chars: usize) -> String {
     let scrubbed = scrub_secrets(&chunk.content);
     let bounded = if scrubbed.chars().count() > max_chars {
-        let mut s: String = scrubbed.chars().take(max_chars).collect();
+        let raw_slice: String = scrubbed.chars().take(max_chars).collect();
+        // Snap truncation to the last newline in the second half of the budget so CLI commands
+        // and Markdown table rows are not sliced mid-line.
+        let snapped = match raw_slice.rfind('\n') {
+            Some(pos) if pos >= raw_slice.len() / 2 => &raw_slice[..pos],
+            _ => raw_slice.as_str(),
+        };
+        let mut s = snapped.to_string();
         s.push_str("\n...[dipotong untuk batas konteks]");
         s
     } else {
@@ -779,10 +786,16 @@ Do NOT repeat generic status lines like \"Verdict: grounded...\", do NOT echo XM
 When a command block is cited, preserve it verbatim and state clearly that it is a manual advisory reference only (AI does not execute it).\n\
 </turn_guidance>"
         }
-        (TriageStage::Verdict, false, _) => {
+        (TriageStage::Verdict, false, true) => {
             "<turn_guidance stage=\"VERDICT\">\n\
 Summarize the final advisory verdict concisely in Bahasa Indonesia (under 140 words) using ONLY facts, citations, SOP versions, and commands already present in the confirmed analysis from the previous assistant turn. \
 NEVER introduce new CLI commands, SQL queries, SOP version numbers, page numbers, or tool names from segment skills that were not in the confirmed analysis, and state clearly that all steps/commands are manual references for the engineer (not executed by AI).\n\
+</turn_guidance>"
+        }
+        (TriageStage::Verdict, false, false) => {
+            "<turn_guidance stage=\"VERDICT\">\n\
+NO SOP MATCH: state honestly in Bahasa Indonesia that no active SOP matches this follow-up question. \
+Do NOT repeat an unrelated previous verdict and do NOT invent procedures, commands, or workarounds; offer to prepare a handover note and SOP gap record.\n\
 </turn_guidance>"
         }
     }

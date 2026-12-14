@@ -712,3 +712,42 @@ fn obvious_non_ncx_oos_and_kanban_card_context_detectors() {
         "ORA-00942: table or view does not exist\nSBL-DAT-00225"
     ));
 }
+
+#[tokio::test]
+async fn wave1_confirm_interrogative_with_tidak_or_belum_does_not_wipe_slots() {
+    for question in [
+        "Kenapa tombol Submit tidak muncul?",
+        "Bagaimana kalau order belum complete?",
+        "Apakah status asset tidak berubah setelah submit?",
+        "Oke, tapi muncul error SBL-DAT-00225 di EAI",
+        "Lanjut, tapi ada kendala baru pada termin",
+    ] {
+        let decision = classify(TriageStage::Confirm, question).await;
+        assert_eq!(
+            decision.confirmation,
+            Some(Confirmation::Ambiguous),
+            "must stay Ambiguous for follow-up: {question}"
+        );
+    }
+
+    for explicit_no in [
+        "belum sesuai, bukan itu masalahnya",
+        "tidak sesuai dengan kondisi di prod",
+        "salah, bukan order ao",
+    ] {
+        let decision = classify(TriageStage::Confirm, explicit_no).await;
+        assert_eq!(
+            decision.confirmation,
+            Some(Confirmation::No),
+            "explicit rejection must remain No: {explicit_no}"
+        );
+    }
+
+    let prod_id = classify(TriageStage::Interview, "error di produksi enterprise").await;
+    assert_eq!(prod_id.patch.environment, Some(Environment::Prod));
+    assert_eq!(prod_id.patch.segment, Some(SopSegment::Ebis));
+
+    let retail_id = classify(TriageStage::Interview, "paket indihome gagal di live").await;
+    assert_eq!(retail_id.patch.environment, Some(Environment::Prod));
+    assert_eq!(retail_id.patch.segment, Some(SopSegment::Retail));
+}

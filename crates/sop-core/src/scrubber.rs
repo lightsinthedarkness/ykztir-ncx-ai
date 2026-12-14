@@ -67,7 +67,7 @@ fn rules() -> Option<&'static ScrubberRules> {
                 )
                 .ok()?,
                 identified_by: Regex::new(
-                    r#"(?i)(\bIDENTIFIED\s+BY\s+)(?:"([^"]*)"|'([^']*)'|([^\s;]+))"#,
+                    r#"(?i)(\bIDENTIFIED\s+BY\s+(?:VALUES\s+)?)(?:"([^"]*)"|'([^']*)'|([^\s;]+))"#,
                 )
                 .ok()?,
                 // Avoid matching HTTP/HTTPS URLs (`https://host/user@domain`) by requiring start/whitespace/delimiter before user/pass@tns.

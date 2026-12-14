@@ -333,6 +333,12 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
         let warn_char_limit = self.embedder.max_length().saturating_mul(3);
         let mut prepared_payloads = Vec::with_capacity(result.chunks.len());
         let mut char_lens = Vec::with_capacity(result.chunks.len());
+        let scrubbed_filename = scrub_secrets(&result.metadata.source_filename);
+        let filename_stem = scrubbed_filename
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .unwrap_or(&scrubbed_filename)
+            .trim();
         for chunk in &result.chunks {
             let scrubbed_path: Vec<String> = chunk
                 .section_path
@@ -341,14 +347,27 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
                 .collect();
             let scrubbed_heading = scrub_secrets(&chunk.section_heading);
             let scrubbed_content = scrub_secrets(&chunk.content);
+            // Preserve 1:1 parallel length with `chunk.asset_ids`; `join_lexical_text` filters
+            // out `[NOOP_VISION]` placeholders from embeddings and BM25 automatically.
             let scrubbed_captions: Vec<String> = chunk
                 .asset_captions
                 .iter()
                 .map(|s| scrub_secrets(s))
                 .collect();
             let content_sha256 = sha256_text(&scrubbed_content);
+            // Prepend the cleaned document title stem to lexical_text so BGE-M3 dense vectors,
+            // Qdrant BM25, and optional rerankers can match SOP titles on terse PPTX/PDF slides.
+            let mut lexical_path = Vec::with_capacity(scrubbed_path.len() + 1);
+            if !filename_stem.is_empty()
+                && !scrubbed_path
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(filename_stem))
+            {
+                lexical_path.push(filename_stem.to_string());
+            }
+            lexical_path.extend(scrubbed_path.iter().cloned());
             let lexical_text =
-                join_lexical_text(&scrubbed_path, &scrubbed_content, &scrubbed_captions);
+                join_lexical_text(&lexical_path, &scrubbed_content, &scrubbed_captions);
             let char_len = lexical_text.chars().count();
             if char_len > warn_char_limit {
                 tracing::warn!(

@@ -720,14 +720,13 @@ impl TemporalMemoryService {
             }
         }
 
-        // Extract canonical NCX error/table tokens from full scrubbed inputs before truncation
-        // so late-occurring `ORA-*`/`SBL-*` tokens are never dropped.
+        // Extract canonical NCX error/table tokens strictly from scrubbed user inputs and
+        // router-extracted error codes — never from unverified LLM reply prose (monologue
+        // poisoning prevention).
+        let _ = full_scrubbed_excerpt;
         let mut token_sources = Vec::new();
         if let Some(sym) = &full_scrubbed_symptom {
             token_sources.push(sym.clone());
-        }
-        if !full_scrubbed_excerpt.is_empty() {
-            token_sources.push(full_scrubbed_excerpt);
         }
         for code in &input.error_codes {
             token_sources.push(code.clone());
@@ -1003,16 +1002,20 @@ impl TemporalMemoryService {
     ) -> Vec<String> {
         // Always force UserKantor (`all_office`) for prompt context so admin_only eval metadata
         // never leaks into triage chat completions.
-        let hint = query_hint
+        let Some(hint) = query_hint
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| truncate_chars(s, MAX_QUERY_CHARS));
+            .map(|s| truncate_chars(s, MAX_QUERY_CHARS))
+        else {
+            // Never inject unrelated segment-wide recent incidents when no entity/doc hint exists.
+            return Vec::new();
+        };
         let limit = i64::try_from(MAX_PROMPT_PROVENANCE_ITEMS).unwrap_or(5);
-        let mut page = match self
+        let page = match self
             .query_provenance(
                 Role::UserKantor,
                 ProvenanceQueryInput {
-                    q: hint.clone(),
+                    q: Some(hint),
                     segment: Some(segment),
                     doc_id: None,
                     as_of,
@@ -1026,27 +1029,6 @@ impl TemporalMemoryService {
             Ok(p) => p,
             Err(_) => return Vec::new(),
         };
-        // Whole-branch M4: if free-text component hint yields no literal hit, fall back to
-        // active segment-level provenance.
-        if page.items.is_empty() && hint.is_some() {
-            if let Ok(fallback) = self
-                .query_provenance(
-                    Role::UserKantor,
-                    ProvenanceQueryInput {
-                        q: None,
-                        segment: Some(segment),
-                        doc_id: None,
-                        as_of,
-                        include_invalid: false,
-                        limit,
-                        cursor: None,
-                    },
-                )
-                .await
-            {
-                page = fallback;
-            }
-        }
 
         let mut out = Vec::new();
         let mut total_chars = 0usize;
@@ -1349,7 +1331,8 @@ mod tests {
         let health = svc.health().await.expect("health");
         assert!(health.sidecar_reachable);
 
-        // prompt_provenance_lines hits directly and falls back to segment provenance when hint misses.
+        // prompt_provenance_lines hits directly on matching hints and returns empty on misses
+        // (preventing cross-session recency pollution).
         let direct = svc
             .prompt_provenance_lines(SopSegment::Wibs, Some("SBL-EXL-00999"), now)
             .await;
@@ -1357,6 +1340,6 @@ mod tests {
         let fallback = svc
             .prompt_provenance_lines(SopSegment::Wibs, Some("unmatched free text"), now)
             .await;
-        assert!(!fallback.is_empty());
+        assert!(fallback.is_empty());
     }
 }

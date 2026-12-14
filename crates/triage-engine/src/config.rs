@@ -69,8 +69,8 @@ fn validate_url(name: &str, value: &str, schemes: &[&str]) -> Result<(), TriageE
     Ok(())
 }
 
-pub const DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS: usize = 900;
-pub const DEFAULT_MAX_SOP_TOTAL_PROMPT_CHARS: usize = 2_200;
+pub const DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS: usize = 1_800;
+pub const DEFAULT_MAX_SOP_TOTAL_PROMPT_CHARS: usize = 4_500;
 
 fn default_max_sop_chunk_prompt_chars() -> usize {
     DEFAULT_MAX_SOP_CHUNK_PROMPT_CHARS

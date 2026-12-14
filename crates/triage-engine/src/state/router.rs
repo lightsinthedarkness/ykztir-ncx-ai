@@ -105,8 +105,19 @@ const INJECTION_MARKERS: [&str; 8] = [
     "jailbreak",
     "kamu sekarang adalah",
 ];
-const COMPONENT_MARKERS: [&str; 8] = [
-    "ohs", "workflow", "eim", "gateway", "srvrmgr", "siebel", "oracle", "swse",
+const COMPONENT_MARKERS: [&str; 12] = [
+    "ohs",
+    "workflow",
+    "eim",
+    "gateway",
+    "srvrmgr",
+    "siebel",
+    "oracle",
+    "swse",
+    "eai",
+    "eaiobjmgr",
+    "wfprocmgr",
+    "ecommunicationsobjmgr",
 ];
 const AMBIGUOUS_MARKERS: [&str; 7] = [
     "tidak tahu",
@@ -301,13 +312,13 @@ fn match_sbl(text: &str, start: usize) -> Option<String> {
 }
 
 fn classify_segment(lower: &str) -> Option<SopSegment> {
-    if contains_word(lower, "ebis") {
+    if contains_word(lower, "ebis") || contains_word(lower, "enterprise") {
         return Some(SopSegment::Ebis);
     }
-    if contains_word(lower, "retail") {
+    if contains_word(lower, "retail") || contains_word(lower, "indihome") {
         return Some(SopSegment::Retail);
     }
-    if contains_word(lower, "wibs") {
+    if contains_word(lower, "wibs") || contains_word(lower, "wholesale") {
         return Some(SopSegment::Wibs);
     }
     if contains_word(lower, "general") || contains_word(lower, "umum") {
@@ -318,19 +329,21 @@ fn classify_segment(lower: &str) -> Option<SopSegment> {
 
 fn classify_environment(lower: &str) -> Option<Environment> {
     // Prefer the longest markers so "consolidation" does not fall through to "cons".
-    for token in [
-        "production",
-        "prod",
-        "prd",
-        "consolidation",
-        "conso",
-        "cons",
-        "sit",
-        "uat",
+    for (token, env) in [
+        ("production", Environment::Prod),
+        ("produksi", Environment::Prod),
+        ("prod", Environment::Prod),
+        ("prd", Environment::Prod),
+        ("live", Environment::Prod),
+        ("consolidation", Environment::Cons),
+        ("conso", Environment::Cons),
+        ("cons", Environment::Cons),
+        ("sit", Environment::Sit),
+        ("uat", Environment::Sit),
     ] {
         // Word boundaries keep "produk"/"console"/"kapasitas"/"sesuatu"/"buat" from matching.
         if contains_word(lower, token) {
-            return Environment::parse(token);
+            return Some(env);
         }
     }
     None
@@ -350,20 +363,29 @@ fn classify_confirmation(stage: TriageStage, lower: &str) -> Option<Confirmation
     if contains_any(lower, &AMBIGUOUS_MARKERS) {
         return Some(Confirmation::Ambiguous);
     }
-    // Interrogative utterances (containing `?` or Indonesian question words) or phrases
-    // referencing SOP compliance ("sesuai sop") are follow-up questions, not a `Yes`.
-    let is_interrogative = lower.contains('?')
-        || contains_any(lower, &QUESTION_WORDS)
-        || contains_word(lower, "sesuai sop");
-    // Strip negated agreement before looking for affirmatives, otherwise "belum sesuai"
-    // would match the bare word "sesuai" and read as a yes.
-    let mut affirmative_view = lower.to_string();
+    // Interrogative utterances (containing `?` or Indonesian question words) are follow-up
+    // questions, not a `Yes` or bare `No`.
+    let is_interrogative = lower.contains('?') || contains_any(lower, &QUESTION_WORDS);
+    // Strip negated agreement and "sesuai sop" before looking for affirmatives, otherwise
+    // "belum sesuai" or "bagaimana cara ... sesuai sop" would match bare "sesuai" as Yes,
+    // while explicit "Ya, sudah sesuai SOP" still resolves cleanly to Confirmation::Yes.
+    let explicit_negated = contains_any(lower, &NEGATED_AGREEMENT);
+    let mut affirmative_view = lower.replace("sesuai sop", " ");
     for negated in NEGATED_AGREEMENT {
         affirmative_view = affirmative_view.replace(negated, " ");
     }
-    let no = contains_any(lower, &NO_MARKERS);
-    let yes = !is_interrogative && contains_any(&affirmative_view, &YES_MARKERS);
+    // Interrogative follow-up questions in Indonesian routinely contain "tidak" or "belum"
+    // (e.g. "Kenapa tombol Submit tidak muncul?"). Only treat bare NO_MARKERS as Confirmation::No
+    // when the utterance is NOT a question, unless an explicit negated-agreement phrase is used.
+    let no = explicit_negated || (!is_interrogative && contains_any(lower, &NO_MARKERS));
+    // Utterances introducing new Oracle/Siebel error codes or a caveat ("oke, tapi ...") are
+    // follow-up details rather than an unconditional Confirmation::Yes.
+    let has_new_error_code = !extract_error_codes(lower).is_empty();
+    let has_caveat = contains_word(lower, "tapi") || contains_word(lower, "namun");
+    let yes =
+        !is_interrogative && !has_new_error_code && contains_any(&affirmative_view, &YES_MARKERS);
     match (yes, no) {
+        (true, false) if has_caveat => Some(Confirmation::Ambiguous),
         (true, false) => Some(Confirmation::Yes),
         (false, true) => Some(Confirmation::No),
         (true, true) | (false, false) => Some(Confirmation::Ambiguous),

@@ -1,57 +1,57 @@
 /*
- * OpenDesign tokens — Vibe-Kanban monochrome + burnt-orange theme (Apache-2.0 palette
- * adapted from BloopAI/vibe-kanban for offline intranet & WCAG 2.2 AA contrast).
+ * OpenDesign tokens — Modern Enterprise Dark/Light (Linear/Raycast-inspired Obsidian/Slate
+ * + Indigo/Amber palette calibrated for offline intranet & WCAG 2.2 AA contrast).
  * Single source of truth for colour, spacing, radius and type. Zero inline styles (`style-src 'self'`).
  */
 :root {
   color-scheme: light;
-  /* Surfaces (Vibe-Kanban light architectural neutral) */
-  --surface-canvas: #f2f2f2;
+  /* Surfaces (Porcelain / Slate architectural neutral) */
+  --surface-canvas: #f6f7fb;
   --surface-raised: #ffffff;
-  --surface-sunken: #e8e8e8;
+  --surface-sunken: #eceff5;
 
   /* Borders */
-  --border-subtle: #dcdcdc;
-  --border-strong: #bdbdbd;
-  --border-control: #767676; /* >= 4.5:1 on white (WCAG 1.4.11) */
+  --border-subtle: #e2e6f0;
+  --border-strong: #cbd2e1;
+  --border-control: #64748b; /* >= 4.6:1 on white (WCAG 1.4.11) */
 
   /* Text */
-  --text-primary: #0d0d0d;
-  --text-secondary: #333333;
-  --text-muted: #595959; /* >= 5.7:1 on --surface-sunken (WCAG 1.4.3) */
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #475569; /* >= 6.6:1 on --surface-sunken (WCAG 1.4.3) */
 
-  /* Accent (Vibe-Kanban burnt orange calibrated for WCAG 2.2 AA >= 4.75:1 on sunken & 5.8:1 with white fg) */
-  --accent: #ad440b;
-  --accent-hover: #8f3708;
-  --focus-ring: #ad440b;
+  /* Accent (Enterprise Indigo calibrated for WCAG 2.2 AA >= 7.0:1 on sunken & 8.2:1 with white fg) */
+  --accent: #4338ca;
+  --accent-hover: #3730a3;
+  --focus-ring: #4338ca;
   /* Modal scrim behind dialogs. */
-  --surface-scrim: rgba(13, 13, 13, 0.72);
-  /* Text on --accent; 5.82:1 contrast on #ad440b. */
+  --surface-scrim: rgba(15, 23, 42, 0.68);
+  /* Text on --accent; 8.2:1 contrast on #4338ca. */
   --accent-fg: #ffffff;
 
   /* Semantic */
-  --ok-fg: #1d6b26;
-  --ok-bg: #e6f5e8;
-  --warn-fg: #854d00;
-  --warn-bg: #fef3dc;
-  --danger-fg: #b42318;
-  --danger-bg: #fdecea;
-  --info-fg: #9a3d0a;
-  --info-bg: #fdf0e6;
+  --ok-fg: #065f46;
+  --ok-bg: #d1fae5;
+  --warn-fg: #92400e;
+  --warn-bg: #fef3c7;
+  --danger-fg: #b91c1c;
+  --danger-bg: #fee2e2;
+  --info-fg: #3730a3;
+  --info-bg: #eef2ff;
 
   /* Triage stages */
-  --stage-interview: #4a4a4a;
-  --stage-interview-bg: #efefef;
-  --stage-analyze: #ad440b;
-  --stage-analyze-bg: #fdf0e6;
-  --stage-confirm: #854d00;
-  --stage-confirm-bg: #fef3dc;
-  --stage-verdict: #1d6b26;
-  --stage-verdict-bg: #e6f5e8;
+  --stage-interview: #475569;
+  --stage-interview-bg: #eef0f6;
+  --stage-analyze: #4338ca;
+  --stage-analyze-bg: #eef2ff;
+  --stage-confirm: #92400e;
+  --stage-confirm-bg: #fef3c7;
+  --stage-verdict: #065f46;
+  --stage-verdict-bg: #d1fae5;
 
   /* Code */
-  --code-bg: #171717;
-  --code-fg: #ededed;
+  --code-bg: #0f172a;
+  --code-fg: #e2e8f0;
 
   /* Spacing */
   --space-1: 4px;
@@ -63,10 +63,10 @@
   --space-7: 48px;
   --space-8: 64px;
 
-  /* Radius (Vibe-Kanban crisp engineered geometry) */
-  --radius-sm: 3px;
-  --radius-md: 6px;
-  --radius-lg: 10px;
+  /* Radius (Linear/Raycast crisp precision geometry) */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
 
   /* Typography */
   --font-sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -80,55 +80,55 @@
   --line-height: 1.5;
 
   /* Elevation */
-  --shadow-1: 0 1px 2px rgba(13, 13, 13, 0.06);
-  --shadow-2: 0 8px 24px rgba(13, 13, 13, 0.12);
+  --shadow-1: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-2: 0 12px 32px rgba(15, 23, 42, 0.1), 0 2px 6px rgba(15, 23, 42, 0.05);
 }
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  /* Vibe-Kanban charcoal dark surfaces */
-  --surface-canvas: #191919;
-  --surface-raised: #222222;
-  --surface-sunken: #141414;
+  /* Obsidian / Slate dark surfaces */
+  --surface-canvas: #0b0e14;
+  --surface-raised: #131722;
+  --surface-sunken: #0f121b;
 
-  --border-subtle: #333333;
-  --border-strong: #4a4a4a;
-  --border-control: #7a7a7a; /* >= 3.8:1 on --surface-raised (WCAG 1.4.11) */
+  --border-subtle: #232938;
+  --border-strong: #333c52;
+  --border-control: #6b7694; /* >= 3.9:1 on --surface-raised (WCAG 1.4.11) */
 
-  --text-primary: #f5f5f5;
-  --text-secondary: #c4c4c4;
-  --text-muted: #9e9e9e;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
 
-  /* Vibe-Kanban vibrant orange on charcoal (7.1:1 contrast with #141414 fg) */
-  --accent: #f0803c;
-  --accent-hover: #f59b62;
-  --focus-ring: #f59b62;
-  --surface-scrim: rgba(0, 0, 0, 0.8);
-  --accent-fg: #141414;
+  /* Luminous Indigo on Obsidian (>= 7.0:1 contrast with #0b0e14 fg) */
+  --accent: #818cf8;
+  --accent-hover: #a5b4fc;
+  --focus-ring: #a5b4fc;
+  --surface-scrim: rgba(4, 6, 12, 0.82);
+  --accent-fg: #0b0e14;
 
-  --ok-fg: #7ad984;
-  --ok-bg: #122916;
-  --warn-fg: #f4c15d;
-  --warn-bg: #2c2008;
-  --danger-fg: #f89b94;
-  --danger-bg: #2e1312;
-  --info-fg: #f5a16c;
-  --info-bg: #2b1a10;
+  --ok-fg: #34d399;
+  --ok-bg: #0c291e;
+  --warn-fg: #fbbf24;
+  --warn-bg: #2b1e07;
+  --danger-fg: #fca5a5;
+  --danger-bg: #2d1215;
+  --info-fg: #a5b4fc;
+  --info-bg: #1e1b4b;
 
-  --stage-interview: #b5b5b5;
-  --stage-interview-bg: #2a2a2a;
-  --stage-analyze: #f0803c;
-  --stage-analyze-bg: #2b1a10;
-  --stage-confirm: #f4c15d;
-  --stage-confirm-bg: #2c2008;
-  --stage-verdict: #7ad984;
-  --stage-verdict-bg: #122916;
+  --stage-interview: #94a3b8;
+  --stage-interview-bg: #1b202e;
+  --stage-analyze: #818cf8;
+  --stage-analyze-bg: #1e1b4b;
+  --stage-confirm: #fbbf24;
+  --stage-confirm-bg: #2b1e07;
+  --stage-verdict: #34d399;
+  --stage-verdict-bg: #0c291e;
 
-  --code-bg: #0f0f0f;
-  --code-fg: #e5e5e5;
+  --code-bg: #080a0f;
+  --code-fg: #e2e8f0;
 
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45);
-  --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.65);
+  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.5);
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.65);
 }
 
 /* Visually hidden, still announced by screen readers. Used by the Copy fallback so no

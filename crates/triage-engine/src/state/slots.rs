@@ -141,9 +141,8 @@ impl TriageSlots {
         if self.segment.is_none() {
             missing.push(SlotName::Segment);
         }
-        if self.environment.is_none() {
-            missing.push(SlotName::Environment);
-        }
+        // Environment (Prod / Cons / SIT / UAT) is optional context metadata:
+        // record it whenever provided, but never block SOP retrieval on it.
         let symptom_ok = self
             .symptom
             .as_deref()

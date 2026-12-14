@@ -2539,7 +2539,7 @@ async fn retrieval_query_strips_slot_routing_boilerplate() {
         &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
         Some(&harness.engineer_token),
         Some(json!({
-            "content": "di production general, jadwal cuti tahunan karyawan dan approval HR"
+            "content": "di production general, pengecekan status order pada tabel S_ORDER"
         })),
     )
     .await;
@@ -2553,7 +2553,7 @@ async fn retrieval_query_strips_slot_routing_boilerplate() {
         "slot boilerplate should be stripped from retrieval query: {query}"
     );
     assert!(
-        query.contains("jadwal cuti tahunan karyawan"),
+        query.contains("pengecekan status order"),
         "core user question must be preserved: {query}"
     );
 }
@@ -2599,7 +2599,10 @@ async fn no_sop_match_short_circuits_llm_deterministically() {
         ]
     );
     assert!(body.contains("no_sop_match"));
-    assert!(body.contains("Tidak ada SOP yang cocok"));
+    assert!(
+        body.contains("Tidak ada SOP yang cocok")
+            || body.contains("Tidak ada SOP aktif MO NCX yang cocok")
+    );
     assert!(
         !body.contains("<turn_guidance"),
         "deterministic no_sop_match must never echo internal prompt tags: {body}"
@@ -3299,13 +3302,14 @@ async fn board_assistant_kanban_context_bypasses_interview_environment_gate() {
     assert_eq!(status, StatusCode::OK);
     let body = body_json(&bytes);
     assert_eq!(
-        body["stage"], "INTERVIEW",
-        "user_kantor spoofing Kanban header must NOT bypass INTERVIEW: {body}"
+        body["citations"].as_array().map(|a| a.len()),
+        Some(0),
+        "user_kantor spoofing Kanban header must NOT bypass short_circuit_no_sop_match: {body}"
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "user_kantor spoofing must NOT invoke LLM in INTERVIEW"
+        "user_kantor spoofing must NOT invoke LLM when no SOP matches"
     );
 
     // Even with Environment=Prod supplied, user_kantor must still hit short_circuit_no_sop_match.

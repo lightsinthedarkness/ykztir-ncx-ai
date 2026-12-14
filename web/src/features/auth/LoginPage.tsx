@@ -17,6 +17,7 @@ export function LoginPage() {
   const [searchParams] = useSearchParams();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(() =>
     getTerminationReason() === "security"
       ? "Sesi diakhiri karena alasan keamanan."
@@ -86,53 +87,99 @@ export function LoginPage() {
 
   return (
     <div className={styles.page}>
-      <main className={styles.card}>
-        <h1>Login Kantor</h1>
-        <p className={styles.lead}>Portal Triage SOP - MO NCX</p>
-        <p className={styles.notice}>
-          Sesi disimpan hanya di memori browser. Memuat ulang halaman berarti login ulang.
-        </p>
-        {error === null ? null : (
-          <p role="alert" className={styles.error}>
-            {error}
+      <div className={styles.frame}>
+        <aside className={styles.showcase} aria-label="Ringkasan Platform MO NCX AI">
+          <div className={styles.brandRow}>
+            <span className={styles.emblem} aria-hidden="true">
+              NCX
+            </span>
+            <span className={styles.brandLabel}>MO NCX · Internal AI</span>
+          </div>
+          <h2 className={styles.showcaseTitle}>
+            Triage SOP &amp; Otomasi Operasi Berbasis Bukti
+          </h2>
+          <p className={styles.showcaseText}>
+            Asisten SOP intranet 100% on-premises untuk segmen EBIS, RETAIL, WIBS, dan GENERAL —
+            terhubung dengan Papan Kanban &amp; Visual Workflow DAG.
           </p>
-        )}
-        <form onSubmit={(event) => void onSubmit(event)}>
-          <div className={styles.field}>
-            <label htmlFor="username">Username</label>
-            <input
-              id="username"
-              name="username"
-              ref={usernameRef}
-              autoComplete="username"
-              autoCapitalize="none"
-              spellCheck={false}
-              value={username}
-              onChange={(event) => setUsername(event.target.value)}
-              required
-            />
+          <ul className={styles.featureList}>
+            <li className={styles.featureItem}>
+              <span className={styles.featureDot} aria-hidden="true" />
+              <span>Hybrid RAG dengan sitasi dokumen &amp; halaman SOP</span>
+            </li>
+            <li className={styles.featureItem}>
+              <span className={styles.featureDot} aria-hidden="true" />
+              <span>Advisory-Only &amp; Zero Direct DB / Zero SSH (ADR-002)</span>
+            </li>
+            <li className={styles.featureItem}>
+              <span className={styles.featureDot} aria-hidden="true" />
+              <span>Kanban Kolaboratif, Live SSE &amp; Investigasi AI</span>
+            </li>
+          </ul>
+        </aside>
+
+        <main className={styles.card}>
+          <div className={styles.cardHeader}>
+            <h1>Login Kantor</h1>
+            <p className={styles.lead}>Portal Triage SOP - MO NCX</p>
           </div>
-          <div className={styles.field}>
-            <label htmlFor="password">Password</label>
-            <input
-              id="password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              required
-            />
-          </div>
-          <button
-            type="submit"
-            className={styles.submit}
-            disabled={submitting || coolingDown}
-          >
-            {submitting ? "Memproses..." : "Masuk"}
-          </button>
-        </form>
-      </main>
+          <p className={styles.notice}>
+            Sesi disimpan hanya di memori browser. Memuat ulang halaman berarti login ulang.
+          </p>
+          {error === null ? null : (
+            <p role="alert" className={styles.error}>
+              {error}
+            </p>
+          )}
+          <form onSubmit={(event) => void onSubmit(event)}>
+            <div className={styles.field}>
+              <label htmlFor="username">Username</label>
+              <input
+                id="username"
+                name="username"
+                ref={usernameRef}
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
+                placeholder="Masukkan username kantor"
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                required
+              />
+            </div>
+            <div className={styles.field}>
+              <label htmlFor="password">Password</label>
+              <div className={styles.passwordWrap}>
+                <input
+                  id="password"
+                  name="password"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
+                  placeholder="Masukkan password"
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  required
+                />
+                <button
+                  type="button"
+                  className={styles.togglePw}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-pressed={showPassword}
+                >
+                  {showPassword ? "Sembunyikan" : "Tampilkan"}
+                </button>
+              </div>
+            </div>
+            <button
+              type="submit"
+              className={styles.submit}
+              disabled={submitting || coolingDown}
+            >
+              {submitting ? "Memproses..." : "Masuk"}
+            </button>
+          </form>
+        </main>
+      </div>
     </div>
   );
 }

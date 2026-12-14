@@ -20,10 +20,7 @@ fn patch_with_symptom(symptom: &str) -> SlotPatch {
 fn slots_start_empty_and_report_missing_fields_in_order() {
     let mut slots = TriageSlots::new();
     let missing = slots.missing();
-    assert_eq!(
-        missing,
-        vec![SlotName::Segment, SlotName::Environment, SlotName::Symptom]
-    );
+    assert_eq!(missing, vec![SlotName::Segment, SlotName::Symptom]);
     assert!(!slots.is_complete());
     assert_eq!(SlotName::Segment.as_str(), "segment");
 

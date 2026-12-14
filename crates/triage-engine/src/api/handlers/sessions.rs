@@ -396,17 +396,8 @@ fn missing_prompt(state: &crate::state::TriageState) -> String {
         recorded.push("gejala kendala".to_string());
     }
 
-    let missing_labels = state
-        .missing_slots()
-        .into_iter()
-        .map(|slot| match slot {
-            crate::state::SlotName::Segment => "**Segmen** (EBIS, RETAIL, WIBS, atau GENERAL)",
-            crate::state::SlotName::Environment => "**Environment** (Prod, Cons, atau SIT/UAT)",
-            crate::state::SlotName::Symptom => "**Gejala / pesan error** yang dialami",
-        })
-        .collect::<Vec<_>>();
-
-    if missing_labels.is_empty() {
+    let missing_slots = state.missing_slots();
+    if missing_slots.is_empty() {
         return "Konteks sudah lengkap. Saya lanjutkan ke tahap analisa SOP.".to_string();
     }
 
@@ -416,9 +407,24 @@ fn missing_prompt(state: &crate::state::TriageState) -> String {
         format!("Baik, {} sudah tercatat. ", recorded.join(" dan "))
     };
 
+    if missing_slots == [crate::state::SlotName::Segment] {
+        return format!(
+            "{ack}Mohon konfirmasi segmennya terlebih dahulu — apakah **EBIS**, **WIBS**, **RETAIL**, atau **GENERAL**? Setelah itu saya langsung lanjutkan analisa SOP."
+        );
+    }
+
+    let missing_labels = missing_slots
+        .into_iter()
+        .map(|slot| match slot {
+            crate::state::SlotName::Segment => "**Segmen** (EBIS, WIBS, RETAIL, atau GENERAL)",
+            crate::state::SlotName::Environment => "**Environment** (Prod, Cons, atau SIT/UAT)",
+            crate::state::SlotName::Symptom => "**Gejala / topik SOP** yang ingin ditanyakan",
+        })
+        .collect::<Vec<_>>();
+
     if missing_labels.len() == 1 {
         format!(
-            "{ack}Tinggal satu info lagi agar saya bisa langsung mencarikan SOP yang tepat: mohon infokan {}.",
+            "{ack}Mohon infokan {} agar saya bisa langsung mencarikan SOP yang tepat.",
             missing_labels[0]
         )
     } else {
@@ -1144,15 +1150,13 @@ async fn run_turn(
                 TriageStage::Interview | TriageStage::Analyze => {
                     let mut next_slots = triage.slots.clone();
                     next_slots.apply(&decision.patch);
-                    let stays_in_interview =
-                        triage.stage == TriageStage::Interview && !next_slots.is_complete();
-                    if stays_in_interview
+                    if triage.stage == TriageStage::Interview
                         && crate::state::router::is_obvious_non_ncx_oos(&scrubbed_request)
                     {
                         // Refuse obvious non-NCX HR/GA/office-IT questions immediately without
                         // mutating `triage.slots` so Turn 1 OOS never pollutes Turn 2 retrieval.
                         retrieval_status = Some("no_sop_match".to_string());
-                        reply = "Tidak ada SOP aktif MO NCX yang cocok untuk topik di luar operasional Siebel/NCX (seperti HR, cuti, reimburse, atau fasilitas kantor). Jika Anda memiliki kendala operasional Siebel/NCX, silakan sampaikan segmen, environment (Prod/Cons/SIT), dan gejalanya.".to_string();
+                        reply = "Tidak ada SOP aktif MO NCX yang cocok untuk topik di luar operasional Siebel/NCX (seperti HR, cuti, reimburse, atau fasilitas kantor). Jika Anda memiliki kendala operasional Siebel/NCX, silakan sampaikan segmen (EBIS/WIBS/RETAIL/GENERAL) dan gejalanya.".to_string();
                     } else {
                         machine.apply(&mut triage, StageSignal::SlotUpdate { slots: next_slots })?;
                         if triage.stage == TriageStage::Interview {
@@ -2775,14 +2779,14 @@ mod refusal_prefix_tests {
         let mut state = crate::state::TriageState::new(crate::state::TriageSlots::new());
         state.slots.symptom = Some("kenapa bisa gagal change data".to_string());
         let p1 = super::missing_prompt(&state);
-        assert!(p1.contains("Segmen"));
-        assert!(p1.contains("Prod, Cons, atau SIT/UAT"));
+        assert!(p1.contains("EBIS") && p1.contains("WIBS") && p1.contains("RETAIL"));
+        assert!(!p1.contains("Prod, Cons, atau SIT/UAT"));
 
         state.slots.segment = Some(sop_core::SopSegment::Ebis);
+        assert!(state.missing_slots().is_empty());
         let p2 = super::missing_prompt(&state);
-        assert!(p2.contains("segmen **EBIS**"));
-        assert!(p2.contains("Prod, Cons, atau SIT/UAT"));
-        assert!(!p2.contains("EBIS, RETAIL, WIBS"));
+        assert!(p2.contains("Konteks sudah lengkap"));
+        assert!(!p2.contains("Prod, Cons, atau SIT/UAT"));
         assert_ne!(p1, p2);
     }
 

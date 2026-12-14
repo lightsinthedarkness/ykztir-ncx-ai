@@ -493,7 +493,7 @@ async fn closed_sessions_refuse_every_turn() {
 #[test]
 fn state_helpers_expose_missing_slots() {
     let state = TriageState::default();
-    assert_eq!(state.missing_slots().len(), 3);
+    assert_eq!(state.missing_slots().len(), 2);
     let ready = TriageState::new(complete_slots());
     assert!(ready.missing_slots().is_empty());
     assert!(!ready.is_closed());

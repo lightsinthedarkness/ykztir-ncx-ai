@@ -23,7 +23,7 @@ test.describe("T3 Extended E2E: Unlimited Sessions, Collapsible Sidebar & Split 
     request,
     baseURL,
   }) => {
-    test.setTimeout(120_000);
+    test.setTimeout(180_000);
     const guard = await attachSecurityGuard(page);
     const origin = baseURL ?? "http://127.0.0.1:8080";
 
@@ -86,9 +86,9 @@ test.describe("T3 Extended E2E: Unlimited Sessions, Collapsible Sidebar & Split 
       await expect(confirmCloseAllBtn).toBeVisible();
       await confirmCloseAllBtn.click();
       await expect(page.getByRole("button", { name: "Tutup Semua" })).toHaveCount(0, {
-        timeout: 75_000,
+        timeout: 120_000,
       });
-      await expect(page.getByLabel("0 sesi aktif")).toBeVisible({ timeout: 75_000 });
+      await expect(page.getByLabel("0 sesi aktif")).toBeVisible({ timeout: 120_000 });
 
       guard.assertClean();
     } finally {

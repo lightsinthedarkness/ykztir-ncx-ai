@@ -145,7 +145,7 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     await approvalCard.getByRole("button", { name: "Setujui & Lanjutkan" }).click();
     const moveResp = await moveRespPromise;
     expect(moveResp.status()).toBe(200);
-    await expect(page.getByRole("status")).toContainText(/Kartu dipindahkan ke Done/i);
+    await expect(page.locator('div[role="status"]')).toContainText(/Kartu dipindahkan ke Done/i);
 
     // 5. Verify manual card creation & Table view toggle
     await page.getByRole("button", { name: "+ Kartu Baru" }).click();
@@ -282,7 +282,7 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
     );
     await page.getByRole("button", { name: "Arsipkan " + editedTitle }).click();
     expect((await archivePromise).status()).toBe(200);
-    await expect(page.getByRole("status")).toContainText(/Kartu diarsipkan/i);
+    await expect(page.locator('div[role="status"]')).toContainText(/Kartu diarsipkan/i);
     await expect(page.locator('[data-column="done"]')).not.toContainText(editedTitle);
 
     guard.assertClean();
@@ -384,7 +384,7 @@ test.describe("F15 Visual Workflow Builder & Unified Operations Kanban E2E", () 
       const runResp = await runPromise;
       expect([200, 201]).toContain(runResp.status());
       expect(sentWorkflowKind).toBe(item.expectedKind);
-      await expect(page.getByRole("status")).toContainText(
+      await expect(page.locator('div[role="status"]')).toContainText(
         new RegExp("Otomasi " + item.label + " dipicu", "i"),
       );
     }

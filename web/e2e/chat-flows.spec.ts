@@ -205,6 +205,9 @@ async function installChatApiMock(
           assignee_user_id: null,
           created_by: "u-e2e-01",
           review_note: null,
+          labels: [],
+          due_at: null,
+          chat_session_id: null,
           archived_at: null,
           created_at: now,
           updated_at: now,
@@ -247,6 +250,15 @@ async function installChatApiMock(
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({ items: state.kanbanCards, next_cursor: null }),
+      });
+      return;
+    }
+
+    if (path === "/api/v1/admin/kanban/events" && method === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: "",
       });
       return;
     }

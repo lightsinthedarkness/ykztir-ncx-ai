@@ -157,6 +157,10 @@ pub fn router(state: ApiState) -> Router {
             post(workflows::resume_workflow_run),
         )
         .route(
+            "/api/v1/admin/kanban/events",
+            get(kanban::stream_kanban_events),
+        )
+        .route(
             "/api/v1/admin/kanban/cards",
             get(kanban::list_cards).post(kanban::create_card),
         )
@@ -167,6 +171,10 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/admin/kanban/cards/{card_id}/move",
             post(kanban::move_card),
+        )
+        .route(
+            "/api/v1/admin/kanban/cards/{card_id}/investigate",
+            post(kanban::investigate_card),
         )
         .route(
             "/api/v1/admin/kanban/cards/{card_id}/archive",

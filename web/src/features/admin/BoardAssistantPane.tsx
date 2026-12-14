@@ -22,8 +22,11 @@ export function BoardAssistantPane({
   onClearCard,
   onClose,
 }: BoardAssistantPaneProps) {
-  const [sessionId, setSessionId] = useState<string | undefined>(undefined);
+  const scopeKey = selectedCard === null ? "__board__" : selectedCard.card_id;
+  const [sessionsByScope, setSessionsByScope] = useState<Record<string, string>>({});
+  const sessionId = sessionsByScope[scopeKey];
   const [pendingPrompt, setPendingPrompt] = useState<{
+    targetSessionId: string;
     content: string;
     logPaste: string | undefined;
   } | null>(null);
@@ -38,7 +41,11 @@ export function BoardAssistantPane({
     if (pendingPrompt === null || sessionId === undefined) {
       return;
     }
-    if (loadedSessionId !== sessionId || sessionFailure !== null) {
+    if (
+      pendingPrompt.targetSessionId !== sessionId ||
+      loadedSessionId !== sessionId ||
+      sessionFailure !== null
+    ) {
       return;
     }
     const key = sessionId + ":" + pendingPrompt.content;
@@ -78,8 +85,12 @@ export function BoardAssistantPane({
       try {
         const created = await api.createSession("GENERAL");
         setDraft("");
-        setPendingPrompt({ content: text, logPaste: cardContext });
-        setSessionId(created.session_id);
+        setPendingPrompt({
+          targetSessionId: created.session_id,
+          content: text,
+          logPaste: cardContext,
+        });
+        setSessionsByScope((prev) => ({ ...prev, [scopeKey]: created.session_id }));
       } catch (caught) {
         setCreateFailure(toFailure(caught));
       } finally {

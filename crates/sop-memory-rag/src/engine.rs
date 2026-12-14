@@ -5,14 +5,53 @@ use crate::models::{
     SopMemoryConfig,
 };
 use crate::reranker::Reranker;
-use crate::tokens::{cosine_similarity, custom_stopwords, extract_strict_tokens, StrictTokens};
+use crate::tokens::{
+    cosine_similarity, custom_stopwords, extract_strict_tokens, normalize_id_stem,
+    within_edit_distance_one, StrictTokens,
+};
 use crate::transport::{ChunkPayload, PointFilter, QdrantTransport, QueryLeg};
 use sop_core::{scrub_secrets, SopSegment, SourceType};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ADMIN_ROLE: &str = "admin_sop";
+
+fn apply_per_doc_diversity_cap<T, F>(
+    items: Vec<T>,
+    top_k: usize,
+    max_per_doc: usize,
+    doc_id_of: F,
+) -> Vec<T>
+where
+    F: Fn(&T) -> &str,
+{
+    if top_k < 4 || max_per_doc == 0 {
+        return items.into_iter().take(top_k).collect();
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut primary = Vec::with_capacity(top_k);
+    let mut overflow = Vec::new();
+    for item in items {
+        if primary.len() >= top_k {
+            break;
+        }
+        let count = counts.entry(doc_id_of(&item).to_string()).or_insert(0);
+        if *count < max_per_doc {
+            *count += 1;
+            primary.push(item);
+        } else {
+            overflow.push(item);
+        }
+    }
+    for item in overflow {
+        if primary.len() >= top_k {
+            break;
+        }
+        primary.push(item);
+    }
+    primary
+}
 
 fn extract_lexical_terms(text: &str, stopwords: &HashSet<&str>) -> HashSet<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -120,12 +159,18 @@ fn title_and_intent_multiplier(
         title_terms.extend(extract_lexical_terms(seg, stopwords));
     }
 
+    let title_stems: HashSet<String> = title_terms.iter().map(|t| normalize_id_stem(t)).collect();
     let matched_title_terms = query_terms
         .iter()
         .filter(|q| {
+            let q_stem = normalize_id_stem(q);
             title_terms.contains(*q)
+                || title_stems.contains(&q_stem)
                 || (q.as_str() == "ao" && title_terms.contains("qao"))
                 || (q.as_str() == "qao" && title_terms.contains("ao"))
+                || title_terms
+                    .iter()
+                    .any(|t| within_edit_distance_one(q.as_str(), t.as_str()))
         })
         .count();
     let title_coverage = matched_title_terms as f32 / query_terms.len() as f32;
@@ -514,7 +559,9 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             ));
         }
 
+        let started = Instant::now();
         let clean_query = scrub_secrets(req.query.trim());
+        let strict_token_count = extract_strict_tokens(&clean_query).all_tokens().len();
         let top_k = req.top_k.clamp(1, 20);
         let prefetch_limit = (top_k * 10).max(50) as u64;
 
@@ -539,7 +586,17 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             )
             .await?;
 
+        let admitted_count = admitted.len();
         if admitted.is_empty() {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                status = "no_sop_match",
+                admitted_count = 0usize,
+                hit_count = 0usize,
+                strict_token_count,
+                reranker_enabled = self.reranker.is_enabled(),
+                "hybrid_retrieval_completed"
+            );
             return Ok(SearchResponse {
                 status: MatchStatus::NoSopMatch,
                 hits: vec![],
@@ -583,8 +640,8 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
                     .then_with(|| a.0.doc_id.cmp(&b.0.doc_id))
                     .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
             });
-            reranked.truncate(top_k);
-            reranked
+            let selected = apply_per_doc_diversity_cap(reranked, top_k, 3, |(p, _)| &p.doc_id);
+            selected
                 .into_iter()
                 .map(|(p, s)| Self::to_retrieved_chunk(p, s, ScoreKind::Reranker))
                 .collect()
@@ -592,31 +649,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             // Apply a soft per-document diversity cap (max 3 chunks per doc_id when top_k >= 4)
             // so multi-slide PPTX/DOCX procedures retain enough consecutive steps for small LLMs
             // while still reserving slots for companion SOPs and Domain Pack context.
-            let selected = if top_k >= 4 {
-                let max_per_doc = 3usize;
-                let mut counts: HashMap<String, usize> = HashMap::new();
-                let mut primary = Vec::with_capacity(top_k);
-                let mut overflow = Vec::new();
-                for cand in admitted {
-                    let count = counts.entry(cand.payload.doc_id.clone()).or_insert(0);
-                    if *count < max_per_doc && primary.len() < top_k {
-                        *count += 1;
-                        primary.push(cand);
-                    } else {
-                        overflow.push(cand);
-                    }
-                }
-                for cand in overflow {
-                    if primary.len() >= top_k {
-                        break;
-                    }
-                    primary.push(cand);
-                }
-                primary
-            } else {
-                admitted.truncate(top_k);
-                admitted
-            };
+            let selected = apply_per_doc_diversity_cap(admitted, top_k, 3, |c| &c.payload.doc_id);
             selected
                 .into_iter()
                 .map(|c| Self::to_retrieved_chunk(c.payload, c.rrf_score, ScoreKind::Rrf))
@@ -628,6 +661,21 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
         } else {
             MatchStatus::Matched
         };
+        let top_score = hits.first().map(|h| h.score).unwrap_or(0.0);
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            status = if matches!(status, MatchStatus::Matched) {
+                "matched"
+            } else {
+                "no_sop_match"
+            },
+            admitted_count,
+            hit_count = hits.len(),
+            strict_token_count,
+            reranker_enabled = self.reranker.is_enabled(),
+            top_score,
+            "hybrid_retrieval_completed"
+        );
         Ok(SearchResponse { status, hits })
     }
 

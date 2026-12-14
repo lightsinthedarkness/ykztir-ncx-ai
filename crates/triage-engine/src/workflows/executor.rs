@@ -43,6 +43,7 @@ pub struct DagExecutorDeps {
     pub automation: Arc<AutomationService>,
     pub kanban: Arc<KanbanService>,
     pub model: Option<Arc<dyn TriageModelClient>>,
+    pub retriever: Option<Arc<dyn sop_memory_rag::SopRetriever>>,
     pub webhook_allowlist: Vec<AllowedOrigin>,
 }
 
@@ -65,16 +66,47 @@ fn bound_and_scrub_output(raw: serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn interpolate_safe_tokens(
+/// Safe bounded template interpolation supporting `{{run_id}}`, `{{summary}}`,
+/// and `{{nodes.<node_id>.<field>}}` lookups from completed upstream node outputs.
+fn interpolate_with_outputs(
     template: &str,
     run_id: Uuid,
     upstream_summary: &str,
+    outputs: &HashMap<String, serde_json::Value>,
     max_chars: usize,
 ) -> String {
-    let replaced = template
+    let mut rendered = template
         .replace("{{run_id}}", &run_id.to_string())
         .replace("{{summary}}", upstream_summary);
-    scrub_secrets(&replaced)
+    let mut search_from = 0usize;
+    let mut expansions = 0usize;
+    while expansions < 16 {
+        let Some(rel_start) = rendered[search_from..].find("{{nodes.") else {
+            break;
+        };
+        let start = search_from + rel_start;
+        let Some(rel_end) = rendered[start + 8..].find("}}") else {
+            break;
+        };
+        let end = start + 8 + rel_end;
+        let path = &rendered[start + 8..end];
+        let replacement = if let Some((node_id, field)) = path.split_once('.') {
+            outputs
+                .get(node_id)
+                .and_then(|val| val.get(field))
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        rendered.replace_range(start..end + 2, &replacement);
+        search_from = start + replacement.len();
+        expansions += 1;
+    }
+    scrub_secrets(&rendered)
         .trim()
         .chars()
         .take(max_chars)
@@ -235,7 +267,36 @@ pub async fn execute_run(
             })
             .await?;
 
-        match execute_single_node(deps, &run, node, incoming, &outputs, &ctx).await {
+        let max_retries = if node.kind == WorkflowNodeKind::HumanApprovalGate {
+            0usize
+        } else {
+            node.config
+                .get("max_retries")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(3) as usize
+        };
+        let mut attempt = 0usize;
+        let exec_res = loop {
+            let res = execute_single_node(deps, &run, node, incoming, &outputs, &ctx).await;
+            let retryable = matches!(
+                &res,
+                Err(err)
+                    if matches!(
+                        err.code,
+                        TriageErrorCode::DependencyUnavailable
+                            | TriageErrorCode::ModelUnavailable
+                            | TriageErrorCode::TurnTimeout
+                    )
+            );
+            if !retryable || attempt >= max_retries {
+                break res;
+            }
+            attempt += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(250 * attempt as u64)).await;
+        };
+
+        match exec_res {
             Ok(NodeExecOutcome::Completed(raw_output)) => {
                 let output = bound_and_scrub_output(raw_output);
                 if let Some(s) = output.get("summary").and_then(|v| v.as_str()) {
@@ -555,6 +616,95 @@ async fn execute_single_node(
                 "summary": clean_text,
             })))
         }
+        WorkflowNodeKind::RagSopInvestigate => {
+            let Some(retriever) = deps.retriever.as_ref() else {
+                return Err(TriageError::new(
+                    TriageErrorCode::DependencyUnavailable,
+                    "SOP retriever is not configured for rag_sop_investigate",
+                ));
+            };
+            let upstream_summary = extract_upstream_summary(node, outputs, incoming);
+            let raw_query = node
+                .config
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{{summary}}");
+            let query =
+                interpolate_with_outputs(raw_query, run.run_id, &upstream_summary, outputs, 500);
+            if query.is_empty() {
+                return Err(TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "rag_sop_investigate interpolated query must not be empty",
+                ));
+            }
+            let top_k = node
+                .config
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .clamp(1, 10) as usize;
+            let segment = node
+                .config
+                .get("segment")
+                .and_then(|v| v.as_str())
+                .and_then(|s| match s.trim().to_ascii_uppercase().as_str() {
+                    "EBIS" => Some(sop_core::SopSegment::Ebis),
+                    "RETAIL" => Some(sop_core::SopSegment::Retail),
+                    "WIBS" => Some(sop_core::SopSegment::Wibs),
+                    "GENERAL" => Some(sop_core::SopSegment::General),
+                    _ => None,
+                });
+            let resp = retriever
+                .search(sop_memory_rag::SearchRequest {
+                    query: query.clone(),
+                    caller_role: "admin_sop".to_string(),
+                    segment,
+                    include_general: true,
+                    source_type: None,
+                    include_inactive: false,
+                    top_k,
+                })
+                .await
+                .map_err(|e| {
+                    TriageError::new(
+                        TriageErrorCode::DependencyUnavailable,
+                        format!("rag_sop_investigate retrieval failed: {}", e.message),
+                    )
+                })?;
+            let citations: Vec<serde_json::Value> = resp
+                .hits
+                .iter()
+                .map(|h| {
+                    json!({
+                        "doc_id": h.doc_id,
+                        "source_filename": h.source_filename,
+                        "section_heading": h.section_heading,
+                        "score": h.score,
+                    })
+                })
+                .collect();
+            let summary = if resp.hits.is_empty() {
+                format!("Investigasi SOP untuk '{query}': tidak ditemukan SOP cocok.")
+            } else {
+                let titles: Vec<String> = resp
+                    .hits
+                    .iter()
+                    .take(3)
+                    .map(|h| format!("{} ({})", h.source_filename, h.section_heading))
+                    .collect();
+                format!(
+                    "Investigasi SOP menemukan {} referensi: {}",
+                    resp.hits.len(),
+                    titles.join("; ")
+                )
+            };
+            Ok(NodeExecOutcome::Completed(json!({
+                "query": query,
+                "citation_count": resp.hits.len(),
+                "citations": citations,
+                "summary": scrub_secrets(&summary),
+            })))
+        }
         WorkflowNodeKind::HumanApprovalGate => {
             let upstream_summary = extract_upstream_summary(node, outputs, incoming);
             let raw_title = node
@@ -574,9 +724,10 @@ async fn execute_single_node(
                 .and_then(|s| KanbanPriority::parse_str(s).ok())
                 .unwrap_or(KanbanPriority::High);
 
-            let title = interpolate_safe_tokens(raw_title, run.run_id, &upstream_summary, 200);
+            let title =
+                interpolate_with_outputs(raw_title, run.run_id, &upstream_summary, outputs, 200);
             let description =
-                interpolate_safe_tokens(raw_desc, run.run_id, &upstream_summary, 4_000);
+                interpolate_with_outputs(raw_desc, run.run_id, &upstream_summary, outputs, 4_000);
             let card = deps
                 .kanban
                 .create_card(CreateKanbanCardInput {
@@ -635,9 +786,10 @@ async fn execute_single_node(
                 .filter(|k| !matches!(k, KanbanCardKind::Approval | KanbanCardKind::DeadLetter))
                 .unwrap_or(KanbanCardKind::WorkflowTask);
 
-            let title = interpolate_safe_tokens(raw_title, run.run_id, &upstream_summary, 200);
+            let title =
+                interpolate_with_outputs(raw_title, run.run_id, &upstream_summary, outputs, 200);
             let description =
-                interpolate_safe_tokens(raw_desc, run.run_id, &upstream_summary, 4_000);
+                interpolate_with_outputs(raw_desc, run.run_id, &upstream_summary, outputs, 4_000);
             let card = deps
                 .kanban
                 .create_card(CreateKanbanCardInput {

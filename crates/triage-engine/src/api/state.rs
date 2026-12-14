@@ -58,6 +58,15 @@ struct InFlightEntry {
 
 type InFlightMap = Arc<Mutex<HashMap<Uuid, InFlightEntry>>>;
 
+/// Real-time Kanban board change event broadcast to connected admin SSE streams.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KanbanBoardEvent {
+    pub event_kind: String,
+    pub card_id: Uuid,
+    pub column_status: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub auth: AppState,
@@ -104,6 +113,7 @@ pub struct ApiState {
     in_flight: InFlightMap,
     max_concurrent_turns_global: usize,
     turn_timeout: Duration,
+    pub kanban_events: tokio::sync::broadcast::Sender<KanbanBoardEvent>,
 }
 
 impl ApiState {
@@ -113,6 +123,7 @@ impl ApiState {
             auth.audit.clone(),
             None,
         ));
+        let (kanban_events, _) = tokio::sync::broadcast::channel(64);
         // Placeholder repositories/retriever are injected by `with_dependencies`.
         Self {
             auth,
@@ -149,7 +160,17 @@ impl ApiState {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             max_concurrent_turns_global: DEFAULT_MAX_CONCURRENT_TURNS_GLOBAL,
             turn_timeout: DEFAULT_TURN_TIMEOUT,
+            kanban_events,
         }
+    }
+
+    pub fn emit_kanban_event(&self, event_kind: &str, card_id: Uuid, column_status: &str) {
+        let _ = self.kanban_events.send(KanbanBoardEvent {
+            event_kind: event_kind.to_string(),
+            card_id,
+            column_status: column_status.to_string(),
+            at: chrono::Utc::now(),
+        });
     }
 
     pub fn with_dependencies(
@@ -211,14 +232,17 @@ impl ApiState {
             self.kanban.clone(),
             self.auth.audit.clone(),
         ));
-        let workflow = Arc::new(WorkflowService::new(
-            self.workflows.clone(),
-            Arc::new(self.automation_service()),
-            kanban.clone(),
-            self.model.clone(),
-            self.workflow_webhook_allowlist.clone(),
-            self.auth.audit.clone(),
-        ));
+        let workflow = Arc::new(
+            WorkflowService::new(
+                self.workflows.clone(),
+                Arc::new(self.automation_service()),
+                kanban.clone(),
+                self.model.clone(),
+                self.workflow_webhook_allowlist.clone(),
+                self.auth.audit.clone(),
+            )
+            .with_retriever(self.retriever.clone()),
+        );
         let resumer: Arc<dyn crate::kanban::WorkflowResumer> = workflow.clone();
         kanban.set_workflow_resumer(Arc::downgrade(&resumer));
         (workflow, kanban)

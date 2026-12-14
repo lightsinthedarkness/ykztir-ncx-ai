@@ -259,8 +259,15 @@ impl LocalModelClient {
             messages.push(serde_json::json!({ "role": "system", "content": request.system }));
         }
         for message in &request.messages {
+            // Strict OpenAI-compatible servers (vLLM / llama.cpp) reject `role: "tool"` without
+            // a matching `tool_call_id` + preceding assistant `tool_calls`, so serialize tool
+            // output turns as `user` until full tool_call_id threading is attached.
+            let wire_role = match message.role {
+                crate::agent::provider::ChatRole::Tool => "user",
+                other => other.as_str(),
+            };
             messages.push(serde_json::json!({
-                "role": message.role.as_str(),
+                "role": wire_role,
                 "content": message.content,
             }));
         }

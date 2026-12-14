@@ -664,6 +664,43 @@ export function WorkflowsPage() {
           </tbody>
         </table>
       </div>
+      {activeRunDetail !== null ? (
+        <div className={adminStyles.tableWrap} aria-label="Inspeksi Output Node Workflow">
+          <h2 className={styles.panelTitle}>
+            Output Node Run {activeRunDetail.run.run_id.slice(0, 8)} ({activeRunDetail.run.status})
+          </h2>
+          <table className={adminStyles.table}>
+            <thead>
+              <tr>
+                <th scope="col">Node</th>
+                <th scope="col">Jenis</th>
+                <th scope="col">Status</th>
+                <th scope="col">Output / Error</th>
+              </tr>
+            </thead>
+            <tbody>
+              {activeRunDetail.node_runs.map((nr) => (
+                <tr key={nr.node_run_id}>
+                  <td className={adminStyles.mono}>{nr.node_id}</td>
+                  <td>{NODE_KIND_LABEL[nr.node_kind] ?? nr.node_kind}</td>
+                  <td>
+                    <span className={adminStyles.badge}>{nr.status}</span>
+                  </td>
+                  <td className={adminStyles.mono}>
+                    {(() => {
+                      const raw =
+                        nr.error_code !== null
+                          ? nr.error_code + " · " + JSON.stringify(nr.output_json)
+                          : JSON.stringify(nr.output_json);
+                      return raw.length > 240 ? raw.slice(0, 240) + "…" : raw;
+                    })()}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
       {runsNextCursor !== null ? (
         <div className={adminStyles.actions}>
           <button

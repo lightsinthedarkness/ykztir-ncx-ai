@@ -68,11 +68,26 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let total = text.chars().count();
-    if total <= max_chars {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
         return text.to_string();
     }
-    text.chars().skip(total - max_chars).collect()
+    let raw_start = chars.len() - max_chars;
+    // Avoid slicing mid-word when whitespace exists in the first 35% of the tail window.
+    let search_limit = (raw_start + (max_chars * 35) / 100).min(chars.len());
+    let start = if raw_start > 0 && !chars[raw_start - 1].is_whitespace() {
+        (raw_start..search_limit)
+            .find(|&i| chars[i].is_whitespace())
+            .map(|ws| ws + 1)
+            .unwrap_or(raw_start)
+    } else {
+        raw_start
+    };
+    chars[start..]
+        .iter()
+        .collect::<String>()
+        .trim_start()
+        .to_string()
 }
 
 fn split_prose_by_chars(text: &str, max_chars: usize, overlap_chars: usize) -> Vec<String> {
@@ -110,6 +125,46 @@ fn split_prose_by_chars(text: &str, max_chars: usize, overlap_chars: usize) -> V
     }
 
     parts
+}
+
+fn split_table_by_newlines(text: &str, max_atomic_chars: usize) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    // Detect Markdown table header + separator rows (`| ... |` + `| --- | ...`).
+    if lines.len() >= 3
+        && lines[0].trim_start().starts_with('|')
+        && lines[1].trim_start().starts_with('|')
+        && lines[1].contains("---")
+    {
+        let header_block = format!("{}\n{}", lines[0], lines[1]);
+        let header_chars = header_block.chars().count();
+        if header_chars + 16 < max_atomic_chars {
+            let mut parts = Vec::new();
+            let mut current = header_block.clone();
+            let mut current_chars = header_chars;
+            let mut has_data_row = false;
+
+            for line in &lines[2..] {
+                let line_chars = line.chars().count();
+                let added = line_chars + 1;
+                if has_data_row && current_chars + added > max_atomic_chars {
+                    parts.push(current);
+                    current = header_block.clone();
+                    current_chars = header_chars;
+                }
+                current.push('\n');
+                current.push_str(line);
+                current_chars += added;
+                has_data_row = true;
+            }
+            if has_data_row {
+                parts.push(current);
+            }
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+    }
+    split_atomic_by_newlines(text, max_atomic_chars)
 }
 
 fn split_atomic_by_newlines(text: &str, max_atomic_chars: usize) -> Vec<String> {
@@ -271,7 +326,12 @@ impl CommandSafeChunker {
                         &mut cur_has_code,
                         &mut cur_has_atomic,
                     );
-                    for part in split_atomic_by_newlines(trimmed, self.cfg.max_atomic_chars) {
+                    let parts = if btype == BlockType::Table {
+                        split_table_by_newlines(trimmed, self.cfg.max_atomic_chars)
+                    } else {
+                        split_atomic_by_newlines(trimmed, self.cfg.max_atomic_chars)
+                    };
+                    for part in parts {
                         drafts.push(DraftChunk {
                             start_block: block.block_index,
                             end_block: block.block_index,
@@ -507,5 +567,39 @@ impl CommandSafeChunker {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod slice2_chunker_tests {
+    use super::*;
+
+    #[test]
+    fn split_table_repeats_markdown_header_on_continuation_chunks() {
+        let mut table = String::from("| ColA | ColB |\n| --- | --- |");
+        for i in 0..20 {
+            table.push_str(&format!(
+                "\n| Row{i}ValueLongText | Status{i}ValueLongText |"
+            ));
+        }
+        let parts = split_table_by_newlines(&table, 180);
+        assert!(parts.len() >= 2, "expected table split into multiple parts");
+        for (idx, part) in parts.iter().enumerate() {
+            assert!(
+                part.starts_with("| ColA | ColB |\n| --- | --- |"),
+                "part {idx} missing repeated header: {part}"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_chars_respects_word_boundary() {
+        let text = "Langkah pertama buka Siebel Order Management lalu validasi status";
+        let tail = tail_chars(text, 28);
+        assert!(
+            !tail.starts_with("ement"),
+            "should not cut mid-word: {tail}"
+        );
+        assert!(tail.ends_with("validasi status"));
     }
 }

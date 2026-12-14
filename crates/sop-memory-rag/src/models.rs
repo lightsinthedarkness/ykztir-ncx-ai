@@ -52,7 +52,7 @@ impl Default for SopMemoryConfig {
             min_domain_pack_lexical_floor_cosine: DEFAULT_MIN_DOMAIN_PACK_LEXICAL_FLOOR_COSINE,
             rrf_k: 60.0,
             min_rerank_score: None,
-            rerank_candidates: 10,
+            rerank_candidates: 20,
             query_timeout_ms: 5_000,
             ingest_batch_timeout_ms: 60_000,
         }

@@ -129,6 +129,8 @@ impl StrictTokens {
 struct StrictRegexes {
     error_codes: Option<Regex>,
     table_names: Option<Regex>,
+    siebel_components: Option<Regex>,
+    ncx_acronyms: Option<Regex>,
     server_paths: Option<Regex>,
 }
 
@@ -137,6 +139,11 @@ fn strict_regexes() -> &'static StrictRegexes {
     RE.get_or_init(|| StrictRegexes {
         error_codes: Regex::new(r"(?i)\b(?:ORA-\d{4,5}|SBL-[A-Z]{3}-\d{5})\b").ok(),
         table_names: Regex::new(r"(?i)\b(?:S|CX|EIM)_[A-Z0-9_]{2,}\b").ok(),
+        siebel_components: Regex::new(
+            r"(?i)\b(?:WfProcMgr|EAIObjMgr(?:_[A-Za-z0-9]+)?|SCCObjMgr(?:_[A-Za-z0-9]+)?|eCommunicationsObjMgr(?:_[A-Za-z0-9]+)?|srvrmgr|opmnctl|keytool)\b",
+        )
+        .ok(),
+        ncx_acronyms: Regex::new(r"(?i)\b(?:SORO|MYIR|SC-ID)\b").ok(),
         server_paths: Regex::new(r#"(?i)(?:^|[\s"'(\[=`])(/(?:opt|etc|var|usr)/[a-zA-Z0-9_./-]+)"#)
             .ok(),
     })
@@ -182,7 +189,21 @@ pub fn extract_strict_tokens(text: &str) -> StrictTokens {
         }
     }
 
-    // Priority 3: anchored server paths (strip trailing punctuation)
+    // Priority 2b: Siebel components & CLI tools (domain-unique technical IDs)
+    if let Some(rx) = &re.siebel_components {
+        for m in rx.find_iter(text) {
+            if total >= MAX_STRICT_TOKENS_PER_CHUNK {
+                break;
+            }
+            let norm = m.as_str().to_ascii_lowercase();
+            if seen.insert(norm.clone()) {
+                domain_ids.push(norm);
+                total += 1;
+            }
+        }
+    }
+
+    // Priority 3a: anchored server paths (strip trailing punctuation)
     if let Some(rx) = &re.server_paths {
         for caps in rx.captures_iter(text) {
             if total >= MAX_STRICT_TOKENS_PER_CHUNK {
@@ -198,6 +219,20 @@ pub fn extract_strict_tokens(text: &str) -> StrictTokens {
                     paths.push(norm);
                     total += 1;
                 }
+            }
+        }
+    }
+
+    // Priority 3b: NCX acronyms (floor-gated via `paths` to preserve OOS safety)
+    if let Some(rx) = &re.ncx_acronyms {
+        for m in rx.find_iter(text) {
+            if total >= MAX_STRICT_TOKENS_PER_CHUNK {
+                break;
+            }
+            let norm = m.as_str().to_ascii_lowercase();
+            if seen.insert(norm.clone()) {
+                paths.push(norm);
+                total += 1;
             }
         }
     }
@@ -283,5 +318,111 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
         0.0
     } else {
         (dot / denom) as f32
+    }
+}
+
+/// Lightweight deterministic Indonesian morphological normalizer for lexical/title matching.
+/// Strips common prefixes/suffixes on tokens >= 6 ASCII chars while preserving short domain codes.
+pub fn normalize_id_stem(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    if lower.len() < 6 || !lower.is_ascii() {
+        return lower;
+    }
+    let mut s = lower.as_str();
+    for suffix in ["kannya", "annya", "nya", "kan", "an"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            if stripped.len() >= 4 {
+                s = stripped;
+                break;
+            }
+        }
+    }
+    for prefix in [
+        "meng", "meny", "mem", "men", "pem", "pen", "per", "ber", "ter", "di", "me", "pe",
+    ] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            if stripped.len() >= 4 {
+                s = stripped;
+                break;
+            }
+        }
+    }
+    s.to_string()
+}
+
+/// Returns true if two ASCII tokens (>= 5 chars) are within Damerau-Levenshtein distance 1
+/// (covers single insertion, deletion, substitution, or adjacent transposition like `qoute` <-> `quote`).
+pub fn within_edit_distance_one(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() < 5 || bb.len() < 5 {
+        return ab == bb;
+    }
+    if ab == bb {
+        return true;
+    }
+    let len_diff = ab.len().abs_diff(bb.len());
+    if len_diff > 1 {
+        return false;
+    }
+    if ab.len() == bb.len() {
+        let mut diffs = Vec::with_capacity(2);
+        for i in 0..ab.len() {
+            if ab[i] != bb[i] {
+                diffs.push(i);
+                if diffs.len() > 2 {
+                    return false;
+                }
+            }
+        }
+        return match diffs.as_slice() {
+            [_] => true,
+            [i, j] if *j == *i + 1 => ab[*i] == bb[*j] && ab[*j] == bb[*i],
+            _ => false,
+        };
+    }
+    let (shorter, longer) = if ab.len() < bb.len() {
+        (ab, bb)
+    } else {
+        (bb, ab)
+    };
+    let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+    while i < shorter.len() && j < longer.len() {
+        if shorter[i] == longer[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod slice2_token_tests {
+    use super::*;
+
+    #[test]
+    fn extract_strict_tokens_captures_siebel_components_and_ncx_acronyms() {
+        let tok = extract_strict_tokens(
+            "Restart WfProcMgr dan EAIObjMgr_enu via srvrmgr untuk kendala SORO dan MYIR",
+        );
+        assert!(tok.domain_ids.contains(&"wfprocmgr".to_string()));
+        assert!(tok.domain_ids.contains(&"eaiobjmgr_enu".to_string()));
+        assert!(tok.domain_ids.contains(&"srvrmgr".to_string()));
+        assert!(tok.paths.contains(&"soro".to_string()));
+        assert!(tok.paths.contains(&"myir".to_string()));
+    }
+
+    #[test]
+    fn normalize_id_stem_and_edit_distance_one_work() {
+        assert_eq!(normalize_id_stem("mengaktifkan"), "aktif");
+        assert_eq!(normalize_id_stem("perubahan"), "ubah");
+        assert!(within_edit_distance_one("qoute", "quote"));
+        assert!(within_edit_distance_one("instal", "install"));
+        assert!(!within_edit_distance_one("cuti", "quote"));
     }
 }

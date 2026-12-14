@@ -1089,7 +1089,8 @@ Also note honestly that no specific active SOP excerpt matched this card directl
             .iter()
             .map(|turn| match turn.role {
                 TurnRole::Assistant => ChatMessage::assistant(turn.content.clone()),
-                TurnRole::User | TurnRole::Tool => ChatMessage::user(turn.content.clone()),
+                TurnRole::User => ChatMessage::user(turn.content.clone()),
+                TurnRole::Tool => ChatMessage::tool(turn.content.clone()),
             })
             .collect();
         let meta = self.render_turn_metadata(input);

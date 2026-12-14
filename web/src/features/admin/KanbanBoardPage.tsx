@@ -104,6 +104,12 @@ export function KanbanBoardPage() {
   const [viewMode, setViewMode] = useState<"board" | "table">("board");
   const [kindFilter, setKindFilter] = useState<KanbanCardKind | "">("");
   const [priorityFilter, setPriorityFilter] = useState<KanbanPriority | "">("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editDesc, setEditDesc] = useState("");
+  const [editPriority, setEditPriority] = useState<KanbanPriority>("medium");
   const [cards, setCards] = useState<KanbanCardDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -134,6 +140,7 @@ export function KanbanBoardPage() {
       const params: {
         cardKind?: KanbanCardKind;
         priority?: KanbanPriority;
+        includeArchived?: boolean;
         limit: number;
       } = { limit: 150 };
       if (kindFilter !== "") {
@@ -141,6 +148,9 @@ export function KanbanBoardPage() {
       }
       if (priorityFilter !== "") {
         params.priority = priorityFilter;
+      }
+      if (includeArchived) {
+        params.includeArchived = true;
       }
       const page = await api.listKanbanCards(params);
       if (generation.current !== reqGen) {
@@ -157,7 +167,7 @@ export function KanbanBoardPage() {
         setLoading(false);
       }
     }
-  }, [kindFilter, priorityFilter]);
+  }, [kindFilter, priorityFilter, includeArchived]);
 
   const loadMore = async () => {
     if (nextCursor === null || loading) {
@@ -170,6 +180,7 @@ export function KanbanBoardPage() {
       const params: {
         cardKind?: KanbanCardKind;
         priority?: KanbanPriority;
+        includeArchived?: boolean;
         limit: number;
         cursor: string;
       } = { limit: 150, cursor: nextCursor };
@@ -178,6 +189,9 @@ export function KanbanBoardPage() {
       }
       if (priorityFilter !== "") {
         params.priority = priorityFilter;
+      }
+      if (includeArchived) {
+        params.includeArchived = true;
       }
       const page = await api.listKanbanCards(params);
       if (generation.current !== reqGen) {
@@ -330,6 +344,75 @@ export function KanbanBoardPage() {
     }
   };
 
+  const startEditCard = (card: KanbanCardDto) => {
+    setEditingCardId(card.card_id);
+    setEditTitle(card.title);
+    setEditDesc(card.description);
+    setEditPriority(card.priority);
+  };
+
+  const handleSaveEdit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (editingCardId === null || mutatingRef.current !== null || editTitle.trim().length === 0) {
+      return;
+    }
+    mutatingRef.current = editingCardId;
+    setMutatingId(editingCardId);
+    setFailure(null);
+    setNotice(null);
+    try {
+      const updated = await api.updateKanbanCard(editingCardId, {
+        title: editTitle.trim(),
+        description: editDesc.trim(),
+        priority: editPriority,
+      });
+      setCards((prev) => prev.map((c) => (c.card_id === updated.card_id ? updated : c)));
+      setEditingCardId(null);
+      setNotice("Kartu Kanban diperbarui.");
+    } catch (caught) {
+      setFailure(toFailure(caught));
+    } finally {
+      mutatingRef.current = null;
+      setMutatingId(null);
+    }
+  };
+
+  const handleInvestigateCard = async (card: KanbanCardDto) => {
+    if (mutatingRef.current !== null) {
+      return;
+    }
+    mutatingRef.current = card.card_id;
+    setMutatingId(card.card_id);
+    setFailure(null);
+    setNotice(null);
+    try {
+      const res = await api.investigateKanbanCard(card.card_id);
+      setCards((prev) => prev.map((c) => (c.card_id === res.card.card_id ? res.card : c)));
+      setNotice(
+        "Investigasi AI selesai (" +
+          String(res.citation_count) +
+          " sitasi SOP); kartu dipindahkan ke " +
+          COLUMN_LABEL[res.card.column_status] +
+          ".",
+      );
+    } catch (caught) {
+      setFailure(toFailure(caught));
+    } finally {
+      mutatingRef.current = null;
+      setMutatingId(null);
+    }
+  };
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const visibleCards =
+    normalizedQuery.length === 0
+      ? cards
+      : cards.filter(
+          (c) =>
+            c.title.toLowerCase().includes(normalizedQuery) ||
+            c.description.toLowerCase().includes(normalizedQuery),
+        );
+
   const openAssistantForCard = (card: KanbanCardDto) => {
     setSelectedCardId(card.card_id);
     setAssistantOpen(true);
@@ -435,6 +518,28 @@ export function KanbanBoardPage() {
           </select>
         </div>
 
+        <div className={adminStyles.field}>
+          <label htmlFor="kanban-search-filter">Cari Kartu</label>
+          <input
+            id="kanban-search-filter"
+            type="search"
+            className={adminStyles.input}
+            placeholder="Judul atau deskripsi..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        </div>
+
+        <label className={adminStyles.field} htmlFor="kanban-archived-filter">
+          <span>Arsip</span>
+          <input
+            id="kanban-archived-filter"
+            type="checkbox"
+            checked={includeArchived}
+            onChange={(e) => setIncludeArchived(e.target.checked)}
+          />
+        </label>
+
         <button
           type="button"
           className={adminStyles.button}
@@ -444,6 +549,65 @@ export function KanbanBoardPage() {
           {loading ? "Memuat..." : "Muat Ulang"}
         </button>
       </div>
+
+      {editingCardId !== null ? (
+        <form className={styles.createForm} onSubmit={(e) => void handleSaveEdit(e)}>
+          <div className={adminStyles.field}>
+            <label htmlFor="kanban-edit-title">Edit Judul Kartu</label>
+            <input
+              id="kanban-edit-title"
+              type="text"
+              required
+              maxLength={200}
+              className={adminStyles.input}
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+            />
+          </div>
+          <div className={adminStyles.field}>
+            <label htmlFor="kanban-edit-desc">Edit Deskripsi</label>
+            <textarea
+              id="kanban-edit-desc"
+              rows={3}
+              maxLength={4000}
+              className={adminStyles.input}
+              value={editDesc}
+              onChange={(e) => setEditDesc(e.target.value)}
+            />
+          </div>
+          <div className={adminStyles.field}>
+            <label htmlFor="kanban-edit-priority">Prioritas</label>
+            <select
+              id="kanban-edit-priority"
+              className={adminStyles.select}
+              value={editPriority}
+              onChange={(e) => setEditPriority(e.target.value as KanbanPriority)}
+            >
+              {KANBAN_PRIORITIES.map((prio) => (
+                <option key={prio} value={prio}>
+                  {PRIORITY_LABEL[prio]}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className={styles.cardActions}>
+            <button
+              type="submit"
+              className={adminStyles.buttonPrimary}
+              disabled={mutatingId !== null}
+            >
+              Simpan Perubahan
+            </button>
+            <button
+              type="button"
+              className={adminStyles.button}
+              onClick={() => setEditingCardId(null)}
+            >
+              Batal
+            </button>
+          </div>
+        </form>
+      ) : null}
 
       {showCreate ? (
         <form className={styles.createForm} onSubmit={(e) => void handleCreate(e)}>
@@ -534,7 +698,7 @@ export function KanbanBoardPage() {
           {viewMode === "board" ? (
             <div className={styles.board} role="region" aria-label="Kolom Papan Kanban">
               {KANBAN_COLUMNS.map((column) => {
-                const colCards = cards
+                const colCards = visibleCards
                   .filter((c) => c.column_status === column)
                   .sort((a, b) => a.position - b.position || b.updated_at.localeCompare(a.updated_at));
                 const colClass =
@@ -592,7 +756,7 @@ export function KanbanBoardPage() {
                           <article
                             key={card.card_id}
                             className={cardClassName}
-                            draggable={mutatingId === null}
+                            draggable={mutatingId === null && card.archived_at === null}
                             onDragStart={(e) => {
                               e.dataTransfer.setData("text/plain", card.card_id);
                               setDragCardId(card.card_id);
@@ -656,7 +820,7 @@ export function KanbanBoardPage() {
                                 Tolak
                               </button>
                             </>
-                          ) : (
+                          ) : card.archived_at === null ? (
                             <>
                               {prev !== null ? (
                                 <button
@@ -681,16 +845,42 @@ export function KanbanBoardPage() {
                                 </button>
                               ) : null}
                             </>
+                          ) : null}
+                          {!isWorkflowApproval && card.archived_at === null ? (
+                            <>
+                              <button
+                                type="button"
+                                className={adminStyles.button}
+                                disabled={mutatingId !== null}
+                                aria-label={"Investigasi AI untuk " + card.title}
+                                onClick={() => void handleInvestigateCard(card)}
+                              >
+                                Investigasi AI
+                              </button>
+                              <button
+                                type="button"
+                                className={adminStyles.button}
+                                disabled={mutatingId !== null}
+                                aria-label={"Edit " + card.title}
+                                onClick={() => startEditCard(card)}
+                              >
+                                Edit
+                              </button>
+                            </>
+                          ) : null}
+                          {card.archived_at === null ? (
+                            <button
+                              type="button"
+                              className={adminStyles.button}
+                              disabled={mutatingId !== null}
+                              aria-label={"Arsipkan " + card.title}
+                              onClick={() => void archiveCard(card)}
+                            >
+                              Arsipkan
+                            </button>
+                          ) : (
+                            <span className={adminStyles.badge}>Diarsipkan</span>
                           )}
-                          <button
-                            type="button"
-                            className={adminStyles.button}
-                            disabled={mutatingId !== null}
-                            aria-label={"Arsipkan " + card.title}
-                            onClick={() => void archiveCard(card)}
-                          >
-                            Arsipkan
-                          </button>
                         </div>
                       </article>
                     );
@@ -713,12 +903,12 @@ export function KanbanBoardPage() {
               </tr>
             </thead>
             <tbody>
-              {!loading && cards.length === 0 ? (
+              {!loading && visibleCards.length === 0 ? (
                 <tr>
                   <td colSpan={5}>Belum ada kartu Kanban.</td>
                 </tr>
               ) : (
-                cards.map((card) => {
+                visibleCards.map((card) => {
                   const isWorkflowApproval =
                     card.card_kind === "approval" &&
                     card.column_status === "awaiting_approval" &&
@@ -753,15 +943,41 @@ export function KanbanBoardPage() {
                               {COLUMN_LABEL[next]} →
                             </button>
                           ) : null}
-                          <button
-                            type="button"
-                            className={adminStyles.button}
-                            disabled={mutatingId !== null}
-                            aria-label={"Arsipkan " + card.title}
-                            onClick={() => void archiveCard(card)}
-                          >
-                            Arsipkan
-                          </button>
+                          {!isWorkflowApproval && card.archived_at === null ? (
+                            <>
+                              <button
+                                type="button"
+                                className={adminStyles.button}
+                                disabled={mutatingId !== null}
+                                aria-label={"Investigasi AI untuk " + card.title}
+                                onClick={() => void handleInvestigateCard(card)}
+                              >
+                                Investigasi AI
+                              </button>
+                              <button
+                                type="button"
+                                className={adminStyles.button}
+                                disabled={mutatingId !== null}
+                                aria-label={"Edit " + card.title}
+                                onClick={() => startEditCard(card)}
+                              >
+                                Edit
+                              </button>
+                            </>
+                          ) : null}
+                          {card.archived_at === null ? (
+                            <button
+                              type="button"
+                              className={adminStyles.button}
+                              disabled={mutatingId !== null}
+                              aria-label={"Arsipkan " + card.title}
+                              onClick={() => void archiveCard(card)}
+                            >
+                              Arsipkan
+                            </button>
+                          ) : (
+                            <span className={adminStyles.badge}>Diarsipkan</span>
+                          )}
                         </div>
                       </td>
                     </tr>

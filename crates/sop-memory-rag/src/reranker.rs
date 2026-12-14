@@ -5,6 +5,15 @@ use fastembed::{OnnxSource, RerankInitOptionsUserDefined, TextRerank, UserDefine
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// Calibrates raw cross-encoder logits into `[0.0, 1.0]` probability space.
+/// Non-finite inputs fail closed to `0.0`.
+pub fn sigmoid_logit(logit: f32) -> f32 {
+    if !logit.is_finite() {
+        return 0.0;
+    }
+    1.0 / (1.0 + (-logit).exp())
+}
+
 #[async_trait::async_trait]
 pub trait Reranker: Send + Sync {
     /// `false` for `NoopReranker`; `true` for active cross-encoder rerankers (`LocalOnnxReranker`).
@@ -196,5 +205,14 @@ mod tests {
                 .code,
             SopMemoryErrorCode::ModelLoadFailed
         );
+    }
+
+    #[test]
+    fn sigmoid_logit_calibrates_finite_and_rejects_non_finite() {
+        assert!((sigmoid_logit(0.0) - 0.5).abs() < 1e-6);
+        assert!(sigmoid_logit(5.0) > 0.99);
+        assert!(sigmoid_logit(-5.0) < 0.01);
+        assert_eq!(sigmoid_logit(f32::NAN), 0.0);
+        assert_eq!(sigmoid_logit(f32::INFINITY), 0.0);
     }
 }

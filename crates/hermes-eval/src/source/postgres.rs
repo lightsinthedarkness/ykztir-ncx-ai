@@ -103,7 +103,11 @@ impl TraceSource for PostgresTraceSource {
                             ORDER BY turn_index DESC, role_order DESC, created_at DESC
                             LIMIT 8
                         ) m
-                    ), '') AS transcript_excerpt
+                    ), '') || CASE
+                        WHEN s.confirmed_analysis IS NOT NULL AND length(s.confirmed_analysis::text) > 2 THEN
+                            E'\\n[CITED_SOP_CONTEXT]\\n' || left(s.confirmed_analysis::text, 800)
+                        ELSE ''
+                    END AS transcript_excerpt
              FROM triage_sessions s
              WHERE s.created_at >= $1
                AND s.created_at <= $2

@@ -36,14 +36,16 @@ impl RigAdapter {
         let Some(first) = messages.next() else {
             return RigRequest::new(RigMessage::user(""));
         };
-        let mut rig = if first.role == ChatRole::User {
+        let mut rig = if matches!(first.role, ChatRole::User | ChatRole::Tool) {
             RigRequest::new(RigMessage::user(first.content.clone()))
         } else {
             RigRequest::new(RigMessage::assistant(first.content.clone()))
         };
         for message in messages {
             rig = match message.role {
-                ChatRole::User => rig.message(RigMessage::user(message.content.clone())),
+                ChatRole::User | ChatRole::Tool => {
+                    rig.message(RigMessage::user(message.content.clone()))
+                }
                 ChatRole::Assistant => rig.message(RigMessage::assistant(message.content.clone())),
             };
         }

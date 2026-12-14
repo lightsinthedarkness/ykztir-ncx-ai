@@ -26,6 +26,8 @@ import type {
   GapPatchResponse,
   GapStatus,
   HandoverResponse,
+  UpdateKanbanCardRequest,
+  InvestigateKanbanCardResponse,
   KanbanCardDto,
   KanbanCardKind,
   KanbanCardListResponse,
@@ -573,6 +575,20 @@ export const api = {
 
   createKanbanCard(payload: CreateKanbanCardRequest): Promise<KanbanCardDto> {
     return requestJson<KanbanCardDto>("/api/v1/admin/kanban/cards", jsonInit("POST", payload));
+  },
+
+  updateKanbanCard(cardId: string, payload: UpdateKanbanCardRequest): Promise<KanbanCardDto> {
+    return requestJson<KanbanCardDto>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId),
+      jsonInit("PATCH", payload),
+    );
+  },
+
+  investigateKanbanCard(cardId: string): Promise<InvestigateKanbanCardResponse> {
+    return requestJson<InvestigateKanbanCardResponse>(
+      "/api/v1/admin/kanban/cards/" + encodeURIComponent(cardId) + "/investigate",
+      { method: "POST", headers: { Accept: "application/json" } },
+    );
   },
 
   moveKanbanCard(cardId: string, payload: MoveKanbanCardRequest): Promise<KanbanCardDto> {

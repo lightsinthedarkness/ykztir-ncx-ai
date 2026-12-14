@@ -667,3 +667,16 @@ export interface MoveKanbanCardRequest {
   position?: number;
   review_note?: string;
 }
+
+export interface UpdateKanbanCardRequest {
+  title?: string;
+  description?: string;
+  priority?: KanbanPriority;
+}
+
+export interface InvestigateKanbanCardResponse {
+  card: KanbanCardDto;
+  citation_count: number;
+  summary: string;
+  used_llm: boolean;
+}

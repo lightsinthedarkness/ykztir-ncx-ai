@@ -1985,3 +1985,157 @@ async fn manual_kanban_card_create_rejects_reserved_card_kinds() {
         .expect("resp");
     assert_eq!(ok_resp.status(), StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn kanban_investigate_card_moves_backlog_to_awaiting_approval_and_sse_requires_admin() {
+    let (app, _audit_store, _kanban, _wf, user_tok, admin_tok) = build_app(None, vec![]);
+
+    // Non-admin is blocked from both SSE stream and investigate endpoint.
+    let sse_forbid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/kanban/events")
+                .header(header::AUTHORIZATION, format!("Bearer {user_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(sse_forbid.status(), StatusCode::FORBIDDEN);
+
+    let created: KanbanCardRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/kanban/cards")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Investigate EBIS Late Input SN",
+                            "description": "Order stuck di prod EBIS",
+                            "card_kind": "sop_gap",
+                            "priority": "high"
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+    assert_eq!(created.column_status, KanbanColumn::Backlog);
+
+    let inv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/kanban/cards/{}/investigate",
+                    created.card_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(inv_resp.status(), StatusCode::OK);
+    let body: serde_json::Value = json_body(inv_resp).await;
+    assert_eq!(
+        body["card"]["column_status"].as_str(),
+        Some("awaiting_approval")
+    );
+    let desc = body["card"]["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("[AI Investigation"),
+        "description must contain AI Investigation block: {desc}"
+    );
+}
+
+#[tokio::test]
+async fn workflow_rag_sop_investigate_node_executes_and_returns_structured_output() {
+    let (app, _audit_store, _kanban, _wf, _user_tok, admin_tok) = build_app(None, vec![]);
+
+    let wf: WorkflowRecord = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/workflows")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "RAG SOP Investigate Flow",
+                            "description": "Tests rag_sop_investigate node",
+                            "is_active": true,
+                            "graph": {
+                                "nodes": [
+                                    {
+                                        "id": "n1",
+                                        "kind": "manual_trigger",
+                                        "label": "Start",
+                                        "position": { "x": 0.0, "y": 0.0 },
+                                        "config": {}
+                                    },
+                                    {
+                                        "id": "n2",
+                                        "kind": "rag_sop_investigate",
+                                        "label": "Investigate SOP",
+                                        "position": { "x": 200.0, "y": 0.0 },
+                                        "config": {
+                                            "query": "Change Data Late Input SN {{nodes.n1.trigger}}",
+                                            "segment": "EBIS",
+                                            "top_k": 3,
+                                            "max_retries": 1
+                                        }
+                                    }
+                                ],
+                                "edges": [
+                                    {
+                                        "id": "e1",
+                                        "source": "n1",
+                                        "target": "n2",
+                                        "condition_branch": "always"
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp"),
+    )
+    .await;
+
+    let run_detail: WorkflowRunDetail = json_body(
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/workflows/{}/runs", wf.workflow_id))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp"),
+    )
+    .await;
+
+    assert_eq!(run_detail.run.status, WorkflowRunStatus::Completed);
+    let n2 = run_detail
+        .node_runs
+        .iter()
+        .find(|n| n.node_id == "n2")
+        .expect("n2 node run");
+    assert_eq!(n2.status, WorkflowNodeStatus::Completed);
+    assert!(n2.output_json.get("citation_count").is_some());
+    assert!(n2.output_json.get("summary").is_some());
+}

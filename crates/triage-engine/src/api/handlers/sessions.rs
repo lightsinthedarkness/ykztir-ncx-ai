@@ -1575,10 +1575,16 @@ async fn run_turn(
                         .slots
                         .segment
                         .unwrap_or(sop_core::SopSegment::General);
+                    let error_code_hint =
+                        sop_memory_rag::tokens::extract_strict_tokens(&scrubbed_request)
+                            .domain_ids
+                            .into_iter()
+                            .next();
                     let provenance_hint = triage
                         .slots
                         .component
                         .as_deref()
+                        .or(error_code_hint.as_deref())
                         .or_else(|| citations.first().map(|c| c.doc_id.as_str()));
                     state
                         .temporal_memory
@@ -1611,15 +1617,17 @@ async fn run_turn(
             } else {
                 sink.as_deref_mut()
             };
-            // Disable MCP tool schemas on all Kanban turns, on any untrusted `log_paste`
-            // empty-chunk CONFIRM turn (preventing indirect injection in `log_paste` from
-            // invoking tools), and on INTERVIEW/VERDICT or already-grounded CONFIRM turns.
+            // Disable MCP tool schemas on Kanban turns (unless admin tools are later explicitly
+            // enabled), on any untrusted `log_paste` turn (preventing indirect injection from
+            // invoking tools), and on INTERVIEW/VERDICT or strongly-grounded CONFIRM turns.
+            // Allow selective read-only dynamic tools when CONFIRM has weak retrieval (<= 1 hit)
+            // and no untrusted log_paste so the agent can refine SOP/memory lookup.
             let tools_disabled = is_kanban_context
+                || input.log_paste.is_some()
                 || triage.stage == TriageStage::Interview
                 || triage.stage == TriageStage::Verdict
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
-                || (triage.stage == TriageStage::Confirm
-                    && (!input.chunks.is_empty() || input.log_paste.is_some()));
+                || (triage.stage == TriageStage::Confirm && input.chunks.len() > 1);
             if prior_top_doc_id.is_none() && session.turn_count > 0 && !input.chunks.is_empty() {
                 if let Some(prev) = stored_analysis(state, session.session_id).await? {
                     prior_top_doc_id = prev.citations.first().map(|c| c.doc_id.clone());

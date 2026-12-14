@@ -297,6 +297,7 @@ async fn escalate_unhelpful_feedback_to_kanban(
                     .with_request_id(request_id),
                 )
                 .await;
+            state.emit_kanban_event("card_created", card.card_id, card.column_status.as_str());
         }
         Ok((_, false)) => {}
         Err(err) => {

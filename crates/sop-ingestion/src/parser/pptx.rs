@@ -61,6 +61,88 @@ fn slide_rels_path(slide_zip_path: &str) -> (String, String) {
     (rels, parent)
 }
 
+fn format_markdown_table(rows: &[Vec<String>]) -> Option<String> {
+    let non_empty: Vec<Vec<String>> = rows
+        .iter()
+        .filter(|r| r.iter().any(|c| !c.trim().is_empty()))
+        .cloned()
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    let col_count = non_empty.iter().map(Vec::len).max().unwrap_or(0);
+    if col_count == 0 {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(non_empty.len() + 1);
+    for (idx, row) in non_empty.iter().enumerate() {
+        let mut cells = Vec::with_capacity(col_count);
+        for c in 0..col_count {
+            let val = row
+                .get(c)
+                .map(|s| s.trim().replace('|', "\\|").replace('\n', " "))
+                .unwrap_or_default();
+            cells.push(val);
+        }
+        lines.push(format!("| {} |", cells.join(" | ")));
+        if idx == 0 {
+            let sep = vec!["---"; col_count].join(" | ");
+            lines.push(format!("| {sep} |"));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+fn parse_notes_text(notes_xml: &str) -> String {
+    let mut reader = Reader::from_str(notes_xml);
+    let mut buf = Vec::new();
+    let mut in_p = false;
+    let mut in_t = false;
+    let mut para = String::new();
+    let mut paragraphs = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match local_name(e.name().as_ref()) {
+                b"p" => {
+                    in_p = true;
+                    para.clear();
+                }
+                b"t" if in_p => in_t = true,
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if local_name(e.name().as_ref()) == b"br" && in_p => {
+                para.push('\n');
+            }
+            Ok(Event::Text(ref e)) if in_t => {
+                if let Ok(t) = e.xml_content(XmlVersion::Implicit1_0) {
+                    para.push_str(&t);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if in_t => {
+                if let Some(resolved) = resolve_general_ref(e) {
+                    para.push_str(&resolved);
+                }
+            }
+            Ok(Event::End(ref e)) => match local_name(e.name().as_ref()) {
+                b"t" => in_t = false,
+                b"p" if in_p => {
+                    in_p = false;
+                    let trimmed = para.trim();
+                    // Skip lone slide-number placeholders in notes slides.
+                    if !trimmed.is_empty() && !trimmed.chars().all(|c| c.is_ascii_digit()) {
+                        paragraphs.push(trimmed.to_string());
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    paragraphs.join("\n")
+}
+
 pub fn parse_pptx(
     bytes: &[u8],
     source_filename: &str,
@@ -135,19 +217,26 @@ pub fn parse_pptx(
             std::collections::HashMap::new()
         };
 
-        let heading = format!("Slide {}", slide_idx + 1);
-        let section_path = vec![heading.clone()];
-        let heading_idx = blocks.len();
+        let base_heading = format!("Slide {}", slide_idx + 1);
+        let slide_start_block = blocks.len();
         blocks.push(ParsedBlock {
-            block_index: heading_idx,
+            block_index: slide_start_block,
             block_type: BlockType::Heading,
-            section_path: section_path.clone(),
-            section_heading: heading.clone(),
-            text: heading.clone(),
+            section_path: vec![base_heading.clone()],
+            section_heading: base_heading.clone(),
+            text: base_heading.clone(),
         });
 
         let mut reader = Reader::from_str(&slide_xml);
         let mut buf = Vec::new();
+        let mut in_sp = false;
+        let mut sp_is_title = false;
+        let mut slide_title: Option<String> = None;
+        let mut in_tbl = false;
+        let mut tbl_rows: Vec<Vec<String>> = Vec::new();
+        let mut cur_row: Vec<String> = Vec::new();
+        let mut in_tc = false;
+        let mut cell_paras: Vec<String> = Vec::new();
         let mut in_p = false;
         let mut in_t = false;
         let mut para = String::new();
@@ -156,6 +245,32 @@ pub fn parse_pptx(
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(ref e)) => match local_name(e.name().as_ref()) {
+                    b"sp" => {
+                        in_sp = true;
+                        sp_is_title = false;
+                    }
+                    b"ph" if in_sp => {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == b"type" {
+                                if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                                    if matches!(v.as_ref(), "title" | "ctrTitle") {
+                                        sp_is_title = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"tbl" => {
+                        in_tbl = true;
+                        tbl_rows.clear();
+                    }
+                    b"tr" if in_tbl => {
+                        cur_row.clear();
+                    }
+                    b"tc" if in_tbl => {
+                        in_tc = true;
+                        cell_paras.clear();
+                    }
                     b"p" => {
                         in_p = true;
                         para.clear();
@@ -173,6 +288,17 @@ pub fn parse_pptx(
                     _ => {}
                 },
                 Ok(Event::Empty(ref e)) => match local_name(e.name().as_ref()) {
+                    b"ph" if in_sp => {
+                        for attr in e.attributes().flatten() {
+                            if local_name(attr.key.as_ref()) == b"type" {
+                                if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                                    if matches!(v.as_ref(), "title" | "ctrTitle") {
+                                        sp_is_title = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     b"br" if in_p => para.push('\n'),
                     b"blip" => {
                         for attr in e.attributes().flatten() {
@@ -196,20 +322,58 @@ pub fn parse_pptx(
                     }
                 }
                 Ok(Event::End(ref e)) => match local_name(e.name().as_ref()) {
+                    b"sp" => {
+                        in_sp = false;
+                        sp_is_title = false;
+                    }
                     b"t" => in_t = false,
                     b"p" if in_p => {
                         in_p = false;
                         let trimmed = para.trim();
                         if !trimmed.is_empty() {
+                            if in_tc {
+                                cell_paras.push(trimmed.to_string());
+                            } else {
+                                if sp_is_title && slide_title.is_none() {
+                                    let compact: String =
+                                        trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                                    if !compact.is_empty() {
+                                        slide_title = Some(compact);
+                                    }
+                                }
+                                let idx = blocks.len();
+                                blocks.push(ParsedBlock {
+                                    block_index: idx,
+                                    block_type: BlockType::Paragraph,
+                                    section_path: vec![base_heading.clone()],
+                                    section_heading: base_heading.clone(),
+                                    text: trimmed.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    b"tc" if in_tc => {
+                        in_tc = false;
+                        cur_row.push(cell_paras.join(" "));
+                    }
+                    b"tr" if in_tbl => {
+                        if !cur_row.is_empty() {
+                            tbl_rows.push(std::mem::take(&mut cur_row));
+                        }
+                    }
+                    b"tbl" if in_tbl => {
+                        in_tbl = false;
+                        if let Some(md) = format_markdown_table(&tbl_rows) {
                             let idx = blocks.len();
                             blocks.push(ParsedBlock {
                                 block_index: idx,
-                                block_type: BlockType::Paragraph,
-                                section_path: section_path.clone(),
-                                section_heading: heading.clone(),
-                                text: trimmed.to_string(),
+                                block_type: BlockType::Table,
+                                section_path: vec![base_heading.clone()],
+                                section_heading: base_heading.clone(),
+                                text: md,
                             });
                         }
+                        tbl_rows.clear();
                     }
                     _ => {}
                 },
@@ -223,6 +387,52 @@ pub fn parse_pptx(
                 _ => {}
             }
             buf.clear();
+        }
+
+        // Parse optional speaker notes referenced by this slide's rels.
+        let mut notes_paths: Vec<String> = slide_rels
+            .values()
+            .filter(|p| p.contains("notesSlides/") && p.ends_with(".xml"))
+            .cloned()
+            .collect();
+        notes_paths.sort();
+        notes_paths.dedup();
+        for notes_path in notes_paths {
+            if let Some(notes_bytes) =
+                read_zip_entry_bounded(&mut archive, &notes_path, limits, &mut total_read)?
+            {
+                if let Ok(notes_xml) = String::from_utf8(notes_bytes) {
+                    let notes_text = parse_notes_text(&notes_xml);
+                    if !notes_text.is_empty() {
+                        let idx = blocks.len();
+                        blocks.push(ParsedBlock {
+                            block_index: idx,
+                            block_type: BlockType::Paragraph,
+                            section_path: vec![base_heading.clone()],
+                            section_heading: base_heading.clone(),
+                            text: format!("[Catatan Slide] {notes_text}"),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Resolve slide heading with extracted title placeholder if present.
+        let heading = match slide_title {
+            Some(t) if t.chars().count() <= 120 => format!("{base_heading}: {t}"),
+            Some(t) => {
+                let trunc: String = t.chars().take(120).collect();
+                format!("{base_heading}: {trunc}")
+            }
+            None => base_heading,
+        };
+        let section_path = vec![heading.clone()];
+        for b in &mut blocks[slide_start_block..] {
+            b.section_heading = heading.clone();
+            b.section_path = section_path.clone();
+        }
+        if let Some(first) = blocks.get_mut(slide_start_block) {
+            first.text = heading.clone();
         }
 
         let anchor_block = blocks.len().saturating_sub(1);

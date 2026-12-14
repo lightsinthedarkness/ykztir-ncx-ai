@@ -94,10 +94,16 @@ impl WorkflowService {
                 automation,
                 kanban,
                 model,
+                retriever: None,
                 webhook_allowlist,
             },
             audit,
         }
+    }
+
+    pub fn with_retriever(mut self, retriever: Arc<dyn sop_memory_rag::SopRetriever>) -> Self {
+        self.deps.retriever = Some(retriever);
+        self
     }
 
     /// Reads optional `TRIAGE_WORKFLOW_WEBHOOK_ALLOWLIST` from process env (fail-closed empty default).

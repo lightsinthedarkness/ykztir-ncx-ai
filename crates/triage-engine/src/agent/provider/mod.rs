@@ -105,6 +105,7 @@ pub struct TokenUsage {
 pub enum ChatRole {
     User,
     Assistant,
+    Tool,
 }
 
 impl ChatRole {
@@ -112,6 +113,7 @@ impl ChatRole {
         match self {
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
         }
     }
 }
@@ -134,6 +136,13 @@ impl ChatMessage {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self {
             role: ChatRole::Assistant,
+            content: content.into(),
+        }
+    }
+
+    pub fn tool(content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Tool,
             content: content.into(),
         }
     }

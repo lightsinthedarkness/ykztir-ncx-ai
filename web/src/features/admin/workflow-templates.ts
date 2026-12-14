@@ -8,6 +8,7 @@ export const NODE_KIND_LABEL: Record<WorkflowNodeKind, string> = {
   periodic_triage_report_draft: "Draft Laporan Triage",
   condition_branch: "Kondisi (IF/ELSE)",
   local_ai_summarize: "Ringkasan AI Lokal",
+  rag_sop_investigate: "Investigasi SOP RAG",
   human_approval_gate: "Gerbang Approval",
   create_kanban_card: "Buat Kartu Kanban",
   internal_webhook: "Webhook Internal",
@@ -34,6 +35,11 @@ export function defaultConfigFor(
         source_node_id: prevNodeId ?? "n_trig",
         instruction: "Ringkas temuan otomasi SOP berikut secara singkat.",
         max_tokens: 256,
+      };
+    case "rag_sop_investigate":
+      return {
+        query: "{{summary}}",
+        top_k: 5,
       };
     case "human_approval_gate":
       return {

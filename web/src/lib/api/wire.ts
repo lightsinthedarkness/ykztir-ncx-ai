@@ -70,6 +70,7 @@ export const WORKFLOW_NODE_KINDS = [
   "periodic_triage_report_draft",
   "condition_branch",
   "local_ai_summarize",
+  "rag_sop_investigate",
   "human_approval_gate",
   "create_kanban_card",
   "internal_webhook",

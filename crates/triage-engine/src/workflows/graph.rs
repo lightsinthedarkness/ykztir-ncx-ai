@@ -43,6 +43,7 @@ pub enum WorkflowNodeKind {
     PeriodicTriageReportDraft,
     ConditionBranch,
     LocalAiSummarize,
+    RagSopInvestigate,
     HumanApprovalGate,
     CreateKanbanCard,
     InternalWebhook,
@@ -58,6 +59,7 @@ impl WorkflowNodeKind {
             WorkflowNodeKind::PeriodicTriageReportDraft => "periodic_triage_report_draft",
             WorkflowNodeKind::ConditionBranch => "condition_branch",
             WorkflowNodeKind::LocalAiSummarize => "local_ai_summarize",
+            WorkflowNodeKind::RagSopInvestigate => "rag_sop_investigate",
             WorkflowNodeKind::HumanApprovalGate => "human_approval_gate",
             WorkflowNodeKind::CreateKanbanCard => "create_kanban_card",
             WorkflowNodeKind::InternalWebhook => "internal_webhook",
@@ -540,6 +542,36 @@ fn validate_node_config(
                     "local_ai_summarize '{}' max_tokens must be within {MIN_AI_MAX_TOKENS}..={MAX_AI_MAX_TOKENS}",
                     node.id
                 )));
+            }
+            Ok(())
+        }
+        WorkflowNodeKind::RagSopInvestigate => {
+            require_ancestor(node, ancestors, false)?;
+            let query = node
+                .config
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if query.is_empty() || query.chars().count() > 500 {
+                return Err(invalid(format!(
+                    "rag_sop_investigate '{}' query must be 1..=500 chars",
+                    node.id
+                )));
+            }
+            if let Some(top_k) = node.config.get("top_k") {
+                let k = top_k.as_u64().ok_or_else(|| {
+                    invalid(format!(
+                        "rag_sop_investigate '{}' top_k must be an integer 1..=10",
+                        node.id
+                    ))
+                })?;
+                if !(1..=10).contains(&k) {
+                    return Err(invalid(format!(
+                        "rag_sop_investigate '{}' top_k must be within 1..=10",
+                        node.id
+                    )));
+                }
             }
             Ok(())
         }

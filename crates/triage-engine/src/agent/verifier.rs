@@ -22,7 +22,7 @@ use crate::state::{Citation, TriageStage};
 pub const MAX_VERIFIER_DRAFT_CHARS: usize = 2_400;
 pub const MAX_VERIFIER_CHUNKS: usize = 5;
 pub const MAX_VERIFIER_CHUNK_CHARS: usize = 1_200;
-pub const MAX_VERIFIER_TOTAL_CHUNK_CHARS: usize = 3_600;
+pub const MAX_VERIFIER_TOTAL_CHUNK_CHARS: usize = 4_500;
 pub const MAX_VERIFIER_ANALYSIS_CHARS: usize = 1_500;
 pub const MAX_VERIFIER_CITATIONS: usize = 8;
 pub const MAX_UNSUPPORTED_CLAIMS: usize = 8;
@@ -31,6 +31,56 @@ pub const MAX_REASON_CHARS: usize = 400;
 pub const VERIFIER_RESERVE_MS: u64 = 1_000;
 pub const MIN_VERIFIER_CALL_MS: u64 = 500;
 pub const GROUNDING_UNVERIFIED_CODE: &str = "GROUNDING_UNVERIFIED";
+
+const REPAIR_OVERLAP_STOPWORDS: &[&str] = &[
+    "yang", "untuk", "dengan", "tidak", "adalah", "pada", "dari", "dalam", "atau", "akan", "bisa",
+    "dapat", "sudah", "belum", "jika", "kalau", "harus", "perlu", "oleh", "this", "that", "with",
+    "from", "have", "will", "into", "only", "must",
+];
+
+/// Deterministic lexical sanity guard for Pass 2 repaired text: when SOP chunks were
+/// supplied, verify the rewrite retains at least one meaningful non-stopword domain term
+/// (>= 4 chars) from the chunks or confirmed analysis rather than hallucinating.
+fn repair_retains_evidence_overlap(
+    repaired: &str,
+    chunks: &[PromptChunk],
+    confirmed_analysis: Option<&str>,
+) -> bool {
+    if chunks.is_empty() && confirmed_analysis.is_none() {
+        return true;
+    }
+    let mut evidence_terms = std::collections::HashSet::new();
+    for chunk in chunks {
+        for tok in chunk
+            .content
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        {
+            let norm = tok.to_ascii_lowercase();
+            if norm.len() >= 4 && !REPAIR_OVERLAP_STOPWORDS.contains(&norm.as_str()) {
+                evidence_terms.insert(norm);
+            }
+        }
+    }
+    if let Some(analysis) = confirmed_analysis {
+        for tok in analysis.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+            let norm = tok.to_ascii_lowercase();
+            if norm.len() >= 4 && !REPAIR_OVERLAP_STOPWORDS.contains(&norm.as_str()) {
+                evidence_terms.insert(norm);
+            }
+        }
+    }
+    if evidence_terms.is_empty() {
+        return true;
+    }
+    repaired
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .any(|tok| {
+            let norm = tok.to_ascii_lowercase();
+            norm.len() >= 4
+                && !REPAIR_OVERLAP_STOPWORDS.contains(&norm.as_str())
+                && evidence_terms.contains(&norm)
+        })
+}
 
 const VERIFIER_CRITIC_SYSTEM_PROMPT: &str = "\
 Kamu adalah Self-RAG Grounding Verifier untuk asisten SOP MO NCX (advisory-only, Zero Direct DB).\n\
@@ -523,12 +573,17 @@ impl GroundingVerifier for LlmGroundingVerifier {
 
         if let Some(repaired) = repaired_text {
             if !claims_direct_execution(&repaired) {
+                let grounded = repair_retains_evidence_overlap(
+                    &repaired,
+                    &req.chunks,
+                    req.confirmed_analysis_excerpt.as_deref(),
+                );
                 return VerificationOutcome {
                     final_reply: repaired,
-                    grounded: true,
+                    grounded,
                     repaired: true,
                     zero_db_blocked: false,
-                    unverified_fallback: false,
+                    unverified_fallback: !grounded,
                     unsupported_count,
                     duration_ms: elapsed_ms(),
                 };

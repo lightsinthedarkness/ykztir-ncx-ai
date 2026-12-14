@@ -589,11 +589,11 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
                 .map(|(p, s)| Self::to_retrieved_chunk(p, s, ScoreKind::Reranker))
                 .collect()
         } else {
-            // Apply a soft per-document diversity cap (max 2 chunks per doc_id when top_k >= 3)
-            // so a single large SOP cannot monopolize all slots when companion SOPs also matched,
-            // while backfilling if fewer than top_k distinct-doc chunks are available.
-            let selected = if top_k >= 3 {
-                let max_per_doc = 2usize;
+            // Apply a soft per-document diversity cap (max 3 chunks per doc_id when top_k >= 4)
+            // so multi-slide PPTX/DOCX procedures retain enough consecutive steps for small LLMs
+            // while still reserving slots for companion SOPs and Domain Pack context.
+            let selected = if top_k >= 4 {
+                let max_per_doc = 3usize;
                 let mut counts: HashMap<String, usize> = HashMap::new();
                 let mut primary = Vec::with_capacity(top_k);
                 let mut overflow = Vec::new();

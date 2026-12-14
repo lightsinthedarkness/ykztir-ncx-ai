@@ -1,8 +1,8 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-14T10:35:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **Wave 1 (`cf1866f`) deployed & verified `17/17` live on `lightvela-vm`. Wave 2 (Global LLM concurrency cap, embedder cache isolation + single-flight `try_get_with`, SQL `LIMIT` recent messages, immediate access-JWT `fid` revocation + absolute refresh cap + lockout reset, audited `POST /api/v1/admin/assets/bulk-review`, `triage-automation` timeout, `restore-migration-bundle.sh` `llamacpp`, Nginx per-IP login limit & `210s` SSE timeout, vLLM `--enable-prefix-caching`, ADR-002 rename guard) COMPLETE & VERIFIED (`558/558` Rust tests, `48/48` pytest, `zero-db-and-ssh` PASS, `gitleaks` `0` leaks, `code-reviewer` fixes closed). Uncommitted in working tree (`31` files + docs) awaiting commit/push & VM release deploy.**
-- **Active Branch:** `main` (Wave 2 uncommitted on top of local `cf1866f`; `git push origin main` pending GitHub network recovery)
+- **Last Updated:** `2026-12-14T12:40:00+07:00` (`Asia/Jakarta`)
+- **Current Objective:** **`/goal` Full-Stack Verification COMPLETE (Wave 1 `cf1866f` + Wave 2 `792ad17` + `max_per_doc=3` tuning deployed live on `lightvela-vm`). Verified live: Human-Like SOP Chat `9/9` PASS (all 4 segments + Wave 1 fixes), Live Kanban & Autonomous Workflow E2E `7/7` PASS, Live Pen Test & Security `11/11` PASS (incl. Wave 2 immediate JWT revocation & `bulk-review` RBAC), Regression (Rust `558/558`, Web `310/310`, Python `48/48`, ADR-002 PASS, `gitleaks` `0` leaks), VM `5/5` services active (`2.7Gi` RAM used, `11G` disk free). Only human Owner curation (`T10-CURATION-BRIEF.md`), Section 6 Sign-Off (`UAT-SIGNOFF-CHECKLIST.md`), and `git push origin main` (once GitHub connectivity recovers) remain.**
+- **Active Branch:** `main` (clean working tree; local commits ahead of `origin/main` pending GitHub network recovery)
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` (`/healthz` `200`, `/readyz` `200`, root disk `/` `72%` / `14G` free)
   - **Hardened Loopback Services:**

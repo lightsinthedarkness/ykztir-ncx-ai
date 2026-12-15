@@ -4,7 +4,7 @@
   segment: WIBS
   turns:
     - user: "WIBS: prosedur <PROCEDURE_NAME> versi lama masih dipakai."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Pakai versi terbaru dong."
       expected_state: CONFIRM
       expected_doc_version: 2

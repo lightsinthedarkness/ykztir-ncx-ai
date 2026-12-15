@@ -1,5 +1,10 @@
 //! Offline-first PostgreSQL trace source reading completed sessions from `triage_sessions`,
 //! `triage_messages`, `sop_gaps`, and `audit_log` (spec §4.2, Gate G1 v2 minor note #2).
+//!
+//! Evidence boundary (Phase 1B vs Phase 2): `[CITED_SOP_CONTEXT]` records deterministic document
+//! provenance (`doc_id`, `source_filename`, `doc_version`, `section_heading`, `content_sha256`
+//! prefix) extracted from persisted `triage_messages.citations`. It proves reference provenance
+//! rather than full claim-level grounding against raw chunk text (deferred to Phase 2).
 
 use chrono::{DateTime, Utc};
 use sop_core::{scrub_secrets, SopSegment};
@@ -103,16 +108,93 @@ impl TraceSource for PostgresTraceSource {
                             ORDER BY turn_index DESC, role_order DESC, created_at DESC
                             LIMIT 8
                         ) m
+                    ), '') || COALESCE((
+                        SELECT E'\\n[CITED_SOP_CONTEXT]\\n' || left(
+                            string_agg(
+                                cited.ref_line,
+                                E'\\n'
+                                ORDER BY cited.latest_turn DESC,
+                                         cited.latest_created_at DESC,
+                                         cited.doc_id ASC,
+                                         cited.doc_version_num DESC,
+                                         cited.doc_version_label ASC,
+                                         cited.source_filename ASC,
+                                         cited.section_heading ASC,
+                                         cited.sha_prefix ASC
+                            ),
+                            800
+                        )
+                        FROM (
+                            SELECT
+                                dedup.doc_id,
+                                dedup.source_filename,
+                                dedup.doc_version_label,
+                                dedup.doc_version_num,
+                                dedup.section_heading,
+                                dedup.sha_prefix,
+                                dedup.latest_turn,
+                                dedup.latest_created_at,
+                                dedup.doc_id
+                                || ' | ' || dedup.source_filename
+                                || ' | v' || dedup.doc_version_label
+                                || CASE
+                                    WHEN dedup.section_heading <> '' THEN
+                                        ' | ' || left(dedup.section_heading, 120)
+                                    ELSE ''
+                                END
+                                || CASE
+                                    WHEN dedup.sha_prefix <> '' THEN
+                                        ' | sha256=' || dedup.sha_prefix
+                                    ELSE ''
+                                END AS ref_line
+                            FROM (
+                                SELECT
+                                    COALESCE(NULLIF(btrim(elem->>'doc_id'), ''), 'unknown') AS doc_id,
+                                    COALESCE(NULLIF(btrim(elem->>'source_filename'), ''), 'unknown') AS source_filename,
+                                    COALESCE(NULLIF(btrim(elem->>'doc_version'), ''), '?') AS doc_version_label,
+                                    CASE
+                                        WHEN btrim(COALESCE(elem->>'doc_version', '')) ~ '^[0-9]{1,18}$'
+                                            THEN btrim(elem->>'doc_version')::BIGINT
+                                        ELSE 0::BIGINT
+                                    END AS doc_version_num,
+                                    COALESCE(btrim(elem->>'section_heading'), '') AS section_heading,
+                                    left(COALESCE(btrim(elem->>'content_sha256'), ''), 12) AS sha_prefix,
+                                    MAX(mc.turn_index) AS latest_turn,
+                                    MAX(mc.created_at) AS latest_created_at
+                                FROM triage_messages mc
+                                CROSS JOIN LATERAL jsonb_array_elements(
+                                    CASE
+                                        WHEN jsonb_typeof(mc.citations) = 'array' THEN mc.citations
+                                        WHEN jsonb_typeof(mc.citations) = 'object'
+                                             AND jsonb_typeof(mc.citations->'hits') = 'array' THEN mc.citations->'hits'
+                                        ELSE '[]'::jsonb
+                                    END
+                                ) AS elem
+                                WHERE mc.session_id = s.session_id
+                                  AND mc.citations IS NOT NULL
+                                  AND jsonb_typeof(elem) = 'object'
+                                GROUP BY 1, 2, 3, 4, 5, 6
+                            ) dedup
+                            ORDER BY dedup.latest_turn DESC,
+                                     dedup.latest_created_at DESC,
+                                     dedup.doc_id ASC,
+                                     dedup.doc_version_num DESC,
+                                     dedup.doc_version_label ASC,
+                                     dedup.source_filename ASC,
+                                     dedup.section_heading ASC,
+                                     dedup.sha_prefix ASC
+                            LIMIT 8
+                        ) cited
                     ), '') || CASE
-                        WHEN s.confirmed_analysis IS NOT NULL AND length(s.confirmed_analysis::text) > 2 THEN
-                            E'\\n[CITED_SOP_CONTEXT]\\n' || left(s.confirmed_analysis::text, 800)
+                        WHEN s.session_digest IS NOT NULL AND length(s.session_digest::text) > 2 THEN
+                            E'\\n[SESSION_DIGEST]\\n' || left(s.session_digest::text, 400)
                         ELSE ''
                     END AS transcript_excerpt
              FROM triage_sessions s
              WHERE s.created_at >= $1
                AND s.created_at <= $2
                AND (s.closed_at IS NOT NULL OR s.updated_at <= $4)
-             ORDER BY s.created_at DESC
+             ORDER BY s.created_at DESC, s.session_id DESC
              LIMIT $3",
         )
         .bind(since)

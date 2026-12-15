@@ -1,7 +1,21 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "F0-F15 DONE + /goal QA GO (Ready for Owner T10 Sign-Off)",
+  "active_phase": "Phase 1A IN PROGRESS — F5R1 Evaluation Reliability & LF Portability (P2-14, P0-01, P0-02, P1-05 evals/)",
+  "last_audit": {
+    "reviewed_at": "2026-12-14T22:14:57+07:00",
+    "base_commit": "cd0b493",
+    "report": "docs/audit/AUDIT-RAG-AGENTIK-2026-12-14.md",
+    "scope": "Documentation-only review across F0-F15. No feature status change or release approval.",
+    "recommendation": "Hold production. Align the F5 stage contract and release evaluator before relying on its results. Verify the Hermes PostgreSQL source against migrations 0001-0016.",
+    "verification": [
+      "powershell -ExecutionPolicy Bypass -File .\\init.ps1 exited 1 on 175 Rust newline mismatches. Both 100x entries stale. Both direct checks passed.",
+      "node --test \"evals/tests/*.test.mjs\" passed 238/255 in the working tree and 255/255 in an isolated LF export. node evals/scripts/seed_fixtures.mjs --check failed size_mismatch in the working tree and passed 6 files in the LF export. cargo fmt --all -- --check passed only in that export.",
+      "pnpm.cmd --dir web run test:cov varied across repeats (320/328, 328/328, 327/328). pnpm.cmd --dir web exec vitest run --coverage --maxWorkers=2 --minWorkers=1 passed 328/328, lines 96.70%. Typecheck, lint, build, bundle and offline checks passed.",
+      "python -m pytest training/tests -q passed 48 with 22 subtests. gitleaks detect --source . --redact --no-banner found no leaks across 264 commits.",
+      "Full Rust, live PostgreSQL, Qdrant, model quality, CI and UAT E2E were not reverified. Simulations in the report test the evaluator only."
+    ]
+  },
   "features": [
     {
       "id": "F0-foundation-docs",
@@ -146,6 +160,24 @@
       "status": "done",
       "dependencies": ["F14-pre-uat-rc3-closure"],
       "verification": "100% DoD verified on branch feat/F15-workflows-and-kanban (99b5108 -> merged main 3f0d821): Gate G1 v2 spec/plan/todo approved (a206cb6); Task 0 live Playwright Chromium @xyflow/react CSP spike (0 CSP violations, 0 console errors); Whole-Branch Adversarial Review (05fb75eb -> fix 9b8fd89 closing C1 Arc cycle leak, R1-R5, M1-M4 -> re-audit b45ba877 -> final fixes fcdb925 + 48e034e) + Open Code Review (alibaba/open-code-review v1.14.1 ocr delegate across 37/37 reviewable files, 100% coverage, 0 open Critical/High); web/ 7/7 gates PASS (typecheck 0 err, lint 0 warn, test:cov 27/27 suites 296/296 tests 96.47% lines >=80% per-file, build 4.78s, check:bundle OK largest=364847B files=13, check:offline OK 19 files, pnpm --dir web audit --prod 0 vulnerabilities); lightvela-vm bash ./init.sh PASS (=== Verification Complete ===, cargo fmt --check, cargo clippy --workspace --all-targets -- -D warnings, full workspace tests incl. live PG 18.6 postgres_live_test 15/15 & portal_dist_e2e_test 1/1 & workflows_kanban_api_test 7/7 & error_mapping_test 9/9, zero_db_policy PASS, cargo llvm-cov 80.25% lines [28,238 total / 5,578 missed], gitleaks 0 leaks / 212 commits); cargo audit --ignore RUSTSEC-2026-0462 PASS (0 vulns); cargo deny check PASS (advisories ok, bans ok, licenses ok, sources ok); 0 openssl-sys; CONSTRAINTS.md 0 diff; 100x verify status 2/2 holds; validate_ci.mjs OK; GitHub Actions ci Run 47674929020 4/4 success (evals-schema 14s, web 40s, secrets 9s, rust 9m29s)."
+    },
+    {
+      "id": "F5R1-evaluation-reliability-and-lf-portability",
+      "name": "Phase 1A Audit Remediation — LF Reproducibility (P2-14), State Machine Alignment (P0-01), Fail-Closed Evaluation Gate (P0-02) & SSE Eval Parity (P1-05 evals/)",
+      "description": "Closes Phase 1A audit findings without altering CONSTRAINTS.md: targeted .gitattributes LF enforcement + 100x ledger sync, observable state machine alignment (Environment optional, Segment+Symptom mandatory, CONFIRM required before VERDICT) across spec/validator/90 golden cases, fail-closed evaluation gate with manifest reconciliation + 7-dimension reporting + CR-01..CR-18 + ENV-01/DOC-01, SSE evaluation parity in evals/providers/, and Opsi C conditional P0-03 Hermes PostgreSQL schema compatibility blocker resolution.",
+      "module": "domain-pack-and-evals",
+      "status": "done",
+      "dependencies": ["F5-domain-pack-and-evals", "F15-workflows-and-kanban"],
+      "verification": "FORMALLY CLOSED (2026-12-15) after OpenAI Codex Independent Review APPROVED (PHASE 1A TECHNICAL SIGN-OFF: APPROVED, EVALUATION CONTRACT: APPROVED, P0-03 SCHEMA COMPATIBILITY: APPROVED) and Owner Decision: lightvela-vm full Rust gates with isolated live PG DB (triage_test_verify, migrations 0001-0016, TRIAGE_TEST_DATABASE_URL active) 5/5 PASS — cargo fmt --all -- --check (0 diff), cargo clippy --workspace --all-targets -- -D warnings (0 warnings), cargo test --workspace -- --test-threads=1 (69 suites, 590 passed, 0 failed, 0 ignored incl. hermes-eval live-PG & postgres_live_test 15/15), zero_db_policy PASS, cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 PASS (82.59% lines, 35594 total / 6198 missed); local evals 312/312 PASS + actual Promptfoo 0.126.0 offline 90/90 PASS + validate_cases (90) / domain_pack (4) / ci (4) / seed_fixtures (6/6) / calibration (15/15) PASS + 100x 2/2 holds + gitleaks 0 leaks (264 commits) + web/ 5/5 gates PASS; CONSTRAINTS.md 0 diff, Cargo.lock untouched, migrations 0 diff. Note: Live LLM evaluation NOT RUN, Production ready NO. Report: docs/audit/PHASE-1A-FINAL-ACCEPTANCE.md."
+    },
+    {
+      "id": "F1B-hermes-postgres-reliability",
+      "name": "Phase 1B Completion — Hermes PostgreSQL Evidence, Deterministic Citation Selection, Idempotency & Integration Reliability",
+      "description": "Completes remaining Phase 1B acceptance criteria on top of resolved P0-03 schema compatibility: deterministic deduplicated citation selection (ORDER BY latest turn + stable tie-breakers before LIMIT 8, including content_sha256 provenance) supporting both actual backend object ({status, hits, gap}) and legacy array citation payloads, full-cycle PostgreSQL integration & idempotency verification across 6 scenarios (first run, identical re-run with zero duplicate findings/proposals/memory records, incremental run, evaluator version change, judge failure/unmeasured/retry, and concurrent 2-worker execution with accurate accounting), and fresh-context independent review.",
+      "module": "hermes-eval",
+      "status": "done",
+      "dependencies": ["F5R1-evaluation-reliability-and-lf-portability", "F6-hermes-eval-loop"],
+      "verification": "Phase 1B + Targeted Corrections (P1B-C01, P1B-C02, P1B-C03, P1B-C05; P1B-C04 documented for Phase 3) implemented without new migrations, fresh-context reviewed (9/9 initial + 8/8 C01/C02 + 7/7 C03/C05 findings closed), and verified on lightvela-vm with isolated live PostgreSQL DB (triage_test_verify, fresh migrations 0001-0016, TRIAGE_TEST_DATABASE_URL active, 2026-12-15; Codex technical sign-off received 2026-12-15, Phase 2 not started): cargo fmt --all -- --check PASS (0 diff); cargo clippy --workspace --all-targets -- -D warnings PASS (0 warnings); cargo test --workspace -- --test-threads=1 PASS (69 suites, 595 passed, 0 failed, 0 ignored incl. postgres_hermes_synthesizer_evidence_identity_and_midnight_window A..I, derive_proposal_identity_invariants_and_single_field_sensitivity, 5x repeated Scenario 7 BarrierTraceSource, & 10-scenario partition matrix); zero_db_policy PASS (3/3); cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 PASS (82.68% lines, 35972 total / 6232 missed; engine.rs 91.35%, hermes.rs 85.14%, pipeline.rs 79.72%); local evals 312/312 PASS; 100x 2/2 holds; gitleaks 0 leaks (264 commits + --no-git); CONSTRAINTS.md 0 diff, Cargo.lock untouched, migrations 0 diff. Report: docs/audit/PHASE-1B-FINAL-ACCEPTANCE.md."
     }
   ]
 }

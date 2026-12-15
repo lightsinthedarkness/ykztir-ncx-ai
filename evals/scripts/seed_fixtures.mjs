@@ -92,11 +92,15 @@ export function verifyFixtures({ manifestPath = DEFAULT_MANIFEST } = {}) {
     }
     const size = statSync(entry.path).size;
     if (size !== entry.bytes) {
-      fail("size_mismatch", "ukuran " + entry.filename + " " + size + " != manifest " + entry.bytes, { file: entry.path });
+      const hasCrlf = readFileSync(entry.path).includes(Buffer.from("\r\n"));
+      const hint = hasCrlf ? " (terdeteksi CRLF; pastikan checkout LF via .gitattributes)" : "";
+      fail("size_mismatch", "ukuran " + entry.filename + " " + size + " != manifest " + entry.bytes + hint, { file: entry.path });
     }
     const digest = sha256File(entry.path);
     if (digest !== entry.sha256) {
-      fail("sha256_mismatch", "sha256 " + entry.filename + " berubah: " + digest, { file: entry.path });
+      const hasCrlf = readFileSync(entry.path).includes(Buffer.from("\r\n"));
+      const hint = hasCrlf ? " (terdeteksi CRLF; pastikan checkout LF via .gitattributes)" : "";
+      fail("sha256_mismatch", "sha256 " + entry.filename + " berubah: " + digest + hint, { file: entry.path });
     }
     bytes += size;
   }

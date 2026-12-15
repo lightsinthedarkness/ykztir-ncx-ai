@@ -4,7 +4,7 @@
   segment: RETAIL
   turns:
     - user: "RETAIL: order <ORDER_NUM> tidak muncul di menu <MENU_ORDER>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Belum sesuai, yang saya maksud menu pembayaran."
       expected_state: CONFIRM
       correction: "ya"

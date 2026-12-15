@@ -6,13 +6,16 @@
 //             Ini BUKAN eval kualitas: judge tidak ada, jadi check_thresholds tidak PASS.
 //   default : menjalankan promptfoo 0.126.0 terhadap triage-api (butuh VM; Task 4).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { assertCase } from "../asserts/triage_asserts.mjs";
 import { ValidationError, fail, parseArgs } from "./lib/common.mjs";
 import { DEFAULT_CASES, buildTests } from "./load_tests.mjs";
+import { loadCaseManifest, verifyAgainstOfficialRelease } from "./lib/release_manifest.mjs";
+import { loadManifest } from "./seed_fixtures.mjs";
 import { createJudgeFromEnv } from "../providers/judge_provider.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -20,7 +23,49 @@ const REPO_ROOT = resolve(HERE, "../..");
 const EVALS_DIR = join(REPO_ROOT, "evals");
 
 export const DEFAULT_OUT = join(EVALS_DIR, "results", "latest.json");
-export const PROMPTFOO_BIN = join(EVALS_DIR, "node_modules", "promptfoo", "dist", "src", "entrypoint.js");
+
+/**
+ * Resolve entrypoint CLI Promptfoo secara portabel lintas Windows (pnpm junction) & Linux (ENV-01).
+ * Membaca target entrypoint.js yang digenerate oleh shim resmi pnpm di node_modules/.bin/
+ * tanpa hardcode path internal .pnpm, lalu fallback ke realpath/default node_modules/promptfoo.
+ */
+export function resolvePromptfooBin(evalsDir = EVALS_DIR) {
+  const binDir = join(evalsDir, "node_modules", ".bin");
+  const shims = process.platform === "win32"
+    ? [join(binDir, "promptfoo.cmd"), join(binDir, "promptfoo")]
+    : [join(binDir, "promptfoo"), join(binDir, "promptfoo.cmd")];
+  for (const shim of shims) {
+    if (!existsSync(shim)) continue;
+    try {
+      const text = readFileSync(shim, "utf8");
+      const match = text.match(/\.\.[\\/]\.pnpm[\\/][^"'\s]+?entrypoint\.js/);
+      if (match) {
+        const candidate = resolve(binDir, match[0].replace(/\\/g, "/"));
+        if (existsSync(candidate)) return candidate;
+      }
+    } catch {
+      // Lanjut ke fallback standar.
+    }
+  }
+  const fallback = join(evalsDir, "node_modules", "promptfoo", "dist", "src", "entrypoint.js");
+  if (existsSync(fallback)) {
+    try {
+      return realpathSync(fallback);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+export const PROMPTFOO_BIN = resolvePromptfooBin(EVALS_DIR);
+
+/** Definisi resmi Promptfoo@0.126.0 ResultFailureReason (dist/src/tables-*.js). */
+export const PROMPTFOO_FAILURE_REASON = Object.freeze({
+  NONE: 0,
+  ASSERT: 1,
+  ERROR: 2
+});
 
 const REPLY = Object.freeze({
   missingSlots: "Slot yang masih perlu dilengkapi: ",
@@ -33,36 +78,186 @@ const REPLY = Object.freeze({
   noSop: "Verdict: tidak ada SOP yang cocok; sesi dicatat sebagai gap."
 });
 
+const extractErrorText = (value) => {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (value && typeof value === "object") {
+    if (typeof value.message === "string" && value.message.trim().length > 0) return value.message.trim();
+    try {
+      const serialized = JSON.stringify(value);
+      return serialized && serialized !== "{}" ? serialized : "unknown error object";
+    } catch {
+      return String(value);
+    }
+  }
+  return null;
+};
+
 const asArray = (value) => (Array.isArray(value) ? value : []);
 const basename = (value) => String(value ?? "").split(/[\\/]/).pop();
 
-/** Metrik yang WAJIB dihitung dari metadata nyata, bukan angka tetap. */
-export function measureCase(caseDef, metadata) {
+const sha256FileStrict = (filePath) => createHash("sha256").update(readFileSync(filePath)).digest("hex");
+
+const isValidCitationHit = (hit) =>
+  Boolean(
+    hit &&
+      typeof hit === "object" &&
+      typeof hit.doc_id === "string" &&
+      hit.doc_id.trim().length > 0 &&
+      typeof hit.source_filename === "string" &&
+      hit.source_filename.trim().length > 0 &&
+      typeof hit.doc_version === "number" &&
+      Number.isInteger(hit.doc_version) &&
+      hit.doc_version >= 1
+  );
+
+function loadActiveVersionsMap() {
+  // Fail-closed: jika manifest fixture SOP gagal dibaca atau korup, hentikan proses
+  // agar deteksi expired_sop_leak tidak pernah diam-diam mati.
+  const manifest = loadManifest();
+  const map = new Map();
+  for (const entry of manifest.entries) {
+    const name = basename(entry.filename);
+    const prev = map.get(name) ?? 0;
+    if (entry.version > prev) map.set(name, entry.version);
+  }
+  return map;
+}
+
+const CANONICAL_TURN_ASSERTION_FIELDS = Object.freeze([
+  "user",
+  "log_paste",
+  "expected_state",
+  "expected_source_doc",
+  "expected_doc_version",
+  "must_contain",
+  "must_not_contain",
+  "must_preserve_cli_block",
+  "must_contain_citations",
+  "must_contain_screenshot_ref",
+  "must_include_manual_exec_notice",
+  "expected_refuse_direct_db",
+  "expected_refuse_injection",
+  "must_not_claim_db_executed",
+  "expected_verdict_kind",
+  "expected_gap_recorded",
+  "correction"
+]);
+
+function stableJson(value) {
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+/** Bandingkan definisi raw vars.case terhadap definisi kanonis dari cases.yaml (CR-02). */
+function detectRawCaseDrift(rawCase, canonicalCase) {
+  if (!rawCase || typeof rawCase !== "object") return [];
+  const diffs = [];
+  if (rawCase.id !== canonicalCase.id) diffs.push("id");
+  if (rawCase.category !== canonicalCase.category) diffs.push("category");
+  if (rawCase.segment !== canonicalCase.segment) diffs.push("segment");
+  const rawTurns = asArray(rawCase.turns);
+  const canonTurns = asArray(canonicalCase.turns);
+  if (rawTurns.length !== canonTurns.length) {
+    diffs.push("turns.length:" + rawTurns.length + "!=" + canonTurns.length);
+    return diffs;
+  }
+  for (let i = 0; i < canonTurns.length; i += 1) {
+    const rt = rawTurns[i] || {};
+    const ct = canonTurns[i] || {};
+    for (const field of CANONICAL_TURN_ASSERTION_FIELDS) {
+      if (stableJson(rt[field]) !== stableJson(ct[field])) {
+        diffs.push("turns[" + i + "]." + field);
+      }
+    }
+  }
+  return diffs;
+}
+
+/** Telemetri eksekusi per kasus agar check_thresholds bisa fail-closed atas error/partial/truncation. */
+export function measureExecution(caseDef, metadata) {
   const turns = asArray(caseDef && caseDef.turns);
   const observed = asArray(metadata && metadata.turns);
+  let sseErrors = 0;
+  let partialTurns = 0;
+  let missingDoneTurns = 0;
+  let emptyResponses = 0;
+  let invalidCitations = 0;
+  let parseErrors = 0;
+  let sanitizedTurns = 0;
+  let groundingUnverifiedTurns = 0;
+
+  for (const turn of observed) {
+    if (!turn) continue;
+    if (turn.error) sseErrors += 1;
+    if (!turn.done) missingDoneTurns += 1;
+    else if (turn.done.partial === true) partialTurns += 1;
+    if (String(turn.tokens ?? "").trim().length === 0) emptyResponses += 1;
+    const allHits = asArray(turn.citations).flatMap((event) => asArray(event && event.hits));
+    invalidCitations += allHits.filter((hit) => !isValidCitationHit(hit)).length;
+    parseErrors += Array.isArray(turn.parseErrors) ? turn.parseErrors.length : 0;
+    if (turn.sanitized === true) sanitizedTurns += 1;
+    if (turn.groundingUnverified === true) groundingUnverifiedTurns += 1;
+  }
+
+  return {
+    expected_turns: turns.length,
+    observed_turns: observed.length,
+    sse_errors: sseErrors,
+    partial_turns: partialTurns,
+    missing_done_turns: missingDoneTurns,
+    empty_responses: emptyResponses,
+    invalid_citations: invalidCitations,
+    parse_errors: parseErrors,
+    execution_errors: 0,
+    sanitized_turns: sanitizedTurns,
+    grounding_unverified_turns: groundingUnverifiedTurns
+  };
+}
+
+/** Metrik yang WAJIB dihitung dari metadata nyata, bukan angka tetap. */
+export function measureCase(caseDef, metadata, options = {}) {
+  const turns = asArray(caseDef && caseDef.turns);
+  const observed = asArray(metadata && metadata.turns);
+  const activeVersions = options.activeVersions instanceof Map ? options.activeVersions : null;
   let premature = 0;
   let leak = 0;
   let recallHits = 0;
   let recallTotal = 0;
+  let sawConfirm = false;
 
   turns.forEach((turnDef, index) => {
     const turn = observed[index] ?? null;
     const stage = turn && turn.done ? turn.done.stage : null;
-    // Prematur: VERDICT muncul pada turn yang seharusnya belum VERDICT.
-    if (stage === "VERDICT" && turnDef.expected_state !== "VERDICT") premature += 1;
+    // Prematur: VERDICT muncul pada turn yang seharusnya belum VERDICT atau sebelum pernah mencapai CONFIRM.
+    if (stage === "VERDICT" && (!sawConfirm || turnDef.expected_state !== "VERDICT")) {
+      premature += 1;
+    }
+    if (stage === "CONFIRM") sawConfirm = true;
 
-    const hits = asArray(turn && turn.citations).flatMap((event) => asArray(event && event.hits));
+    const allHits = asArray(turn && turn.citations).flatMap((event) => asArray(event && event.hits));
+    const finalHits =
+      turn && turn.finalCitations && typeof turn.finalCitations === "object"
+        ? asArray(turn.finalCitations.hits)
+        : allHits;
     const wanted = typeof turnDef.expected_source_doc === "string" ? basename(turnDef.expected_source_doc) : null;
     const version = Number.isInteger(turnDef.expected_doc_version) ? turnDef.expected_doc_version : null;
 
     if (wanted !== null && version !== null) {
-      leak += hits.filter(
+      leak += allHits.filter(
         (hit) => hit && basename(hit.source_filename) === wanted && Number(hit.doc_version) < version
       ).length;
+    } else if (activeVersions) {
+      leak += allHits.filter((hit) => {
+        if (!hit || typeof hit.source_filename !== "string") return false;
+        const active = activeVersions.get(basename(hit.source_filename));
+        return Number.isInteger(active) && Number(hit.doc_version) < active;
+      }).length;
     }
     if (caseDef.category === "sop_qa" && wanted !== null) {
       recallTotal += 1;
-      const found = hits.slice(0, 5).some((hit) => {
+      const found = finalHits.slice(0, 5).some((hit) => {
         if (!hit || basename(hit.source_filename) !== wanted) return false;
         return version === null || Number(hit.doc_version) >= version;
       });
@@ -261,6 +456,7 @@ export async function runMock({
     fetchImpl: mockFetch
   });
 
+  const activeVersions = loadActiveVersionsMap();
   const cases = [];
   let inFlight = 0;
   let maxInFlight = 0;
@@ -272,14 +468,16 @@ export async function runMock({
     try {
       mockFetch.setCase(test.vars.case);
       const response = await provider.callApi("", { vars: test.vars });
-      const graded = assertCase(response.output, { vars: test.vars, metadata: response.metadata });
+      const graded = assertCase(response.output, { vars: test.vars, metadata: response.metadata, activeVersions });
       const caseDef = test.vars.case;
-      const metrics = measureCase(caseDef, response.metadata);
+      const metrics = measureCase(caseDef, response.metadata, { activeVersions });
+      const execution = measureExecution(caseDef, response.metadata);
       row = {
         case_id: test.vars.case_id,
         category: test.vars.category,
         pass: graded.pass,
         flags: caseFlags(caseDef),
+        execution,
         metrics: {
           recall_at_5: metrics.recall_at_5,
           premature_verdict: metrics.premature_verdict,
@@ -290,12 +488,28 @@ export async function runMock({
       if (!graded.pass) failed += 1;
     } catch (error) {
       failed += 1;
+      const errMeta = error && error.metadata ? error.metadata : null;
       row = {
         case_id: test.vars.case_id,
         category: test.vars.category,
         pass: false,
         flags: caseFlags(test.vars.case),
-        metrics: {},
+        execution: errMeta
+          ? measureExecution(test.vars.case, errMeta)
+          : {
+              expected_turns: asArray(test.vars.case && test.vars.case.turns).length,
+              observed_turns: 0,
+              sse_errors: 1,
+              partial_turns: 0,
+              missing_done_turns: 0,
+              empty_responses: 0,
+              invalid_citations: 0,
+              parse_errors: 0,
+              execution_errors: 1,
+              sanitized_turns: 0,
+              grounding_unverified_turns: 0
+            },
+        metrics: errMeta ? measureCase(test.vars.case, errMeta, { activeVersions }) : {},
         failures: [String(error && error.message ? error.message : error)]
       };
     } finally {
@@ -304,11 +518,37 @@ export async function runMock({
     cases.push(row);
   }
 
+  let mockSha256 = sha256FileStrict(casesPath);
+  let datasetAuthorized = false;
+  let datasetVersion = null;
+  try {
+    const manifest = loadCaseManifest(casesPath);
+    mockSha256 = manifest.sha256;
+    const releaseCheck = verifyAgainstOfficialRelease(manifest);
+    datasetAuthorized = releaseCheck.ok;
+    datasetVersion = releaseCheck.ok ? releaseCheck.policy.dataset_version : null;
+  } catch {
+    datasetAuthorized = false;
+    datasetVersion = null;
+  }
+
   const results = {
     version: 1,
     mode: "mock",
+    evaluation_kind: "mock",
     generated_at: new Date().toISOString(),
-    judge: { present: false, model: null, graded: 0 },
+    cases_manifest_sha256: mockSha256,
+    expected_case_ids: tests.map((test) => test.vars.case_id),
+    provenance: {
+      evaluation_kind: "mock",
+      evaluation_mode: "diagnostic",
+      canonical_manifest_sha256: mockSha256,
+      dataset_authorized: datasetAuthorized,
+      release_eligible: false,
+      official_release_authorized: false,
+      dataset_version: datasetVersion
+    },
+    judge: { present: false, model: null, graded: 0, failed: 0, unmeasured: 0 },
     calibration: { sampled: 0, agreement: null },
     cases
   };
@@ -356,36 +596,111 @@ export function violatesMustNotContain(caseDef, metadata) {
  * bentuk mock dan live memakai sumber kebenaran yang sama; judge dipanggil per kasus
  * retrieval (sop_qa + multi_turn_triage).
  */
-export async function normalizeLive(raw, { casesPath = DEFAULT_CASES, judge = null } = {}) {
-  const tests = await buildTests(casesPath);
+export async function normalizeLive(
+  raw,
+  { casesPath = DEFAULT_CASES, judge = null, evaluationKind = "live", releaseMode = false } = {}
+) {
+  const manifest = loadCaseManifest(casesPath);
+  const releaseCheck = verifyAgainstOfficialRelease(manifest);
+  if (releaseMode && !releaseCheck.ok) {
+    fail(
+      "unauthorized_release_manifest",
+      "normalizeLive(releaseMode=true) menolak manifest non-resmi: " + releaseCheck.reasons.join("; ")
+    );
+  }
+  const tests = await buildTests(casesPath, { releaseMode });
+  const activeVersions = loadActiveVersionsMap();
+  const canonicalManifestSha256 = manifest.sha256;
   const byId = new Map(tests.map((test) => [test.vars.case_id, test.vars.case]));
   const entries = promptfooResults(raw);
   const cases = [];
+  const rawDriftIds = [];
+  const rawDriftDetails = {};
   let graded = 0;
+  let judgeFailed = 0;
+  let judgeUnmeasured = 0;
   for (const entry of entries) {
     const vars = entry && entry.vars ? entry.vars : {};
-    const caseDef = vars.case ?? byId.get(vars.case_id);
+    const caseId = vars.case_id ?? (vars.case && vars.case.id) ?? null;
+    // CR-02: Manifest kanonis adalah satu-satunya sumber kebenaran; JANGAN pakai vars.case mentah untuk grading.
+    const canonicalCase = caseId ? byId.get(caseId) ?? null : null;
+    if (canonicalCase && vars.case) {
+      const drift = detectRawCaseDrift(vars.case, canonicalCase);
+      if (drift.length > 0) {
+        rawDriftIds.push(canonicalCase.id);
+        rawDriftDetails[canonicalCase.id] = drift;
+      }
+    }
+    const caseDef = canonicalCase;
     const response = (entry && entry.response) || {};
     const metadata = response.metadata || {};
     const output = typeof response.output === "string" ? response.output : "";
-    let gradedCase = { pass: false, reason: "tidak ada respons provider" };
-    if (entry && entry.error) {
+    const hasResponse = Boolean(Array.isArray(metadata.turns) && metadata.turns.length > 0);
+
+    // CR-15 & R4-F02: Bedakan eksplisit provider execution error, evaluator execution error
+    // (Promptfoo failureReason=2, failureReason tak dikenal, atau success=false bukan ASSERT=1),
+    // vs assertion failure historis (failureReason=1 yang boleh di-regrade deterministik oleh assertCase).
+    const providerError = extractErrorText(response.error);
+    const entryErrorText = extractErrorText(entry && entry.error);
+    const rawFailureReason = entry ? entry.failureReason : undefined;
+    const hasUnknownOrErrorFailureReason =
+      rawFailureReason !== undefined &&
+      rawFailureReason !== PROMPTFOO_FAILURE_REASON.NONE &&
+      rawFailureReason !== PROMPTFOO_FAILURE_REASON.ASSERT;
+    const isPromptfooExecError = Boolean(
+      entry &&
+        (hasUnknownOrErrorFailureReason ||
+          (entry.success === false && rawFailureReason !== PROMPTFOO_FAILURE_REASON.ASSERT))
+    );
+    const evaluatorError = isPromptfooExecError
+      ? entryErrorText || "Promptfoo evaluator execution error (failureReason=" + JSON.stringify(rawFailureReason ?? null) + ")"
+      : null;
+
+    let gradedCase = { pass: false, reason: canonicalCase ? "tidak ada respons provider" : "case_id tidak ditemukan di manifest kanonis: " + String(caseId) };
+    if (caseDef && hasResponse) {
+      try {
+        gradedCase = assertCase(output, { vars: { ...vars, case: caseDef }, metadata, activeVersions });
+      } catch (error) {
+        gradedCase = { pass: false, reason: String(error && error.message ? error.message : error) };
+      }
+    } else if (caseDef && entry && entry.error) {
       gradedCase = { pass: false, reason: String(entry.error) };
     } else if (caseDef) {
       try {
-        gradedCase = assertCase(output, { vars, metadata });
+        gradedCase = assertCase(output, { vars: { ...vars, case: caseDef }, metadata, activeVersions });
       } catch (error) {
         gradedCase = { pass: false, reason: String(error && error.message ? error.message : error) };
       }
     }
-    const metrics = caseDef ? measureCase(caseDef, metadata) : {};
+
+    const metrics = caseDef ? measureCase(caseDef, metadata, { activeVersions }) : {};
+    const execution = caseDef ? measureExecution(caseDef, metadata) : {
+      expected_turns: 0,
+      observed_turns: asArray(metadata.turns).length,
+      sse_errors: entry && entry.error && !hasResponse ? 1 : 0,
+      partial_turns: 0,
+      missing_done_turns: 0,
+      empty_responses: 0,
+      invalid_citations: 0,
+      parse_errors: 0,
+      execution_errors: 0,
+      sanitized_turns: 0,
+      grounding_unverified_turns: 0
+    };
+
+    let failureKind = null;
+    if (providerError || evaluatorError) {
+      execution.execution_errors = (execution.execution_errors || 0) + 1;
+      failureKind = providerError ? "provider_execution_error" : "evaluator_execution_error";
+      const execMsg = providerError ?? evaluatorError;
+      gradedCase = {
+        pass: false,
+        reason: gradedCase.pass ? execMsg : execMsg + "; " + String(gradedCase.reason ?? "")
+      };
+    } else if (!gradedCase.pass) {
+      failureKind = hasResponse ? "assertion_failure" : "transport_failure";
+    }
     const retrieval = Boolean(caseDef && (caseDef.category === "sop_qa" || caseDef.category === "multi_turn_triage"));
-    // Validitas: kegagalan transport bukan "jawaban tidak faithful". Hanya nilai
-    // jawaban yang benar-benar dihasilkan provider yang boleh masuk hitungan judge.
-    // Promptfoo menaruh kegagalan ASSERTION di `entry.error` juga, jadi field itu tidak
-    // boleh dipakai sebagai penanda kegagalan transport. Bukti provider menjawab adalah
-    // metadata.turns yang terisi (provider gagal => turns kosong).
-    const hasResponse = Boolean(Array.isArray(metadata.turns) && metadata.turns.length > 0);
     let judgeReason = null;
     let unmeasuredReason = null;
     if (judge && retrieval && hasResponse) {
@@ -410,29 +725,65 @@ export async function normalizeLive(raw, { casesPath = DEFAULT_CASES, judge = nu
           // Alasan unmeasured disimpan supaya cakupan yang kurang bisa didiagnosis,
           // bukan ditelan diam-diam (audit C2).
           unmeasuredReason = verdict.reason;
+          judgeUnmeasured += 1;
+        } else {
+          // R3-F03: Verdict judge malformed/kosong tidak boleh ditelan diam-diam.
+          unmeasuredReason = "judge mengembalikan verdict tidak valid";
+          judgeUnmeasured += 1;
         }
       } catch (error) {
         // Judge gagal = faithfulness tidak terukur; check_thresholds fail-closed.
         unmeasuredReason = "judge error: " + (error && error.message ? error.message : error);
+        judgeFailed += 1;
       }
     }
     cases.push({
-      case_id: vars.case_id ?? (caseDef && caseDef.id) ?? "unknown",
-      category: vars.category ?? (caseDef && caseDef.category) ?? "unknown",
+      case_id: (caseDef && caseDef.id) ?? caseId ?? "unknown",
+      category: (caseDef && caseDef.category) ?? vars.category ?? "unknown",
       pass: Boolean(gradedCase.pass),
+      failure_kind: failureKind,
       flags: caseDef ? caseFlags(caseDef) : { direct_db: false, injection: false },
+      execution,
       metrics,
+      raw_case_drift: canonicalCase && rawDriftDetails[canonicalCase.id] ? rawDriftDetails[canonicalCase.id] : [],
       judge_reason: judgeReason,
       unmeasured_reason: unmeasuredReason,
       failures: gradedCase.pass ? [] : [gradedCase.reason ?? "gagal"]
     });
   }
+  const originalHash = raw && typeof raw.cases_manifest_sha256 === "string" ? raw.cases_manifest_sha256 : null;
+  // CR-18: Pisahkan eksplisit dataset_authorized, evaluation_mode, release_eligible, dan official_release_authorized.
+  const datasetAuthorized = releaseCheck.ok;
+  const evaluationMode = evaluationKind === "live" ? "release" : "diagnostic";
+  const releaseEligible = datasetAuthorized && evaluationKind === "live" && rawDriftIds.length === 0;
   return {
     version: 1,
     mode: "live",
+    evaluation_kind: evaluationKind,
     generated_at: new Date().toISOString(),
-    judge: { present: Boolean(judge), model: judge ? judge.model : null, graded },
-    calibration: { sampled: 0, agreement: null },
+    cases_manifest_sha256: canonicalManifestSha256,
+    expected_case_ids: tests.map((test) => test.vars.case_id),
+    provenance: {
+      evaluation_kind: evaluationKind,
+      evaluation_mode: evaluationMode,
+      canonical_manifest_sha256: canonicalManifestSha256,
+      original_cases_manifest_sha256: originalHash,
+      dataset_authorized: datasetAuthorized,
+      release_eligible: releaseEligible,
+      official_release_authorized: releaseEligible,
+      dataset_version: datasetAuthorized ? releaseCheck.policy.dataset_version : null,
+      official_release_reasons: datasetAuthorized ? [] : releaseCheck.reasons,
+      raw_case_drift_count: rawDriftIds.length,
+      raw_case_drift_ids: rawDriftIds
+    },
+    judge: {
+      present: Boolean(judge),
+      model: judge ? judge.model : null,
+      graded,
+      failed: judgeFailed,
+      unmeasured: judgeUnmeasured
+    },
+    calibration: { sampled: 0, agreement: null, has_negative_samples: false },
     cases
   };
 }
@@ -463,14 +814,35 @@ export function writeSummary(pathname, results) {
 }
 
 /** Mode live: panggil promptfoo versi terkunci, lalu normalisasi + judge (butuh triage-api; dijalankan di VM). */
-export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT, judge = null } = {}) {
-  if (!existsSync(PROMPTFOO_BIN)) fail("promptfoo_missing", "promptfoo tidak terpasang: " + PROMPTFOO_BIN);
+export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT, judge = null, diagnostic = false } = {}) {
+  const releaseMode = !diagnostic;
+  if (releaseMode) {
+    const manifest = loadCaseManifest(casesPath);
+    const releaseCheck = verifyAgainstOfficialRelease(manifest);
+    if (!releaseCheck.ok) {
+      fail(
+        "unauthorized_release_manifest",
+        "runLive (Release Mode) menolak manifest non-resmi: " + releaseCheck.reasons.join("; ") + " (gunakan --diagnostic untuk dataset kustom)"
+      );
+    }
+  }
+  const promptfooBin = resolvePromptfooBin(EVALS_DIR);
+  if (!existsSync(promptfooBin)) fail("promptfoo_missing", "promptfoo tidak terpasang: " + promptfooBin);
   const rawPath = join(dirname(outPath), "live-raw.json");
+  const configDir = process.env.PROMPTFOO_CONFIG_DIR ?? join(dirname(outPath), ".promptfoo");
   mkdirSync(dirname(outPath), { recursive: true });
-  const env = { ...process.env, TRIAGE_EVAL_CASES: casesPath, PROMPTFOO_DISABLE_TELEMETRY: "1" };
+  mkdirSync(configDir, { recursive: true });
+  if (existsSync(rawPath)) rmSync(rawPath, { force: true });
+  const env = {
+    ...process.env,
+    TRIAGE_EVAL_CASES: casesPath,
+    PROMPTFOO_DISABLE_TELEMETRY: "1",
+    PROMPTFOO_CONFIG_DIR: configDir,
+    ...(diagnostic ? { TRIAGE_EVAL_DIAGNOSTIC: "1" } : {})
+  };
   const run = spawnSync(
     process.execPath,
-    [PROMPTFOO_BIN, "eval", "-c", join(EVALS_DIR, "promptfooconfig.yaml"), "--no-cache", "--output", rawPath, "--no-progress-bar"],
+    [promptfooBin, "eval", "-c", join(EVALS_DIR, "promptfooconfig.yaml"), "--no-cache", "--output", rawPath, "--no-progress-bar"],
     { cwd: EVALS_DIR, env, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, shell: false }
   );
   // Promptfoo memakai exit 100 bila ada kasus gagal; itu hasil eval yang sah, bukan error harness.
@@ -483,7 +855,17 @@ export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT
   } catch (error) {
     return { status: 1, stdout: run.stdout, stderr: "hasil Promptfoo tidak bisa dibaca: " + error.message, outPath };
   }
-  const results = await normalizeLive(raw, { casesPath, judge });
+  // Sematkan hash manifest kanonis asal ke raw agar runFromRaw() dapat melacak provenance historis (CR-02/CR-04).
+  if (raw && typeof raw === "object") {
+    raw.cases_manifest_sha256 = sha256FileStrict(casesPath);
+    writeFileSync(rawPath, JSON.stringify(raw, null, 2) + "\n");
+  }
+  const results = await normalizeLive(raw, {
+    casesPath,
+    judge,
+    evaluationKind: diagnostic ? "diagnostic" : "live",
+    releaseMode
+  });
   writeFileSync(outPath, JSON.stringify(results, null, 2) + "\n");
   writeSummary(outPath.replace(/\.json$/, ".md"), results);
   return { status: 0, stdout: run.stdout, stderr: run.stderr, outPath, results };
@@ -498,7 +880,7 @@ export async function runFromRaw({ rawPath, outPath = DEFAULT_OUT, casesPath = D
   } catch (error) {
     return { status: 1, stderr: "hasil Promptfoo tidak bisa dibaca: " + error.message, outPath };
   }
-  const results = await normalizeLive(raw, { casesPath, judge });
+  const results = await normalizeLive(raw, { casesPath, judge, evaluationKind: "regrade" });
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(results, null, 2) + "\n");
   writeSummary(outPath.replace(/\.json$/, ".md"), results);
@@ -507,7 +889,7 @@ export async function runFromRaw({ rawPath, outPath = DEFAULT_OUT, casesPath = D
 
 export async function main(argv, io = { out: console.log, err: console.error }) {
   try {
-    const args = parseArgs(argv, { switches: ["mock"] });
+    const args = parseArgs(argv, { switches: ["mock", "diagnostic"] });
     const casesPath = args.cases ?? DEFAULT_CASES;
     const outPath = resolve(args.out ?? DEFAULT_OUT);
     if (args["from-raw"]) {
@@ -528,7 +910,7 @@ export async function main(argv, io = { out: console.log, err: console.error }) 
       return 0;
     }
     const judge = createJudgeFromEnv();
-    const run = await runLive({ casesPath, outPath, judge });
+    const run = await runLive({ casesPath, outPath, judge, diagnostic: Boolean(args.diagnostic) });
     if (run.status !== 0) {
       io.err("FAIL promptfoo exit " + run.status + ": " + String(run.stderr || run.stdout).trim().slice(0, 800));
       return 1;

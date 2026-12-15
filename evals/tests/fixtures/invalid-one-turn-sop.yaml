@@ -4,4 +4,4 @@
   segment: EBIS
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM

@@ -12,8 +12,8 @@ use triage_engine::TriageError;
 pub use engine::{
     contains_forbidden_ip, regression_proposal_path_for_branch, render_regression_case_yaml,
     validate_branch_name, validate_proposed_skill_content, validate_regression_case_yaml,
-    ProposalCluster, ProposedSkillChange, SkillProposalEngine, MAX_DIFF_SUMMARY_CHARS,
-    MAX_REGRESSION_CASE_BYTES, REGRESSION_PROPOSAL_DIR,
+    ProposalCluster, ProposalIdentity, ProposedSkillChange, SkillProposalEngine,
+    MAX_DIFF_SUMMARY_CHARS, MAX_REGRESSION_CASE_BYTES, REGRESSION_PROPOSAL_DIR,
 };
 pub use git_http::{HttpGitPrConfig, HttpGitPrSink, MAX_GIT_PR_RESPONSE_BYTES};
 pub use git_local::LocalBranchPrSink;

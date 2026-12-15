@@ -28,3 +28,7 @@ ts	id	event	commit	hash	note	result
 2026-12-06T14:20:50Z	sop-doc-id-bounds-and-collision	sync	81ef57d	f92922ec9e1ed091	F14: expanded scrubber xml_attr & kv_plain for equals-delimited secret/api_key/token/private_key/passphrase; scrubber_test 9/9 passed	holds
 2026-12-06T14:41:14Z	zero-db-and-ssh-policy	run	202f253	95bfbe0f9db0c025	exit 0, 0.1 s	holds
 2026-12-06T14:41:14Z	zero-db-and-ssh-policy	sync	202f253	95bfbe0f9db0c025	Added publish=false to workspace manifests and upgraded calamine/quick-xml/zip/sha2/pin-project-lite in Cargo.lock; re-verified 0 banned Oracle/SSH crates.	holds
+2026-12-14T15:47:12Z	zero-db-and-ssh-policy	run	cd0b493	c4ba6b15a598f919	exit 0, 0.3 s	holds
+2026-12-14T15:47:13Z	sop-doc-id-bounds-and-collision	run	cd0b493	e2b2d927a2605631	exit 0, 0.3 s	holds
+2026-12-14T15:47:14Z	zero-db-and-ssh-policy	sync	cd0b493	c4ba6b15a598f919	Verified Cargo.toml/Cargo.lock after F14/F15 upgrades and LF normalization; zero-db-and-ssh.check.mjs passed exhaustively with 0 banned crates.	holds
+2026-12-14T15:47:15Z	sop-doc-id-bounds-and-collision	sync	cd0b493	e2b2d927a2605631	Verified sop-core lib.rs and scrubber.rs after Wave 1/F14 scrubber expansions and LF normalization; sop-doc-id.check.mjs passed exhaustively.	holds

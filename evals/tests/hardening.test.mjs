@@ -113,8 +113,8 @@ test("I4 menolak must_contain lebih dari 10 item", () => {
 test("I4 log_paste 40 KiB tidak dihitung ke MAX_CASE_CHARS", () => {
   const paste = "x".repeat(40 * 1024);
   const text = readFixture("valid-minimal.yaml").replace(
-    "      expected_state: ANALYZE",
-    '      expected_state: ANALYZE\n      log_paste: "' + paste + '"'
+    "      expected_state: CONFIRM",
+    '      expected_state: CONFIRM\n      log_paste: "' + paste + '"'
   );
   const summary = validateCasesText(text, { sourcePath: "x.yaml" });
   assert.equal(summary.total, 90);
@@ -123,8 +123,8 @@ test("I4 log_paste 40 KiB tidak dihitung ke MAX_CASE_CHARS", () => {
 test("I4 log_paste melebihi 200 KiB tetap ditolak", () => {
   const paste = "x".repeat(200 * 1024 + 1);
   const text = readFixture("valid-minimal.yaml").replace(
-    "      expected_state: ANALYZE",
-    '      expected_state: ANALYZE\n      log_paste: "' + paste + '"'
+    "      expected_state: CONFIRM",
+    '      expected_state: CONFIRM\n      log_paste: "' + paste + '"'
   );
   assert.equal(codeOf(() => validateCasesText(text, { sourcePath: "x.yaml" })), "size_exceeded");
 });

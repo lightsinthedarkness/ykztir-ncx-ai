@@ -11,6 +11,7 @@ use triage_engine::memory::{
 use triage_engine::{
     skill_target_path_for_segment, EvalFindingRecord, EvalRunRecord, EvalRunStatus,
     HermesRepository, SampleBucket, SkillProposalRecord, SkillProposalStatus, TriageError,
+    TriageErrorCode,
 };
 use uuid::Uuid;
 
@@ -76,11 +77,7 @@ impl HermesPipeline {
                 }
                 match self.evaluator.evaluate(&item.candidate).await {
                     Ok(verdict) => {
-                        if verdict.faithfulness_score.is_none() {
-                            run.unmeasured_count += 1;
-                        } else {
-                            run.evaluated_count += 1;
-                        }
+                        let is_unmeasured = verdict.faithfulness_score.is_none();
                         let record = EvalFindingRecord {
                             finding_id: Uuid::new_v4(),
                             run_id,
@@ -98,6 +95,11 @@ impl HermesPipeline {
                             created_at: Utc::now(),
                         };
                         if self.repo.insert_finding(record.clone()).await? {
+                            if is_unmeasured {
+                                run.unmeasured_count += 1;
+                            } else {
+                                run.evaluated_count += 1;
+                            }
                             findings.push(record);
                         }
                     }
@@ -113,7 +115,13 @@ impl HermesPipeline {
             }
 
             let mut recorded_proposals: Vec<EvalProposalProvenance> = Vec::new();
-            let clusters = self.proposal_engine.cluster_failures(&findings);
+            let cluster_source_findings = self
+                .repo
+                .list_findings_in_window(since, until, &self.evaluator_version)
+                .await?;
+            let clusters = self
+                .proposal_engine
+                .cluster_failures(&cluster_source_findings);
             for cluster in clusters {
                 let target_rel = skill_target_path_for_segment(cluster.segment);
                 let existing_path = self.repo_root.join(target_rel);
@@ -128,13 +136,34 @@ impl HermesPipeline {
                         continue;
                     }
                 };
+                // P1B-C03: Derive deterministic evidence-based proposal identity BEFORE LLM synthesis
+                // so identical no-op runs, midnight rolling windows, and evaluator_version bumps on
+                // identical evidence skip redundant LLM inference calls.
+                let identity = match self
+                    .proposal_engine
+                    .derive_proposal_identity(&cluster, &existing_md)
+                {
+                    Ok(id) => id,
+                    Err(err) => {
+                        tracing::warn!(
+                            target = target_rel,
+                            error = %err,
+                            "proposal identity rejected by guard"
+                        );
+                        continue;
+                    }
+                };
+                if self.repo.has_proposal_branch(&identity.branch_name).await? {
+                    continue;
+                }
+
                 let change = match self
                     .proposal_engine
                     .build_proposal_with_synthesizer(
                         &cluster,
                         &existing_md,
                         self.synthesizer.as_deref(),
-                        Utc::now(),
+                        until,
                     )
                     .await
                 {
@@ -144,6 +173,39 @@ impl HermesPipeline {
                         continue;
                     }
                 };
+
+                // P1B-C02: DB-first reservation enforces UNIQUE (branch_name) before external side effects.
+                let proposal_id = Uuid::new_v4();
+                let finding_count = cluster.count;
+                let proposal = SkillProposalRecord {
+                    proposal_id,
+                    run_id,
+                    segment: change.segment,
+                    target_path: change.target_path.clone(),
+                    branch_name: change.branch_name.clone(),
+                    pr_url: None,
+                    diff_summary: change.diff_summary.clone(),
+                    proposed_content_sha256: change.proposed_content_sha256.clone(),
+                    benchmark_passed: false,
+                    benchmark_report_sha256: None,
+                    status: SkillProposalStatus::PendingBenchmark,
+                    reviewed_by: None,
+                    review_note: None,
+                    reviewed_at: None,
+                    created_at: Utc::now(),
+                };
+                match self.repo.create_proposal(proposal).await {
+                    Ok(()) => {}
+                    Err(err) if err.code == TriageErrorCode::ProposalReviewConflict => {
+                        tracing::warn!(
+                            branch = %change.branch_name,
+                            "proposal branch_name already reserved by concurrent worker; skipping sink submission"
+                        );
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+
                 let regression_yaml = (!change.regression_case_yaml.trim().is_empty())
                     .then_some(change.regression_case_yaml.as_str());
                 match self
@@ -160,31 +222,29 @@ impl HermesPipeline {
                     .await
                 {
                     Ok(sub) => {
-                        let proposal_id = Uuid::new_v4();
-                        let finding_count = cluster.count;
-                        let proposal = SkillProposalRecord {
-                            proposal_id,
-                            run_id,
-                            segment: change.segment,
-                            target_path: change.target_path.clone(),
-                            branch_name: sub.branch_name.clone(),
-                            pr_url: sub.pr_url,
-                            diff_summary: change.diff_summary,
-                            proposed_content_sha256: change.proposed_content_sha256,
-                            benchmark_passed: false,
-                            benchmark_report_sha256: None,
-                            status: SkillProposalStatus::PendingBenchmark,
-                            reviewed_by: None,
-                            review_note: None,
-                            reviewed_at: None,
-                            created_at: Utc::now(),
-                        };
-                        self.repo.create_proposal(proposal).await?;
+                        if sub.branch_name != change.branch_name {
+                            tracing::warn!(
+                                expected_branch = %change.branch_name,
+                                sink_branch = %sub.branch_name,
+                                "GitPrSink returned a branch_name different from the reserved branch"
+                            );
+                        }
+                        if let Some(ref url) = sub.pr_url {
+                            if let Err(err) =
+                                self.repo.update_proposal_pr_url(proposal_id, url).await
+                            {
+                                tracing::warn!(
+                                    proposal_id = %proposal_id,
+                                    error = %err,
+                                    "failed to persist pr_url after committed sink submission; keeping reservation"
+                                );
+                            }
+                        }
                         recorded_proposals.push(EvalProposalProvenance {
                             proposal_id,
                             segment: change.segment,
                             target_path: change.target_path,
-                            branch_name: sub.branch_name,
+                            branch_name: change.branch_name,
                             finding_count,
                         });
                         run.proposals_created += 1;
@@ -193,8 +253,17 @@ impl HermesPipeline {
                         tracing::warn!(
                             branch = %change.branch_name,
                             error = %err,
-                            "GitPrSink submission failed for cluster"
+                            "GitPrSink submission failed for cluster; releasing pending reservation"
                         );
+                        if let Err(rollback_err) =
+                            self.repo.delete_pending_proposal(proposal_id).await
+                        {
+                            tracing::warn!(
+                                proposal_id = %proposal_id,
+                                error = %rollback_err,
+                                "failed to release pending proposal reservation after sink error"
+                            );
+                        }
                     }
                 }
             }
@@ -218,24 +287,32 @@ impl HermesPipeline {
         self.repo.finish_run(run.clone()).await?;
 
         if let Some(ref memory) = self.temporal_memory {
-            let segments: Vec<_> = findings.iter().map(|f| f.segment).collect();
-            if let Err(err) = memory
-                .record_eval_provenance(EvalProvenanceSyncInput {
-                    run_id,
-                    evaluator_version: self.evaluator_version.clone(),
-                    segments,
-                    evaluated_count: usize::try_from(run.evaluated_count.max(0)).unwrap_or(0),
-                    unmeasured_count: usize::try_from(run.unmeasured_count.max(0)).unwrap_or(0),
-                    proposals: recorded_proposals,
-                    valid_at: run.finished_at.unwrap_or_else(Utc::now),
-                })
-                .await
-            {
-                tracing::warn!(
-                    run_id = %run_id,
-                    code = ?err.code,
-                    "post-run temporal memory eval provenance sync failed"
-                );
+            let has_work =
+                !findings.is_empty() || !recorded_proposals.is_empty() || run.unmeasured_count > 0;
+            if has_work {
+                let segments: Vec<_> = findings
+                    .iter()
+                    .map(|f| f.segment)
+                    .chain(recorded_proposals.iter().map(|p| p.segment))
+                    .collect();
+                if let Err(err) = memory
+                    .record_eval_provenance(EvalProvenanceSyncInput {
+                        run_id,
+                        evaluator_version: self.evaluator_version.clone(),
+                        segments,
+                        evaluated_count: usize::try_from(run.evaluated_count.max(0)).unwrap_or(0),
+                        unmeasured_count: usize::try_from(run.unmeasured_count.max(0)).unwrap_or(0),
+                        proposals: recorded_proposals,
+                        valid_at: run.finished_at.unwrap_or_else(Utc::now),
+                    })
+                    .await
+                {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        code = ?err.code,
+                        "post-run temporal memory eval provenance sync failed"
+                    );
+                }
             }
         }
         Ok(run)

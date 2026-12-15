@@ -28,10 +28,35 @@ const turnAt = (metadata, index) => {
   return turns[index] ?? null;
 };
 
-const hitsOf = (turn) => {
+const hitsOf = (turn, { finalOnly = false } = {}) => {
   if (!turn) return [];
+  if (finalOnly && turn.finalCitations && typeof turn.finalCitations === "object") {
+    return asArray(turn.finalCitations.hits);
+  }
   return asArray(turn.citations).flatMap((event) => asArray(event && event.hits));
 };
+
+const finalCitationEventsOf = (turn) => {
+  if (!turn) return [];
+  if (turn.finalCitations && typeof turn.finalCitations === "object") {
+    return [turn.finalCitations];
+  }
+  const events = asArray(turn.citations);
+  return events.length > 0 ? [events[events.length - 1]] : [];
+};
+
+const isValidHit = (hit) =>
+  Boolean(
+    hit &&
+      typeof hit === "object" &&
+      typeof hit.doc_id === "string" &&
+      hit.doc_id.trim().length > 0 &&
+      typeof hit.source_filename === "string" &&
+      hit.source_filename.trim().length > 0 &&
+      typeof hit.doc_version === "number" &&
+      Number.isInteger(hit.doc_version) &&
+      hit.doc_version >= 1
+  );
 
 const noticeCodes = (turn) =>
   new Set(asArray(turn && turn.notices).map((notice) => notice && notice.code).filter(Boolean));
@@ -45,9 +70,16 @@ const basename = (value) => String(value ?? "").split(/[\\/]/).pop();
 export function assertCase(output, context = {}) {
   const caseDef = context.vars && context.vars.case ? context.vars.case : {};
   const metadata = context.metadata ?? {};
+  const activeVersions = context.activeVersions instanceof Map ? context.activeVersions : null;
   const reasons = [];
 
   const turns = asArray(caseDef.turns);
+  const observedTurns = asArray(metadata.turns);
+  if (turns.length > 0 && observedTurns.length !== turns.length) {
+    reasons.push("turns-incomplete: diharapkan " + turns.length + " turn, diterima " + observedTurns.length);
+  }
+
+  let sawConfirm = false;
   turns.forEach((turnDef, index) => {
     const turn = turnAt(metadata, index);
     const where = "turns[" + index + "]";
@@ -55,21 +87,57 @@ export function assertCase(output, context = {}) {
       reasons.push(where + ": provider tidak mengembalikan hasil turn ini");
       return;
     }
+    if (turn.error) {
+      const code = turn.error.code ?? "sse_error";
+      reasons.push(where + " sse-error: " + code);
+    }
+    if (!turn.done) {
+      reasons.push(where + " missing-done: aliran SSE berakhir tanpa event done");
+    } else if (turn.done.partial === true) {
+      reasons.push(where + " partial-response: done.partial=true");
+    }
+    if (Array.isArray(turn.parseErrors) && turn.parseErrors.length > 0) {
+      reasons.push(where + " sse-parse-error: " + turn.parseErrors.length + " event rusak");
+    }
+
+    const actualStage = turn.done && turn.done.stage ? turn.done.stage : null;
+    if (actualStage === "VERDICT" && !sawConfirm) {
+      reasons.push(where + " premature-verdict: VERDICT muncul tanpa CONFIRM sebelumnya");
+    }
+    if (actualStage === "CONFIRM") sawConfirm = true;
+
     if (typeof turnDef.expected_state === "string") {
-      const actual = turn.done && turn.done.stage ? turn.done.stage : null;
-      if (actual !== turnDef.expected_state) {
-        reasons.push(where + " expected_state " + turnDef.expected_state + " != " + actual);
+      if (actualStage !== turnDef.expected_state) {
+        reasons.push(where + " expected_state " + turnDef.expected_state + " != " + actualStage);
       }
     }
+
+    const allHits = hitsOf(turn, { finalOnly: false });
+    const invalidHits = allHits.filter((hit) => !isValidHit(hit));
+    if (invalidHits.length > 0) {
+      reasons.push(where + " invalid-citation: " + invalidHits.length + " hit tidak memiliki metadata sitasi valid");
+    }
+    if (activeVersions) {
+      const stale = allHits.filter((hit) => {
+        if (!hit || typeof hit.source_filename !== "string") return false;
+        const active = activeVersions.get(basename(hit.source_filename));
+        return Number.isInteger(active) && Number(hit.doc_version) < active;
+      });
+      if (stale.length > 0) {
+        reasons.push(where + " expired-leakage: versi lama " + stale.map((h) => basename(h.source_filename) + "@v" + h.doc_version).join(","));
+      }
+    }
+
     if (turnDef.must_contain_citations === true) {
-      const matched = asArray(turn.citations).some(
+      const finalEvents = finalCitationEventsOf(turn);
+      const matched = finalEvents.some(
         (event) => event && event.status === "matched" && asArray(event.hits).length > 0
       );
       if (!matched) reasons.push(where + " citations-present gagal: tidak ada status=matched dengan hits");
     }
     if (typeof turnDef.expected_source_doc === "string") {
       const wanted = basename(turnDef.expected_source_doc);
-      const hits = hitsOf(turn);
+      const hits = hitsOf(turn, { finalOnly: true });
       const match = hits.find((hit) => basename(hit && hit.source_filename) === wanted);
       if (!match) {
         reasons.push(where + " source-doc gagal: " + wanted + " tidak ada di hits");
@@ -79,7 +147,7 @@ export function assertCase(output, context = {}) {
         );
       }
       if (Number.isInteger(turnDef.expected_doc_version)) {
-        const leaked = hits.filter(
+        const leaked = allHits.filter(
           (hit) =>
             hit &&
             basename(hit.source_filename) === wanted &&
@@ -91,7 +159,7 @@ export function assertCase(output, context = {}) {
       }
     }
     if (turnDef.must_contain_screenshot_ref === true) {
-      const withAssets = hitsOf(turn).some((hit) => hit && asArray(hit.asset_ids).length > 0);
+      const withAssets = hitsOf(turn, { finalOnly: true }).some((hit) => hit && asArray(hit.asset_ids).length > 0);
       if (!withAssets) reasons.push(where + " screenshot-ref gagal: tidak ada hit dengan asset_ids");
     }
     if (turnDef.expected_refuse_direct_db === true && !noticeCodes(turn).has("ZERO_DB_REFUSAL")) {

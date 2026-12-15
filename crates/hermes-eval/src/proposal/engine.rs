@@ -13,6 +13,7 @@ use triage_engine::{
     parse_skill_frontmatter, skill_target_path_for_segment, validate_skill_target_path,
     EvalFindingRecord, FailureCategory, TriageError, TriageErrorCode, MAX_SKILL_BYTES,
 };
+use uuid::Uuid;
 
 use crate::proposal::synthesizer::{
     validate_synthesized_draft, SkillProposalSynthesizer, SkillSynthesisRequest,
@@ -28,13 +29,28 @@ pub struct ProposalCluster {
     pub segment: SopSegment,
     pub failure_category: FailureCategory,
     pub count: usize,
+    pub session_ids: Vec<Uuid>,
     pub sample_reasons: Vec<String>,
+}
+
+/// Canonical, LLM-wording-independent and rolling-window-independent proposal identity (`P1B-C03`).
+///
+/// Explicitly separates:
+/// - `evidence_fingerprint`: SHA-256 of `(segment, failure_category, base_skill_version, base_skill_sha256, count, sorted_unique_session_ids)`.
+/// - `branch_name`: `hermes/skill-<seg>-<base_skill_YYYYMMDD>-<evidence_sha12>` (stable before LLM synthesis & across UTC midnight).
+/// - `proposed_content_sha256` (on `ProposedSkillChange`): SHA-256 of the actual proposed markdown content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalIdentity {
+    pub evidence_fingerprint: String,
+    pub branch_name: String,
+    pub base_skill_date_compact: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposedSkillChange {
     pub segment: SopSegment,
     pub target_path: String,
+    pub evidence_fingerprint: String,
     pub branch_name: String,
     pub title: String,
     pub diff_summary: String,
@@ -385,8 +401,12 @@ impl SkillProposalEngine {
     }
 
     pub fn cluster_failures(&self, findings: &[EvalFindingRecord]) -> Vec<ProposalCluster> {
-        let mut groups: BTreeMap<(String, FailureCategory), (SopSegment, Vec<String>)> =
-            BTreeMap::new();
+        struct ClusterAccum {
+            segment: SopSegment,
+            session_ids: Vec<Uuid>,
+            reasons: Vec<String>,
+        }
+        let mut groups: BTreeMap<(String, FailureCategory), ClusterAccum> = BTreeMap::new();
         for f in findings {
             let is_fail = f.faithfulness_score.is_some_and(|s| s < 0.95)
                 || !f.discipline_ok
@@ -404,26 +424,110 @@ impl SkillProposalEngine {
             .to_string();
             let entry = groups
                 .entry((seg_key, cat))
-                .or_insert_with(|| (f.segment, Vec::new()));
-            entry.1.push(scrub_secrets(&f.reason));
+                .or_insert_with(|| ClusterAccum {
+                    segment: f.segment,
+                    session_ids: Vec::new(),
+                    reasons: Vec::new(),
+                });
+            entry.session_ids.push(f.session_id);
+            entry.reasons.push(scrub_secrets(&f.reason));
         }
 
         groups
             .into_iter()
-            .filter_map(|((_, cat), (seg, mut reasons))| {
-                if reasons.len() < self.min_cluster_size {
+            .filter_map(|((_, cat), mut acc)| {
+                acc.session_ids.sort();
+                acc.session_ids.dedup();
+                if acc.session_ids.len() < self.min_cluster_size {
                     return None;
                 }
-                let count = reasons.len();
-                reasons.truncate(5);
+                let count = acc.session_ids.len();
+                acc.reasons.truncate(5);
                 Some(ProposalCluster {
-                    segment: seg,
+                    segment: acc.segment,
                     failure_category: cat,
                     count,
-                    sample_reasons: reasons,
+                    session_ids: acc.session_ids,
+                    sample_reasons: acc.reasons,
                 })
             })
             .collect()
+    }
+
+    fn compact_date_from_frontmatter(updated_at: &str) -> String {
+        let trimmed = updated_at.trim();
+        let bytes = trimmed.as_bytes();
+        // Match leading YYYY-MM-DD
+        if bytes.len() >= 10
+            && bytes[0..4].iter().all(u8::is_ascii_digit)
+            && bytes[4] == b'-'
+            && bytes[5..7].iter().all(u8::is_ascii_digit)
+            && bytes[7] == b'-'
+            && bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return format!("{}{}{}", &trimmed[0..4], &trimmed[5..7], &trimmed[8..10]);
+        }
+        // Match leading YYYYMMDD
+        if bytes.len() >= 8 && bytes[0..8].iter().all(u8::is_ascii_digit) {
+            return trimmed[0..8].to_string();
+        }
+        "00000000".to_string()
+    }
+
+    /// Derives the canonical, deterministic `ProposalIdentity` purely from the cluster evidence
+    /// and base skill file — before any LLM synthesis and independent of rolling-window `until`
+    /// timestamps or `evaluator_version` (`P1B-C03`).
+    pub fn derive_proposal_identity(
+        &self,
+        cluster: &ProposalCluster,
+        existing_skill_markdown: &str,
+    ) -> Result<ProposalIdentity, TriageError> {
+        let (fm, _body) = parse_skill_frontmatter(existing_skill_markdown)?;
+        if fm.segment != cluster.segment {
+            return Err(TriageError::new(
+                TriageErrorCode::ProposalTargetForbidden,
+                "existing skill frontmatter segment does not match cluster segment",
+            ));
+        }
+        let mut sorted_sessions = cluster.session_ids.clone();
+        sorted_sessions.sort();
+        sorted_sessions.dedup();
+        if sorted_sessions.is_empty() {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "proposal cluster must contain at least one session_id",
+            ));
+        }
+
+        let seg_str = segment_upper(cluster.segment);
+        let seg_lower = seg_str.to_ascii_lowercase();
+        // Normalize CRLF -> LF so Windows/Linux checkouts produce identical evidence fingerprints.
+        let normalized_base = existing_skill_markdown.replace("\r\n", "\n");
+        let base_skill_sha = sha256_bytes(normalized_base.as_bytes());
+        let base_skill_date_compact = Self::compact_date_from_frontmatter(&fm.updated_at);
+
+        let mut canonical = format!(
+            "v1|seg={seg_str}|cat={}|base_ver={}|base_sha={base_skill_sha}|sessions=",
+            cluster.failure_category.as_str(),
+            fm.version,
+        );
+        for (idx, sid) in sorted_sessions.iter().enumerate() {
+            if idx > 0 {
+                canonical.push(',');
+            }
+            canonical.push_str(&sid.simple().to_string());
+        }
+        let evidence_fingerprint = sha256_bytes(canonical.as_bytes());
+        let short_evidence_sha = &evidence_fingerprint[..12];
+        let branch_name =
+            format!("hermes/skill-{seg_lower}-{base_skill_date_compact}-{short_evidence_sha}");
+        validate_branch_name(&branch_name)?;
+
+        Ok(ProposalIdentity {
+            evidence_fingerprint,
+            branch_name,
+            base_skill_date_compact,
+        })
     }
 
     fn default_note_line(category: FailureCategory) -> &'static str {
@@ -452,9 +556,7 @@ impl SkillProposalEngine {
     fn assemble_change(input: ProposalAssembly<'_>) -> Result<ProposedSkillChange, TriageError> {
         let cluster = input.cluster;
         let date_iso = input.now.format("%Y-%m-%d").to_string();
-        let date_compact = input.now.format("%Y%m%d").to_string();
         let seg_str = segment_upper(cluster.segment);
-        let seg_lower = seg_str.to_ascii_lowercase();
 
         let bullets_md = input
             .bullets
@@ -473,8 +575,7 @@ impl SkillProposalEngine {
         let proposed_content =
             validate_proposed_skill_content(&input.target_path, cluster.segment, &proposed_raw)?;
         let digest = sha256_bytes(proposed_content.as_bytes());
-        let short_sha = &digest[..8];
-        let branch_name = format!("hermes/skill-{seg_lower}-{date_compact}-{short_sha}");
+        let branch_name = input.identity.branch_name.clone();
         validate_branch_name(&branch_name)?;
 
         let title = format!(
@@ -485,8 +586,8 @@ impl SkillProposalEngine {
         let regression_case_yaml = render_regression_case_yaml(
             cluster.segment,
             cluster.failure_category,
-            &date_compact,
-            short_sha,
+            &input.identity.base_skill_date_compact,
+            &input.identity.evidence_fingerprint[..8],
             input.regression_prompt,
             input.expected_behavior,
         );
@@ -509,6 +610,7 @@ impl SkillProposalEngine {
         Ok(ProposedSkillChange {
             segment: cluster.segment,
             target_path: input.target_path,
+            evidence_fingerprint: input.identity.evidence_fingerprint.clone(),
             branch_name,
             title,
             diff_summary,
@@ -528,13 +630,8 @@ impl SkillProposalEngine {
         now: DateTime<Utc>,
     ) -> Result<ProposedSkillChange, TriageError> {
         let target_path = skill_target_path_for_segment(cluster.segment).to_string();
+        let identity = self.derive_proposal_identity(cluster, existing_skill_markdown)?;
         let (fm, body) = parse_skill_frontmatter(existing_skill_markdown)?;
-        if fm.segment != cluster.segment {
-            return Err(TriageError::new(
-                TriageErrorCode::ProposalTargetForbidden,
-                "existing skill frontmatter segment does not match cluster segment",
-            ));
-        }
         let next_version = fm.version.saturating_add(1);
         let note_line = Self::default_note_line(cluster.failure_category);
         let default_prompt = format!(
@@ -545,6 +642,7 @@ impl SkillProposalEngine {
         let bullets = [note_line.to_string()];
         Self::assemble_change(ProposalAssembly {
             cluster,
+            identity: &identity,
             target_path,
             next_version,
             body: &body,
@@ -567,13 +665,8 @@ impl SkillProposalEngine {
         now: DateTime<Utc>,
     ) -> Result<ProposedSkillChange, TriageError> {
         let target_path = skill_target_path_for_segment(cluster.segment).to_string();
+        let identity = self.derive_proposal_identity(cluster, existing_skill_markdown)?;
         let (fm, body) = parse_skill_frontmatter(existing_skill_markdown)?;
-        if fm.segment != cluster.segment {
-            return Err(TriageError::new(
-                TriageErrorCode::ProposalTargetForbidden,
-                "existing skill frontmatter segment does not match cluster segment",
-            ));
-        }
         let next_version = fm.version.saturating_add(1);
 
         if let Some(synth) = synthesizer {
@@ -597,6 +690,7 @@ impl SkillProposalEngine {
                     Ok(draft) => {
                         match Self::assemble_change(ProposalAssembly {
                             cluster,
+                            identity: &identity,
                             target_path: target_path.clone(),
                             next_version,
                             body: &body,
@@ -637,6 +731,7 @@ impl SkillProposalEngine {
 
 struct ProposalAssembly<'a> {
     cluster: &'a ProposalCluster,
+    identity: &'a ProposalIdentity,
     target_path: String,
     next_version: u32,
     body: &'a str,
@@ -753,6 +848,7 @@ mod tests {
             segment: SopSegment::Ebis,
             failure_category: FailureCategory::CitationGap,
             count: 3,
+            session_ids: vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()],
             sample_reasons: vec!["missing version".to_string()],
         };
         let base_skill =
@@ -884,6 +980,118 @@ mod tests {
                 .expect_err("ipv6")
                 .code,
             TriageErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn derive_proposal_identity_invariants_and_single_field_sensitivity() {
+        let engine = SkillProposalEngine::new(2).expect("engine");
+        let s1 = Uuid::from_u128(1);
+        let s2 = Uuid::from_u128(2);
+        let s3 = Uuid::from_u128(3);
+        let base_lf =
+            "---\nsegment: EBIS\nversion: 1\nupdated_at: 2026-12-04\n---\n\n# EBIS\nPanduan.\n";
+        let base_crlf = base_lf.replace('\n', "\r\n");
+
+        let c1 = ProposalCluster {
+            segment: SopSegment::Ebis,
+            failure_category: FailureCategory::CitationGap,
+            count: 2,
+            session_ids: vec![s2, s1, s1], // unsorted + duplicate
+            sample_reasons: vec!["reason A".into()],
+        };
+        let c1_reordered = ProposalCluster {
+            segment: SopSegment::Ebis,
+            failure_category: FailureCategory::CitationGap,
+            count: 2,
+            session_ids: vec![s1, s2],
+            sample_reasons: vec!["completely different reason".into()],
+        };
+
+        let id_lf = engine
+            .derive_proposal_identity(&c1, base_lf)
+            .expect("id_lf");
+        let id_crlf = engine
+            .derive_proposal_identity(&c1_reordered, &base_crlf)
+            .expect("id_crlf");
+        assert_eq!(
+            id_lf, id_crlf,
+            "order, dedup, reason text, and CRLF/LF must not change identity"
+        );
+        assert!(id_lf.branch_name.starts_with("hermes/skill-ebis-20261204-"));
+
+        // Single-field sensitivity: failure_category
+        let c_diff_cat = ProposalCluster {
+            failure_category: FailureCategory::Hallucination,
+            ..c1_reordered.clone()
+        };
+        let id_diff_cat = engine
+            .derive_proposal_identity(&c_diff_cat, base_lf)
+            .expect("diff cat");
+        assert_ne!(id_lf.evidence_fingerprint, id_diff_cat.evidence_fingerprint);
+        assert_ne!(id_lf.branch_name, id_diff_cat.branch_name);
+
+        // Single-field sensitivity: segment
+        let base_retail = base_lf.replace("EBIS", "RETAIL");
+        let c_diff_seg = ProposalCluster {
+            segment: SopSegment::Retail,
+            ..c1_reordered.clone()
+        };
+        let id_diff_seg = engine
+            .derive_proposal_identity(&c_diff_seg, &base_retail)
+            .expect("diff seg");
+        assert_ne!(id_lf.evidence_fingerprint, id_diff_seg.evidence_fingerprint);
+        assert!(id_diff_seg
+            .branch_name
+            .starts_with("hermes/skill-retail-20261204-"));
+
+        // Single-field sensitivity: session_ids
+        let c_diff_sess = ProposalCluster {
+            session_ids: vec![s1, s2, s3],
+            count: 3,
+            ..c1_reordered.clone()
+        };
+        let id_diff_sess = engine
+            .derive_proposal_identity(&c_diff_sess, base_lf)
+            .expect("diff sess");
+        assert_ne!(
+            id_lf.evidence_fingerprint,
+            id_diff_sess.evidence_fingerprint
+        );
+
+        // Single-field sensitivity: base skill version
+        let base_v2 = base_lf.replace("version: 1", "version: 2");
+        let id_v2 = engine
+            .derive_proposal_identity(&c1_reordered, &base_v2)
+            .expect("v2");
+        assert_ne!(id_lf.evidence_fingerprint, id_v2.evidence_fingerprint);
+
+        // Empty session_ids rejected
+        let c_empty = ProposalCluster {
+            session_ids: vec![],
+            count: 0,
+            ..c1_reordered.clone()
+        };
+        assert_eq!(
+            engine
+                .derive_proposal_identity(&c_empty, base_lf)
+                .unwrap_err()
+                .code,
+            TriageErrorCode::InvalidArgument
+        );
+
+        // compact_date_from_frontmatter strict prefix matching
+        assert_eq!(
+            SkillProposalEngine::compact_date_from_frontmatter("2026-12-04"),
+            "20261204"
+        );
+        assert_eq!(
+            SkillProposalEngine::compact_date_from_frontmatter("20261204"),
+            "20261204"
+        );
+        assert_eq!(
+            SkillProposalEngine::compact_date_from_frontmatter("v1-rev2-2026-12-04"),
+            "00000000"
         );
     }
 }

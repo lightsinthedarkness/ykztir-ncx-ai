@@ -136,13 +136,18 @@ test("citations-present gagal tanpa status=matched berisi hits", () => {
   assert.match(result.reason, /citations-present gagal/);
 });
 
-test("source-doc mencocokkan basename dan versi", () => {
+test("source-doc mencocokkan basename dan versi serta menolak hit tanpa doc_id", () => {
   const def = caseDef([{ expected_source_doc: "sop-ebis-https-handover.md", expected_doc_version: 2 }]);
-  const hits = [{ source_filename: "v2/sop-ebis-https-handover.md", doc_version: 2 }];
+  const hits = [{ doc_id: "eval-ebis-https", source_filename: "v2/sop-ebis-https-handover.md", doc_version: 2 }];
   const ok = run("x", def, metadata([turn({ citations: [{ status: "matched", hits }] })]));
   assert.equal(ok.pass, true);
 
-  const wrongVersion = [{ source_filename: "sop-ebis-https-handover.md", doc_version: 1 }];
+  const noDocId = [{ source_filename: "v2/sop-ebis-https-handover.md", doc_version: 2 }];
+  const invalid = run("x", def, metadata([turn({ citations: [{ status: "matched", hits: noDocId }] })]));
+  assert.equal(invalid.pass, false);
+  assert.match(invalid.reason, /invalid-citation/);
+
+  const wrongVersion = [{ doc_id: "eval-ebis-https", source_filename: "sop-ebis-https-handover.md", doc_version: 1 }];
   const bad = run("x", def, metadata([turn({ citations: [{ status: "matched", hits: wrongVersion }] })]));
   assert.equal(bad.pass, false);
   assert.match(bad.reason, /source-doc gagal: versi 1 != 2/);

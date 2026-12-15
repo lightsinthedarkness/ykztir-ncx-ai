@@ -12,8 +12,8 @@
   - Frontend: [router.tsx](../web/src/app/router.tsx), [vite.config.ts](../web/vite.config.ts), [package.json](../web/package.json), [check-offline-bundle.mjs](../web/scripts/check-offline-bundle.mjs)
 - **Sibling Spec:** [SPEC-triage-engine-api.md](SPEC-triage-engine-api.md) bagian 3 (permukaan HTTP), bagian 6 (agent loop), bagian 11 (error codes); [SPEC-sop-ingestion.md](SPEC-sop-ingestion.md) bagian 5 (chunker) & bagian 6 (secret scrubber); [SPEC-opendesign-web-portal.md](SPEC-opendesign-web-portal.md) bagian 2.3 (CSP) & bagian 6.3 (offline gate)
 - **Branch:** `feat/domain-pack-and-evals` (dibuat dari `main` `d1961ca`)
-- **Revision:** `v2 — 2026-12-02, menutup 3 Critical + 5 Important + 4 Minor audit Gate G1 (049d569c)`
-- **Status:** `Draft v2 (Revisi Gate G1) — Phase 1–3; 0 baris kode/data produksi; menunggu re-audit G1 AGY`
+- **Revision:** `v2 — 2026-12-02, menutup 3 Critical + 5 Important + 4 Minor audit Gate G1 (049d569c); diperbarui v2.1 (2026-12-14, F5R1 Phase 1A) untuk menyelaraskan kontrak observable stage (INTERVIEW/CONFIRM/VERDICT, Environment opsional) sesuai [SPEC-F5-evaluation-reliability.md](SPEC-F5-evaluation-reliability.md) sambil mempertahankan riwayat F5 sebelumnya.`
+- **Status:** `Implemented (F5) + Remediated Phase 1A (F5R1 — lihat SPEC-F5-evaluation-reliability.md)`
 
 ---
 

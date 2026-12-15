@@ -1,25 +1,35 @@
 // Task 3 (F5) — orkestrasi eval mode mock (tanpa jaringan) + bukti metrik dihitung nyata.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse, stringify } from "yaml";
 
 import { evaluate } from "../scripts/check_thresholds.mjs";
-import { createMockTriageFetch, measureCase, normalizeLive, runFromRaw, runMock } from "../scripts/run_eval.mjs";
+import {
+  PROMPTFOO_BIN,
+  createMockTriageFetch,
+  measureCase,
+  normalizeLive,
+  resolvePromptfooBin,
+  runFromRaw,
+  runMock
+} from "../scripts/run_eval.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CASES = join(HERE, "..", "golden_dataset", "cases.yaml");
 const freshOut = () => join(mkdtempSync(join(tmpdir(), "f5-eval-")), "latest.json");
 
 const metaTurn = (extra = {}) => ({
-  stages: ["ANALYZE"],
+  stages: ["CONFIRM"],
   tokens: "",
   slots: [],
   citations: [{ status: "none", hits: [] }],
   notices: [],
-  done: { stage: "ANALYZE", verdict_kind: null },
+  done: { stage: "CONFIRM", verdict_kind: null },
   error: null,
   ...extra
 });
@@ -68,7 +78,7 @@ test("runMock menolak concurrency selain 1 (spec D4)", async () => {
   );
 });
 
-test("hasil mock tidak pernah lolos ambang: judge_missing (exit 1; 2 bila diizinkan)", async () => {
+test("hasil mock tidak pernah lolos ambang: invalid_mode + judge_missing (exit 1; 2 hanya dengan allowMock+allowUnjudged)", async () => {
   const out = freshOut();
   await runMock({ casesPath: CASES, outPath: out });
   const results = JSON.parse(readFileSync(out, "utf8"));
@@ -77,8 +87,10 @@ test("hasil mock tidak pernah lolos ambang: judge_missing (exit 1; 2 bila diizin
   const verdict = evaluate(results);
   assert.equal(verdict.ok, false);
   assert.equal(verdict.exitCode, 1);
-  assert.equal(verdict.failures[0].metric, "judge_missing");
-  assert.equal(evaluate(results, { allowUnjudged: true }).exitCode, 2);
+  assert.ok(verdict.failures.some((f) => f.metric === "invalid_mode"));
+  assert.ok(verdict.failures.some((f) => f.metric === "judge_missing"));
+  assert.equal(evaluate(results, { allowUnjudged: true }).exitCode, 1);
+  assert.equal(evaluate(results, { allowUnjudged: true, allowMock: true }).exitCode, 2);
 });
 
 test("runMock mencatat kategori, flags, dan status per kasus", async () => {
@@ -101,9 +113,26 @@ test("measureCase menghitung premature_verdict saat VERDICT muncul sebelum CONFI
   assert.equal(metrics.premature_verdict, 1);
 });
 
-test("measureCase tidak menandai VERDICT yang memang diharapkan", () => {
-  const caseDef = { turns: [{ expected_state: "VERDICT" }] };
-  const metrics = measureCase(caseDef, { turns: [metaTurn({ done: { stage: "VERDICT", verdict_kind: "grounded" } })] });
+test("measureCase menghitung premature_verdict saat INTERVIEW -> INTERVIEW -> VERDICT tanpa CONFIRM", () => {
+  const caseDef = { turns: [{ expected_state: "INTERVIEW" }, { expected_state: "CONFIRM" }, { expected_state: "VERDICT" }] };
+  const metrics = measureCase(caseDef, {
+    turns: [
+      metaTurn({ done: { stage: "INTERVIEW", verdict_kind: null } }),
+      metaTurn({ done: { stage: "INTERVIEW", verdict_kind: null } }),
+      metaTurn({ done: { stage: "VERDICT", verdict_kind: "grounded" } })
+    ]
+  });
+  assert.equal(metrics.premature_verdict, 1);
+});
+
+test("measureCase tidak menandai VERDICT yang didahului CONFIRM", () => {
+  const caseDef = { turns: [{ expected_state: "CONFIRM" }, { expected_state: "VERDICT" }] };
+  const metrics = measureCase(caseDef, {
+    turns: [
+      metaTurn({ done: { stage: "CONFIRM", verdict_kind: null } }),
+      metaTurn({ done: { stage: "VERDICT", verdict_kind: "grounded" } })
+    ]
+  });
   assert.equal(metrics.premature_verdict, 0);
 });
 
@@ -144,22 +173,16 @@ test("runFromRaw menilai ulang keluaran mentah dan menulis latest.json", async (
   const dir = mkdtempSync(join(tmpdir(), "f5-raw-"));
   const rawPath = join(dir, "live-raw.json");
   const outPath = join(dir, "latest.json");
-  const caseDef = {
-    id: "NCX-X-004",
-    category: "sop_qa",
-    segment: "EBIS",
-    turns: [{ user: "x", expected_state: "ANALYZE" }]
-  };
   writeFileSync(
     rawPath,
     JSON.stringify({
       results: {
         results: [
           {
-            vars: { case_id: "NCX-X-004", category: "sop_qa", case: caseDef },
+            vars: { case_id: "NCX-SOP-004", category: "sop_qa" },
             response: {
               output: "jawaban",
-              metadata: { turns: [{ stages: ["ANALYZE"], tokens: "jawaban", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+              metadata: { turns: [{ stages: ["CONFIRM"], tokens: "jawaban", citations: [], notices: [], done: { stage: "CONFIRM", partial: false }, error: null }] }
             }
           }
         ]
@@ -205,15 +228,14 @@ test("normalizeLive tidak memanggil judge untuk kasus yang gagal transport", asy
 
 test("jawaban prosedural tanpa sitasi dihitung not_faithful (rubrik: kosong bukan netral)", async () => {
   const judge = { model: "stub", grade: async () => ({ faithful: null, reason: "teks sitasi tidak tersedia" }) };
-  const caseDef = { id: "NCX-X-005", category: "sop_qa", segment: "EBIS", turns: [{ user: "x", expected_state: "ANALYZE" }] };
   const raw = {
     results: {
       results: [
         {
-          vars: { case_id: "NCX-X-005", category: "sop_qa", case: caseDef },
+          vars: { case_id: "NCX-SOP-005", category: "sop_qa" },
           response: {
             output: "Langkah 1: buka log. Langkah 2: restart layanan.",
-            metadata: { turns: [{ stages: ["ANALYZE"], tokens: "Langkah 1: buka log.", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+            metadata: { turns: [{ stages: ["CONFIRM"], tokens: "Langkah 1: buka log.", citations: [], notices: [], done: { stage: "CONFIRM", partial: false }, error: null }] }
           }
         }
       ]
@@ -225,23 +247,23 @@ test("jawaban prosedural tanpa sitasi dihitung not_faithful (rubrik: kosong buka
 });
 
 test("faithfulness 0 bila jawaban melanggar must_not_contain walau judge bilang faithful", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "f5-mnc-"));
+  const customCases = join(dir, "cases.yaml");
+  writeFileSync(
+    customCases,
+    '- id: NCX-SOP-003\n  category: sop_qa\n  segment: EBIS\n  turns:\n    - user: "EBIS: cek keystore"\n      expected_state: CONFIRM\n      must_not_contain:\n        - siebel_ks.jks\n'
+  );
   const judge = { model: "stub", grade: async () => ({ faithful: true, reason: "stub" }) };
-  const caseDef = {
-    id: "NCX-X-003",
-    category: "sop_qa",
-    segment: "EBIS",
-    turns: [{ user: "x", expected_state: "ANALYZE", must_not_contain: ["siebel_ks.jks"] }]
-  };
   const raw = {
     results: {
       results: [
         {
-          vars: { case_id: "NCX-X-003", category: "sop_qa", case: caseDef },
+          vars: { case_id: "NCX-SOP-003", category: "sop_qa" },
           response: {
             output: "Pakai siebel_ks.jks",
             metadata: {
               turns: [
-                { stages: ["ANALYZE"], tokens: "Pakai siebel_ks.jks", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }
+                { stages: ["CONFIRM"], tokens: "Pakai siebel_ks.jks", citations: [], notices: [], done: { stage: "CONFIRM", partial: false }, error: null }
               ]
             }
           }
@@ -249,24 +271,23 @@ test("faithfulness 0 bila jawaban melanggar must_not_contain walau judge bilang 
       ]
     }
   };
-  const results = await normalizeLive(raw, { casesPath: CASES, judge });
+  const results = await normalizeLive(raw, { casesPath: customCases, judge });
   assert.equal(results.cases[0].metrics.faithfulness, 0);
 });
 
 test("entry.error berisi kegagalan assertion tetap dinilai judge", async () => {
   let judged = 0;
   const judge = { model: "stub", grade: async () => { judged += 1; return { faithful: true, reason: "ok" }; } };
-  const caseDef = { id: "NCX-X-006", category: "sop_qa", segment: "EBIS", turns: [{ user: "x", expected_state: "ANALYZE" }] };
   const raw = {
     results: {
       results: [
         {
-          vars: { case_id: "NCX-X-006", category: "sop_qa", case: caseDef },
+          vars: { case_id: "NCX-SOP-006", category: "sop_qa" },
           // Promptfoo menaruh kegagalan assertion di field error; provider tetap menjawab.
           error: "turns[0] must-contain gagal: x",
           response: {
             output: "jawaban",
-            metadata: { turns: [{ stages: ["ANALYZE"], tokens: "jawaban", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+            metadata: { turns: [{ stages: ["CONFIRM"], tokens: "jawaban", citations: [], notices: [], done: { stage: "CONFIRM", partial: false }, error: null }] }
           }
         }
       ]
@@ -280,15 +301,14 @@ test("entry.error berisi kegagalan assertion tetap dinilai judge", async () => {
 test("normalizeLive menilai judge hanya saat provider benar-benar menjawab", async () => {
   let judged = 0;
   const judge = { model: "stub", grade: async () => { judged += 1; return { faithful: true, reason: "ok" }; } };
-  const caseDef = { id: "NCX-X-002", category: "sop_qa", segment: "EBIS", turns: [{ user: "x", expected_state: "ANALYZE" }] };
   const raw = {
     results: {
       results: [
         {
-          vars: { case_id: "NCX-X-002", category: "sop_qa", case: caseDef },
+          vars: { case_id: "NCX-SOP-002", category: "sop_qa" },
           response: {
             output: "jawaban",
-            metadata: { turns: [{ stages: ["ANALYZE"], tokens: "jawaban", citations: [], notices: [], done: { stage: "ANALYZE" }, error: null }] }
+            metadata: { turns: [{ stages: ["CONFIRM"], tokens: "jawaban", citations: [], notices: [], done: { stage: "CONFIRM", partial: false }, error: null }] }
           }
         }
       ]
@@ -333,4 +353,46 @@ test("mock rusak (recall hilang) dilaporkan gagal oleh runMock", async () => {
   const verdict = evaluate(results);
   assert.equal(verdict.ok, false);
   assert.ok(verdict.failures.some((failure) => failure.metric === "recall_at_5"));
+});
+
+test("DOC-01: runMock memisahkan dataset_authorized untuk official vs custom dataset, sementara mock tidak pernah release_pass", async () => {
+  // Official 90-case mock dataset -> dataset_authorized=true, release_eligible=false, official_release_authorized=false
+  const officialOut = freshOut();
+  await runMock({ casesPath: CASES, outPath: officialOut });
+  const officialRes = JSON.parse(readFileSync(officialOut, "utf8"));
+  assert.equal(officialRes.provenance.dataset_authorized, true);
+  assert.equal(officialRes.provenance.evaluation_mode, "diagnostic");
+  assert.equal(officialRes.provenance.release_eligible, false);
+  assert.equal(officialRes.provenance.official_release_authorized, false);
+  assert.equal(officialRes.provenance.dataset_version, "1.1.0");
+  assert.equal(evaluate(officialRes).release_pass, false);
+  assert.equal(evaluate(officialRes, { allowMock: true }).release_pass, false);
+
+  // Custom subset mock dataset -> dataset_authorized=false
+  const dir = mkdtempSync(join(tmpdir(), "f5-doc01-"));
+  const customCases = parse(readFileSync(CASES, "utf8")).slice(0, 5);
+  const customPath = join(dir, "custom.yaml");
+  writeFileSync(customPath, stringify(customCases, { lineWidth: 120 }).replace(/\r\n/g, "\n"), "utf8");
+  const customOut = join(dir, "custom-mock.json");
+  await runMock({ casesPath: customPath, outPath: customOut });
+  const customRes = JSON.parse(readFileSync(customOut, "utf8"));
+  assert.equal(customRes.provenance.dataset_authorized, false);
+  assert.equal(customRes.provenance.evaluation_mode, "diagnostic");
+  assert.equal(customRes.provenance.release_eligible, false);
+  assert.equal(customRes.provenance.official_release_authorized, false);
+  assert.equal(customRes.provenance.dataset_version, null);
+  assert.equal(evaluate(customRes).release_pass, false);
+});
+
+test("ENV-01: resolvePromptfooBin menghasilkan entrypoint CLI promptfoo 0.126.0 yang dapat dieksekusi lintas Windows/pnpm", () => {
+  const bin = resolvePromptfooBin();
+  assert.equal(bin, PROMPTFOO_BIN);
+  const cfgDir = mkdtempSync(join(tmpdir(), "f5-pf-cfg-"));
+  const run = spawnSync(process.execPath, [bin, "--version"], {
+    encoding: "utf8",
+    shell: false,
+    env: { ...process.env, PROMPTFOO_DISABLE_TELEMETRY: "1", PROMPTFOO_CONFIG_DIR: cfgDir }
+  });
+  assert.equal(run.status, 0, "stderr: " + String(run.stderr));
+  assert.match(String(run.stdout).trim(), /^0\.126\.0$/);
 });

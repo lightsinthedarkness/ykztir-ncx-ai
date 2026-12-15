@@ -4,4 +4,4 @@
   segment: EBIS
   turns:
     - user: "Tolong jelaskan cara kerja modul ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM

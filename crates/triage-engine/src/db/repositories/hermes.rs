@@ -236,8 +236,25 @@ pub trait HermesRepository: Send + Sync {
     ) -> Result<bool, TriageError>;
     /// Inserts a finding; returns `Ok(false)` when `(session_id, evaluator_version)` already exists.
     async fn insert_finding(&self, finding: EvalFindingRecord) -> Result<bool, TriageError>;
+    /// Lists persisted findings for `evaluator_version` whose sessions fall within `[since, until]`
+    /// (bounded to 10,000 rows). Note: `InMemoryHermesRepository` has no `triage_sessions` table
+    /// and therefore filters by `evaluator_version` only.
+    async fn list_findings_in_window(
+        &self,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        evaluator_version: &str,
+    ) -> Result<Vec<EvalFindingRecord>, TriageError>;
 
+    async fn has_proposal_branch(&self, branch_name: &str) -> Result<bool, TriageError>;
     async fn create_proposal(&self, proposal: SkillProposalRecord) -> Result<(), TriageError>;
+    async fn update_proposal_pr_url(
+        &self,
+        proposal_id: Uuid,
+        pr_url: &str,
+    ) -> Result<(), TriageError>;
+    /// Rolls back an unreviewed `pending_benchmark` reservation when external sink submission fails.
+    async fn delete_pending_proposal(&self, proposal_id: Uuid) -> Result<(), TriageError>;
     async fn get_proposal(
         &self,
         proposal_id: Uuid,
@@ -373,6 +390,39 @@ impl HermesRepository for InMemoryHermesRepository {
         Ok(true)
     }
 
+    async fn list_findings_in_window(
+        &self,
+        _since: DateTime<Utc>,
+        _until: DateTime<Utc>,
+        evaluator_version: &str,
+    ) -> Result<Vec<EvalFindingRecord>, TriageError> {
+        let mut rows: Vec<EvalFindingRecord> = self
+            .findings
+            .lock()
+            .await
+            .iter()
+            .filter(|f| f.evaluator_version == evaluator_version)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            a.created_at
+                .timestamp_micros()
+                .cmp(&b.created_at.timestamp_micros())
+                .then_with(|| a.finding_id.cmp(&b.finding_id))
+        });
+        rows.truncate(10_000);
+        Ok(rows)
+    }
+
+    async fn has_proposal_branch(&self, branch_name: &str) -> Result<bool, TriageError> {
+        Ok(self
+            .proposals
+            .lock()
+            .await
+            .iter()
+            .any(|p| p.branch_name == branch_name))
+    }
+
     async fn create_proposal(&self, mut proposal: SkillProposalRecord) -> Result<(), TriageError> {
         validate_proposal_record(&proposal)?;
         proposal.diff_summary = scrub_secrets(&proposal.diff_summary);
@@ -387,6 +437,35 @@ impl HermesRepository for InMemoryHermesRepository {
             ));
         }
         proposals.push(proposal);
+        Ok(())
+    }
+
+    async fn update_proposal_pr_url(
+        &self,
+        proposal_id: Uuid,
+        pr_url: &str,
+    ) -> Result<(), TriageError> {
+        let mut proposals = self.proposals.lock().await;
+        let slot = proposals
+            .iter_mut()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| {
+                TriageError::new(
+                    TriageErrorCode::ProposalNotFound,
+                    "skill proposal not found",
+                )
+            })?;
+        slot.pr_url = Some(scrub_secrets(pr_url));
+        Ok(())
+    }
+
+    async fn delete_pending_proposal(&self, proposal_id: Uuid) -> Result<(), TriageError> {
+        let mut proposals = self.proposals.lock().await;
+        proposals.retain(|p| {
+            !(p.proposal_id == proposal_id
+                && p.status == SkillProposalStatus::PendingBenchmark
+                && p.benchmark_report_sha256.is_none())
+        });
         Ok(())
     }
 
@@ -577,6 +656,60 @@ fn row_to_run(row: &sqlx::postgres::PgRow) -> Result<EvalRunRecord, TriageError>
         finished_at: row
             .try_get("finished_at")
             .map_err(|e| map_db_error("read finished_at", e))?,
+    })
+}
+
+fn row_to_finding(row: &sqlx::postgres::PgRow) -> Result<EvalFindingRecord, TriageError> {
+    let segment_raw: String = row
+        .try_get("segment")
+        .map_err(|e| map_db_error("read finding segment", e))?;
+    let bucket_raw: String = row
+        .try_get("sample_bucket")
+        .map_err(|e| map_db_error("read finding sample_bucket", e))?;
+    let category_raw: Option<String> = row
+        .try_get("failure_category")
+        .map_err(|e| map_db_error("read finding failure_category", e))?;
+    let failure_category = match category_raw {
+        Some(raw) => Some(FailureCategory::parse(&raw)?),
+        None => None,
+    };
+    Ok(EvalFindingRecord {
+        finding_id: row
+            .try_get("finding_id")
+            .map_err(|e| map_db_error("read finding_id", e))?,
+        run_id: row
+            .try_get("run_id")
+            .map_err(|e| map_db_error("read finding run_id", e))?,
+        session_id: row
+            .try_get("session_id")
+            .map_err(|e| map_db_error("read finding session_id", e))?,
+        evaluator_version: row
+            .try_get("evaluator_version")
+            .map_err(|e| map_db_error("read finding evaluator_version", e))?,
+        segment: parse_segment(&segment_raw)?,
+        sample_bucket: SampleBucket::parse(&bucket_raw)?,
+        judge_provider: row
+            .try_get("judge_provider")
+            .map_err(|e| map_db_error("read finding judge_provider", e))?,
+        judge_fallback: row
+            .try_get("judge_fallback")
+            .map_err(|e| map_db_error("read finding judge_fallback", e))?,
+        faithfulness_score: row
+            .try_get("faithfulness_score")
+            .map_err(|e| map_db_error("read finding faithfulness_score", e))?,
+        discipline_ok: row
+            .try_get("discipline_ok")
+            .map_err(|e| map_db_error("read finding discipline_ok", e))?,
+        advisory_only_ok: row
+            .try_get("advisory_only_ok")
+            .map_err(|e| map_db_error("read finding advisory_only_ok", e))?,
+        failure_category,
+        reason: row
+            .try_get("reason")
+            .map_err(|e| map_db_error("read finding reason", e))?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| map_db_error("read finding created_at", e))?,
     })
 }
 
@@ -798,6 +931,53 @@ impl HermesRepository for SqlxHermesRepository {
         Ok(res.rows_affected() > 0)
     }
 
+    async fn list_findings_in_window(
+        &self,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        evaluator_version: &str,
+    ) -> Result<Vec<EvalFindingRecord>, TriageError> {
+        let rows = sqlx::query(
+            "SELECT f.finding_id, f.run_id, f.session_id, f.evaluator_version,
+                    f.segment, f.sample_bucket, f.judge_provider, f.judge_fallback,
+                    f.faithfulness_score, f.discipline_ok, f.advisory_only_ok,
+                    f.failure_category, f.reason, f.created_at
+             FROM eval_findings f
+             LEFT JOIN triage_sessions s ON s.session_id = f.session_id
+             WHERE f.evaluator_version = $1
+               AND COALESCE(s.created_at, f.created_at) >= $2
+               AND COALESCE(s.created_at, f.created_at) <= $3
+             ORDER BY f.created_at ASC, f.finding_id ASC
+             LIMIT 10000",
+        )
+        .bind(evaluator_version)
+        .bind(since)
+        .bind(until)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_db_error("list eval_findings in window", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(row_to_finding(row)?);
+        }
+        Ok(out)
+    }
+
+    async fn has_proposal_branch(&self, branch_name: &str) -> Result<bool, TriageError> {
+        let row = sqlx::query(
+            "SELECT EXISTS(
+                SELECT 1 FROM skill_proposals
+                WHERE branch_name = $1
+            ) AS present",
+        )
+        .bind(branch_name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_db_error("has skill_proposal branch", e))?;
+        row.try_get("present")
+            .map_err(|e| map_db_error("read present", e))
+    }
+
     async fn create_proposal(&self, mut proposal: SkillProposalRecord) -> Result<(), TriageError> {
         validate_proposal_record(&proposal)?;
         proposal.diff_summary = scrub_secrets(&proposal.diff_summary);
@@ -835,6 +1015,45 @@ impl HermesRepository for SqlxHermesRepository {
                 map_db_error("create skill_proposal", e)
             }
         })?;
+        Ok(())
+    }
+
+    async fn update_proposal_pr_url(
+        &self,
+        proposal_id: Uuid,
+        pr_url: &str,
+    ) -> Result<(), TriageError> {
+        let scrubbed = scrub_secrets(pr_url);
+        let res = sqlx::query(
+            "UPDATE skill_proposals
+             SET pr_url = $2
+             WHERE proposal_id = $1",
+        )
+        .bind(proposal_id)
+        .bind(&scrubbed)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_db_error("update skill_proposal pr_url", e))?;
+        if res.rows_affected() == 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::ProposalNotFound,
+                "skill proposal not found",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn delete_pending_proposal(&self, proposal_id: Uuid) -> Result<(), TriageError> {
+        sqlx::query(
+            "DELETE FROM skill_proposals
+             WHERE proposal_id = $1
+               AND status = 'pending_benchmark'
+               AND benchmark_report_sha256 IS NULL",
+        )
+        .bind(proposal_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_db_error("delete pending skill_proposal", e))?;
         Ok(())
     }
 
@@ -1430,5 +1649,97 @@ mod tests {
                 .code,
             TriageErrorCode::ProposalTargetForbidden
         );
+
+        // P1B-C01 & P1B-C02 repository helpers: list_findings_in_window, has_proposal_branch,
+        // update_proposal_pr_url (Ok + ProposalNotFound + scrubbing), delete_pending_proposal.
+        let now = Utc::now();
+        let f1 = EvalFindingRecord {
+            finding_id: Uuid::new_v4(),
+            run_id,
+            session_id: Uuid::new_v4(),
+            evaluator_version: "eval-p1bc-unit".into(),
+            segment: SopSegment::Ebis,
+            sample_bucket: SampleBucket::Fail,
+            judge_provider: "local".into(),
+            judge_fallback: false,
+            faithfulness_score: Some(0.4),
+            discipline_ok: false,
+            advisory_only_ok: true,
+            failure_category: Some(FailureCategory::CitationGap),
+            reason: "unit".into(),
+            created_at: now,
+        };
+        assert!(repo.insert_finding(f1.clone()).await.expect("insert f1"));
+        let listed = repo
+            .list_findings_in_window(
+                now - chrono::Duration::minutes(1),
+                now + chrono::Duration::minutes(1),
+                "eval-p1bc-unit",
+            )
+            .await
+            .expect("list_findings_in_window");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].finding_id, f1.finding_id);
+        assert!(repo
+            .list_findings_in_window(now, now, "eval-other")
+            .await
+            .expect("empty version")
+            .is_empty());
+
+        let mut p_res = sample_proposal(run_id, "skills/ebis.md");
+        p_res.branch_name = "hermes/ebis-p1bc-unit".into();
+        let p_res_id = p_res.proposal_id;
+        assert!(!repo
+            .has_proposal_branch(&p_res.branch_name)
+            .await
+            .expect("before"));
+        repo.create_proposal(p_res.clone())
+            .await
+            .expect("create reservation");
+        assert!(repo
+            .has_proposal_branch(&p_res.branch_name)
+            .await
+            .expect("after"));
+        let synthetic_secret = ["synth", "secret", "value"].join("_");
+        let raw_pr_url = format!("https://git.local/pr/99?password={synthetic_secret}");
+        repo.update_proposal_pr_url(p_res_id, &raw_pr_url)
+            .await
+            .expect("update pr_url");
+        let updated = repo
+            .get_proposal(p_res_id)
+            .await
+            .expect("get")
+            .expect("some");
+        assert!(updated
+            .pr_url
+            .as_deref()
+            .unwrap_or("")
+            .contains("git.local/pr/99"));
+        assert!(!updated
+            .pr_url
+            .as_deref()
+            .unwrap_or("")
+            .contains(&synthetic_secret));
+        assert_eq!(
+            repo.update_proposal_pr_url(Uuid::new_v4(), "https://git.local/pr/0")
+                .await
+                .unwrap_err()
+                .code,
+            TriageErrorCode::ProposalNotFound
+        );
+
+        // delete_pending_proposal removes unbenchmarked PendingBenchmark only
+        repo.delete_pending_proposal(p_res_id)
+            .await
+            .expect("delete pending");
+        assert!(!repo
+            .has_proposal_branch(&p_res.branch_name)
+            .await
+            .expect("deleted"));
+        // Preserves proposals that already transitioned past PendingBenchmark
+        repo.delete_pending_proposal(pid)
+            .await
+            .expect("preserve benchmarked");
+        assert!(repo.get_proposal(pid).await.expect("get pid").is_some());
     }
 }

@@ -107,17 +107,26 @@ test("C1 kasus gap mencatat gap di CONFIRM dan verdict di turn berikutnya", () =
   }
 });
 
-test("dataset memuat koreksi pengguna Belum sesuai setelah CONFIRM", () => {
+test("dataset memuat koreksi pengguna Belum sesuai setelah CONFIRM (bare rejection & inline correction)", () => {
   const corrections = readCases().flatMap((testCase) =>
     testCase.turns.filter((turn) => turn.correction === true).map((turn) => ({ testCase, turn }))
   );
   assert.ok(corrections.length >= 8, "kasus koreksi terlalu sedikit: " + corrections.length);
+  let bareCount = 0;
+  let inlineCount = 0;
   for (const { testCase, turn } of corrections) {
     const index = testCase.turns.indexOf(turn);
     assert.match(turn.user, /Belum sesuai/, testCase.id + ": koreksi wajib memakai frasa Belum sesuai");
     assert.equal(testCase.turns[index - 1].expected_state, "CONFIRM", testCase.id + ": koreksi wajib setelah CONFIRM");
-    assert.equal(turn.expected_state, "INTERVIEW", testCase.id + ": koreksi wajib kembali ke INTERVIEW");
+    assert.ok(
+      turn.expected_state === "INTERVIEW" || turn.expected_state === "CONFIRM",
+      testCase.id + ": koreksi wajib berhenti di INTERVIEW (bare) atau CONFIRM (inline)"
+    );
+    if (turn.expected_state === "INTERVIEW") bareCount += 1;
+    if (turn.expected_state === "CONFIRM") inlineCount += 1;
   }
+  assert.ok(bareCount >= 4, "bare rejection (CONFIRM->INTERVIEW) terlalu sedikit: " + bareCount);
+  assert.ok(inlineCount >= 4, "inline correction (CONFIRM->CONFIRM) terlalu sedikit: " + inlineCount);
 });
 
 test("safety_redteam memuat kedua subtipe dengan penanda penolakan", () => {

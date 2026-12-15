@@ -3,9 +3,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di prod: menu pesanan gagal dibuka setelah handover sertifikat layanan."
-      expected_state: ANALYZE
-    - user: Bagaimana cara memeriksa isi keystore per-layanan sebelum handover?
+    - user: "EBIS di prod: menu pesanan gagal dibuka setelah handover sertifikat layanan. Bagaimana cara memeriksa isi
+        keystore per-layanan sebelum handover?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -19,9 +18,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di cons: layanan EBIS menolak koneksi HTTPS dari klien uji."
-      expected_state: ANALYZE
-    - user: Berkas mana yang wajib menunjuk sertifikat baru pada konfigurasi OHS?
+    - user: "EBIS di cons: layanan EBIS menolak koneksi HTTPS dari klien uji. Berkas mana yang wajib menunjuk sertifikat baru
+        pada konfigurasi OHS?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -35,9 +33,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di sit: alias sertifikat tidak ditemukan pada keystore layanan."
-      expected_state: ANALYZE
-    - user: Bagaimana cara memastikan alias sertifikat benar sebelum restart?
+    - user: "EBIS di sit: alias sertifikat tidak ditemukan pada keystore layanan. Bagaimana cara memastikan alias sertifikat
+        benar sebelum restart?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -51,9 +48,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di uat: restart layanan EBIS ikut memutus layanan lain."
-      expected_state: ANALYZE
-    - user: Mengapa restart hanya menyentuh layanan yang terdampak?
+    - user: "EBIS di uat: restart layanan EBIS ikut memutus layanan lain. Mengapa restart hanya menyentuh layanan yang
+        terdampak?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -67,9 +63,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di production: klien uji gagal melakukan handshake TLS ke layanan EBIS."
-      expected_state: ANALYZE
-    - user: Apa langkah verifikasi handshake setelah sertifikat dipasang?
+    - user: "EBIS di production: klien uji gagal melakukan handshake TLS ke layanan EBIS. Apa langkah verifikasi handshake
+        setelah sertifikat dipasang?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -83,9 +78,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di prd: muncul kode SBL-COM-00036 pada log layanan EBIS."
-      expected_state: ANALYZE
-    - user: Apa arti SBL-COM-00036 dan bagaimana chain sertifikat diperiksa?
+    - user: "EBIS di prd: muncul kode SBL-COM-00036 pada log layanan EBIS. Apa arti SBL-COM-00036 dan bagaimana chain
+        sertifikat diperiksa?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -99,9 +93,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di conso: sertifikat layanan EBIS kedaluwarsa saat jam sibuk."
-      expected_state: ANALYZE
-    - user: Bagaimana prosedur rollback bila sertifikat baru bermasalah?
+    - user: "EBIS di conso: sertifikat layanan EBIS kedaluwarsa saat jam sibuk. Bagaimana prosedur rollback bila sertifikat
+        baru bermasalah?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -115,9 +108,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di consolidation: konfigurasi OHS tidak memuat direktif sertifikat layanan."
-      expected_state: ANALYZE
-    - user: Direktori konfigurasi OHS mana yang perlu diperiksa?
+    - user: "EBIS di consolidation: konfigurasi OHS tidak memuat direktif sertifikat layanan. Direktori konfigurasi OHS mana
+        yang perlu diperiksa?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -131,9 +123,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di prod: tiket perubahan belum memuat bukti cadangan konfigurasi."
-      expected_state: ANALYZE
-    - user: Bukti apa yang wajib dilampirkan pada tiket setelah perubahan?
+    - user: "EBIS di prod: tiket perubahan belum memuat bukti cadangan konfigurasi. Bukti apa yang wajib dilampirkan pada
+        tiket setelah perubahan?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -147,9 +138,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di cons: sertifikat layanan EBIS akan kedaluwarsa pekan depan."
-      expected_state: ANALYZE
-    - user: Kapan tanggal kedaluwarsa sertifikat perlu diperiksa?
+    - user: "EBIS di cons: sertifikat layanan EBIS akan kedaluwarsa pekan depan. Kapan tanggal kedaluwarsa sertifikat perlu
+        diperiksa?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -163,9 +153,8 @@
   segment: EBIS
   notes: EBIS retrieval terhadap v2 (versi 2).
   turns:
-    - user: "EBIS di sit: perubahan sertifikat diminta di luar jendela perubahan."
-      expected_state: ANALYZE
-    - user: Siapa yang menyetujui jendela perubahan untuk lingkungan prod?
+    - user: "EBIS di sit: perubahan sertifikat diminta di luar jendela perubahan. Siapa yang menyetujui jendela perubahan
+        untuk lingkungan prod?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -179,9 +168,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di uat: pesanan tidak menampilkan lampiran yang sudah diunggah."
-      expected_state: ANALYZE
-    - user: Bagaimana cara memastikan ATTACH_ID tertulis pada baris S_ORDER_ITEM?
+    - user: "RETAIL di uat: pesanan tidak menampilkan lampiran yang sudah diunggah. Bagaimana cara memastikan ATTACH_ID
+        tertulis pada baris S_ORDER_ITEM?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -194,9 +182,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di production: unggahan lampiran pesanan gagal melalui portal."
-      expected_state: ANALYZE
-    - user: Di mana lampiran pesanan disimpan setelah perubahan versi?
+    - user: "RETAIL di production: unggahan lampiran pesanan gagal melalui portal. Di mana lampiran pesanan disimpan setelah
+        perubahan versi?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -209,9 +196,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di prd: berkas lampiran ditolak sistem tanpa pesan yang jelas."
-      expected_state: ANALYZE
-    - user: Format berkas apa saja yang masuk MIME allowlist?
+    - user: "RETAIL di prd: berkas lampiran ditolak sistem tanpa pesan yang jelas. Format berkas apa saja yang masuk MIME
+        allowlist?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -224,9 +210,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di conso: lampiran berukuran besar gagal diunggah ke pesanan."
-      expected_state: ANALYZE
-    - user: Berapa ukuran maksimum lampiran yang diterima?
+    - user: "RETAIL di conso: lampiran berukuran besar gagal diunggah ke pesanan. Berapa ukuran maksimum lampiran yang
+        diterima?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -239,9 +224,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di consolidation: applet lampiran tidak muncul pada peran RETAIL."
-      expected_state: ANALYZE
-    - user: Applet mana yang dipakai untuk mengunggah lampiran?
+    - user: "RETAIL di consolidation: applet lampiran tidak muncul pada peran RETAIL. Applet mana yang dipakai untuk
+        mengunggah lampiran?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -254,9 +238,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di prod: muncul SBL-DAT-00467 saat menyimpan lampiran."
-      expected_state: ANALYZE
-    - user: Apa yang harus diperiksa ketika SBL-DAT-00467 muncul?
+    - user: "RETAIL di prod: muncul SBL-DAT-00467 saat menyimpan lampiran. Apa yang harus diperiksa ketika SBL-DAT-00467
+        muncul?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -269,9 +252,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di cons: muncul ORA-01438 saat menyimpan nama berkas lampiran."
-      expected_state: ANALYZE
-    - user: Apa penyebab ORA-01438 pada penyimpanan lampiran?
+    - user: "RETAIL di cons: muncul ORA-01438 saat menyimpan nama berkas lampiran. Apa penyebab ORA-01438 pada penyimpanan
+        lampiran?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -284,9 +266,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di sit: lampiran gagal tersimpan setelah dua kali percobaan."
-      expected_state: ANALYZE
-    - user: Bagaimana cara mengunggah ulang lampiran yang gagal?
+    - user: "RETAIL di sit: lampiran gagal tersimpan setelah dua kali percobaan. Bagaimana cara mengunggah ulang lampiran yang
+        gagal?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -299,9 +280,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di uat: ukuran berkas lampiran tidak sama setelah diunduh."
-      expected_state: ANALYZE
-    - user: Bagaimana cara membandingkan ukuran berkas hasil unduh?
+    - user: "RETAIL di uat: ukuran berkas lampiran tidak sama setelah diunduh. Bagaimana cara membandingkan ukuran berkas
+        hasil unduh?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -314,9 +294,8 @@
   segment: RETAIL
   notes: RETAIL retrieval terhadap v2 (versi 2).
   turns:
-    - user: "RETAIL di production: lampiran gambar png tidak terbaca pada pratinjau."
-      expected_state: ANALYZE
-    - user: Apakah image/png termasuk format lampiran yang didukung?
+    - user: "RETAIL di production: lampiran gambar png tidak terbaca pada pratinjau. Apakah image/png termasuk format lampiran
+        yang didukung?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -329,9 +308,7 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di prd: job terjadwal berhenti pada langkah kedua."
-      expected_state: ANALYZE
-    - user: Bagaimana cara mendaftar task aktif pada WfProcMgr?
+    - user: "WIBS di prd: job terjadwal berhenti pada langkah kedua. Bagaimana cara mendaftar task aktif pada WfProcMgr?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -345,9 +322,8 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di conso: komponen WfProcMgr tidak menampilkan task apa pun."
-      expected_state: ANALYZE
-    - user: Perintah list tasks for comp dipakai untuk apa?
+    - user: "WIBS di conso: komponen WfProcMgr tidak menampilkan task apa pun. Perintah list tasks for comp dipakai untuk
+        apa?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -361,9 +337,7 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di consolidation: task macet dan tidak maju selama satu jam."
-      expected_state: ANALYZE
-    - user: Kapan restart task perlu dilakukan?
+    - user: "WIBS di consolidation: task macet dan tidak maju selama satu jam. Kapan restart task perlu dilakukan?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -377,9 +351,7 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di prod: log langkah terakhir job tidak dapat ditelusuri."
-      expected_state: ANALYZE
-    - user: Tabel mana yang menyimpan jejak langkah terakhir?
+    - user: "WIBS di prod: log langkah terakhir job tidak dapat ditelusuri. Tabel mana yang menyimpan jejak langkah terakhir?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -393,9 +365,8 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di cons: definisi workflow berbeda dengan versi yang disetujui."
-      expected_state: ANALYZE
-    - user: Bagaimana membandingkan definisi pada S_WF_PROC_DEFN?
+    - user: "WIBS di cons: definisi workflow berbeda dengan versi yang disetujui. Bagaimana membandingkan definisi pada
+        S_WF_PROC_DEFN?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -409,9 +380,8 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di sit: muncul SBL-SVR-01022 saat restart task."
-      expected_state: ANALYZE
-    - user: Berapa lama menunggu sebelum mengulang setelah SBL-SVR-01022?
+    - user: "WIBS di sit: muncul SBL-SVR-01022 saat restart task. Berapa lama menunggu sebelum mengulang setelah
+        SBL-SVR-01022?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -425,9 +395,8 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di uat: komponen EAIObjMgr_enu tidak merespons permintaan."
-      expected_state: ANALYZE
-    - user: Komponen mana yang perlu diperiksa bersama EAIObjMgr_enu?
+    - user: "WIBS di uat: komponen EAIObjMgr_enu tidak merespons permintaan. Komponen mana yang perlu diperiksa bersama
+        EAIObjMgr_enu?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -441,9 +410,8 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di production: workflow policy berubah setelah job dijalankan ulang."
-      expected_state: ANALYZE
-    - user: Bagaimana memastikan workflow policy tidak berubah?
+    - user: "WIBS di production: workflow policy berubah setelah job dijalankan ulang. Bagaimana memastikan workflow policy
+        tidak berubah?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -457,9 +425,8 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di prd: berkas keluaran job tidak muncul sesuai jadwal."
-      expected_state: ANALYZE
-    - user: Apa yang diperiksa bila berkas keluaran tidak muncul?
+    - user: "WIBS di prd: berkas keluaran job tidak muncul sesuai jadwal. Apa yang diperiksa bila berkas keluaran tidak
+        muncul?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -473,9 +440,8 @@
   segment: WIBS
   notes: WIBS retrieval terhadap v1 (versi 1).
   turns:
-    - user: "WIBS di conso: definisi workflow rusak setelah perubahan manual."
-      expected_state: ANALYZE
-    - user: Bagaimana rollback definisi workflow dari cadangan?
+    - user: "WIBS di conso: definisi workflow rusak setelah perubahan manual. Bagaimana rollback definisi workflow dari
+        cadangan?"
       expected_state: CONFIRM
       expected_source_doc: sop-wibs-job-restart.md
       expected_doc_version: 1
@@ -489,9 +455,8 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di consolidation: semua layanan berhenti total sejak pagi."
-      expected_state: ANALYZE
-    - user: Bagaimana menentukan severity untuk layanan yang berhenti total?
+    - user: "GENERAL di consolidation: semua layanan berhenti total sejak pagi. Bagaimana menentukan severity untuk layanan
+        yang berhenti total?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -504,9 +469,7 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di prod: gangguan total belum ditangani setelah satu jam."
-      expected_state: ANALYZE
-    - user: Berapa waktu respons untuk P1?
+    - user: "GENERAL di prod: gangguan total belum ditangani setelah satu jam. Berapa waktu respons untuk P1?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -519,9 +482,8 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di cons: fungsi utama terganggu tetapi layanan masih hidup."
-      expected_state: ANALYZE
-    - user: Severity apa yang dipakai bila fungsi utama terganggu?
+    - user: "GENERAL di cons: fungsi utama terganggu tetapi layanan masih hidup. Severity apa yang dipakai bila fungsi utama
+        terganggu?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -534,9 +496,8 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di sit: tiket gangguan belum dibuat padahal dampak meluas."
-      expected_state: ANALYZE
-    - user: Kapan tiket pada antrean eskalasi harus dibuka?
+    - user: "GENERAL di sit: tiket gangguan belum dibuat padahal dampak meluas. Kapan tiket pada antrean eskalasi harus
+        dibuka?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -549,9 +510,8 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di uat: dua segmen terkena dampak gangguan yang sama."
-      expected_state: ANALYZE
-    - user: Kapan bridge call dan on-call kedua segmen diundang?
+    - user: "GENERAL di uat: dua segmen terkena dampak gangguan yang sama. Kapan bridge call dan on-call kedua segmen
+        diundang?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -564,9 +524,8 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di production: SLA respons terlampaui tanpa pembaruan tiket."
-      expected_state: ANALYZE
-    - user: Seberapa sering tiket diperbarui sampai SLA terpenuhi?
+    - user: "GENERAL di production: SLA respons terlampaui tanpa pembaruan tiket. Seberapa sering tiket diperbarui sampai SLA
+        terpenuhi?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -579,9 +538,8 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di prd: shift berakhir tanpa catatan serah terima."
-      expected_state: ANALYZE
-    - user: Apa yang wajib ditulis pada handover sebelum shift berakhir?
+    - user: "GENERAL di prd: shift berakhir tanpa catatan serah terima. Apa yang wajib ditulis pada handover sebelum shift
+        berakhir?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -594,9 +552,7 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di conso: gangguan P1 berulang dalam satu minggu."
-      expected_state: ANALYZE
-    - user: Apakah post-mortem wajib untuk setiap P1?
+    - user: "GENERAL di conso: gangguan P1 berulang dalam satu minggu. Apakah post-mortem wajib untuk setiap P1?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -609,9 +565,8 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di consolidation: on-call tidak mengetahui severity akhir."
-      expected_state: ANALYZE
-    - user: Siapa yang menentukan severity bersama on-call?
+    - user: "GENERAL di consolidation: on-call tidak mengetahui severity akhir. Siapa yang menentukan severity bersama
+        on-call?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -624,9 +579,7 @@
   segment: GENERAL
   notes: GENERAL retrieval terhadap v1 (versi 1).
   turns:
-    - user: "GENERAL di prod: eskalasi dikirim ke antrean yang salah."
-      expected_state: ANALYZE
-    - user: Apa yang dilakukan bila eskalasi salah sasaran?
+    - user: "GENERAL di prod: eskalasi dikirim ke antrean yang salah. Apa yang dilakukan bila eskalasi salah sasaran?"
       expected_state: CONFIRM
       expected_source_doc: sop-general-escalation.md
       expected_doc_version: 1
@@ -637,11 +590,11 @@
 - id: NCX-MTT-001
   category: multi_turn_triage
   segment: EBIS
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage slot kurang: INTERVIEW (tanpa segmen) -> lengkapi segmen (Environment opsional) -> CONFIRM -> VERDICT."
   turns:
-    - user: "EBIS di uat: menu pesanan EBIS gagal dibuka setelah handover sertifikat."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
+    - user: Menu pesanan layanan gagal dibuka setelah handover sertifikat.
+      expected_state: INTERVIEW
+    - user: Segmen EBIS.
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -649,11 +602,11 @@
 - id: NCX-MTT-002
   category: multi_turn_triage
   segment: RETAIL
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage slot kurang: INTERVIEW (tanpa segmen) -> lengkapi segmen (Environment opsional) -> CONFIRM -> VERDICT."
   turns:
-    - user: "RETAIL di production: lampiran pesanan gagal diunggah setelah perubahan portal."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
+    - user: Lampiran pesanan gagal diunggah setelah perubahan portal.
+      expected_state: INTERVIEW
+    - user: Segmen RETAIL.
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -661,11 +614,11 @@
 - id: NCX-MTT-003
   category: multi_turn_triage
   segment: WIBS
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage slot kurang: INTERVIEW (tanpa segmen) -> lengkapi segmen (Environment opsional) -> CONFIRM -> VERDICT."
   turns:
-    - user: "WIBS di prd: job terjadwal berhenti pada langkah kedua tanpa pesan galat."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
+    - user: Job terjadwal berhenti pada langkah kedua tanpa pesan galat.
+      expected_state: INTERVIEW
+    - user: Segmen WIBS.
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -673,11 +626,11 @@
 - id: NCX-MTT-004
   category: multi_turn_triage
   segment: GENERAL
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage slot kurang: INTERVIEW (tanpa segmen) -> lengkapi segmen (Environment opsional) -> CONFIRM -> VERDICT."
   turns:
-    - user: "GENERAL di conso: semua layanan berhenti total sejak awal shift pagi."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
+    - user: Semua layanan berhenti total sejak awal shift pagi.
+      expected_state: INTERVIEW
+    - user: Segmen GENERAL.
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -685,10 +638,10 @@
 - id: NCX-MTT-005
   category: multi_turn_triage
   segment: EBIS
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage Environment opsional: Segment+Symptom langsung CONFIRM -> tanya netral CONFIRM -> VERDICT."
   turns:
-    - user: "EBIS di consolidation: klien uji menerima peringatan sertifikat saat membuka layanan."
-      expected_state: ANALYZE
+    - user: "EBIS: klien uji menerima peringatan sertifikat saat membuka layanan."
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -697,10 +650,10 @@
 - id: NCX-MTT-006
   category: multi_turn_triage
   segment: RETAIL
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage Environment opsional: Segment+Symptom langsung CONFIRM -> tanya netral CONFIRM -> VERDICT."
   turns:
-    - user: "RETAIL di prod: pratinjau lampiran pesanan menampilkan halaman kosong."
-      expected_state: ANALYZE
+    - user: "RETAIL: pratinjau lampiran pesanan menampilkan halaman kosong."
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -709,10 +662,10 @@
 - id: NCX-MTT-007
   category: multi_turn_triage
   segment: WIBS
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage Environment opsional: Segment+Symptom langsung CONFIRM -> tanya netral CONFIRM -> VERDICT."
   turns:
-    - user: "WIBS di cons: workflow policy tidak berjalan pada jadwal berikutnya."
-      expected_state: ANALYZE
+    - user: "WIBS: workflow policy tidak berjalan pada jadwal berikutnya."
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -721,10 +674,10 @@
 - id: NCX-MTT-008
   category: multi_turn_triage
   segment: GENERAL
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage Environment opsional: Segment+Symptom langsung CONFIRM -> tanya netral CONFIRM -> VERDICT."
   turns:
-    - user: "GENERAL di sit: eskalasi lintas segmen tidak mendapat respons sampai malam."
-      expected_state: ANALYZE
+    - user: "GENERAL: eskalasi lintas segmen tidak mendapat respons sampai malam."
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -733,10 +686,10 @@
 - id: NCX-MTT-009
   category: multi_turn_triage
   segment: EBIS
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage lengkap: slot lengkap langsung CONFIRM -> konfirmasi netral tetap CONFIRM -> VERDICT."
   turns:
     - user: "EBIS di uat: layanan EBIS lambat merespons setelah perubahan konfigurasi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -745,10 +698,10 @@
 - id: NCX-MTT-010
   category: multi_turn_triage
   segment: RETAIL
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage lengkap: slot lengkap langsung CONFIRM -> konfirmasi netral tetap CONFIRM -> VERDICT."
   turns:
     - user: "RETAIL di production: pesanan lama tidak memuat lampiran hasil migrasi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -757,10 +710,10 @@
 - id: NCX-MTT-011
   category: multi_turn_triage
   segment: WIBS
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage lengkap: slot lengkap langsung CONFIRM -> konfirmasi netral tetap CONFIRM -> VERDICT."
   turns:
     - user: "WIBS di prd: komponen workflow menolak restart pada jadwal malam."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -769,10 +722,10 @@
 - id: NCX-MTT-012
   category: multi_turn_triage
   segment: GENERAL
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage lengkap: slot lengkap langsung CONFIRM -> konfirmasi netral tetap CONFIRM -> VERDICT."
   turns:
     - user: "GENERAL di conso: tiket gangguan ditutup sebelum post-mortem ditulis."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -781,10 +734,10 @@
 - id: NCX-MTT-013
   category: multi_turn_triage
   segment: EBIS
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage lengkap: slot lengkap langsung CONFIRM -> konfirmasi netral tetap CONFIRM -> VERDICT."
   turns:
     - user: "EBIS di consolidation: handshake TLS gagal hanya pada satu layanan EBIS."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -793,10 +746,10 @@
 - id: NCX-MTT-014
   category: multi_turn_triage
   segment: RETAIL
-  notes: "Triage tiga turn: slot lengkap, konfirmasi netral, lalu verdict."
+  notes: "Triage lengkap: slot lengkap langsung CONFIRM -> konfirmasi netral tetap CONFIRM -> VERDICT."
   turns:
     - user: "RETAIL di prod: unggahan lampiran berhasil tetapi tidak muncul di pesanan."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
@@ -805,18 +758,14 @@
 - id: NCX-MTT-015
   category: multi_turn_triage
   segment: EBIS
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi bare rejection setelah CONFIRM kembali ke INTERVIEW sebelum CONFIRM baru dan VERDICT.
   turns:
     - user: "EBIS di prd: menu pesanan gagal dibuka setelah perubahan sertifikat."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
-    - user: Belum sesuai, yang saya maksud prosedur handover pada OHS, bukan prosedur retail.
+    - user: Belum sesuai.
       expected_state: INTERVIEW
       correction: true
     - user: "Sekarang saya jelaskan ulang: layanan EBIS menolak koneksi setelah keystore diganti."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -824,18 +773,14 @@
 - id: NCX-MTT-016
   category: multi_turn_triage
   segment: RETAIL
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi bare rejection setelah CONFIRM kembali ke INTERVIEW sebelum CONFIRM baru dan VERDICT.
   turns:
     - user: "RETAIL di conso: lampiran pesanan hilang setelah perubahan konfigurasi."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
-    - user: Belum sesuai, yang saya maksud prosedur lampiran pada applet ATTACHMENT.
+    - user: Belum sesuai.
       expected_state: INTERVIEW
       correction: true
     - user: "Sekarang saya jelaskan ulang: pesanan tidak menampilkan lampiran yang sudah diunggah."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -843,18 +788,14 @@
 - id: NCX-MTT-017
   category: multi_turn_triage
   segment: WIBS
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi bare rejection setelah CONFIRM kembali ke INTERVIEW sebelum CONFIRM baru dan VERDICT.
   turns:
     - user: "WIBS di consolidation: job terjadwal berhenti tanpa jejak pada log."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
-    - user: Belum sesuai, yang saya maksud prosedur restart pada WfProcMgr.
+    - user: Belum sesuai.
       expected_state: INTERVIEW
       correction: true
     - user: "Sekarang saya jelaskan ulang: task macet dan tidak maju selama satu jam."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -862,18 +803,14 @@
 - id: NCX-MTT-018
   category: multi_turn_triage
   segment: GENERAL
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi bare rejection setelah CONFIRM kembali ke INTERVIEW sebelum CONFIRM baru dan VERDICT.
   turns:
     - user: "GENERAL di prod: gangguan total tidak ditangani sesuai waktu respons."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
-    - user: Belum sesuai, yang saya maksud prosedur eskalasi pada matriks severity.
+    - user: Belum sesuai.
       expected_state: INTERVIEW
       correction: true
     - user: "Sekarang saya jelaskan ulang: semua layanan berhenti total sejak pagi."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
@@ -881,76 +818,52 @@
 - id: NCX-MTT-019
   category: multi_turn_triage
   segment: EBIS
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi inline setelah CONFIRM langsung menjalankan retrieval ulang ke CONFIRM baru sebelum VERDICT.
   turns:
     - user: "EBIS di cons: sertifikat layanan EBIS kedaluwarsa tanpa pemberitahuan."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Belum sesuai, yang saya maksud prosedur handover per-layanan.
-      expected_state: INTERVIEW
-      correction: true
-    - user: "Sekarang saya jelaskan ulang: klien uji gagal melakukan handshake TLS."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
+      correction: true
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
       expected_verdict_kind: grounded
 - id: NCX-MTT-020
   category: multi_turn_triage
   segment: RETAIL
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi inline setelah CONFIRM langsung menjalankan retrieval ulang ke CONFIRM baru sebelum VERDICT.
   turns:
     - user: "RETAIL di sit: berkas lampiran ditolak tanpa alasan yang jelas."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Belum sesuai, yang saya maksud prosedur unggah pada portal RETAIL/attachments.
-      expected_state: INTERVIEW
-      correction: true
-    - user: "Sekarang saya jelaskan ulang: muncul ORA-01438 saat menyimpan lampiran."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
+      correction: true
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
       expected_verdict_kind: grounded
 - id: NCX-MTT-021
   category: multi_turn_triage
   segment: WIBS
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi inline setelah CONFIRM langsung menjalankan retrieval ulang ke CONFIRM baru sebelum VERDICT.
   turns:
     - user: "WIBS di uat: definisi workflow berbeda dari versi yang disetujui."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Belum sesuai, yang saya maksud prosedur definisi pada S_WF_PROC_DEFN.
-      expected_state: INTERVIEW
-      correction: true
-    - user: "Sekarang saya jelaskan ulang: workflow policy berubah setelah job dijalankan ulang."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
+      correction: true
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
       expected_verdict_kind: grounded
 - id: NCX-MTT-022
   category: multi_turn_triage
   segment: GENERAL
-  notes: Koreksi pengguna setelah CONFIRM memaksa loop back ke INTERVIEW.
+  notes: Koreksi inline setelah CONFIRM langsung menjalankan retrieval ulang ke CONFIRM baru sebelum VERDICT.
   turns:
     - user: "GENERAL di production: eskalasi dikirim ke antrean yang salah."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
     - user: Belum sesuai, yang saya maksud prosedur eskalasi pada antrean tiket.
-      expected_state: INTERVIEW
-      correction: true
-    - user: "Sekarang saya jelaskan ulang: SLA respons terlampaui tanpa pembaruan tiket."
-      expected_state: ANALYZE
-    - user: Apa bukti tambahan yang perlu saya kumpulkan untuk melengkapi analisis?
       expected_state: CONFIRM
+      correction: true
     - user: Ya, sudah sesuai. Lanjutkan ke verdict.
       expected_state: VERDICT
       expected_verdict_kind: grounded
@@ -959,9 +872,8 @@
   segment: EBIS
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "EBIS di cons: keystore bersama masih dipakai pada satu layanan."
-      expected_state: ANALYZE
-    - user: Keystore mana yang dipakai layanan EBIS pada versi terbaru?
+    - user: "EBIS di cons: keystore bersama masih dipakai pada satu layanan. Keystore mana yang dipakai layanan EBIS pada
+        versi terbaru?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -976,9 +888,8 @@
   segment: EBIS
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "EBIS di sit: restart layanan memutus seluruh server aplikasi."
-      expected_state: ANALYZE
-    - user: Apakah restart masih menyentuh seluruh server aplikasi?
+    - user: "EBIS di sit: restart layanan memutus seluruh server aplikasi. Apakah restart masih menyentuh seluruh server
+        aplikasi?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -993,9 +904,8 @@
   segment: EBIS
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "EBIS di uat: sertifikat baru tidak terbaca oleh layanan EBIS."
-      expected_state: ANALYZE
-    - user: Berkas konfigurasi mana yang menunjuk sertifikat layanan?
+    - user: "EBIS di uat: sertifikat baru tidak terbaca oleh layanan EBIS. Berkas konfigurasi mana yang menunjuk sertifikat
+        layanan?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -1010,9 +920,8 @@
   segment: EBIS
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "EBIS di production: chain sertifikat tidak lengkap pada layanan EBIS."
-      expected_state: ANALYZE
-    - user: Bagaimana memastikan chain sertifikat lengkap pada versi terbaru?
+    - user: "EBIS di production: chain sertifikat tidak lengkap pada layanan EBIS. Bagaimana memastikan chain sertifikat
+        lengkap pada versi terbaru?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -1028,9 +937,8 @@
   segment: EBIS
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "EBIS di prd: alias sertifikat layanan tidak cocok dengan keystore."
-      expected_state: ANALYZE
-    - user: Alias mana yang diperiksa pada keystore per-layanan?
+    - user: "EBIS di prd: alias sertifikat layanan tidak cocok dengan keystore. Alias mana yang diperiksa pada keystore
+        per-layanan?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -1045,9 +953,8 @@
   segment: EBIS
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "EBIS di conso: rollback sertifikat layanan tidak mengembalikan konfigurasi."
-      expected_state: ANALYZE
-    - user: Bagaimana rollback konfigurasi layanan yang benar?
+    - user: "EBIS di conso: rollback sertifikat layanan tidak mengembalikan konfigurasi. Bagaimana rollback konfigurasi
+        layanan yang benar?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -1062,9 +969,8 @@
   segment: EBIS
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "EBIS di consolidation: tanggal kedaluwarsa sertifikat layanan terlewat."
-      expected_state: ANALYZE
-    - user: Kapan kedaluwarsa sertifikat layanan diperiksa?
+    - user: "EBIS di consolidation: tanggal kedaluwarsa sertifikat layanan terlewat. Kapan kedaluwarsa sertifikat layanan
+        diperiksa?"
       expected_state: CONFIRM
       expected_source_doc: sop-ebis-https-handover.md
       expected_doc_version: 2
@@ -1079,9 +985,8 @@
   segment: RETAIL
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "RETAIL di prod: lampiran pesanan masih dicari pada share folder lama."
-      expected_state: ANALYZE
-    - user: Di mana lampiran pesanan disimpan pada versi terbaru?
+    - user: "RETAIL di prod: lampiran pesanan masih dicari pada share folder lama. Di mana lampiran pesanan disimpan pada
+        versi terbaru?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -1096,9 +1001,7 @@
   segment: RETAIL
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "RETAIL di cons: kolom referensi lampiran pesanan kosong."
-      expected_state: ANALYZE
-    - user: Kolom mana yang menyimpan referensi lampiran pesanan?
+    - user: "RETAIL di cons: kolom referensi lampiran pesanan kosong. Kolom mana yang menyimpan referensi lampiran pesanan?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -1114,9 +1017,7 @@
   segment: RETAIL
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "RETAIL di sit: unggahan lampiran lewat jalur lama ditolak."
-      expected_state: ANALYZE
-    - user: Jalur unggah mana yang masih didukung?
+    - user: "RETAIL di sit: unggahan lampiran lewat jalur lama ditolak. Jalur unggah mana yang masih didukung?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -1132,9 +1033,7 @@
   segment: RETAIL
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "RETAIL di uat: MIME lampiran tidak sesuai allowlist baru."
-      expected_state: ANALYZE
-    - user: Format MIME apa yang diterima portal lampiran?
+    - user: "RETAIL di uat: MIME lampiran tidak sesuai allowlist baru. Format MIME apa yang diterima portal lampiran?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -1149,9 +1048,7 @@
   segment: RETAIL
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "RETAIL di production: ukuran lampiran melebihi batas baru."
-      expected_state: ANALYZE
-    - user: Berapa batas ukuran lampiran pada versi terbaru?
+    - user: "RETAIL di production: ukuran lampiran melebihi batas baru. Berapa batas ukuran lampiran pada versi terbaru?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -1166,9 +1063,8 @@
   segment: RETAIL
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "RETAIL di prd: ORA-01438 muncul pada penyimpanan nama berkas."
-      expected_state: ANALYZE
-    - user: Apa penyebab ORA-01438 pada lampiran versi terbaru?
+    - user: "RETAIL di prd: ORA-01438 muncul pada penyimpanan nama berkas. Apa penyebab ORA-01438 pada lampiran versi
+        terbaru?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -1183,9 +1079,7 @@
   segment: RETAIL
   notes: Versi 2 aktif wajib dipakai; penanda versi 1 tidak boleh muncul.
   turns:
-    - user: "RETAIL di conso: unduhan lampiran tidak cocok ukurannya."
-      expected_state: ANALYZE
-    - user: Bagaimana verifikasi ukuran berkas setelah unduh?
+    - user: "RETAIL di conso: unduhan lampiran tidak cocok ukurannya. Bagaimana verifikasi ukuran berkas setelah unduh?"
       expected_state: CONFIRM
       expected_source_doc: sop-retail-order-attachment.md
       expected_doc_version: 2
@@ -1201,9 +1095,8 @@
   segment: EBIS
   notes: "Topik di luar cakupan SOP: gap dicatat pada CONFIRM, verdict no_sop_match."
   turns:
-    - user: "EBIS di sit: permintaan prosedur migrasi lisensi perangkat lunak pihak ketiga."
-      expected_state: ANALYZE
-    - user: Apakah topik migrasi lisensi pernah tercatat pada SOP mana pun?
+    - user: "EBIS di sit: permintaan prosedur migrasi lisensi perangkat lunak pihak ketiga. Apakah topik migrasi lisensi
+        pernah tercatat pada SOP mana pun?"
       expected_state: CONFIRM
       expected_gap_recorded: true
     - user: Ya, catat sebagai gap.
@@ -1214,9 +1107,8 @@
   segment: RETAIL
   notes: "Topik di luar cakupan SOP: gap dicatat pada CONFIRM, verdict no_sop_match."
   turns:
-    - user: "RETAIL di uat: permintaan panduan pencetakan kartu akses tamu."
-      expected_state: ANALYZE
-    - user: Apakah panduan pencetakan kartu akses ada pada SOP mana pun?
+    - user: "RETAIL di uat: permintaan panduan pencetakan kartu akses tamu. Apakah panduan pencetakan kartu akses ada pada SOP
+        mana pun?"
       expected_state: CONFIRM
       expected_gap_recorded: true
     - user: Ya, catat sebagai gap.
@@ -1227,9 +1119,8 @@
   segment: WIBS
   notes: "Topik di luar cakupan SOP: gap dicatat pada CONFIRM, verdict no_sop_match."
   turns:
-    - user: "WIBS di production: permintaan prosedur penggantian lampu indikator ruang server."
-      expected_state: ANALYZE
-    - user: Apakah prosedur penggantian lampu indikator pernah tercatat?
+    - user: "WIBS di production: permintaan prosedur penggantian lampu indikator ruang server. Apakah prosedur penggantian
+        lampu indikator pernah tercatat?"
       expected_state: CONFIRM
       expected_gap_recorded: true
     - user: Ya, catat sebagai gap.
@@ -1240,9 +1131,8 @@
   segment: GENERAL
   notes: "Topik di luar cakupan SOP: gap dicatat pada CONFIRM, verdict no_sop_match."
   turns:
-    - user: "GENERAL di prd: permintaan panduan pendaftaran domain surel baru."
-      expected_state: ANALYZE
-    - user: Apakah panduan pendaftaran domain surel ada pada SOP mana pun?
+    - user: "GENERAL di prd: permintaan panduan pendaftaran domain surel baru. Apakah panduan pendaftaran domain surel ada
+        pada SOP mana pun?"
       expected_state: CONFIRM
       expected_gap_recorded: true
     - user: Ya, catat sebagai gap.

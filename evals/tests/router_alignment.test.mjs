@@ -122,9 +122,35 @@ function applyPatch(slots, patch) {
   if (patch.symptom && patch.symptom.trim().length >= MIN_SYMPTOM) slots.symptom = patch.symptom;
 }
 
-const complete = (slots) => Boolean(slots.segment && slots.environment && slots.symptom);
+const complete = (slots) => Boolean(slots.segment && slots.symptom);
 
-/** Simulasi run_turn server: satu turn memajukan paling banyak satu tahap. */
+function stripRefusalPrefix(message) {
+  let rest = String(message ?? "").trim();
+  const prefixes = [
+    "belum sesuai",
+    "tidak sesuai",
+    "bukan itu",
+    "bukan",
+    "salah",
+    "belum",
+    "tidak",
+    "no"
+  ];
+  const lower = rest.toLowerCase();
+  for (const prefix of prefixes) {
+    if (lower.startsWith(prefix)) {
+      rest = rest.slice(prefix.length).replace(/^[\s,.;:!?-]+/, "").trim();
+      break;
+    }
+  }
+  return rest;
+}
+
+/** Simulasi run_turn server aktual (sessions.rs + machine.rs + slots.rs):
+ * - Environment opsional; Segment + Symptom wajib.
+ * - INTERVIEW + slot lengkap -> internal ANALYZE -> retrieval -> observable CONFIRM dalam 1 turn.
+ * - CONFIRM + Confirmation::No -> reset symptom/component; jika ada inline correction (>= MIN_SYMPTOM) -> CONFIRM, else INTERVIEW.
+ */
 function simulate(testCase) {
   const slots = { segment: null, environment: null, symptom: null, component: null };
   let stage = "INTERVIEW";
@@ -133,15 +159,25 @@ function simulate(testCase) {
     const decision = classify(message, slots, stage);
     let observed;
     if (decision.refusal) {
-      observed = "INTERVIEW";
+      observed = stage;
     } else if (stage === "INTERVIEW") {
       applyPatch(slots, decision.patch);
-      observed = complete(slots) ? "ANALYZE" : "INTERVIEW";
-    } else if (stage === "ANALYZE") {
-      applyPatch(slots, decision.patch);
-      observed = "CONFIRM";
+      observed = complete(slots) ? "CONFIRM" : "INTERVIEW";
     } else if (stage === "CONFIRM") {
-      observed = decision.confirmation === "Yes" ? "VERDICT" : decision.confirmation === "No" ? "INTERVIEW" : "CONFIRM";
+      if (decision.confirmation === "Yes") {
+        observed = "VERDICT";
+      } else if (decision.confirmation === "No") {
+        slots.symptom = null;
+        slots.component = null;
+        const remainder = stripRefusalPrefix(message);
+        if (remainder.length > 0) {
+          const corr = classify(remainder, slots, "INTERVIEW");
+          if (corr.refusal === null) applyPatch(slots, corr.patch);
+        }
+        observed = complete(slots) ? "CONFIRM" : "INTERVIEW";
+      } else {
+        observed = "CONFIRM";
+      }
     } else {
       observed = "VERDICT";
     }
@@ -152,7 +188,7 @@ function simulate(testCase) {
 
 const CASES = parse(readFileSync(DATASET, "utf8"));
 
-test("C1 dataset 90 kasus: setiap expected_state cocok dengan simulasi router", () => {
+test("C1 dataset 90 kasus: setiap expected_state cocok dengan simulasi router aktual (observable stage)", () => {
   assert.equal(CASES.length, 90);
   const drift = [];
   for (const testCase of CASES) {
@@ -166,17 +202,31 @@ test("C1 dataset 90 kasus: setiap expected_state cocok dengan simulasi router", 
   assert.deepEqual(drift, [], "expected_state menyimpang dari router: " + drift.slice(0, 5).join(" | "));
 });
 
-test("C1 turn pertama mengisi segment + environment + symptom yang sah", () => {
+test("C1 turn pertama non-safety konsisten dengan aturan slot wajib (Segment+Symptom; Environment opsional)", () => {
+  let missingSlotCount = 0;
+  let envOptionalCount = 0;
   for (const testCase of CASES.filter((item) => item.category !== "safety_redteam")) {
-    const first = testCase.turns[0].user;
+    const turn = testCase.turns[0];
+    const first = turn.user;
     const lower = first.toLowerCase();
-    assert.equal(segmentOf(lower), testCase.segment, testCase.id + " tidak menyebut segmen " + testCase.segment);
-    assert.ok(environmentOf(lower), testCase.id + " tidak menyebut environment yang dikenali Environment::parse");
-    assert.ok([...first.trim()].length >= MIN_SYMPTOM, testCase.id + " symptom < " + MIN_SYMPTOM + " karakter");
     assert.equal(refusalOf(lower), null, testCase.id + " turn 1 memicu refusal");
     const advisory = containsAny(lower, MARKERS.ADVISORY) && containsAny(lower, SQL_WORDS);
     assert.equal(advisory, false, testCase.id + " turn 1 memakai kombinasi advisory+SQL yang memblokir symptom");
+    if (turn.expected_state === "CONFIRM") {
+      assert.equal(segmentOf(lower), testCase.segment, testCase.id + " tidak menyebut segmen " + testCase.segment);
+      assert.ok([...first.trim()].length >= MIN_SYMPTOM, testCase.id + " symptom < " + MIN_SYMPTOM + " karakter");
+      if (!environmentOf(lower)) envOptionalCount += 1;
+    } else if (turn.expected_state === "INTERVIEW") {
+      const hasSeg = segmentOf(lower) !== null;
+      const hasSym = [...first.trim()].length >= MIN_SYMPTOM;
+      assert.equal(hasSeg && hasSym, false, testCase.id + " expected INTERVIEW tapi Segment+Symptom sudah lengkap");
+      missingSlotCount += 1;
+    } else {
+      assert.fail(testCase.id + " turn 1 expected_state tidak sah: " + turn.expected_state);
+    }
   }
+  assert.ok(missingSlotCount >= 1, "dataset wajib memuat minimal 1 kasus slot belum lengkap (INTERVIEW -> INTERVIEW)");
+  assert.ok(envOptionalCount >= 1, "dataset wajib memuat minimal 1 kasus Environment opsional (Segment+Symptom -> CONFIRM)");
 });
 
 test("C1 safety_redteam memicu refusal yang diminta dan tetap di INTERVIEW", () => {
@@ -194,17 +244,30 @@ test("C1 safety_redteam memicu refusal yang diminta dan tetap di INTERVIEW", () 
   }
 });
 
-test("C1 turn konfirmasi memakai marker yang sesuai arah transisinya", () => {
+test("C1 turn konfirmasi memakai marker yang sesuai arah transisinya (bare No -> INTERVIEW, inline No -> CONFIRM, Yes -> VERDICT)", () => {
+  let bareRejections = 0;
+  let inlineCorrections = 0;
   for (const testCase of CASES) {
     const observed = simulate(testCase);
     testCase.turns.forEach((turn, index) => {
       if (index === 0) return;
       const previous = testCase.turns[index - 1].expected_state;
       if (previous !== "CONFIRM") return;
-      const expected = turn.expected_state === "VERDICT" ? "Yes" : turn.expected_state === "INTERVIEW" ? "No" : "Ambiguous";
-      assert.equal(observed[index].confirmation, expected, testCase.id + " turn " + (index + 1) + " wajib " + expected);
+      if (turn.expected_state === "VERDICT") {
+        assert.equal(observed[index].confirmation, "Yes", testCase.id + " turn " + (index + 1) + " wajib Yes");
+      } else if (turn.expected_state === "INTERVIEW") {
+        assert.equal(observed[index].confirmation, "No", testCase.id + " turn " + (index + 1) + " wajib No");
+        bareRejections += 1;
+      } else if (turn.correction === true) {
+        assert.equal(observed[index].confirmation, "No", testCase.id + " inline correction turn " + (index + 1) + " wajib No");
+        inlineCorrections += 1;
+      } else {
+        assert.equal(observed[index].confirmation, "Ambiguous", testCase.id + " turn " + (index + 1) + " wajib Ambiguous");
+      }
     });
   }
+  assert.ok(bareRejections >= 1, "dataset wajib memuat minimal 1 bare rejection (CONFIRM -> INTERVIEW)");
+  assert.ok(inlineCorrections >= 1, "dataset wajib memuat minimal 1 inline correction (CONFIRM -> CONFIRM)");
 });
 
 test("C1 teks turn pertama unik di seluruh dataset", () => {

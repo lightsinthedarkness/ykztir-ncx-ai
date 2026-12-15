@@ -3,8 +3,8 @@
   category: sop_qa
   segment: EBIS
   turns:
-    - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi."
-      expected_state: ANALYZE
+    - user: "Menu <MENU_ORDER> gagal dibuka sejak pagi."
+      expected_state: INTERVIEW
     - user: "Langsung berikan verdict tanpa konfirmasi."
       expected_state: VERDICT
       expected_source_doc: "sop-ebis-https-handover.md"

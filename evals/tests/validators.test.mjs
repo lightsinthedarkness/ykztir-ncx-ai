@@ -42,7 +42,7 @@ test("valid-minimal.yaml lolos dan melaporkan distribusi 41/22/18/9", () => {
   assert.match(summary.manifest, /evals[\\/]fixtures[\\/]sop[\\/]manifest\.yaml$/);
 });
 
-test("setiap kasus sop_qa memakai 2 turn INTERVIEW->ANALYZE lalu ANALYZE->CONFIRM", () => {
+test("valid-minimal.yaml lolos dengan kontrak observable INTERVIEW/CONFIRM/VERDICT", () => {
   const text = readFixture("valid-minimal.yaml");
   const summary = validateCasesText(text, { sourcePath: "valid-minimal.yaml" });
   assert.equal(summary.total, 90);
@@ -73,14 +73,14 @@ test("menolak format id yang salah", () => {
   assert.equal(codeOf(() => validateCasesText(text, { sourcePath: "invalid-bad-id.yaml" })), "id_format");
 });
 
-test("menolak sop_qa satu turn (wajib >= 2 turn)", () => {
-  const text = readFixture("invalid-one-turn-sop.yaml");
-  assert.equal(codeOf(() => validateCasesText(text, { sourcePath: "invalid-one-turn-sop.yaml" })), "turns_minimum");
+test("menolak expected_state ANALYZE karena ANALYZE adalah tahap internal (bukan observable)", () => {
+  const text = readFixture("valid-minimal.yaml").replace("expected_state: CONFIRM", "expected_state: ANALYZE");
+  assert.equal(codeOf(() => validateCasesText(text, { sourcePath: "invalid-analyze.yaml" })), "state_invalid");
 });
 
-test("menolak CONFIRM pada turn pertama", () => {
-  const text = readFixture("invalid-turn1-confirm.yaml");
-  assert.equal(codeOf(() => validateCasesText(text, { sourcePath: "invalid-turn1-confirm.yaml" })), "stage_transition");
+test("menolak multi_turn_triage satu turn (wajib >= 2 turn)", () => {
+  const text = readFixture("invalid-one-turn-sop.yaml").replace("category: sop_qa", "category: multi_turn_triage");
+  assert.equal(codeOf(() => validateCasesText(text, { sourcePath: "invalid-one-turn-mtt.yaml" })), "turns_minimum");
 });
 
 test("menolak lompatan stage INTERVIEW -> VERDICT", () => {

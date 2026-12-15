@@ -1,3 +1,41 @@
-# Enforce LF for SQLx migrations (checksum-sensitive across Windows/Linux) and shell scripts
+# Enforce LF for checksum-sensitive, formatter-checked, and literal-tested text files
 *.sql text eol=lf
 *.sh text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+.github/workflows/*.yml text eol=lf
+.github/workflows/*.yaml text eol=lf
+evals/fixtures/** text eol=lf
+evals/golden_dataset/** text eol=lf
+evals/scripts/** text eol=lf
+evals/providers/** text eol=lf
+evals/asserts/** text eol=lf
+evals/tests/** text eol=lf
+evals/promptfooconfig.yaml text eol=lf
+evals/package.json text eol=lf
+knowledge/domain-pack/** text eol=lf
+verify/*.mjs text eol=lf
+verify/*.tsv text eol=lf
+
+# Explicitly protect binary assets from any EOL conversion
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.docx binary
+*.xlsx binary
+*.pptx binary
+*.zip binary
+*.gz binary
+*.tar binary
+*.bin binary
+*.wasm binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.gguf binary
+*.onnx binary

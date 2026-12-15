@@ -1,8 +1,15 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated:** `2026-12-14T21:29:00+07:00` (`Asia/Jakarta`)
-- **Current Objective:** **Non-Blocking `Environment` Slot & Modern Enterprise Linear/Raycast UI Redesign LIVE IN UAT on `lightvela-vm` (`100.76.73.71`, strictly UAT — NOT production) & 100% VERIFIED: release `triage-api` (`67M`) + fresh `web/dist` (`index-Cgnyu-qg.js` `389,573 B`, `0` external hosts) deployed; `5/5` services `active`, `/` `79%` (`11G` free); `/healthz`/`/readyz`/`/app` (CSP+HSTS) `200`; live chat Turn 1 (`"kenapa change data gagal ?"`, `0.01s`) asks ONLY for `EBIS`/`WIBS`/`RETAIL`/`GENERAL` (`mentions_env=False`) and Turn 2 (`"ebis"`, `80.55s`) enters `CONFIRM` with `2` grounded citations (`mentions_env=False`); live Playwright `offline-and-a11y.spec.ts` `3/3 PASS` (`0` WCAG 2.2 AA axe-core violations across 9 pages, `0` 390/320px overflow, keyboard-only login PASS); ADR-002 `0` violations, `gitleaks` `0` leaks. Pending: human Owner curation (`T10-CURATION-BRIEF.md`) and written Section 6 Sign-Off (`UAT-SIGNOFF-CHECKLIST.md`).**
-- **Active Branch:** `main` (synced with `origin/main`)
+- **Last Updated** 2026-12-15 (Asia/Jakarta)
+- **Current Objective** Preserve the approved Phase 1A and 1B checkpoint. F5R1 and F1B are done. Phase 2 has not started.
+- **Blockers** Confirm the checkpoint on GitHub before Phase 2A. Phase 3 owns the eight P1B-C04 recovery items. Live model UAT and written T10 sign-off remain pending.
+- **Files** `crates/hermes-eval/src/proposal/engine.rs`, `crates/hermes-eval/src/proposal/mod.rs`, `crates/hermes-eval/src/lib.rs`, `crates/hermes-eval/src/pipeline.rs`, `crates/triage-engine/src/db/repositories/hermes.rs`, `crates/hermes-eval/src/source/postgres.rs`, `crates/hermes-eval/tests/pipeline_e2e_test.rs`, `spec/SPEC-F1B-hermes-postgres-reliability.md`, `tasks/plan-F1B-hermes-postgres-reliability.md`, `tasks/todo-F1B-hermes-postgres-reliability.md`, `docs/audit/PHASE-1B-FINAL-ACCEPTANCE.md`, `feature_list.json`, `progress.md`, `session-handoff.md`.
+- **Recommended Next Step** Verify the remote commit, then follow [the Phase 2A prompt](tasks/PROMPT-AGY-PHASE-2.md) for audit and baseline measurement only.
+- **Active Branch** `main` at baseline `cd0b493` (local uncommitted Phase 0/1A remediation + preserved Codex audit files). No deployment or remote push performed.
+
+## Historical UAT evidence before this audit
+
+- **Previous UAT report:** **Non-Blocking `Environment` Slot & Modern Enterprise Linear/Raycast UI Redesign LIVE IN UAT on `lightvela-vm` (`100.76.73.71`, strictly UAT — NOT production) & 100% VERIFIED: release `triage-api` (`67M`) + fresh `web/dist` (`index-Cgnyu-qg.js` `389,573 B`, `0` external hosts) deployed; `5/5` services `active`, `/` `79%` (`11G` free); `/healthz`/`/readyz`/`/app` (CSP+HSTS) `200`; live chat Turn 1 (`"kenapa change data gagal ?"`, `0.01s`) asks ONLY for `EBIS`/`WIBS`/`RETAIL`/`GENERAL` (`mentions_env=False`) and Turn 2 (`"ebis"`, `80.55s`) enters `CONFIRM` with `2` grounded citations (`mentions_env=False`); live Playwright `offline-and-a11y.spec.ts` `3/3 PASS` (`0` WCAG 2.2 AA axe-core violations across 9 pages, `0` 390/320px overflow, keyboard-only login PASS); ADR-002 `0` violations, `gitleaks` `0` leaks. Pending: human Owner curation (`T10-CURATION-BRIEF.md`) and written Section 6 Sign-Off (`UAT-SIGNOFF-CHECKLIST.md`).**
 - **Live UAT Environment (`lightvela-vm` — `100.76.73.71`, Tailscale-only, CPU-only 2 vCPU / 7.4 GiB RAM, 24/7 always-on):**
   - **Portal URL:** `http://100.76.73.71:8080/app` & `https://100.76.73.71/app` (Nginx TLS+HSTS; Modern Enterprise UI `index-Cgnyu-qg.js`; `/healthz` `200`, `/readyz` `200`, root disk `/` `79%` / `11G` free)
   - **Hardened Loopback Services:**
@@ -31,7 +38,7 @@
 
 ---
 
-## Recommended Next Step
+## Prior UAT actions still pending
 1. **Human UAT & Kanban Evaluation (`/app/admin/board`):** Run operator UAT on Chat + Kanban board (`Perlu perbaikan` auto-escalation cards, workflow triggers, split AI assistant pane) on `http://100.76.73.71:8080/app`. *(Model status: base `Qwen3-1.7B-Q8_0.gguf` `--n-predict 640` + Track B `bge-m3-mo-ncx-onnx-int8` live; Track A RAFT parked due to overfit — do NOT swap reverted Track A RAFT back in.)*
 2. **SOP Curation (`/app/admin/documents` & `/app/admin/assets`):** Review/approve pending screenshot assets and archive any superseded `SOP USER (*.pptx)` files.
 3. **Production Go-Live:** Strictly gated on `T10` Human UAT, Nginx TLS/HSTS, Backup & Restore parity drill, and explicit written Owner approval in `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md` per `AGENTS.md`.

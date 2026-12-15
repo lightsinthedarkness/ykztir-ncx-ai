@@ -404,3 +404,140 @@ test("provider membaca body SSE sebagai stream sehingga chunk-split aman", async
   assert.match(result.output, /Slot lengkap\./);
   assert.equal(result.metadata.turns[0].slots[0].segment, "EBIS");
 });
+
+// --- Phase 1A (P1-05) SSE Evaluation Parity Suite ---
+
+test("P1-05 REPLY_SANITIZED menimpa draf streaming (dengan dan tanpa token awal, serta multiple replacement)", () => {
+  const withDraft = parseSseStream(
+    sse([
+      ["token", { delta: "Draf " }],
+      ["token", { delta: "lama" }],
+      ["notice", { code: "REPLY_SANITIZED", message: "Pengganti 1" }],
+      ["notice", { code: "REPLY_SANITIZED", message: "Jawaban final aman" }],
+      ["done", { stage: "CONFIRM", partial: false }]
+    ])
+  );
+  assert.equal(withDraft.rawTokens, "Draf lama");
+  assert.equal(withDraft.tokens, "Jawaban final aman");
+  assert.equal(withDraft.sanitized, true);
+
+  const withoutDraft = parseSseStream(
+    sse([
+      ["notice", { code: "REPLY_SANITIZED", message: "Langsung aman" }],
+      ["done", { stage: "CONFIRM", partial: false }]
+    ])
+  );
+  assert.equal(withoutDraft.rawTokens, "");
+  assert.equal(withoutDraft.tokens, "Langsung aman");
+  assert.equal(withoutDraft.sanitized, true);
+});
+
+test("P1-05 provider mengembalikan teks final REPLY_SANITIZED sebagai output evaluasi", async () => {
+  const { provider } = providerFor({
+    "POST /api/v1/sessions/s-1/messages": () =>
+      stream([
+        ["stage", { stage: "CONFIRM", previous_stage: "INTERVIEW", fast_path: false, turn_index: 0 }],
+        ["token", { delta: "Draf tidak aman" }],
+        ["notice", { code: "REPLY_SANITIZED", message: "Jawaban advisory final" }],
+        ["notice", { code: "GROUNDING_UNVERIFIED", message: "Sebagian klaim belum terverifikasi" }],
+        ["suggestions", { items: [" Cek log OHS ", "", "Cek log OHS", "Lihat SOP", "Saran 3", "Saran 4", "Saran 5", "Saran 6"] }],
+        ["done", { request_id: "r1", stage: "CONFIRM", verdict_kind: null, partial: false }]
+      ])
+  });
+  const result = await provider.callApi("", { vars: { case: CASE } });
+  assert.equal(result.output, "Jawaban advisory final");
+  assert.equal(result.metadata.turns[0].rawTokens, "Draf tidak aman");
+  assert.equal(result.metadata.turns[0].sanitized, true);
+  assert.equal(result.metadata.turns[0].groundingUnverified, true);
+  assert.deepEqual(result.metadata.turns[0].suggestions, ["Cek log OHS", "Lihat SOP", "Saran 3", "Saran 4", "Saran 5"]);
+  assert.equal(result.metadata.turns[0].sawDone, true);
+});
+
+test("P1-05 multiple citations: citations menyimpan riwayat penuh, finalCitations last-write-wins (paritas UI)", () => {
+  const parsed = parseSseStream(
+    sse([
+      ["citations", { status: "matched", hits: [{ doc_id: "d1", source_filename: "a.md", doc_version: 1 }] }],
+      ["citations", { status: "matched", hits: [{ doc_id: "d2", source_filename: "b.md", doc_version: 2 }] }],
+      ["done", { stage: "CONFIRM", partial: false }]
+    ])
+  );
+  assert.equal(parsed.citations.length, 2);
+  assert.equal(parsed.finalCitations.hits[0].doc_id, "d2");
+  assert.equal(parsed.finalCitations.hits[0].doc_version, 2);
+});
+
+test("P1-05 stop pada event done pertama dan tangkap done.partial serta EOF tanpa done", () => {
+  const afterDone = parseSseStream(
+    sse([
+      ["token", { delta: "Awal" }],
+      ["done", { stage: "CONFIRM", partial: true }],
+      ["token", { delta: "HarusDiabaikan" }],
+      ["done", { stage: "VERDICT", partial: false }]
+    ])
+  );
+  assert.equal(afterDone.tokens, "Awal");
+  assert.equal(afterDone.done.stage, "CONFIRM");
+  assert.equal(afterDone.done.partial, true);
+  assert.equal(afterDone.sawDone, true);
+
+  const eofNoDone = parseSseStream(sse([["token", { delta: "Terpotong" }]]));
+  assert.equal(eofNoDone.sawDone, false);
+  assert.equal(eofNoDone.done, null);
+});
+
+test("P1-05 createSession tidak mem-pre-fill segment pada kasus missing-slot Turn 1 INTERVIEW", async () => {
+  const missingSlotCase = {
+    id: "NCX-MTT-001",
+    category: "multi_turn_triage",
+    segment: "EBIS",
+    turns: [{ user: "Menu pesanan layanan gagal dibuka sejak pagi.", expected_state: "INTERVIEW" }]
+  };
+  const { provider, api } = providerFor({
+    "POST /api/v1/sessions/s-1/messages": () =>
+      stream([
+        ["stage", { stage: "INTERVIEW", previous_stage: "INTERVIEW", fast_path: false, turn_index: 0 }],
+        ["token", { delta: "Mohon sebutkan segmen." }],
+        ["done", { request_id: "r1", stage: "INTERVIEW", verdict_kind: null, partial: false }]
+      ])
+  });
+  await provider.callApi("", { vars: { case: missingSlotCase } });
+  const createCall = api.calls.find((c) => c.path === "/api/v1/sessions");
+  assert.deepEqual(JSON.parse(createCall.init.body), {});
+});
+
+test("P1-05 JSON korup di SSE tidak menimpa sawDone/finalCitations dan tercatat di parseErrors", () => {
+  const parsed = parseSseStream(
+    'event: citations\ndata: {"status":"matched","hits":[{"doc_id":"d1","source_filename":"a.md","doc_version":2}]}\n\n' +
+      'event: citations\ndata: {corrupt_json\n\n' +
+      'event: done\ndata: {corrupt_done\n\n' +
+      'event: token\ndata: {"delta":"Masih terbaca"}\n\n' +
+      'event: done\ndata: {"stage":"CONFIRM","partial":false}\n\n'
+  );
+  assert.equal(parsed.parseErrors.length, 2);
+  assert.equal(parsed.finalCitations.hits[0].doc_id, "d1");
+  assert.equal(parsed.tokens, "Masih terbaca");
+  assert.equal(parsed.sawDone, true);
+  assert.equal(parsed.done.stage, "CONFIRM");
+});
+
+test("P1-05 fragmented SSE 1-byte chunks dengan UTF-8 multibyte dan split CRLF", async () => {
+  const payload =
+    'event: token\r\ndata: {"delta":"Halo — cek sertifikat ✅"}\r\n\r\n' +
+    'event: notice\r\ndata: {"code":"REPLY_SANITIZED","message":"Final — aman ✅"}\r\n\r\n' +
+    'event: done\r\ndata: {"stage":"CONFIRM","partial":false}\r\n\r\n';
+  const rawBytes = new TextEncoder().encode(payload);
+  const body = new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < rawBytes.length; i += 1) {
+        controller.enqueue(rawBytes.slice(i, i + 1));
+      }
+      controller.close();
+    }
+  });
+  const parsed = await parseSseStreamFromStream(body);
+  assert.equal(parsed.rawTokens, "Halo — cek sertifikat ✅");
+  assert.equal(parsed.tokens, "Final — aman ✅");
+  assert.equal(parsed.sanitized, true);
+  assert.equal(parsed.sawDone, true);
+  assert.equal(parsed.done.stage, "CONFIRM");
+});

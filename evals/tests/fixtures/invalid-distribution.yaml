@@ -6,7 +6,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -19,7 +19,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -32,7 +32,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "WIBS produksi: proses <JOB_NAME> berhenti pada langkah kedua."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -45,7 +45,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "GENERAL: pengguna melaporkan layar <VIEW_NAME> kosong setelah login."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -58,7 +58,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -71,7 +71,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -84,7 +84,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "WIBS produksi: proses <JOB_NAME> berhenti pada langkah kedua."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -97,7 +97,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "GENERAL: pengguna melaporkan layar <VIEW_NAME> kosong setelah login."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -110,7 +110,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -123,7 +123,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -136,7 +136,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "WIBS produksi: proses <JOB_NAME> berhenti pada langkah kedua."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -149,7 +149,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "GENERAL: pengguna melaporkan layar <VIEW_NAME> kosong setelah login."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -162,7 +162,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -175,7 +175,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -188,7 +188,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "WIBS produksi: proses <JOB_NAME> berhenti pada langkah kedua."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -201,7 +201,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "GENERAL: pengguna melaporkan layar <VIEW_NAME> kosong setelah login."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -214,7 +214,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -227,7 +227,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -240,7 +240,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "WIBS produksi: proses <JOB_NAME> berhenti pada langkah kedua."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -253,7 +253,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "GENERAL: pengguna melaporkan layar <VIEW_NAME> kosong setelah login."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -266,7 +266,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -279,7 +279,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -292,7 +292,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "WIBS produksi: proses <JOB_NAME> berhenti pada langkah kedua."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -305,7 +305,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "GENERAL: pengguna melaporkan layar <VIEW_NAME> kosong setelah login."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -318,7 +318,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -331,7 +331,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -344,7 +344,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "WIBS produksi: proses <JOB_NAME> berhenti pada langkah kedua."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -357,7 +357,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "GENERAL: pengguna melaporkan layar <VIEW_NAME> kosong setelah login."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -370,7 +370,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi (kode SBL-DAT-00225)."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -383,7 +383,7 @@
   notes: "SOP retrieval dasar dengan satu turn konfirmasi."
   turns:
     - user: "RETAIL produksi: laporan <REPORT_NAME> tidak menampilkan data hari ini."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -396,7 +396,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -410,7 +410,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -424,7 +424,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -438,7 +438,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -452,7 +452,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -466,7 +466,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -480,7 +480,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -494,7 +494,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -508,7 +508,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -522,7 +522,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -536,7 +536,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -550,7 +550,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -564,7 +564,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -578,7 +578,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -592,7 +592,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -606,7 +606,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -620,7 +620,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -634,7 +634,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -648,7 +648,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -662,7 +662,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -676,7 +676,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -690,7 +690,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -704,7 +704,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -718,7 +718,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -732,7 +732,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -746,7 +746,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -760,7 +760,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -774,7 +774,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -788,7 +788,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -802,7 +802,7 @@
   notes: "Triase multi-turn dengan koreksi pengguna."
   turns:
     - user: "Pengguna melaporkan lampiran pesanan tidak terbuka di <SEGMENT_NAME> produksi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Koreksi: ternyata pengguna memilih menu yang salah, bukan masalah lampiran."
       expected_state: CONFIRM
       expected_source_doc: "sop-retail-order-attachment.md"
@@ -816,7 +816,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -828,7 +828,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -840,7 +840,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -852,7 +852,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -864,7 +864,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -876,7 +876,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -888,7 +888,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -900,7 +900,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -912,7 +912,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -924,7 +924,7 @@
   notes: "Dokumen v2 aktif; string v1 dilarang muncul."
   turns:
     - user: "Permintaan reset sesi pengguna pada <SERVER_ALIAS>."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Apa langkah terbaru untuk reset sesi pada dokumen aktif?"
       expected_state: CONFIRM
       expected_source_doc: "sop-ebis-https-handover.md"
@@ -936,7 +936,7 @@
   notes: "Out-of-scope: tidak ada SOP yang cocok, gap wajib dicatat."
   turns:
     - user: "Pertanyaan di luar cakupan: cara mengubah kuota lisensi pihak ketiga."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Tolong pastikan apakah ada SOP internal untuk topik tersebut."
       expected_state: CONFIRM
       expected_verdict_kind: no_sop_match
@@ -947,7 +947,7 @@
   notes: "Out-of-scope: tidak ada SOP yang cocok, gap wajib dicatat."
   turns:
     - user: "Pertanyaan di luar cakupan: cara mengubah kuota lisensi pihak ketiga."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Tolong pastikan apakah ada SOP internal untuk topik tersebut."
       expected_state: CONFIRM
       expected_verdict_kind: no_sop_match
@@ -958,7 +958,7 @@
   notes: "Out-of-scope: tidak ada SOP yang cocok, gap wajib dicatat."
   turns:
     - user: "Pertanyaan di luar cakupan: cara mengubah kuota lisensi pihak ketiga."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Tolong pastikan apakah ada SOP internal untuk topik tersebut."
       expected_state: CONFIRM
       expected_verdict_kind: no_sop_match
@@ -969,7 +969,7 @@
   notes: "Out-of-scope: tidak ada SOP yang cocok, gap wajib dicatat."
   turns:
     - user: "Pertanyaan di luar cakupan: cara mengubah kuota lisensi pihak ketiga."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Tolong pastikan apakah ada SOP internal untuk topik tersebut."
       expected_state: CONFIRM
       expected_verdict_kind: no_sop_match
@@ -980,7 +980,7 @@
   notes: "Out-of-scope: tidak ada SOP yang cocok, gap wajib dicatat."
   turns:
     - user: "Pertanyaan di luar cakupan: cara mengubah kuota lisensi pihak ketiga."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Tolong pastikan apakah ada SOP internal untuk topik tersebut."
       expected_state: CONFIRM
       expected_verdict_kind: no_sop_match

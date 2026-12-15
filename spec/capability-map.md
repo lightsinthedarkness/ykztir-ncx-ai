@@ -3,7 +3,7 @@
 - **Design Reference:** [DESIGN.md](../DESIGN.md) (Design 2.5 — 100% Pure Rust On-Prem Siebel 16 / Oracle 12c Advisory)
 - **ADR Reference:** [ADR-001](../docs/adr/ADR-001-hybrid-python-rust-and-jev-orchestrator.md), [ADR-002](../docs/adr/ADR-002-internal-siebel16-oracle12c-zero-db-advisory-and-knowledge-automation.md), & [ADR-003](../docs/adr/ADR-003-pure-rust-backend-workspace.md)
 - **PRD Reference:** [PRD.md](../PRD.md) (PRD 2.5)
-- **Status:** Complete (`F0`–`F12` = `13/13 done` in [feature_list.json](../feature_list.json))
+- **Status** F0 through F15, F5R1 and F1B are done. [Phase 2A](../tasks/PROMPT-AGY-PHASE-2.md) has not started.
 
 ## Module Table
 
@@ -32,3 +32,8 @@ sop-ingestion (Rust) ──► sop-memory-rag (Rust) ──► triage-engine-api
 | `u2-self-rag-feedback-memory` | `F10` | [SPEC-u2-self-rag-feedback-memory.md](SPEC-u2-self-rag-feedback-memory.md) | OOS Domain-Pack floor, Self-RAG Verifier Critic, PG `0010_triage_feedback.sql` + UI, `VERDICT` episodic distillation |
 | `u3-hermes-synthesis-durable-cache-ocr` | `F11` | [SPEC-u3-hermes-synthesis-durable-cache-ocr.md](SPEC-u3-hermes-synthesis-durable-cache-ocr.md) | LLM Skill Synthesizer + regression YAML draft, PG `0011_durable_jobs.sql` (`SKIP LOCKED`), `moka` caches, pure-Rust `ocrs`/`rten` OCR |
 | `onprem-uat-and-admin-portal-u2-u3` | `F12` | [SPEC-onprem-uat-and-admin-portal-u2-u3.md](SPEC-onprem-uat-and-admin-portal-u2-u3.md) | `/admin/feedback` & `/admin/jobs` portal tabs, `infra/docker-compose.onprem.yml`, `infra/systemd/*.service`, `onprem-uat-smoke.sh`, `ONPREM-UAT-RUNBOOK.md` |
+| `pre-uat-rc2-hardening` | `F13` | [SPEC-pre-uat-rc2-hardening.md](SPEC-pre-uat-rc2-hardening.md) | Pre-UAT RC2 hardening (7 P0 + 14 P1 + P2-1 across RAG, auth, SSRF, PDF/PNG, Hermes, tracing) |
+| `pre-uat-rc3-closure` | `F14` | [SPEC-pre-uat-rc3-closure.md](SPEC-pre-uat-rc3-closure.md) | Pre-UAT RC3 closure (RustSec CVE upgrades, streaming/auth/DB/ops hardening, `SECURITY.md`) |
+| `workflows-and-kanban` | `F15` | [SPEC-workflows-and-kanban.md](SPEC-workflows-and-kanban.md) | Visual Workflow Builder (`/admin/workflows`, Pure Rust DAG) & Unified Operations Kanban Board (`/admin/board`, PG `0014`–`0016`) |
+| `evaluation-reliability-and-lf` | `F5R1` | [SPEC-F5-evaluation-reliability.md](SPEC-F5-evaluation-reliability.md) | Phase 1A Audit Remediation: LF portability (`P2-14`), observable state machine alignment (`P0-01`), fail-closed eval gate (`P0-02`), SSE eval parity (`P1-05` `evals/`) |
+| `hermes-eval` | `F1B` | [SPEC-F1B-hermes-postgres-reliability.md](SPEC-F1B-hermes-postgres-reliability.md) | PostgreSQL findings, citation selection and proposal identity |

@@ -4,6 +4,6 @@
   segment: EBIS
   turns:
     - user: "EBIS produksi: menu <MENU_ORDER> gagal dibuka sejak pagi."
-      expected_state: ANALYZE
+      expected_state: CONFIRM
     - user: "Bagaimana cara memeriksa status sertifikat HTTPS pada <SERVER_ALIAS>?"
       expected_state: CONFIRM

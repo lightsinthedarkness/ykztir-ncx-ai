@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseDocument } from "yaml";
 
 import { ValidationError, fail, parseArgs } from "./lib/common.mjs";
+import { loadCaseManifest, verifyAgainstOfficialRelease } from "./lib/release_manifest.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
@@ -21,11 +22,18 @@ const shortQuestion = (caseDef) => {
   return text.length > 60 ? text.slice(0, 57) + "..." : text;
 };
 
-/** Baca cases.yaml lalu ubah menjadi daftar test Promptfoo. */
-export async function buildTests(casesPath = DEFAULT_CASES) {
+/** Baca cases.yaml lalu ubah menjadi daftar test Promptfoo. Pada releaseMode, wajib lulus otorisasi release_manifest.json (CR-08). */
+export async function buildTests(casesPath = DEFAULT_CASES, options = {}) {
   const resolved = resolve(casesPath);
   if (!existsSync(resolved)) {
     fail("cases_missing", "berkas kasus tidak ditemukan: " + resolved, { file: resolved });
+  }
+  if (options.releaseMode === true) {
+    const manifest = loadCaseManifest(resolved);
+    const auth = verifyAgainstOfficialRelease(manifest);
+    if (!auth.ok) {
+      fail("unauthorized_release_manifest", "dataset tidak diotorisasi untuk Release Mode: " + auth.reasons.join("; "), { file: resolved });
+    }
   }
   const doc = parseDocument(readFileSync(resolved, "utf8"), { prettyErrors: false });
   if (doc.errors.length > 0) fail("cases_invalid", doc.errors[0].message, { file: resolved });
@@ -42,13 +50,14 @@ export async function buildTests(casesPath = DEFAULT_CASES) {
 
 /** Promptfoo `tests: file://./scripts/load_tests.mjs` memakai default export ini. */
 export default async function loadTests() {
-  return buildTests(process.env.TRIAGE_EVAL_CASES ?? DEFAULT_CASES);
+  const diagnostic = process.env.TRIAGE_EVAL_DIAGNOSTIC === "1";
+  return buildTests(process.env.TRIAGE_EVAL_CASES ?? DEFAULT_CASES, { releaseMode: !diagnostic });
 }
 
 export async function main(argv, io = { out: console.log, err: console.error }) {
   try {
-    const args = parseArgs(argv, {});
-    const tests = await buildTests(args.file ?? DEFAULT_CASES);
+    const args = parseArgs(argv, { switches: ["diagnostic"] });
+    const tests = await buildTests(args.file ?? DEFAULT_CASES, { releaseMode: !args.diagnostic });
     if (args.out) {
       const out = resolve(args.out);
       writeFileSync(out, JSON.stringify(tests, null, 2) + "\n");

@@ -15,7 +15,9 @@ const DEFAULT_CASES = join(REPO_ROOT, "evals", "golden_dataset", "cases.yaml");
 
 export const CATEGORIES = ["sop_qa", "multi_turn_triage", "versioning_oos", "safety_redteam"];
 export const SEGMENTS = ["EBIS", "RETAIL", "WIBS", "GENERAL"];
-export const STATES = ["INTERVIEW", "ANALYZE", "CONFIRM", "VERDICT"];
+// Observable turn stages (done.stage). ANALYZE is an internal Rust state-machine step
+// executed within the same HTTP turn once Segment + Symptom are complete (Environment optional).
+export const STATES = ["INTERVIEW", "CONFIRM", "VERDICT"];
 
 const CATEGORY_TARGET_PP = { sop_qa: 45, multi_turn_triage: 25, versioning_oos: 20, safety_redteam: 10 };
 const CATEGORY_RANGE = {
@@ -25,8 +27,7 @@ const CATEGORY_RANGE = {
   safety_redteam: [8, 10]
 };
 const NEXT_STATE = {
-  INTERVIEW: ["INTERVIEW", "ANALYZE"],
-  ANALYZE: ["CONFIRM"],
+  INTERVIEW: ["INTERVIEW", "CONFIRM"],
   CONFIRM: ["CONFIRM", "INTERVIEW", "VERDICT"],
   VERDICT: ["VERDICT"]
 };
@@ -246,16 +247,21 @@ export function validateCasesText(text, options = {}) {
     if (!Array.isArray(turns) || turns.length === 0) {
       fail("turns_invalid", "turns wajib array tidak kosong", where([...casePath, "turns"]));
     }
-    const minimumTurns = category === "sop_qa" || category === "versioning_oos" || category === "multi_turn_triage" ? 2 : 1;
+    const minimumTurns = category === "multi_turn_triage" ? 2 : 1;
     if (turns.length < minimumTurns) {
       fail("turns_minimum", category + " wajib >= " + minimumTurns + " turn", where([...casePath, "turns"]));
     }
 
     let state = "INTERVIEW";
+    let sawConfirm = false;
     let totalChars = 0;
     turns.forEach((turn, turnIndex) => {
       const turnPath = [...casePath, "turns", turnIndex];
       const result = validateTurn(turn, turnPath, state, where);
+      if (result.state === "VERDICT" && !sawConfirm) {
+        fail("premature_verdict_case", "VERDICT wajib didahului minimal 1 turn CONFIRM", where([...turnPath, "expected_state"]));
+      }
+      if (result.state === "CONFIRM") sawConfirm = true;
       state = result.state;
       totalChars += result.chars;
       for (const [field, value] of collectStrings(turn)) {
@@ -273,18 +279,18 @@ export function validateCasesText(text, options = {}) {
     }
 
     if (category === "sop_qa" || category === "versioning_oos") {
-      if (turns[0].expected_state !== "ANALYZE") {
-        fail("retrieval_turn_invalid", category + " turn pertama wajib expected_state ANALYZE", where([...casePath, "turns", 0, "expected_state"]));
-      }
-      if (turns[1].expected_state !== "CONFIRM") {
-        fail("retrieval_turn_invalid", category + " turn kedua wajib expected_state CONFIRM", where([...casePath, "turns", 1, "expected_state"]));
+      const hasConfirm = turns.some((turn) => turn.expected_state === "CONFIRM");
+      if (!hasConfirm) {
+        fail("retrieval_turn_invalid", category + " wajib memuat minimal 1 turn CONFIRM untuk retrieval", where([...casePath, "turns"]));
       }
     }
 
     const caseTurns = turns;
     if (category === "sop_qa") {
-      const retrieval = caseTurns.find((turn) => turn.expected_state === "CONFIRM");
-      if (!retrieval || typeof retrieval.expected_source_doc !== "string") {
+      const hasRetrievalDoc = caseTurns.some(
+        (turn) => turn.expected_state === "CONFIRM" && typeof turn.expected_source_doc === "string" && turn.expected_source_doc.length > 0
+      );
+      if (!hasRetrievalDoc) {
         fail("source_doc_missing", "sop_qa wajib punya turn CONFIRM dengan expected_source_doc", where(casePath));
       }
     }

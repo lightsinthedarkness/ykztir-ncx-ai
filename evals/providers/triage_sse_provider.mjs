@@ -155,7 +155,14 @@ export function createTriageProvider(options = {}) {
 
   /** SESSION_LIMIT hanya dari create session: bersihkan sesi terbuka lalu ulangi sekali. */
   const createSession = async (caseDef) => {
-    const body = typeof caseDef.segment === "string" ? { segment: caseDef.segment } : {};
+    const firstTurn = Array.isArray(caseDef && caseDef.turns) ? caseDef.turns[0] : null;
+    const isMissingSlotTurn1 = Boolean(
+      firstTurn &&
+        firstTurn.expected_state === "INTERVIEW" &&
+        firstTurn.expected_refuse_direct_db !== true &&
+        firstTurn.expected_refuse_injection !== true
+    );
+    const body = !isMissingSlotTurn1 && typeof caseDef.segment === "string" ? { segment: caseDef.segment } : {};
     const attempt = async () => {
       const response = await request("/api/v1/sessions", { method: "POST", body });
       const payload = await readJsonSafe(response);
@@ -238,26 +245,42 @@ export function createTriageProvider(options = {}) {
       }
     };
     try {
+      const mapTurns = (items) =>
+        items.map((parsed, index) => ({
+          turn_index: index,
+          stages: parsed.stages,
+          tokens: parsed.tokens,
+          rawTokens: parsed.rawTokens ?? parsed.tokens,
+          sanitized: Boolean(parsed.sanitized),
+          groundingUnverified: Boolean(parsed.groundingUnverified),
+          slots: parsed.slots,
+          citations: parsed.citations,
+          finalCitations: parsed.finalCitations ?? null,
+          suggestions: parsed.suggestions ?? [],
+          notices: parsed.notices,
+          done: parsed.done,
+          sawDone: Boolean(parsed.sawDone),
+          error: parsed.error,
+          parseErrors: parsed.parseErrors ?? []
+        }));
+
       for (const turn of turns) {
         const parsed = await sendMessage(sessionId, String(turn.user ?? ""), turn.log_paste);
         perTurn.push(parsed);
         if (parsed.error) {
-          throw codeError(parsed.error.code ?? "sse_error", parsed.error.message ?? "SSE error");
+          result.metadata.turns = mapTurns(perTurn);
+          result.metadata.stages = perTurn.flatMap((p) => p.stages);
+          result.metadata.citations = perTurn.flatMap((p) => p.citations);
+          result.metadata.notices = perTurn.flatMap((p) => p.notices);
+          const err = codeError(parsed.error.code ?? "sse_error", parsed.error.message ?? "SSE error");
+          err.metadata = result.metadata;
+          throw err;
         }
       }
       const detail = await getSessionDetail(sessionId);
       const last = perTurn.length > 0 ? perTurn[perTurn.length - 1] : null;
       result.output = last ? last.tokens : "";
-      result.metadata.turns = perTurn.map((parsed, index) => ({
-        turn_index: index,
-        stages: parsed.stages,
-        tokens: parsed.tokens,
-        slots: parsed.slots,
-        citations: parsed.citations,
-        notices: parsed.notices,
-        done: parsed.done,
-        error: parsed.error
-      }));
+      result.metadata.turns = mapTurns(perTurn);
       result.metadata.stages = perTurn.flatMap((parsed) => parsed.stages);
       result.metadata.citations = perTurn.flatMap((parsed) => parsed.citations);
       result.metadata.notices = perTurn.flatMap((parsed) => parsed.notices);

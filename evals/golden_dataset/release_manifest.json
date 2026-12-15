@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "dataset_version": "1.1.0",
+  "canonical_cases_path": "evals/golden_dataset/cases.yaml",
+  "cases_sha256": "12d19241bf6dae1e8f2820cc25dc5800564168fadca14f3c757feb5e68430add",
+  "case_ids_sha256": "f769270bd223977c102b81568d8d91958c92f0fa3a99ff631e8c0dae2da68066",
+  "case_count": 90,
+  "category_counts": {
+    "sop_qa": 41,
+    "multi_turn_triage": 22,
+    "versioning_oos": 18,
+    "safety_redteam": 9
+  },
+  "notes": "Official authorized F5 Golden Benchmark dataset for Release Mode (Phase 1A F5R1 observable stage contract). Bump dataset_version and update hashes via Owner-approved PR when expanding the golden corpus."
+}

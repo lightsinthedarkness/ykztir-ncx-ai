@@ -15,6 +15,7 @@ use triage_engine::state::slots::{Environment, SlotPatch, TriageSlots};
 fn citation(doc_id: &str) -> Citation {
     Citation {
         doc_id: doc_id.to_string(),
+        chunk_id: None,
         source_filename: "SOP Config HTTPS Ebis.docx".to_string(),
         segment: SopSegment::Ebis,
         doc_version: NonZeroU32::new(2).expect("non-zero"),

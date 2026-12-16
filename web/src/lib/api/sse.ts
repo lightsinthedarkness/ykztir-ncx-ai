@@ -92,6 +92,15 @@ export async function streamMessage(
       }
       if (chunk.done) {
         buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+        let eofSep = buffer.indexOf("\n\n");
+        while (eofSep >= 0) {
+          const rawEvent = buffer.slice(0, eofSep);
+          buffer = buffer.slice(eofSep + 2);
+          if (dispatchEvent(rawEvent, handlers)) {
+            return { sawDone: true };
+          }
+          eofSep = buffer.indexOf("\n\n");
+        }
         if (buffer.trim().length === 0) {
           return { sawDone: false };
         }

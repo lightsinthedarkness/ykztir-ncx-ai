@@ -7,7 +7,10 @@
 //! rather than full claim-level grounding against raw chunk text (deferred to Phase 2).
 
 use chrono::{DateTime, Utc};
-use sop_core::{scrub_secrets, SopSegment};
+use sop_core::{
+    scrub_secrets, visible_slice_and_hash, EvidenceRecord, EvidenceStage, EvidenceTruncationReason,
+    SopSegment,
+};
 use sqlx::{PgPool, Row};
 use triage_engine::db::map_db_error;
 use triage_engine::TriageError;
@@ -15,6 +18,92 @@ use uuid::Uuid;
 
 use crate::sampler::TraceCandidate;
 use crate::source::TraceSource;
+
+pub const MAX_HERMES_EXCERPT_CHARS: usize = 2_000;
+
+/// Builds `EvidenceStage::JudgeEvidence` records when Hermes reads a scrubbed session excerpt
+/// and its persisted JSONB citations payload (backward-compatible with both legacy JSONB array
+/// / 7-field hits and Phase 2B.1 `{status, hits, gap, evidence_trail}` payloads).
+pub fn build_judge_evidence_from_citations(
+    citations_json: &serde_json::Value,
+    raw_excerpt: &str,
+    max_excerpt_chars: usize,
+) -> Vec<EvidenceRecord> {
+    let audit = visible_slice_and_hash(raw_excerpt, max_excerpt_chars);
+    let hits: &[serde_json::Value] = if let Some(arr) = citations_json.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = citations_json
+        .get("hits")
+        .and_then(serde_json::Value::as_array)
+    {
+        arr.as_slice()
+    } else {
+        &[]
+    };
+    let mut records = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let Some(obj) = hit.as_object() else {
+            continue;
+        };
+        let doc_id = obj
+            .get("doc_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let doc_version_u32 = obj
+            .get("doc_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .and_then(std::num::NonZeroU32::new)
+            .unwrap_or(std::num::NonZeroU32::MIN);
+        let chunk_id = obj
+            .get("chunk_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let content_sha256 = obj
+            .get("content_sha256")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| audit.content_sha256.clone());
+        let source_filename = scrub_secrets(
+            obj.get("source_filename")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        );
+        let section_heading = scrub_secrets(
+            obj.get("section_heading")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+        );
+        let hit_truncated = obj
+            .get("truncated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let truncated = audit.truncated || hit_truncated;
+        records.push(EvidenceRecord {
+            stage: EvidenceStage::JudgeEvidence,
+            doc_id,
+            doc_version: doc_version_u32,
+            chunk_id,
+            content_sha256,
+            source_filename,
+            section_heading,
+            source_span: None,
+            visible_span: Some(audit.visible_span),
+            visible_evidence_sha256: Some(audit.visible_evidence_sha256.clone()),
+            truncated,
+            truncation_reason: if truncated {
+                Some(EvidenceTruncationReason::HermesExcerptCap)
+            } else {
+                None
+            },
+            exclusion_reason: None,
+        });
+    }
+    records
+}
 
 pub const DEFAULT_IDLE_CUTOFF_SECS: i64 = 900;
 
@@ -138,6 +227,11 @@ impl TraceSource for PostgresTraceSource {
                                 || ' | ' || dedup.source_filename
                                 || ' | v' || dedup.doc_version_label
                                 || CASE
+                                    WHEN dedup.chunk_id <> '' THEN
+                                        ' | chunk=' || left(dedup.chunk_id, 64)
+                                    ELSE ''
+                                END
+                                || CASE
                                     WHEN dedup.section_heading <> '' THEN
                                         ' | ' || left(dedup.section_heading, 120)
                                     ELSE ''
@@ -145,6 +239,15 @@ impl TraceSource for PostgresTraceSource {
                                 || CASE
                                     WHEN dedup.sha_prefix <> '' THEN
                                         ' | sha256=' || dedup.sha_prefix
+                                    ELSE ''
+                                END
+                                || CASE
+                                    WHEN dedup.visible_sha_prefix <> '' THEN
+                                        ' | visible_sha256=' || dedup.visible_sha_prefix
+                                    ELSE ''
+                                END
+                                || CASE
+                                    WHEN dedup.hit_truncated THEN ' | truncated=true'
                                     ELSE ''
                                 END AS ref_line
                             FROM (
@@ -157,8 +260,14 @@ impl TraceSource for PostgresTraceSource {
                                             THEN btrim(elem->>'doc_version')::BIGINT
                                         ELSE 0::BIGINT
                                     END AS doc_version_num,
+                                    COALESCE(btrim(elem->>'chunk_id'), '') AS chunk_id,
                                     COALESCE(btrim(elem->>'section_heading'), '') AS section_heading,
                                     left(COALESCE(btrim(elem->>'content_sha256'), ''), 12) AS sha_prefix,
+                                    left(COALESCE(btrim(elem->>'visible_evidence_sha256'), ''), 12) AS visible_sha_prefix,
+                                    CASE
+                                        WHEN lower(COALESCE(btrim(elem->>'truncated'), '')) = 'true' THEN TRUE
+                                        ELSE FALSE
+                                    END AS hit_truncated,
                                     MAX(mc.turn_index) AS latest_turn,
                                     MAX(mc.created_at) AS latest_created_at
                                 FROM triage_messages mc
@@ -173,7 +282,7 @@ impl TraceSource for PostgresTraceSource {
                                 WHERE mc.session_id = s.session_id
                                   AND mc.citations IS NOT NULL
                                   AND jsonb_typeof(elem) = 'object'
-                                GROUP BY 1, 2, 3, 4, 5, 6
+                                GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
                             ) dedup
                             ORDER BY dedup.latest_turn DESC,
                                      dedup.latest_created_at DESC,
@@ -189,7 +298,15 @@ impl TraceSource for PostgresTraceSource {
                         WHEN s.session_digest IS NOT NULL AND length(s.session_digest::text) > 2 THEN
                             E'\\n[SESSION_DIGEST]\\n' || left(s.session_digest::text, 400)
                         ELSE ''
-                    END AS transcript_excerpt
+                    END AS transcript_excerpt,
+                    COALESCE((
+                        SELECT mc.citations
+                        FROM triage_messages mc
+                        WHERE mc.session_id = s.session_id
+                          AND mc.citations IS NOT NULL
+                        ORDER BY mc.turn_index DESC, mc.created_at DESC
+                        LIMIT 1
+                    ), '[]'::jsonb) AS latest_citations
              FROM triage_sessions s
              WHERE s.created_at >= $1
                AND s.created_at <= $2
@@ -234,6 +351,22 @@ impl TraceSource for PostgresTraceSource {
             let excerpt: String = row
                 .try_get("transcript_excerpt")
                 .map_err(|e| map_db_error("read transcript_excerpt", e))?;
+            let latest_citations: serde_json::Value = row
+                .try_get("latest_citations")
+                .unwrap_or_else(|_| serde_json::json!([]));
+            let scrubbed_excerpt = scrub_secrets(&excerpt);
+            // H7: Record JudgeEvidence metadata & hash at actual scrubbed excerpt read time.
+            let judge_evidence = build_judge_evidence_from_citations(
+                &latest_citations,
+                &scrubbed_excerpt,
+                MAX_HERMES_EXCERPT_CHARS,
+            );
+            tracing::debug!(
+                session_id = %session_id,
+                judge_evidence_count = judge_evidence.len(),
+                truncated_count = judge_evidence.iter().filter(|r| r.truncated).count(),
+                "recorded hermes judge_evidence for sampled trace candidate"
+            );
 
             out.push(TraceCandidate {
                 session_id,
@@ -243,7 +376,7 @@ impl TraceSource for PostgresTraceSource {
                 had_refusal,
                 had_post_confirm_correction,
                 message_count: usize::try_from(message_count_i64.max(0)).unwrap_or(0),
-                transcript_excerpt: scrub_secrets(&excerpt),
+                transcript_excerpt: scrubbed_excerpt,
                 created_at,
             });
         }

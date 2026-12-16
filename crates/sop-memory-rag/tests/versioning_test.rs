@@ -326,6 +326,7 @@ fn make_ingest(
             asset_ids: vec![],
             asset_captions: vec![],
             content_sha256: sop_core::sha256_text(text),
+            source_span: None,
         })
         .collect();
     IngestResult {

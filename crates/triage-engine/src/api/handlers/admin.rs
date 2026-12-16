@@ -465,6 +465,30 @@ pub async fn review_asset(
         state.assets.get(&asset_id).await?.ok_or_else(|| {
             TriageError::new(TriageErrorCode::AssetNotFound, "asset does not exist")
         })?;
+    if outcome == ReviewOutcome::Applied
+        && decision == ReviewDecision::Approve
+        && !stored.caption.trim().is_empty()
+    {
+        if let Ok(ver_u32) = u32::try_from(stored.doc_version) {
+            if let Some(doc_ver) = std::num::NonZeroU32::new(ver_u32) {
+                state
+                    .vector_store
+                    .reindex_approved_asset_caption(
+                        &stored.doc_id,
+                        doc_ver,
+                        &stored.asset_id,
+                        &stored.caption,
+                    )
+                    .await
+                    .map_err(|err| {
+                        TriageError::new(
+                            TriageErrorCode::Internal,
+                            format!("failed to reindex approved asset caption: {}", err.message),
+                        )
+                    })?;
+            }
+        }
+    }
     Ok(Json(ReviewAssetResponse {
         asset_id,
         review_status: review_status_label(stored.review_status).to_string(),
@@ -580,6 +604,35 @@ pub async fn bulk_review_assets(
                 applied += 1;
                 if applied_sample.len() < MAX_AUDIT_BULK_ASSET_IDS {
                     applied_sample.push(asset_id.clone());
+                }
+                if decision == ReviewDecision::Approve {
+                    if let Ok(Some(stored)) = state.assets.get(asset_id).await {
+                        if !stored.caption.trim().is_empty() {
+                            if let Ok(ver_u32) = u32::try_from(stored.doc_version) {
+                                if let Some(doc_ver) = std::num::NonZeroU32::new(ver_u32) {
+                                    if let Err(err) = state
+                                        .vector_store
+                                        .reindex_approved_asset_caption(
+                                            &stored.doc_id,
+                                            doc_ver,
+                                            &stored.asset_id,
+                                            &stored.caption,
+                                        )
+                                        .await
+                                    {
+                                        loop_error = Some(TriageError::new(
+                                            TriageErrorCode::Internal,
+                                            format!(
+                                                "failed to reindex approved asset caption: {}",
+                                                err.message
+                                            ),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Ok(ReviewOutcome::Unchanged) => unchanged += 1,

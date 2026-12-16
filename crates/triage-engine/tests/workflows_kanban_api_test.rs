@@ -2958,6 +2958,7 @@ async fn kanban_investigate_creates_ai_comment_enforces_xml_and_handles_outage()
         asset_captions: Vec::new(),
         score: 0.91,
         score_kind: ScoreKind::Rrf,
+        source_span: None,
     };
 
     // 1. Happy path with LLM: XML framing verified, description appendix AND ai comment created
@@ -3128,6 +3129,7 @@ async fn kanban_investigate_creates_ai_comment_enforces_xml_and_handles_outage()
                 asset_captions: Vec::new(),
                 score: 0.88,
                 score_kind: ScoreKind::Rrf,
+                source_span: None,
             },
         ])),
     );

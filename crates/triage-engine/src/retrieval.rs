@@ -12,8 +12,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use sop_core::SourceType;
-use sop_core::{scrub_secrets, sha256_text, SopSegment};
+use sop_core::{
+    scrub_secrets, sha256_text, visible_slice_and_hash, EvidenceRecord, EvidenceStage,
+    EvidenceTruncationReason, SopSegment, SourceType, TurnEvidenceTrail, UnicodeScalarSpan,
+};
 use sop_memory_rag::{
     MatchStatus, RetrievedChunk, SearchRequest, SearchResponse, SimilarDocCandidate,
     SopMemoryError, SopMemoryErrorCode, SopRetriever,
@@ -52,6 +54,8 @@ pub struct TurnRetrieval {
     /// Scrubbed chunk text ready for the model prompt (doc id, chunk id and hash kept).
     pub prompt_chunks: Vec<PromptChunk>,
     pub recorded_gap: Option<RecordedGap>,
+    /// Phase 2B.1 metadata-only evidence trail (populated with `retrieved_chunks` and `selected_chunks`).
+    pub evidence_trail: TurnEvidenceTrail,
 }
 
 impl TurnRetrieval {
@@ -119,6 +123,7 @@ pub struct RetrievalService {
     retriever: Arc<dyn SopRetriever>,
     assets: Arc<dyn AssetRepository>,
     gaps: Arc<dyn GapRepository>,
+    expand_adjacent_chunks: bool,
 }
 
 impl RetrievalService {
@@ -127,11 +132,20 @@ impl RetrievalService {
         assets: Arc<dyn AssetRepository>,
         gaps: Arc<dyn GapRepository>,
     ) -> Self {
+        let expand_adjacent_chunks = std::env::var("TRIAGE_EXPAND_ADJACENT_CHUNKS")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
         Self {
             retriever,
             assets,
             gaps,
+            expand_adjacent_chunks,
         }
+    }
+
+    pub fn with_expand_adjacent_chunks(mut self, enabled: bool) -> Self {
+        self.expand_adjacent_chunks = enabled;
+        self
     }
 
     /// One triage turn: query with the caller's role, filter assets, and record a gap on a miss.
@@ -167,15 +181,16 @@ impl RetrievalService {
         request.include_inactive = include_inactive;
         request.top_k = top_k.clamp(MIN_TOP_K, MAX_TOP_K);
 
-        let response = self
-            .retriever
-            .search(request)
-            .await
-            .map_err(|err| map_memory_error(&err))?;
+        let response = if self.expand_adjacent_chunks {
+            self.retriever.search_expanded(request).await
+        } else {
+            self.retriever.search(request).await
+        }
+        .map_err(|err| map_memory_error(&err))?;
 
         match response.status {
             MatchStatus::Matched => {
-                let (citations, prompt_chunks) =
+                let (citations, prompt_chunks, evidence_trail) =
                     self.citations_for(principal, response.hits).await?;
                 if citations.is_empty() {
                     // Every hit lost its evidence (no approved assets / invalid payload):
@@ -187,6 +202,7 @@ impl RetrievalService {
                     citations,
                     prompt_chunks,
                     recorded_gap: None,
+                    evidence_trail,
                 })
             }
             MatchStatus::NoSopMatch => self.record_gap(segment, &scrubbed, session_id, now).await,
@@ -197,13 +213,33 @@ impl RetrievalService {
         &self,
         principal: &Principal,
         hits: Vec<RetrievedChunk>,
-    ) -> Result<(Vec<Citation>, Vec<PromptChunk>), TriageError> {
+    ) -> Result<(Vec<Citation>, Vec<PromptChunk>, TurnEvidenceTrail), TriageError> {
         let role = principal.role.as_str().to_string();
         let mut citations = Vec::new();
         let mut prompt_chunks = Vec::new();
+        let mut trail = TurnEvidenceTrail::default();
         // Several hits usually share one document version: its approved set is fetched once.
         let mut approved_cache: HashMap<(String, i32), BTreeSet<String>> = HashMap::new();
         for hit in hits {
+            let raw_scrubbed = scrub_secrets(&hit.content);
+            let raw_span = UnicodeScalarSpan::full_of(&raw_scrubbed);
+            let raw_visible_sha = sha256_text(&raw_scrubbed);
+            trail.retrieved_chunks.push(EvidenceRecord {
+                stage: EvidenceStage::RetrievedChunks,
+                doc_id: hit.doc_id.clone(),
+                doc_version: hit.doc_version,
+                chunk_id: hit.chunk_id.clone(),
+                content_sha256: hit.content_sha256.clone(),
+                source_filename: scrub_secrets(&hit.source_filename),
+                section_heading: scrub_secrets(&hit.section_heading),
+                source_span: hit.source_span,
+                visible_span: Some(raw_span),
+                visible_evidence_sha256: Some(raw_visible_sha),
+                truncated: false,
+                truncation_reason: None,
+                exclusion_reason: None,
+            });
+
             let version = i32::try_from(hit.doc_version.get()).map_err(|_| {
                 TriageError::new(
                     TriageErrorCode::InvalidArgument,
@@ -237,11 +273,33 @@ impl RetrievalService {
                     }
                 }
             }
+            let is_placeholder_only = sop_core::is_image_only_placeholder(&hit.content);
+            if is_placeholder_only && approved_captions.is_empty() && !hit.asset_ids.is_empty() {
+                trail.selected_chunks.push(EvidenceRecord {
+                    stage: EvidenceStage::SelectedChunks,
+                    doc_id: hit.doc_id,
+                    doc_version: hit.doc_version,
+                    chunk_id,
+                    content_sha256: hit.content_sha256,
+                    source_filename: scrub_secrets(&hit.source_filename),
+                    section_heading: scrub_secrets(&hit.section_heading),
+                    source_span: hit.source_span,
+                    visible_span: None,
+                    visible_evidence_sha256: None,
+                    truncated: false,
+                    truncation_reason: None,
+                    exclusion_reason: Some(
+                        sop_core::EvidenceExclusionReason::UnapprovedAssetPlaceholder,
+                    ),
+                });
+                continue;
+            }
             let combined_content = if approved_captions.is_empty() {
                 hit.content
             } else {
                 format!("{}\n{}", hit.content, approved_captions.join("\n"))
             };
+            let slice_audit = visible_slice_and_hash(&combined_content, MAX_PROMPT_CHUNK_CHARS);
             let chunk_text = prompt_content(&combined_content);
             let asset_ids = hit
                 .asset_ids
@@ -250,6 +308,7 @@ impl RetrievalService {
                 .collect();
             let citation = Citation {
                 doc_id: hit.doc_id,
+                chunk_id: Some(chunk_id.clone()),
                 source_filename: hit.source_filename,
                 segment: hit.segment,
                 doc_version: hit.doc_version,
@@ -258,6 +317,25 @@ impl RetrievalService {
                 asset_ids,
             };
             citation.validate()?;
+            trail.selected_chunks.push(EvidenceRecord {
+                stage: EvidenceStage::SelectedChunks,
+                doc_id: citation.doc_id.clone(),
+                doc_version: citation.doc_version,
+                chunk_id: chunk_id.clone(),
+                content_sha256: citation.content_sha256.clone(),
+                source_filename: scrub_secrets(&citation.source_filename),
+                section_heading: scrub_secrets(&citation.section_heading),
+                source_span: hit.source_span,
+                visible_span: Some(slice_audit.visible_span),
+                visible_evidence_sha256: Some(slice_audit.visible_evidence_sha256),
+                truncated: slice_audit.truncated,
+                truncation_reason: if slice_audit.truncated {
+                    Some(EvidenceTruncationReason::RetrievalCap)
+                } else {
+                    None
+                },
+                exclusion_reason: None,
+            });
             prompt_chunks.push(PromptChunk {
                 doc_id: citation.doc_id.clone(),
                 chunk_id,
@@ -267,7 +345,7 @@ impl RetrievalService {
             });
             citations.push(citation);
         }
-        Ok((citations, prompt_chunks))
+        Ok((citations, prompt_chunks, trail))
     }
 
     async fn record_gap(
@@ -298,6 +376,7 @@ impl RetrievalService {
                 segment: gap.segment,
                 occurrence_count: gap.occurrence_count,
             }),
+            evidence_trail: TurnEvidenceTrail::default(),
         })
     }
 

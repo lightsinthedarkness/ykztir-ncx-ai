@@ -1,6 +1,6 @@
 use sop_core::{
     scrub_secrets, sha256_text, BlockType, ExtractedAsset, ParsedBlock, ParsedDocument, SopChunk,
-    SopMetadata,
+    SopMetadata, UnicodeScalarSpan,
 };
 
 #[derive(Debug, Clone)]
@@ -35,11 +35,21 @@ fn looks_like_code_or_cli(text: &str) -> bool {
             "systemctl ",
             "srvrmgr",
             "opmnctl",
+            "sqlplus",
+            "tnsping",
+            "lsnrctl",
+            "openssl ",
+            "ps -ef",
+            "grep ",
+            "tail ",
             "export ",
             "curl ",
             "sudo ",
             "#!/",
             "select ",
+            "with ",
+            "begin",
+            "exec ",
             "alter ",
             "create ",
             "update ",
@@ -125,6 +135,35 @@ fn split_prose_by_chars(text: &str, max_chars: usize, overlap_chars: usize) -> V
     }
 
     parts
+}
+
+/// Extracts whole trailing lines fitting within `max_chars` Unicode scalars so post-atomic
+/// overlap preserves prerequisite/tail lines without slicing CLI commands or table rows mid-line.
+fn tail_lines_within(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.trim().is_empty() {
+        return String::new();
+    }
+    let mut picked: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    for line in text.lines().rev() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let len = t.chars().count();
+        let added = if picked.is_empty() { len } else { len + 1 };
+        if total + added > max_chars {
+            if picked.is_empty() {
+                // Single trailing line exceeds max_chars: fall back to clean char tail.
+                return tail_chars(t, max_chars);
+            }
+            break;
+        }
+        picked.push(t);
+        total += added;
+    }
+    picked.reverse();
+    picked.join("\n")
 }
 
 fn split_table_by_newlines(text: &str, max_atomic_chars: usize) -> Vec<String> {
@@ -235,6 +274,7 @@ impl CommandSafeChunker {
         let mut cur_section_heading = String::new();
         let mut cur_has_code = false;
         let mut cur_has_atomic = false;
+        let mut cur_is_heading_only = false;
 
         let flush_current = |drafts: &mut Vec<DraftChunk>,
                              cur_text: &mut String,
@@ -293,13 +333,58 @@ impl CommandSafeChunker {
             }
 
             if is_atomic {
-                // Flush prose before an atomic block if combining would exceed max_chars.
+                // Flush prose before an atomic block if combining would exceed max_chars,
+                // EXCEPT when the accumulator only holds a heading and heading + atomic fits
+                // within `max_atomic_chars` (prevents orphan heading-only chunks — F1-04).
                 let needed = if cur_text.is_empty() {
                     bchars
                 } else {
                     bchars + 2
                 };
-                if !cur_text.is_empty() && cur_chars + needed > self.cfg.max_chars {
+                let keep_heading_attached =
+                    cur_is_heading_only && cur_chars + needed <= self.cfg.max_atomic_chars;
+
+                // M1: When the accumulator holds only a heading and heading + atomic exceeds
+                // `max_atomic_chars`, retain the heading on the first bounded split chunk instead
+                // of flushing an orphan heading-only chunk.
+                if cur_is_heading_only && cur_chars + needed > self.cfg.max_atomic_chars {
+                    let heading_prefix = cur_text.trim().to_string();
+                    let heading_start = cur_start_block.unwrap_or(block.block_index);
+                    cur_text.clear();
+                    cur_chars = 0;
+                    cur_start_block = None;
+                    cur_has_code = false;
+                    cur_has_atomic = false;
+                    cur_is_heading_only = false;
+
+                    let combined_atomic = format!("{heading_prefix}\n\n{trimmed}");
+                    let parts = if btype == BlockType::Table {
+                        split_table_by_newlines(&combined_atomic, self.cfg.max_atomic_chars)
+                    } else {
+                        split_atomic_by_newlines(&combined_atomic, self.cfg.max_atomic_chars)
+                    };
+                    for (idx, part) in parts.into_iter().enumerate() {
+                        drafts.push(DraftChunk {
+                            start_block: if idx == 0 {
+                                heading_start
+                            } else {
+                                block.block_index
+                            },
+                            end_block: block.block_index,
+                            section_path: block.section_path.clone(),
+                            section_heading: block.section_heading.clone(),
+                            content: part,
+                            has_code_or_cli: btype == BlockType::CodeCli,
+                            oversized_atomic_split: true,
+                        });
+                    }
+                    continue;
+                }
+
+                if !cur_text.is_empty()
+                    && cur_chars + needed > self.cfg.max_chars
+                    && !keep_heading_attached
+                {
                     flush_current(
                         &mut drafts,
                         &mut cur_text,
@@ -358,6 +443,7 @@ impl CommandSafeChunker {
                 cur_chars += bchars;
                 cur_end_block = block.block_index;
                 cur_has_atomic = true;
+                cur_is_heading_only = false;
                 if btype == BlockType::CodeCli {
                     cur_has_code = true;
                 }
@@ -380,8 +466,12 @@ impl CommandSafeChunker {
 
             // Non-atomic prose/heading block.
             if bchars > self.cfg.max_chars {
-                let prev_overlap = if !cur_has_atomic && !cur_text.is_empty() {
-                    let ov = tail_chars(&cur_text, self.cfg.overlap_chars);
+                let prev_overlap = if !cur_text.is_empty() {
+                    let ov = if cur_has_atomic {
+                        tail_lines_within(&cur_text, self.cfg.overlap_chars)
+                    } else {
+                        tail_chars(&cur_text, self.cfg.overlap_chars)
+                    };
                     flush_current(
                         &mut drafts,
                         &mut cur_text,
@@ -395,17 +485,6 @@ impl CommandSafeChunker {
                     );
                     ov
                 } else {
-                    flush_current(
-                        &mut drafts,
-                        &mut cur_text,
-                        &mut cur_chars,
-                        &mut cur_start_block,
-                        cur_end_block,
-                        &cur_section_path,
-                        &cur_section_heading,
-                        &mut cur_has_code,
-                        &mut cur_has_atomic,
-                    );
                     String::new()
                 };
 
@@ -436,10 +515,10 @@ impl CommandSafeChunker {
                 bchars + 2
             };
             if !cur_text.is_empty() && cur_chars + needed > self.cfg.max_chars {
-                let ov = if !cur_has_atomic {
-                    tail_chars(&cur_text, self.cfg.overlap_chars)
+                let ov = if cur_has_atomic {
+                    tail_lines_within(&cur_text, self.cfg.overlap_chars)
                 } else {
-                    String::new()
+                    tail_chars(&cur_text, self.cfg.overlap_chars)
                 };
                 flush_current(
                     &mut drafts,
@@ -462,6 +541,9 @@ impl CommandSafeChunker {
                 cur_start_block = Some(block.block_index);
                 cur_section_path = block.section_path.clone();
                 cur_section_heading = block.section_heading.clone();
+                cur_is_heading_only = btype == BlockType::Heading;
+            } else if btype != BlockType::Heading {
+                cur_is_heading_only = false;
             }
             if !cur_text.is_empty() {
                 cur_text.push_str("\n\n");
@@ -492,7 +574,7 @@ impl CommandSafeChunker {
             } else {
                 scrub_secrets(&first.section_heading)
             };
-            let content = format!("[Image-backed SOP document: {heading}]");
+            let content = sop_core::format_image_only_placeholder(&heading);
             drafts.push(DraftChunk {
                 start_block: 0,
                 end_block: 0,
@@ -531,15 +613,53 @@ impl CommandSafeChunker {
                     .unwrap_or(0);
 
                 linked_ids[target_idx].push(asset.asset_id.clone());
-                linked_captions[target_idx].push(scrub_secrets(&asset.caption));
+                // H10: Only Approved asset captions may enter chunk captions / lexical index;
+                // PendingReview and Rejected captions stay empty until approved & reindexed.
+                if asset.review_status == sop_core::AssetReviewStatus::Approved {
+                    linked_captions[target_idx].push(scrub_secrets(&asset.caption));
+                } else {
+                    linked_captions[target_idx].push(String::new());
+                }
             }
         }
 
+        // M1: Map each chunk's `source_span` against the canonical normalized source text built
+        // from parsed blocks (preserving `\n\n` separators and never double-counting overlap).
+        // Emit `None` when a chunk cannot be reproduced verbatim as a contiguous slice.
+        let canonical_source: String = doc
+            .blocks
+            .iter()
+            .map(|b| scrub_secrets(b.text.trim()))
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let total_source_chars = canonical_source.chars().count();
+        let mut search_from_byte = 0usize;
         drafts
             .into_iter()
             .enumerate()
             .map(|(chunk_index, d)| {
                 let content_sha256 = sha256_text(&d.content);
+                let source_span = if d.content.is_empty() || canonical_source.is_empty() {
+                    None
+                } else {
+                    let found_byte = canonical_source[search_from_byte..]
+                        .find(&d.content)
+                        .map(|rel| search_from_byte + rel);
+                    found_byte.and_then(|start_byte| {
+                        let start_char = canonical_source[..start_byte].chars().count();
+                        let len_chars = d.content.chars().count();
+                        let end_char = start_char.saturating_add(len_chars);
+                        // Advance search cursor by at least 1 char so repeated headers map to
+                        // their subsequent occurrence rather than re-matching the first one.
+                        search_from_byte = canonical_source[start_byte..]
+                            .chars()
+                            .next()
+                            .map(|ch| start_byte + ch.len_utf8())
+                            .unwrap_or(canonical_source.len());
+                        UnicodeScalarSpan::new(start_char, end_char, total_source_chars)
+                    })
+                };
                 SopChunk {
                     chunk_id: format!(
                         "{}:v{}:{chunk_index}",
@@ -564,6 +684,7 @@ impl CommandSafeChunker {
                     asset_ids: std::mem::take(&mut linked_ids[chunk_index]),
                     asset_captions: std::mem::take(&mut linked_captions[chunk_index]),
                     content_sha256,
+                    source_span,
                 }
             })
             .collect()
@@ -601,5 +722,314 @@ mod slice2_chunker_tests {
             "should not cut mid-word: {tail}"
         );
         assert!(tail.ends_with("validasi status"));
+    }
+
+    #[test]
+    fn h10_and_m1_post_atomic_overlap_source_span_roundtrip_and_pending_caption_gate() {
+        use sop_core::{
+            AssetReviewStatus, CaptionStatus, ExtractedAsset, SopMetadata, SopSegment, SourceType,
+        };
+        use std::num::NonZeroU32;
+
+        let meta = SopMetadata {
+            doc_id: "ebis-chunk-test".to_string(),
+            source_filename: "sop.md".to_string(),
+            source_file_sha256: "a".repeat(64),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            doc_version: NonZeroU32::new(1).expect("nz"),
+            is_active: true,
+            valid_from: chrono::Utc::now(),
+            valid_until: None,
+            role_acl: vec!["user_kantor".to_string()],
+        };
+        let blocks = vec![
+            ParsedBlock {
+                block_index: 0,
+                block_type: BlockType::CodeCli,
+                section_path: vec!["Prosedur".to_string()],
+                section_heading: "Prosedur".to_string(),
+                text: "```bash\nkeytool -list -keystore ks.jks\n# PRASYARAT_WAJIB_CAB_TAIL\n```"
+                    .to_string(),
+            },
+            ParsedBlock {
+                block_index: 1,
+                block_type: BlockType::Paragraph,
+                section_path: vec!["Prosedur".to_string()],
+                section_heading: "Prosedur".to_string(),
+                text: "🔐 ".to_string()
+                    + &"Langkah verifikasi lanjutan pasca perintah. ".repeat(12),
+            },
+        ];
+        let assets = vec![
+            ExtractedAsset {
+                asset_id: "a-pending".to_string(),
+                doc_id: meta.doc_id.clone(),
+                doc_version: meta.doc_version,
+                filename: "pending.png".to_string(),
+                mime_type: "image/png".to_string(),
+                storage_uri: "assets/pending.png".to_string(),
+                caption: "PENDING_UNIQUE_ORA_99999".to_string(),
+                caption_status: CaptionStatus::Ok,
+                review_status: AssetReviewStatus::PendingReview,
+                section_path: vec!["Prosedur".to_string()],
+                section_heading: "Prosedur".to_string(),
+                block_index: 0,
+                order_index: 0,
+            },
+            ExtractedAsset {
+                asset_id: "a-approved".to_string(),
+                doc_id: meta.doc_id.clone(),
+                doc_version: meta.doc_version,
+                filename: "approved.png".to_string(),
+                mime_type: "image/png".to_string(),
+                storage_uri: "assets/approved.png".to_string(),
+                caption: "APPROVED_UNIQUE_CAPTION".to_string(),
+                caption_status: CaptionStatus::Ok,
+                review_status: AssetReviewStatus::Approved,
+                section_path: vec!["Prosedur".to_string()],
+                section_heading: "Prosedur".to_string(),
+                block_index: 0,
+                order_index: 1,
+            },
+        ];
+        let chunker = CommandSafeChunker::new(ChunkerConfig {
+            max_chars: 180,
+            overlap_chars: 60,
+            max_atomic_chars: 4_800,
+        });
+        let doc = ParsedDocument {
+            source_filename: meta.source_filename.clone(),
+            source_file_sha256: meta.source_file_sha256.clone(),
+            blocks: blocks.clone(),
+            images: vec![],
+        };
+        let chunks = chunker.chunk_document(&meta, &doc, &assets);
+        assert!(
+            chunks.len() >= 2,
+            "expected multiple chunks, got {}",
+            chunks.len()
+        );
+
+        // H10: PendingReview caption MUST be blank; Approved caption MUST be preserved.
+        assert_eq!(chunks[0].asset_captions[0], "");
+        assert_eq!(chunks[0].asset_captions[1], "APPROVED_UNIQUE_CAPTION");
+
+        // H10 (post-atomic overlap): prerequisite tail from atomic block carried into chunk 1.
+        assert!(
+            chunks[1].content.contains("PRASYARAT_WAJIB_CAB_TAIL"),
+            "post-atomic overlap missing tail prerequisite: {}",
+            chunks[1].content
+        );
+
+        // M1: source_span reproduces chunk 0 verbatim via Unicode scalar slice over canonical source!
+        let canonical_source: String = doc
+            .blocks
+            .iter()
+            .map(|b| b.text.trim())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let span0 = chunks[0].source_span.expect("chunk 0 span");
+        let sliced0: String = canonical_source
+            .chars()
+            .skip(span0.start_char)
+            .take(span0.visible_chars())
+            .collect();
+        assert_eq!(sliced0, chunks[0].content);
+
+        // M1: exact 4,800 vs 4,801 heading retention boundary.
+        let heading = "Heading Pendek"; // 14 chars
+        let exact_atomic = format!("```\n{}\n```", "x".repeat(4_800 - 14 - 2 - 8));
+        assert_eq!(
+            heading.chars().count() + 2 + exact_atomic.chars().count(),
+            4_800
+        );
+        let over_atomic = format!("```\n{}\n```", "x".repeat(4_801 - 14 - 2 - 8));
+        assert_eq!(
+            heading.chars().count() + 2 + over_atomic.chars().count(),
+            4_801
+        );
+        let default_chunker = CommandSafeChunker::new(ChunkerConfig::default());
+        let fit_doc = ParsedDocument {
+            source_filename: meta.source_filename.clone(),
+            source_file_sha256: meta.source_file_sha256.clone(),
+            blocks: vec![
+                ParsedBlock {
+                    block_index: 0,
+                    block_type: BlockType::Heading,
+                    section_path: vec![heading.to_string()],
+                    section_heading: heading.to_string(),
+                    text: heading.to_string(),
+                },
+                ParsedBlock {
+                    block_index: 1,
+                    block_type: BlockType::CodeCli,
+                    section_path: vec![heading.to_string()],
+                    section_heading: heading.to_string(),
+                    text: exact_atomic,
+                },
+            ],
+            images: vec![],
+        };
+        let fit_chunks = default_chunker.chunk_document(&meta, &fit_doc, &[]);
+        assert_eq!(
+            fit_chunks.len(),
+            1,
+            "exact 4,800 must keep heading attached"
+        );
+
+        let over_doc = ParsedDocument {
+            source_filename: meta.source_filename.clone(),
+            source_file_sha256: meta.source_file_sha256.clone(),
+            blocks: vec![
+                ParsedBlock {
+                    block_index: 0,
+                    block_type: BlockType::Heading,
+                    section_path: vec![heading.to_string()],
+                    section_heading: heading.to_string(),
+                    text: heading.to_string(),
+                },
+                ParsedBlock {
+                    block_index: 1,
+                    block_type: BlockType::CodeCli,
+                    section_path: vec![heading.to_string()],
+                    section_heading: heading.to_string(),
+                    text: over_atomic,
+                },
+            ],
+            images: vec![],
+        };
+        let over_chunks = default_chunker.chunk_document(&meta, &over_doc, &[]);
+        assert_eq!(
+            over_chunks.len(),
+            2,
+            "4,801 must bounded-split into 2 chunks"
+        );
+        assert!(
+            over_chunks[0].content.starts_with(heading)
+                && over_chunks[0].content.chars().count() <= 4_800
+                && over_chunks[0].content.chars().count() > heading.chars().count() + 2,
+            "4,801 must retain heading attached to bounded atomic prefix (no orphan heading): len={}",
+            over_chunks[0].content.chars().count()
+        );
+        assert!(
+            over_chunks[0].oversized_atomic_split && over_chunks[1].oversized_atomic_split,
+            "bounded split chunks must set oversized_atomic_split"
+        );
+    }
+
+    #[test]
+    fn m1_source_span_tracks_second_overlap_and_repeated_headers_without_backward_remap() {
+        use sop_core::{SopMetadata, SopSegment, SourceType};
+        use std::num::NonZeroU32;
+
+        let meta = SopMetadata {
+            doc_id: "ebis-span-test".to_string(),
+            source_filename: "sop.md".to_string(),
+            source_file_sha256: "b".repeat(64),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            doc_version: NonZeroU32::new(1).expect("nz"),
+            is_active: true,
+            valid_from: chrono::Utc::now(),
+            valid_until: None,
+            role_acl: vec!["user_kantor".to_string()],
+        };
+        let repeated_header = "Prosedur Verifikasi";
+        let doc = ParsedDocument {
+            source_filename: meta.source_filename.clone(),
+            source_file_sha256: meta.source_file_sha256.clone(),
+            blocks: vec![
+                ParsedBlock {
+                    block_index: 0,
+                    block_type: BlockType::Heading,
+                    section_path: vec![repeated_header.to_string()],
+                    section_heading: repeated_header.to_string(),
+                    text: repeated_header.to_string(),
+                },
+                ParsedBlock {
+                    block_index: 1,
+                    block_type: BlockType::Paragraph,
+                    section_path: vec![repeated_header.to_string()],
+                    section_heading: repeated_header.to_string(),
+                    text: "🔐 Bagian satu: periksa koneksi gateway Siebel dan pastikan log bersih."
+                        .to_string(),
+                },
+                ParsedBlock {
+                    block_index: 2,
+                    block_type: BlockType::Paragraph,
+                    section_path: vec![repeated_header.to_string()],
+                    section_heading: repeated_header.to_string(),
+                    text: "Bagian dua: jalankan validasi layanan order management setelah jeda."
+                        .to_string(),
+                },
+                ParsedBlock {
+                    block_index: 3,
+                    block_type: BlockType::Heading,
+                    section_path: vec![repeated_header.to_string()],
+                    section_heading: repeated_header.to_string(),
+                    text: repeated_header.to_string(),
+                },
+                ParsedBlock {
+                    block_index: 4,
+                    block_type: BlockType::Paragraph,
+                    section_path: vec![repeated_header.to_string()],
+                    section_heading: repeated_header.to_string(),
+                    text: "Bagian tiga: konfirmasi status akhir dan simpan tiket insiden."
+                        .to_string(),
+                },
+            ],
+            images: vec![],
+        };
+        let chunker = CommandSafeChunker::new(ChunkerConfig {
+            max_chars: 110,
+            overlap_chars: 30,
+            max_atomic_chars: 4_800,
+        });
+        let chunks = chunker.chunk_document(&meta, &doc, &[]);
+        assert!(
+            chunks.len() >= 3,
+            "expected >=3 chunks, got {}",
+            chunks.len()
+        );
+
+        let canonical_source: String = doc
+            .blocks
+            .iter()
+            .map(|b| b.text.trim())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let mut prev_start: Option<usize> = None;
+        for chunk in &chunks {
+            if let Some(span) = chunk.source_span {
+                let sliced: String = canonical_source
+                    .chars()
+                    .skip(span.start_char)
+                    .take(span.visible_chars())
+                    .collect();
+                assert_eq!(sliced, chunk.content, "span must reproduce chunk verbatim");
+                if let Some(prev) = prev_start {
+                    assert!(
+                        span.start_char > prev,
+                        "source_span must advance monotonically without backward remap: {} <= {}",
+                        span.start_char,
+                        prev
+                    );
+                }
+                prev_start = Some(span.start_char);
+            }
+        }
+        // The last chunk contains the second repeated header; verify its span starts after chunk 0!
+        let last = chunks.last().expect("last chunk");
+        assert!(last.content.contains(repeated_header));
+        let last_span = last.source_span.expect("repeated header chunk span");
+        let first_span = chunks[0].source_span.expect("first chunk span");
+        assert!(
+            last_span.start_char > first_span.end_char,
+            "repeated header must map to second occurrence ({} > {})",
+            last_span.start_char,
+            first_span.end_char
+        );
     }
 }

@@ -103,6 +103,14 @@ impl LocalOnnxReranker {
     }
 }
 
+/// Calibrates raw cross-encoder reranker logits into `[0.0, 1.0]` via logistic sigmoid (M3).
+pub fn calibrate_rerank_score(raw_logit: f32) -> f32 {
+    if !raw_logit.is_finite() {
+        return 0.0;
+    }
+    (1.0 / (1.0 + (-raw_logit).exp())).clamp(0.0, 1.0)
+}
+
 #[async_trait::async_trait]
 impl Reranker for LocalOnnxReranker {
     fn is_enabled(&self) -> bool {
@@ -126,7 +134,12 @@ impl Reranker for LocalOnnxReranker {
                         format!("local ONNX rerank failed: {e}"),
                     )
                 })?;
-            align_rerank_scores(doc_count, results.into_iter().map(|r| (r.index, r.score)))
+            align_rerank_scores(
+                doc_count,
+                results
+                    .into_iter()
+                    .map(|r| (r.index, calibrate_rerank_score(r.score))),
+            )
         })
         .await
         .map_err(|e| {

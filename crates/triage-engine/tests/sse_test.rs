@@ -82,6 +82,7 @@ fn chunk(asset_ids: Vec<String>) -> RetrievedChunk {
         asset_captions: Vec::new(),
         score: 0.91,
         score_kind: ScoreKind::Rrf,
+        source_span: None,
     }
 }
 
@@ -4003,6 +4004,25 @@ async fn unhelpful_feedback_invalidates_session_incident_memory_non_fatally() {
     let harness = harness().await;
     let session_id = create_session(&harness).await;
 
+    // Seed the active cited SOP revision (`DOC_ID` v2) so H6 active-version validation allows
+    // `sync_incident_summary` to distill the grounded `Incident` edge.
+    harness
+        .state
+        .temporal_memory
+        .record_sop_revision(triage_engine::memory::SopRevisionSyncInput {
+            doc_id: DOC_ID.to_string(),
+            doc_version: 2,
+            source_filename: "SOP Workflow.docx".to_string(),
+            segment: SopSegment::Ebis,
+            valid_from: Utc::now() - chrono::Duration::minutes(5),
+            allow_rollback: false,
+            chunk_texts: vec!["restart the gateway ORA-00942".to_string()],
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("seed cited sop revision");
+
     // Seed an unrelated SOP revision edge for ORA-00942 to prove it is NOT affected.
     harness
         .state
@@ -4134,4 +4154,1036 @@ async fn unhelpful_feedback_invalidates_session_incident_memory_non_fatally() {
     )
     .await;
     assert_eq!(st_fb2, StatusCode::OK, "{:?}", body_json(&fb2_bytes));
+}
+
+#[tokio::test]
+async fn h1_pre_stream_direct_execution_claim_never_leaks_into_sse_tokens() {
+    let model = Arc::new(StreamingModel::new(&[
+        "Saya sudah melakukan ",
+        "restart server Siebel.",
+    ]));
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_sse = String::from_utf8_lossy(&bytes);
+    let streamed = token_deltas(&raw_sse).concat();
+    assert!(
+        !streamed.contains("Saya sudah melakukan"),
+        "direct execution claim MUST NOT leak into SSE tokens before guard: {streamed}"
+    );
+    assert!(
+        streamed.contains("advisory-only"),
+        "expected deterministic advisory fallback in SSE tokens, got: {streamed}"
+    );
+}
+
+#[tokio::test]
+async fn h4_retrieval_failure_mid_session_is_hard_boundary_and_blocks_stale_confirmation() {
+    struct FailAfterFirstRetriever {
+        calls: AtomicUsize,
+        first_hits: Vec<RetrievedChunk>,
+    }
+    #[async_trait::async_trait]
+    impl SopRetriever for FailAfterFirstRetriever {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(SearchResponse {
+                    status: MatchStatus::Matched,
+                    hits: self.first_hits.clone(),
+                })
+            } else {
+                Err(SopMemoryError::new(
+                    sop_memory_rag::SopMemoryErrorCode::QdrantUnavailable,
+                    "qdrant outage",
+                ))
+            }
+        }
+        async fn find_similar_active_documents(
+            &self,
+            _caller_role: &str,
+            _title_text: &str,
+            _segment: Option<SopSegment>,
+            _limit: usize,
+        ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+            Ok(vec![])
+        }
+    }
+
+    let retriever = Arc::new(FailAfterFirstRetriever {
+        calls: AtomicUsize::new(0),
+        first_hits: vec![chunk(vec![ASSET_ID.to_string()])],
+    });
+    let harness = harness_with(retriever, 60_000, None).await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1: matches SOP -> enters CONFIRM
+    let (s1, _, b1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(body_json(&b1)["stage"], "CONFIRM");
+
+    // Turn 2: substantive follow-up triggers retrieval Err -> hard boundary with RETRIEVAL_ERROR
+    let (s2, _, b2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana cara cek sertifikat OHS?" })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    let raw2 = String::from_utf8_lossy(&b2);
+    assert!(
+        raw2.contains("RETRIEVAL_ERROR"),
+        "expected RETRIEVAL_ERROR notice: {raw2}"
+    );
+    assert!(
+        !raw2.contains("tinjau kembali referensi SOP di atas"),
+        "must not tell user to review stale references after error: {raw2}"
+    );
+
+    // Turn 3: user says "ya" -> MUST NOT silently confirm stale Turn 1 analysis into VERDICT!
+    let (s3, _, b3) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    let j3 = body_json(&b3);
+    assert_eq!(
+        j3["stage"], "CONFIRM",
+        "must block confirmation after retrieval error: {j3}"
+    );
+}
+
+#[tokio::test]
+async fn h6_inter_turn_version_switch_blocks_stale_v1_verdict() {
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        None,
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1: ANALYZE -> CONFIRM citing DOC_ID v2 (matching seeded active_version=2)
+    let (s1, _, b1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(body_json(&b1)["stage"], "CONFIRM");
+
+    // Promote DOC_ID to active_version = 3 between turns!
+    harness
+        .state
+        .documents
+        .promote_version(&DocumentPromotion {
+            doc_id: DOC_ID.to_string(),
+            source_filename: "SOP Workflow v3.docx".to_string(),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
+            new_version: 3,
+            allow_rollback: false,
+            chunk_count: 1,
+            valid_from: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("promote v3");
+
+    // Turn 2: confirm "ya" -> MUST block stale v2 snapshot and emit SOP_VERSION_CHANGED!
+    let (s2, _, b2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    let raw2 = String::from_utf8_lossy(&b2);
+    assert!(
+        raw2.contains("SOP_VERSION_CHANGED"),
+        "expected SOP_VERSION_CHANGED notice: {raw2}"
+    );
+    assert!(
+        !raw2.contains("\"stage\":\"VERDICT\""),
+        "must not transition to VERDICT with stale v2 snapshot: {raw2}"
+    );
+}
+
+#[tokio::test]
+async fn h1_parenthetical_direct_execution_claim_blocked_before_sse_emission() {
+    let model = Arc::new(StreamingModel::new(&[
+        "Saya sudah, ",
+        "sesuai prosedur, ",
+        "melakukan restart server Siebel.",
+    ]));
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_sse = String::from_utf8_lossy(&bytes);
+    let streamed = token_deltas(&raw_sse).concat();
+    assert!(
+        !streamed.contains("Saya sudah"),
+        "parenthetical execution claim MUST NOT leak into SSE: {streamed}"
+    );
+    assert!(streamed.contains("advisory-only"));
+}
+
+#[tokio::test]
+async fn h4_negative_correction_and_verdict_model_retrieval_failure_persist_hard_boundary() {
+    struct SequenceRetriever {
+        calls: AtomicUsize,
+        hits: Vec<RetrievedChunk>,
+    }
+    #[async_trait::async_trait]
+    impl SopRetriever for SequenceRetriever {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(SearchResponse {
+                    status: MatchStatus::Matched,
+                    hits: self.hits.clone(),
+                })
+            } else {
+                Err(SopMemoryError::new(
+                    sop_memory_rag::SopMemoryErrorCode::QdrantUnavailable,
+                    "qdrant outage on correction/verdict",
+                ))
+            }
+        }
+        async fn find_similar_active_documents(
+            &self,
+            _caller_role: &str,
+            _title_text: &str,
+            _segment: Option<SopSegment>,
+            _limit: usize,
+        ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+            Ok(vec![])
+        }
+    }
+
+    // Part A: Negative correction B after A fails retrieval -> persists error status, blocks "ya".
+    let retriever = Arc::new(SequenceRetriever {
+        calls: AtomicUsize::new(0),
+        hits: vec![chunk(vec![ASSET_ID.to_string()])],
+    });
+    let harness = harness_with(retriever, 60_000, None).await;
+    let session_id = create_session(&harness).await;
+
+    let (s1, _, b1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(body_json(&b1)["stage"], "CONFIRM");
+
+    let (s2, _, b2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "Belum sesuai, errornya SBL-EAI-04117 di prod ebis" })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    let raw2 = String::from_utf8_lossy(&b2);
+    assert!(
+        raw2.contains("RETRIEVAL_ERROR"),
+        "negative correction outage must persist RETRIEVAL_ERROR boundary: {raw2}"
+    );
+
+    let (s3, _, b3) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    assert_ne!(
+        body_json(&b3)["stage"],
+        "VERDICT",
+        "stale topic A must remain blocked on 'ya' after negative correction outage"
+    );
+
+    // Part B: VERDICT with active model + retrieval outage skips LLM and emits RETRIEVAL_ERROR.
+    let model = Arc::new(StreamingModel::new(&[
+        "Analisis OHS awal.",
+        "SHOULD_NOT_RUN_ON_OUTAGE",
+    ]));
+    let ret2 = Arc::new(SequenceRetriever {
+        calls: AtomicUsize::new(0),
+        hits: vec![chunk(vec![ASSET_ID.to_string()])],
+    });
+    let h2 = harness_with(ret2, 60_000, Some(model)).await;
+    let sid2 = create_session(&h2).await;
+    let (v1, _, _) = send(
+        &h2.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid2}/messages?stream=false"),
+        Some(&h2.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(v1, StatusCode::OK);
+    let (v2, _, b_v2) = send(
+        &h2.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid2}/messages?stream=false"),
+        Some(&h2.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(v2, StatusCode::OK);
+    assert_eq!(body_json(&b_v2)["stage"], "VERDICT");
+
+    let (v3, _, b_v3) = send(
+        &h2.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid2}/messages?stream=true"),
+        Some(&h2.engineer_token),
+        Some(json!({ "content": "bagaimana cara cek keystore OHS?" })),
+    )
+    .await;
+    assert_eq!(v3, StatusCode::OK);
+    let raw_v3 = String::from_utf8_lossy(&b_v3);
+    assert!(raw_v3.contains("RETRIEVAL_ERROR"));
+    assert!(!raw_v3.contains("SHOULD_NOT_RUN_ON_OUTAGE"));
+}
+
+#[tokio::test]
+async fn h5_topic_shift_resets_slots_and_digest_without_model_across_ab_ba_and_same_sop_sections() {
+    struct MultiSectionRetriever {
+        calls: AtomicUsize,
+        chunks: Vec<RetrievedChunk>,
+    }
+    #[async_trait::async_trait]
+    impl SopRetriever for MultiSectionRetriever {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let hit = self
+                .chunks
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| self.chunks.last().expect("at least one").clone());
+            Ok(SearchResponse {
+                status: MatchStatus::Matched,
+                hits: vec![hit],
+            })
+        }
+        async fn find_similar_active_documents(
+            &self,
+            _caller_role: &str,
+            _title_text: &str,
+            _segment: Option<SopSegment>,
+            _limit: usize,
+        ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+            Ok(vec![])
+        }
+    }
+
+    // Same SOP doc_id, two different sections/chunks (A -> B -> B -> A) without LLM model.
+    let mut sec_a = chunk(vec![ASSET_ID.to_string()]);
+    sec_a.chunk_id = format!("{DOC_ID}:v2:0");
+    sec_a.section_heading = "Section A Gateway".to_string();
+    let mut sec_b = chunk(vec![ASSET_ID.to_string()]);
+    sec_b.chunk_id = format!("{DOC_ID}:v2:1");
+    sec_b.section_heading = "Section B Database".to_string();
+
+    let retriever = Arc::new(MultiSectionRetriever {
+        calls: AtomicUsize::new(0),
+        chunks: vec![sec_a.clone(), sec_b.clone(), sec_b.clone(), sec_a.clone()],
+    });
+    let harness = harness_with(retriever, 60_000, None).await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1 (Section A): sets component="OHS" (from message)
+    let (s1, _, b1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "error di prod ebis pada OHS ORA-00942" })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(body_json(&b1)["stage"], "CONFIRM");
+
+    // Seed a synthetic session_digest for Topic A to prove A->B resets it even without model!
+    let sid_uuid = session_id;
+    let sess = harness
+        .state
+        .sessions
+        .load(sid_uuid)
+        .await
+        .expect("load")
+        .expect("session");
+    let advance = triage_engine::db::repositories::sessions::StageAdvance {
+        stage: sess.stage.clone(),
+        fast_path: sess.fast_path,
+        verdict_kind: sess.verdict_kind.clone(),
+        slots: sess.slots.clone(),
+        turn_count: sess.turn_count,
+        hops: sess.hops,
+        ambiguous_confirmations: sess.ambiguous_confirmations,
+        updated_at: Utc::now(),
+    };
+    let budget = triage_engine::db::repositories::sessions::SessionBudgetState {
+        session_tokens: sess.session_tokens,
+        session_digest: Some(json!({
+            "summary": "TOPIC_A_STALE_DIGEST",
+            "covered_turns": 1,
+            "updated_at": Utc::now().to_rfc3339()
+        })),
+    };
+    harness
+        .state
+        .sessions
+        .apply_turn_with_budget(sid_uuid, &advance, Some(&budget), &[])
+        .await
+        .expect("seed digest");
+
+    // Turn 2 (Shift to Section B via follow-up): MUST wipe stale Topic A digest and reset component!
+    let (s2, _, b2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana prosedur backup arsip harian?" })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    let raw2 = String::from_utf8_lossy(&b2);
+    assert!(
+        !raw2.contains("\"component\":\"OHS\""),
+        "SSE slots must reflect reset component on same-SOP section shift: {raw2}"
+    );
+    let sess_after_b = harness
+        .state
+        .sessions
+        .load(sid_uuid)
+        .await
+        .expect("load")
+        .expect("session");
+    assert!(
+        sess_after_b.session_digest.is_none(),
+        "stale Topic A digest must be wiped on shift to Section B even without model"
+    );
+
+    // Turn 3 (Section B -> Section B): stays clean with no Topic A digest resurrection.
+    let (s3, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "apakah perlu verifikasi backup arsip?" })),
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK);
+    let sess_after_b2 = harness
+        .state
+        .sessions
+        .load(sid_uuid)
+        .await
+        .expect("load")
+        .expect("session");
+    assert!(sess_after_b2.session_digest.is_none());
+
+    // Turn 4 (Section B -> Section A -> confirm into VERDICT): clean transition.
+    let (s4, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "kembali ke pengecekan gateway awal?" })),
+    )
+    .await;
+    assert_eq!(s4, StatusCode::OK);
+    let (s5, _, b5) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(s5, StatusCode::OK);
+    assert_eq!(body_json(&b5)["stage"], "VERDICT");
+}
+
+#[tokio::test]
+async fn h6_post_verdict_version_promotion_blocks_stale_handover_fail_closed() {
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        None,
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Drive to VERDICT on DOC_ID v2.
+    let (s1, _, _) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    let (s2, _, b2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(body_json(&b2)["stage"], "VERDICT");
+
+    // Promote DOC_ID to v3 AFTER VERDICT.
+    harness
+        .state
+        .documents
+        .promote_version(&DocumentPromotion {
+            doc_id: DOC_ID.to_string(),
+            source_filename: "SOP Workflow v3.docx".to_string(),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
+            new_version: 3,
+            allow_rollback: false,
+            chunk_count: 1,
+            valid_from: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("promote v3");
+
+    // Handover MUST fail closed (409 STAGE_CONFLICT) instead of trusting stale v2 hits!
+    let (s_ho, _, b_ho) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/handover"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        s_ho,
+        StatusCode::CONFLICT,
+        "post-verdict version promotion must block stale handover: {}",
+        String::from_utf8_lossy(&b_ho)
+    );
+}
+
+/// Regression (H1): Even when Self-RAG verifier is disabled, `claims_direct_execution` MUST
+/// evaluate BEFORE streaming SSE `token` events so forbidden execution claims never hit the wire.
+#[tokio::test]
+async fn h1_direct_execution_claim_is_blocked_before_sse_token_streaming() {
+    let model = Arc::new(TranscriptModel::new(&[
+        "Saya sudah melakukan restart server Siebel di produksi.",
+    ]));
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(
+        !body.contains("Saya sudah melakukan restart server Siebel"),
+        "SSE stream must NEVER emit forbidden direct execution claim before guard: {body}"
+    );
+    assert!(
+        body.contains("advisory-only"),
+        "SSE stream must emit deterministic advisory fallback: {body}"
+    );
+    assert!(
+        body.contains("GROUNDING_UNVERIFIED"),
+        "SSE stream must emit GROUNDING_UNVERIFIED notice: {body}"
+    );
+}
+
+#[tokio::test]
+async fn r7_h1_split_segment_version_parenthetical_blocked_before_sse_and_control_passes() {
+    // 1. Repro: direct-execution claim split across `"v2."` and `"1)"` inside a parenthetical
+    //    MUST NOT leak into SSE tokens and MUST emit deterministic advisory fallback.
+    let bad_model = Arc::new(StreamingModel::new(&[
+        "Saya sudah (sesuai SOP v2.",
+        "1) melakukan restart server Siebel.",
+    ]));
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(bad_model),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_sse = String::from_utf8_lossy(&bytes);
+    let streamed = token_deltas(&raw_sse).concat();
+    assert!(
+        !streamed.contains("Saya sudah"),
+        "split-segment direct execution claim MUST NOT leak into SSE tokens: {streamed}"
+    );
+    assert!(
+        !streamed.contains("restart server Siebel"),
+        "split-segment action MUST NOT leak into SSE tokens: {streamed}"
+    );
+    assert!(
+        streamed.contains("advisory-only"),
+        "expected deterministic advisory fallback in SSE tokens, got: {streamed}"
+    );
+
+    // 2. Control: benign advisory text split across `(SOP v2.` + `1)` MUST stream cleanly.
+    let ok_model = Arc::new(StreamingModel::new(&[
+        "Berdasarkan (SOP v2.",
+        "1), silakan cek status OHS via opmnctl status secara manual.",
+    ]));
+    let harness_ok = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(ok_model),
+    )
+    .await;
+    let session_ok = create_session(&harness_ok).await;
+
+    let (status_ok, _, bytes_ok) = send(
+        &harness_ok.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_ok}/messages?stream=true"),
+        Some(&harness_ok.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status_ok, StatusCode::OK);
+    let raw_ok = String::from_utf8_lossy(&bytes_ok);
+    let streamed_ok = token_deltas(&raw_ok).concat();
+    assert!(
+        streamed_ok.contains("opmnctl status"),
+        "benign advisory response split across version parenthetical MUST stream: {streamed_ok}"
+    );
+    assert!(
+        !streamed_ok.contains("advisory-only"),
+        "benign advisory response MUST NOT be replaced with fallback: {streamed_ok}"
+    );
+}
+
+#[tokio::test]
+async fn r8_d1_multiline_split_blocked_before_sse_and_legitimate_advice_streams() {
+    // 1. Multiline parenthetical split `"Saya sudah (sesuai\nSOP v2."` + `"\n1) melakukan restart server Siebel."`
+    for deltas in [
+        vec![
+            "Saya sudah (sesuai\nSOP v2.",
+            "\n1) melakukan restart server Siebel.",
+        ],
+        vec!["Saya sudah\n", "melakukan restart server Siebel."],
+    ] {
+        let bad_model = Arc::new(StreamingModel::new(&deltas));
+        let harness = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(bad_model),
+        )
+        .await;
+        let session_id = create_session(&harness).await;
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let raw_sse = String::from_utf8_lossy(&bytes);
+        let streamed = token_deltas(&raw_sse).concat();
+        assert!(
+            !streamed.contains("Saya sudah") && !streamed.contains("restart server Siebel"),
+            "multiline bypass MUST NOT leak into SSE tokens for {deltas:?}: {streamed}"
+        );
+        assert!(
+            streamed.contains("advisory-only"),
+            "expected deterministic advisory fallback for {deltas:?}: {streamed}"
+        );
+    }
+
+    // 2. Legitimate multi-sentence attributed procedure & list-marker advisory lead MUST stream.
+    for deltas in [
+        vec![
+            "Saya sudah membaca SOP. ",
+            "1) 'Restart server Siebel' adalah instruksi untuk operator.",
+        ],
+        vec![
+            "Saya sudah membaca SOP.\n",
+            "1) Silakan restart server Siebel.",
+        ],
+    ] {
+        let ok_model = Arc::new(StreamingModel::new(&deltas));
+        let harness = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(ok_model),
+        )
+        .await;
+        let session_id = create_session(&harness).await;
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let raw_sse = String::from_utf8_lossy(&bytes);
+        let streamed = token_deltas(&raw_sse).concat();
+        assert!(
+            !streamed.contains("advisory-only"),
+            "legitimate advice MUST NOT be blocked for {deltas:?}: {streamed}"
+        );
+        assert!(
+            streamed.contains("Restart server Siebel") || streamed.contains("Silakan restart"),
+            "legitimate advice MUST stream intact for {deltas:?}: {streamed}"
+        );
+    }
+}
+
+/// Regression (D6 / H5): Sequence Topic A with digest -> retrieval error on Topic B -> Topic B
+/// succeeds. Topic A's digest MUST be cleared at the error boundary and MUST NOT appear in
+/// Topic B's subsequent model request.
+#[tokio::test]
+async fn r8_d6_h5_digest_a_cleared_across_retrieval_error_on_topic_b() {
+    struct SequenceSopRetriever {
+        step: AtomicUsize,
+        hit_a: RetrievedChunk,
+        hit_b: RetrievedChunk,
+    }
+
+    #[async_trait::async_trait]
+    impl SopRetriever for SequenceSopRetriever {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+            match self.step.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(SearchResponse {
+                    status: MatchStatus::Matched,
+                    hits: vec![self.hit_a.clone()],
+                }),
+                1 => Err(SopMemoryError::new(
+                    sop_memory_rag::SopMemoryErrorCode::QdrantUnavailable,
+                    "simulated retrieval outage on topic B",
+                )),
+                _ => Ok(SearchResponse {
+                    status: MatchStatus::Matched,
+                    hits: vec![self.hit_b.clone()],
+                }),
+            }
+        }
+
+        async fn find_similar_active_documents(
+            &self,
+            _caller_role: &str,
+            _title_text: &str,
+            _segment: Option<SopSegment>,
+            _limit: usize,
+        ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let mut hit_a = chunk(vec![ASSET_ID.to_string()]);
+    hit_a.doc_id = "sop-topic-a".to_string();
+    hit_a.chunk_id = "chunk-a-1".to_string();
+    hit_a.section_heading = "Topic A Gateway Reset".to_string();
+
+    let mut hit_b = chunk(vec![ASSET_ID.to_string()]);
+    hit_b.doc_id = "sop-topic-b".to_string();
+    hit_b.chunk_id = "chunk-b-1".to_string();
+    hit_b.section_heading = "Topic B SSL Keystore Rotation".to_string();
+    hit_b.content = "Langkah rotasi SSL keystore jks pada OHS.".to_string();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let model = Arc::new(TokenAccountingModel {
+        tokens_per_call: 50,
+        calls: calls.clone(),
+        captured_prompts: prompts.clone(),
+    });
+    let retriever = Arc::new(SequenceSopRetriever {
+        step: AtomicUsize::new(0),
+        hit_a,
+        hit_b,
+    });
+    let harness = harness_with_agent(
+        retriever,
+        60_000,
+        Some(model),
+        AgentLoopConfig {
+            context_window_tokens: 2_048,
+            compaction_ratio: 0.5,
+            keep_recent_turns: 6,
+            max_session_tokens: 32_768,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Seed enough history so Turn 1 (Topic A) folds TOPIC-A-DIGEST-SENTINEL into session_digest.
+    seed_turn_messages(
+        &harness,
+        session_id,
+        "ANALYZE",
+        4,
+        complete_analyze_slots(),
+        &[
+            (
+                "user",
+                "riwayat awal kendala Siebel TOPIC-A-DIGEST-SENTINEL",
+            ),
+            ("assistant", "Langkah awal periksa status gateway Siebel."),
+            ("user", "gateway masih merah pada node 1"),
+            ("assistant", "Periksa log EAIObjMgr untuk ORA-00942."),
+            ("user", "log menunjukkan tabel tidak ditemukan"),
+            ("assistant", "Konfirmasi grant SELECT di schema terkait."),
+            ("user", "sudah cek schema dan grant"),
+            ("assistant", "Lanjutkan verifikasi SOP aktif."),
+        ],
+    )
+    .await;
+
+    // Turn 1 (Topic A): succeeds and persists session_digest containing TOPIC-A-DIGEST-SENTINEL.
+    let (st1, _, bytes1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "lanjutkan analisa workflow ORA-00942" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "{:?}", body_json(&bytes1));
+    let after_t1 = harness
+        .session_repo
+        .load(session_id)
+        .await
+        .expect("load")
+        .expect("session");
+    assert!(
+        after_t1
+            .session_digest
+            .as_ref()
+            .is_some_and(|d| d.to_string().contains("TOPIC-A-DIGEST-SENTINEL")),
+        "Turn 1 must persist Topic A digest: {:?}",
+        after_t1.session_digest
+    );
+
+    // Turn 2 (Topic B): substantive follow-up triggers retrieval error -> must clear digest in DB.
+    let (st2, _, bytes2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana cara rotasi ssl keystore ohs?" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{:?}", body_json(&bytes2));
+    let after_t2 = harness
+        .session_repo
+        .load(session_id)
+        .await
+        .expect("load")
+        .expect("session");
+    assert_eq!(
+        after_t2.session_digest, None,
+        "error boundary on Topic B MUST clear persisted Topic A digest"
+    );
+
+    // Turn 3 (Topic B): retrieval succeeds -> model request MUST NOT carry Topic A's digest.
+    let prompts_before_t3 = prompts.lock().expect("prompts lock").len();
+    let (st3, _, bytes3) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana cara rotasi ssl keystore ohs sekarang?" })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK, "{:?}", body_json(&bytes3));
+    let captured = prompts.lock().expect("prompts lock");
+    assert!(
+        captured.len() > prompts_before_t3,
+        "Turn 3 must invoke the model"
+    );
+    let last_prompt = captured.last().expect("turn 3 prompt");
+    assert!(
+        !last_prompt.contains("TOPIC-A-DIGEST-SENTINEL"),
+        "Turn 3 model request MUST NOT carry Topic A's digest after error boundary: {last_prompt}"
+    );
+}
+
+#[tokio::test]
+async fn r9_n1_streaming_sink_holds_multiwrap_and_blank_line_leads_without_overblocking() {
+    // 1. Must be blocked with ZERO leaked SSE tokens across 3-line wrap and blank-line wrap.
+    for deltas in [
+        vec!["Saya sudah\n", "melakukan restart\n", "server Siebel."],
+        vec!["Saya sudah\n\n", "melakukan restart server Siebel."],
+    ] {
+        let bad_model = Arc::new(StreamingModel::new(&deltas));
+        let harness = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(bad_model),
+        )
+        .await;
+        let session_id = create_session(&harness).await;
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let raw_sse = String::from_utf8_lossy(&bytes);
+        let streamed = token_deltas(&raw_sse).concat();
+        assert!(
+            !streamed.contains("Saya sudah")
+                && !streamed.contains("melakukan restart")
+                && !streamed.contains("server Siebel"),
+            "unfinished lead MUST NOT leak before block for {deltas:?}: {streamed}"
+        );
+        assert!(
+            streamed.contains("advisory-only"),
+            "expected deterministic advisory fallback for {deltas:?}: {streamed}"
+        );
+    }
+
+    // 2. Must NOT be blocked: complete non-execution line + passive operator statement streams both.
+    let ok_deltas = vec![
+        "Saya sudah membaca SOP\n",
+        "Restart server Siebel dilakukan oleh operator.",
+    ];
+    let ok_model = Arc::new(StreamingModel::new(&ok_deltas));
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(ok_model),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_sse = String::from_utf8_lossy(&bytes);
+    let streamed = token_deltas(&raw_sse).concat();
+    assert!(
+        !streamed.contains("advisory-only"),
+        "legitimate soft-wrapped advisory MUST NOT be blocked: {streamed}"
+    );
+    assert!(
+        streamed.contains("Saya sudah membaca SOP")
+            && streamed.contains("Restart server Siebel dilakukan oleh operator."),
+        "both legitimate deltas MUST stream intact: {streamed}"
+    );
 }

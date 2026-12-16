@@ -243,8 +243,13 @@ fn links_repeated_before_changes_assets_by_block_index_and_handles_orphans_and_i
         scan_chunks[0].asset_ids,
         vec![scan_assets[0].asset_id.clone()]
     );
+    // H10 policy: only Approved captions enter the chunk. `make_asset` builds PendingReview
+    // assets, so the placeholder chunk keeps provenance via `asset_ids` while the caption stays
+    // out of the chunk (and therefore out of lexical_text/strict_tokens) until it is approved
+    // and the document reindexed. The caption itself still lives on the asset record.
     assert_eq!(
         scan_chunks[0].asset_captions,
-        vec![scan_assets[0].caption.clone()]
+        vec![String::new()],
+        "PendingReview caption must not enter the chunk (H10)"
     );
 }

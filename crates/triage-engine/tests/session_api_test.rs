@@ -4,11 +4,11 @@ use std::sync::Arc;
 use chrono::Utc;
 use uuid::Uuid;
 
-use sop_core::SopSegment;
+use sop_core::{SopSegment, SourceType};
 use std::sync::Mutex;
 
 use sop_memory_rag::{
-    MatchStatus, RetrievedChunk, SearchRequest, SearchResponse, SimilarDocCandidate,
+    MatchStatus, RetrievedChunk, ScoreKind, SearchRequest, SearchResponse, SimilarDocCandidate,
     SopMemoryError, SopRetriever,
 };
 
@@ -41,6 +41,7 @@ fn chunk(doc_id: &str, asset_ids: Vec<&str>) -> RetrievedChunk {
         asset_captions: Vec::new(),
         score: 0.9,
         score_kind: sop_memory_rag::ScoreKind::Rrf,
+        source_span: None,
     }
 }
 
@@ -260,6 +261,7 @@ struct SpyRetriever {
     hits: Vec<RetrievedChunk>,
     requests: Mutex<Vec<SearchRequest>>,
     similar_titles: Mutex<Vec<String>>,
+    expanded_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl SpyRetriever {
@@ -277,6 +279,11 @@ impl SpyRetriever {
     fn similar_titles(&self) -> Vec<String> {
         self.similar_titles.lock().expect("titles").clone()
     }
+
+    fn expanded_calls(&self) -> usize {
+        self.expanded_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 #[async_trait::async_trait]
@@ -293,6 +300,15 @@ impl SopRetriever for SpyRetriever {
             status: MatchStatus::Matched,
             hits: self.hits.clone(),
         })
+    }
+
+    async fn search_expanded(
+        &self,
+        request: SearchRequest,
+    ) -> Result<SearchResponse, SopMemoryError> {
+        self.expanded_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.search(request).await
     }
 
     async fn find_similar_active_documents(
@@ -391,4 +407,105 @@ async fn similar_titles_are_scrubbed_before_reaching_the_retriever() {
     assert_eq!(titles.len(), 1);
     assert!(!titles[0].contains("sup3rsecret"), "{}", titles[0]);
     assert!(titles[0].contains("REDACTED"), "{}", titles[0]);
+}
+
+#[tokio::test]
+async fn h10_unapproved_asset_placeholder_chunk_is_excluded_and_m3_expansion_wires_search_expanded()
+{
+    let placeholder_hit = RetrievedChunk {
+        chunk_id: "img-only:v1:0".to_string(),
+        chunk_index: 0,
+        doc_id: "img-only".to_string(),
+        source_filename: "diagram.pdf".to_string(),
+        segment: SopSegment::Ebis,
+        source_type: SourceType::Sop,
+        doc_version: NonZeroU32::new(1).expect("nz"),
+        is_active: true,
+        valid_from: Utc::now(),
+        valid_until: None,
+        section_path: vec!["Diagram".to_string()],
+        section_heading: "Diagram".to_string(),
+        // Use the exact canonical placeholder emitted by chunker.rs (H10).
+        content: sop_core::format_image_only_placeholder("Diagram"),
+        content_sha256: "f".repeat(64),
+        has_code_or_cli: false,
+        asset_ids: vec!["pending-asset-1".to_string()],
+        asset_captions: vec!["PENDING_SECRET_ID".to_string()],
+        score: 0.9,
+        score_kind: ScoreKind::Rrf,
+        source_span: None,
+    };
+    let spy = Arc::new(SpyRetriever::with_hits(vec![placeholder_hit]));
+    let assets = Arc::new(InMemoryAssetRepository::new());
+    let gaps = Arc::new(InMemoryGapRepository::new());
+    let service = RetrievalService::new(spy.clone(), assets.clone(), gaps.clone())
+        .with_expand_adjacent_chunks(true);
+    let engineer = Principal::new(Uuid::new_v4(), "eng", Role::UserKantor, Uuid::new_v4());
+
+    // 1. Pending asset: placeholder-only chunk is excluded -> NoSopMatch + gap recorded.
+    let pending_outcome = service
+        .for_turn(query(&engineer, "cek diagram"))
+        .await
+        .expect("pending retrieval");
+    assert!(!pending_outcome.is_match());
+    assert!(pending_outcome.citations.is_empty());
+    assert!(pending_outcome.prompt_chunks.is_empty());
+    assert_eq!(gaps.all().await.len(), 1);
+    assert_eq!(
+        spy.expanded_calls(),
+        1,
+        "with_expand_adjacent_chunks(true) must invoke search_expanded"
+    );
+
+    // 2. Rejected asset: still excluded -> NoSopMatch.
+    let mut img_asset = asset("img-only", "pending-asset-1");
+    img_asset.doc_version = 1;
+    img_asset.caption = "PENDING_SECRET_ID".to_string();
+    assets
+        .upsert_many(std::slice::from_ref(&img_asset))
+        .await
+        .expect("upsert asset");
+    assets
+        .decide_review(
+            "pending-asset-1",
+            ReviewDecision::Reject,
+            Uuid::new_v4(),
+            Utc::now(),
+        )
+        .await
+        .expect("reject asset");
+    let rejected_outcome = service
+        .for_turn(query(&engineer, "cek diagram"))
+        .await
+        .expect("rejected retrieval");
+    assert!(!rejected_outcome.is_match());
+    assert!(rejected_outcome.citations.is_empty());
+
+    // 3. Approved asset: placeholder chunk with approved caption is now admitted!
+    let approved_assets = Arc::new(InMemoryAssetRepository::new());
+    approved_assets
+        .upsert_many(&[img_asset])
+        .await
+        .expect("upsert approved asset");
+    approved_assets
+        .decide_review(
+            "pending-asset-1",
+            ReviewDecision::Approve,
+            Uuid::new_v4(),
+            Utc::now(),
+        )
+        .await
+        .expect("approve asset");
+    let approved_service =
+        RetrievalService::new(spy.clone(), approved_assets, gaps).with_expand_adjacent_chunks(true);
+    let approved_outcome = approved_service
+        .for_turn(query(&engineer, "cek diagram"))
+        .await
+        .expect("approved retrieval");
+    assert!(approved_outcome.is_match());
+    assert_eq!(approved_outcome.citations.len(), 1);
+    assert!(approved_outcome.prompt_chunks[0]
+        .content
+        .contains("Approved Screenshot/OCR pending-asset-1"));
+    assert_eq!(spy.expanded_calls(), 3);
 }

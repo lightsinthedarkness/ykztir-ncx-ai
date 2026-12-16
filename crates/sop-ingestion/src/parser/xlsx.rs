@@ -38,11 +38,11 @@ fn format_sheet_markdown(rows: &[Vec<String>]) -> String {
     }
 
     let mut lines = Vec::new();
-    for (row_idx, row) in rows.iter().enumerate() {
+    for row in rows {
         let trimmed: Vec<String> = (0..max_non_empty_col)
             .map(|c| {
                 row.get(c)
-                    .map(|s| s.replace('|', "\\|").replace('\n', " "))
+                    .map(|s| s.replace('|', "\\|").replace('\n', " ").trim().to_string())
                     .unwrap_or_default()
             })
             .collect();
@@ -50,7 +50,7 @@ fn format_sheet_markdown(rows: &[Vec<String>]) -> String {
             continue;
         }
         lines.push(format!("| {} |", trimmed.join(" | ")));
-        if row_idx == 0 {
+        if lines.len() == 1 {
             let sep = vec!["---"; max_non_empty_col];
             lines.push(format!("| {} |", sep.join(" | ")));
         }
@@ -187,4 +187,25 @@ pub fn parse_xlsx(
         blocks,
         images,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m1_xlsx_skips_blank_and_whitespace_rows_and_escapes_pipes() {
+        let rows = vec![
+            vec!["   ".to_string(), "\t".to_string()],
+            vec!["".to_string(), "".to_string()],
+            vec!["Col|A".to_string(), "Col B".to_string()],
+            vec!["Val 1".to_string(), "Val|2".to_string()],
+        ];
+        let md = format_sheet_markdown(&rows);
+        let lines: Vec<&str> = md.lines().collect();
+        assert_eq!(lines.len(), 3, "expected header + sep + 1 data row: {md}");
+        assert_eq!(lines[0], "| Col\\|A | Col B |");
+        assert_eq!(lines[1], "| --- | --- |");
+        assert_eq!(lines[2], "| Val 1 | Val\\|2 |");
+    }
 }

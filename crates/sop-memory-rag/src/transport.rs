@@ -16,7 +16,7 @@ use qdrant_client::qdrant::{
 };
 use qdrant_client::{Payload, Qdrant};
 use serde::{Deserialize, Serialize};
-use sop_core::{SopSegment, SourceType};
+use sop_core::{SopSegment, SourceType, UnicodeScalarSpan};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -74,6 +74,8 @@ pub struct ChunkPayload {
     pub lexical_text: String,
     pub strict_tokens: Vec<String>,
     pub ingest_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_span: Option<UnicodeScalarSpan>,
 }
 
 #[derive(Debug, Clone)]
@@ -881,31 +883,48 @@ impl QdrantTransport for QdrantGrpcTransport {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let resp = tokio::time::timeout(
-            self.query_timeout,
-            self.client.scroll(
-                ScrollPointsBuilder::new(collection)
-                    .filter(build_qdrant_filter(filter))
-                    .limit(limit.min(32))
-                    .with_payload(true),
-            ),
-        )
-        .await
-        .map_err(|_| {
-            SopMemoryError::new(
-                SopMemoryErrorCode::QdrantUnavailable,
-                "Qdrant scroll_chunks timed out",
-            )
-        })?
-        .map_err(|e| {
-            SopMemoryError::new(
-                SopMemoryErrorCode::QdrantUnavailable,
-                format!("Qdrant scroll_chunks failed: {e}"),
-            )
-        })?;
-        let mut out = Vec::with_capacity(resp.result.len());
-        for pt in resp.result {
-            out.push(qdrant_to_chunk_payload(pt.payload)?);
+        let target = usize::try_from(limit).unwrap_or(usize::MAX);
+        let qdrant_filter = build_qdrant_filter(filter);
+        let mut out = Vec::new();
+        let mut next_offset: Option<qdrant_client::qdrant::PointId> = None;
+
+        while out.len() < target {
+            let remaining = target - out.len();
+            let page_limit = u32::try_from(remaining.min(128)).unwrap_or(128);
+            let mut builder = ScrollPointsBuilder::new(collection)
+                .filter(qdrant_filter.clone())
+                .limit(page_limit)
+                .with_payload(true);
+            if let Some(offset) = next_offset.take() {
+                builder = builder.offset(offset);
+            }
+            let resp = tokio::time::timeout(self.query_timeout, self.client.scroll(builder))
+                .await
+                .map_err(|_| {
+                    SopMemoryError::new(
+                        SopMemoryErrorCode::QdrantUnavailable,
+                        "Qdrant scroll_chunks timed out",
+                    )
+                })?
+                .map_err(|e| {
+                    SopMemoryError::new(
+                        SopMemoryErrorCode::QdrantUnavailable,
+                        format!("Qdrant scroll_chunks failed: {e}"),
+                    )
+                })?;
+            if resp.result.is_empty() {
+                break;
+            }
+            for pt in resp.result {
+                out.push(qdrant_to_chunk_payload(pt.payload)?);
+                if out.len() >= target {
+                    break;
+                }
+            }
+            next_offset = resp.next_page_offset;
+            if next_offset.is_none() {
+                break;
+            }
         }
         Ok(out)
     }
@@ -941,6 +960,7 @@ mod tests {
             lexical_text: "BAB 1\nORA-01017 troubleshooting".to_string(),
             strict_tokens: vec!["ora-01017".to_string()],
             ingest_run_id: "run-1".to_string(),
+            source_span: None,
         }
     }
 
@@ -950,6 +970,17 @@ mod tests {
         let qp = chunk_payload_to_qdrant(&orig).expect("to qdrant");
         let back = qdrant_to_chunk_payload(qp.into()).expect("from qdrant");
         assert_eq!(back, orig);
+    }
+
+    #[test]
+    fn chunk_payload_deserializes_legacy_payload_without_source_span() {
+        let mut val = serde_json::to_value(sample_payload()).expect("serialize");
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("source_span");
+        }
+        let decoded: ChunkPayload =
+            serde_json::from_value(val).expect("legacy payload without source_span must decode");
+        assert_eq!(decoded.source_span, None);
     }
 
     #[test]

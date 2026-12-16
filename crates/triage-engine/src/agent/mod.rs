@@ -25,9 +25,9 @@ use crate::error::TriageErrorCode;
 
 pub(crate) use agent_loop::escape_for_frame;
 pub use agent_loop::{
-    frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, LoopClock, LoopOutcome,
-    LoopToolExecutor, LoopToolResult, MonotonicClock, PromptChunk, TokenSink, TurnInput,
-    MAX_DIGEST_BULLETS,
+    audit_prompt_included_chunks, frame_sop_chunk, frame_untrusted_log_paste, AgentLoop, LoopClock,
+    LoopOutcome, LoopToolExecutor, LoopToolResult, MonotonicClock, PromptChunk, TokenSink,
+    TurnInput, MAX_DIGEST_BULLETS,
 };
 pub use compaction::{
     estimate_tokens, CompactionInput, CompactionOutcome, ContextCompactor, ConversationTurn,
@@ -57,8 +57,10 @@ pub use tokenizer::{
     HeuristicTokenCounter, HfTokenizerCounter, TokenCounter, MAX_TOKENIZER_JSON_BYTES,
 };
 pub use verifier::{
-    claims_direct_execution, GroundingVerifier, LlmGroundingVerifier, VerificationOutcome,
-    VerificationRequest, VerifierJudgment, GROUNDING_UNVERIFIED_CODE,
+    audit_verifier_evidence, audit_verifier_evidence_with_budget, claims_direct_execution,
+    verify_claim_grounding, ClaimGroundingResult, ClaimViolationKind, GroundingVerifier,
+    LlmGroundingVerifier, VerificationOutcome, VerificationRequest, VerifierJudgment,
+    GROUNDING_UNVERIFIED_CODE,
 };
 
 /// A tool observation is always short, scrubbed and actionable (spec §6.4).

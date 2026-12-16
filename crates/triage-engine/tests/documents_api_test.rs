@@ -250,6 +250,7 @@ fn chunk(doc_id: &str, version: u32) -> SopChunk {
         asset_ids: Vec::new(),
         asset_captions: Vec::new(),
         content_sha256: "a".repeat(64),
+        source_span: None,
     }
 }
 

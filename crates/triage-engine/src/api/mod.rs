@@ -183,6 +183,11 @@ pub async fn run_api() -> Result<(), TriageError> {
             let verifier = crate::agent::verifier::LlmGroundingVerifier::new(
                 Arc::clone(&model),
                 std::time::Duration::from_millis(config.verifier_timeout_ms),
+            )
+            .with_evidence_budget(
+                config.agent.max_sop_chunk_prompt_chars,
+                config.agent.max_sop_total_prompt_chars,
+                crate::agent::verifier::MAX_VERIFIER_CHUNKS,
             );
             state = state.with_grounding_verifier(Arc::new(verifier));
         }

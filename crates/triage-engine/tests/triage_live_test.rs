@@ -523,6 +523,7 @@ async fn live_triage_end_to_end_over_postgres_qdrant_and_mistralrs() {
             "detail konfigurasi grant".to_string(),
         ],
         content_sha256: sha256_text(&sop_text),
+        source_span: None,
     };
     let metadata = SopMetadata {
         doc_id: doc_id.clone(),

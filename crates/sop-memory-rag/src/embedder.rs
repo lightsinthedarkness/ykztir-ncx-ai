@@ -626,14 +626,16 @@ impl<E: DenseEmbedder> DenseEmbedder for CachedDenseEmbedder<E> {
         }
         let dim = self.inner.dimension();
         let max_len = self.inner.max_length();
-        let key = sha256_text(&format!("{dim}|{max_len}|{}", texts[0]));
+        let normalized_query = texts[0].split_whitespace().collect::<Vec<_>>().join(" ");
+        let key = sha256_text(&format!("{dim}|{max_len}|{normalized_query}"));
         let mut computed = false;
+        let normalized_batch = vec![normalized_query];
         let vec = self
             .cache
             .try_get_with(key, async {
                 computed = true;
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                let mut out = self.inner.embed(texts).await?;
+                let mut out = self.inner.embed(&normalized_batch).await?;
                 if out.len() != 1 || out[0].len() != dim || !out[0].iter().all(|v| v.is_finite()) {
                     return Err(SopMemoryError::new(
                         SopMemoryErrorCode::EmbeddingFailed,

@@ -217,7 +217,15 @@ impl QdrantTransport for QueryFakeTransport {
         _collection: &str,
         points: Vec<StoredPoint>,
     ) -> Result<(), SopMemoryError> {
-        self.points.lock().expect("lock").extend(points);
+        let mut guard = self.points.lock().expect("lock");
+        for pt in points {
+            guard.retain(|existing| {
+                !(existing.payload.doc_id == pt.payload.doc_id
+                    && existing.payload.doc_version == pt.payload.doc_version
+                    && existing.payload.chunk_id == pt.payload.chunk_id)
+            });
+            guard.push(pt);
+        }
         Ok(())
     }
 
@@ -391,6 +399,7 @@ fn make_stored_point(
             lexical_text: text.to_string(),
             strict_tokens: strict,
             ingest_run_id: "run-1".to_string(),
+            source_span: None,
         },
     }
 }
@@ -1085,6 +1094,7 @@ fn controlled_point(
             lexical_text: "prosedur restart komponen".to_string(),
             strict_tokens: vec![],
             ingest_run_id: "r".to_string(),
+            source_span: None,
         },
         score: bm25,
         dense_vector: Some(vec![target_cosine, sin]),
@@ -1802,4 +1812,393 @@ async fn adjacent_chunk_expansion_handles_wide_gap_with_exact_chunk_indices_filt
         indices.contains(&3) && indices.contains(&29),
         "exact chunk_indices_in must fetch both 3 and 29 across a 28-chunk gap: {indices:?}"
     );
+}
+
+#[tokio::test]
+async fn h9_lexical_gate_rejects_near_miss_codes_and_versions_and_normalizes_ora_tns_osb() {
+    use sop_memory_rag::tokens::{extract_strict_tokens, normalize_id_stem};
+
+    // Strict token extraction: ORA tight/space/tab, TNS, OSB; newline MUST NOT bridge ORA+digits.
+    let toks =
+        extract_strict_tokens("ORA01017 ORA 01018 ORA\t01019 TNS 12154 OSB 380001 ORA\n01020");
+    assert!(toks.domain_ids.contains(&"ora-01017".to_string()));
+    assert!(toks.domain_ids.contains(&"ora-01018".to_string()));
+    assert!(toks.domain_ids.contains(&"ora-01019".to_string()));
+    assert!(toks.domain_ids.contains(&"tns-12154".to_string()));
+    assert!(toks.domain_ids.contains(&"osb-380001".to_string()));
+    assert!(
+        !toks.domain_ids.contains(&"ora-01020".to_string()),
+        "newline inside ORA must not match: {:?}",
+        toks.domain_ids
+    );
+
+    // Indonesian morphology: `mengaktifkan` <-> `aktivasi` share stem `aktif`.
+    assert_eq!(normalize_id_stem("mengaktifkan"), "aktif");
+    assert_eq!(normalize_id_stem("aktivasi"), "aktif");
+
+    // Near-miss BM25 admission tests with low dense cosine (forcing BM25 lexical coverage leg):
+    let run_bm25_leg = |query: &str, doc_text: &str| {
+        let q = query.to_string();
+        let d = doc_text.to_string();
+        async move {
+            let emb = Arc::new(ControlledConstEmbedder {
+                vec: vec![1.0, 0.0],
+            });
+            let payload = ChunkPayload {
+                chunk_id: "doc:v1:0".to_string(),
+                chunk_index: 0,
+                doc_id: "doc".to_string(),
+                source_filename: "sop.md".to_string(),
+                source_file_sha256: "a".repeat(64),
+                segment: SopSegment::Ebis,
+                source_type: SourceType::Sop,
+                doc_version: NonZeroU32::new(1).expect("nz"),
+                is_active: true,
+                valid_from: Utc::now(),
+                valid_until: None,
+                role_acl: vec!["user_kantor".to_string()],
+                section_path: vec!["Prosedur".to_string()],
+                section_heading: "Prosedur".to_string(),
+                content: d.clone(),
+                content_sha256: "b".repeat(64),
+                lexical_text: d,
+                strict_tokens: vec![],
+                oversized_atomic_split: false,
+                ingest_run_id: "ingest-run-1".to_string(),
+                has_code_or_cli: false,
+                asset_ids: vec![],
+                asset_captions: vec![],
+                source_span: None,
+            };
+            let transport = Arc::new(ControlledBm25Transport {
+                hits: vec![ScoredChunkHit {
+                    score: 15.0,
+                    // Cosine with [1.0, 0.0] is 0.30: below min_dense_cosine (0.99) but >=
+                    // min_lexical_floor_cosine (0.25), so lexical coverage actually runs!
+                    dense_vector: Some(vec![0.30, 0.953_939_2]),
+                    payload,
+                }],
+            });
+            let cfg = SopMemoryConfig {
+                min_dense_cosine: 0.99,             // force BM25-only leg
+                min_domain_pack_dense_cosine: 0.99, // must be >= min_dense_cosine (validator)
+                min_bm25_solo_score: 5.0,
+                min_lexical_floor_cosine: 0.25,
+                min_domain_pack_lexical_floor_cosine: 0.25,
+                ..SopMemoryConfig::default()
+            };
+            let retriever =
+                HybridRetriever::new(cfg, transport, emb, Arc::new(NoopReranker)).expect("ret");
+            retriever
+                .search(SearchRequest::new(q, "user_kantor"))
+                .await
+                .expect("search")
+                .status
+        }
+    };
+
+    // ORA-01017 vs ORA-01018 (tight, space, tab) MUST be rejected, exact match MUST pass!
+    assert_eq!(
+        run_bm25_leg("error ORA-01017 logon", "panduan error ORA-01018 logon").await,
+        MatchStatus::NoSopMatch
+    );
+    assert_eq!(
+        run_bm25_leg("error ORA 01017 logon", "panduan error ORA-01018 logon").await,
+        MatchStatus::NoSopMatch
+    );
+    assert_eq!(
+        run_bm25_leg("error ORA\t01017 logon", "panduan error ORA-01018 logon").await,
+        MatchStatus::NoSopMatch
+    );
+    assert_eq!(
+        run_bm25_leg("error ORA-01017 logon", "panduan error ORA-01017 logon").await,
+        MatchStatus::Matched
+    );
+    // TNS and OSB near-miss rejection + positive controls:
+    assert_eq!(
+        run_bm25_leg(
+            "error TNS-12541 listener",
+            "panduan error TNS-12542 listener"
+        )
+        .await,
+        MatchStatus::NoSopMatch
+    );
+    assert_eq!(
+        run_bm25_leg(
+            "error TNS-12541 listener",
+            "panduan error TNS-12541 listener"
+        )
+        .await,
+        MatchStatus::Matched
+    );
+    assert_eq!(
+        run_bm25_leg("error OSB-380001 proxy", "panduan error OSB-380002 proxy").await,
+        MatchStatus::NoSopMatch
+    );
+    assert_eq!(
+        run_bm25_leg("error OSB-380001 proxy", "panduan error OSB-380001 proxy").await,
+        MatchStatus::Matched
+    );
+    // restart v2 vs restart v1 MUST be rejected; v2 vs v2 MUST pass; OOD MUST be rejected!
+    assert_eq!(
+        run_bm25_leg("restart v2 siebel", "prosedur restart v1 siebel").await,
+        MatchStatus::NoSopMatch
+    );
+    assert_eq!(
+        run_bm25_leg("restart v2 siebel", "prosedur restart v2 siebel").await,
+        MatchStatus::Matched
+    );
+    assert_eq!(
+        run_bm25_leg("resep nasi goreng spesial", "panduan error ORA-01018 logon").await,
+        MatchStatus::NoSopMatch
+    );
+}
+
+#[tokio::test]
+async fn m3_pure_tie_break_sigmoid_calibration_and_order_independent_embedder_cache() {
+    use sop_memory_rag::embedder::{CachedDenseEmbedder, EmbeddingCacheConfig};
+    use sop_memory_rag::reranker::calibrate_rerank_score;
+
+    // 1. Sigmoid calibration maps raw logits into (0.0, 1.0) monotonically.
+    let low = calibrate_rerank_score(-2.0);
+    let mid = calibrate_rerank_score(0.0);
+    let high = calibrate_rerank_score(2.0);
+    assert!(low > 0.0 && low < 0.5, "low={low}");
+    assert!((mid - 0.5).abs() < 1e-5, "mid={mid}");
+    assert!(high > 0.5 && high < 1.0, "high={high}");
+    assert_eq!(calibrate_rerank_score(f32::NAN), 0.0);
+
+    // 2a. Near-tie: 0.700 with intent match MUST NOT beat neutral 0.703 (winning ID = doc_higher_neutral)!
+    let emb = Arc::new(HashEmbedder::new(16));
+    let transport = Arc::new(QueryFakeTransport::default());
+    let mut pt_intent = make_stored_point(
+        &emb,
+        ("doc_lower_intent", 1, "doc_lower_intent:v1:0"),
+        SopSegment::Ebis,
+        true,
+        &["user_kantor"],
+        "prosedur suspend ORA-01017 gateway",
+    );
+    pt_intent.payload.source_filename = "SOP Suspend Gateway.docx".to_string();
+    pt_intent.payload.section_heading = "Prosedur Suspend Gateway".to_string();
+    transport.add_point(pt_intent);
+    let mut pt_neutral = make_stored_point(
+        &emb,
+        ("doc_higher_neutral", 1, "doc_higher_neutral:v1:0"),
+        SopSegment::Ebis,
+        true,
+        &["user_kantor"],
+        "prosedur umum ORA-01017 gateway",
+    );
+    pt_neutral.payload.source_filename = "SOP Umum Gateway.docx".to_string();
+    pt_neutral.payload.section_heading = "Prosedur Umum".to_string();
+    transport.add_point(pt_neutral);
+    let cfg = SopMemoryConfig {
+        min_rerank_score: Some(0.5),
+        ..SopMemoryConfig::default()
+    };
+    struct DocKeyedReranker {
+        intent_score: f32,
+        neutral_score: f32,
+    }
+    #[async_trait::async_trait]
+    impl Reranker for DocKeyedReranker {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        async fn score(&self, _query: &str, docs: &[String]) -> Result<Vec<f32>, SopMemoryError> {
+            Ok(docs
+                .iter()
+                .map(|d| {
+                    if d.contains("suspend") {
+                        self.intent_score
+                    } else {
+                        self.neutral_score
+                    }
+                })
+                .collect())
+        }
+    }
+    let ret = HybridRetriever::new(
+        cfg.clone(),
+        transport.clone(),
+        emb.clone(),
+        Arc::new(DocKeyedReranker {
+            intent_score: 0.700,
+            neutral_score: 0.703,
+        }),
+    )
+    .expect("ret");
+    let res = ret
+        .search(SearchRequest::new(
+            "suspend ORA-01017 gateway",
+            "user_kantor",
+        ))
+        .await
+        .expect("search");
+    assert_eq!(res.status, MatchStatus::Matched);
+    assert!(res.hits.len() >= 2);
+    assert_eq!(
+        res.hits[0].doc_id,
+        "doc_higher_neutral",
+        "pure tie-break must keep higher primary score first: {:?}",
+        res.hits
+            .iter()
+            .map(|h| (&h.doc_id, h.score))
+            .collect::<Vec<_>>()
+    );
+
+    // 2b. Equal primary scores: intent tie-break wins cleanly even though
+    //     `"doc_higher_neutral" < "doc_lower_intent"` alphabetically!
+    let ret_tie = HybridRetriever::new(
+        cfg,
+        transport,
+        emb,
+        Arc::new(DocKeyedReranker {
+            intent_score: 0.700,
+            neutral_score: 0.700,
+        }),
+    )
+    .expect("ret tie");
+    let res_tie = ret_tie
+        .search(SearchRequest::new(
+            "suspend ORA-01017 gateway",
+            "user_kantor",
+        ))
+        .await
+        .expect("search tie");
+    assert_eq!(res_tie.status, MatchStatus::Matched);
+    assert_eq!(
+        res_tie.hits[0].doc_id, "doc_lower_intent",
+        "equal primary scores should break ties in favor of intent match"
+    );
+
+    // 3. Whitespace-sensitive inner embedder behind CachedDenseEmbedder returns identical vector
+    //    regardless of call order (`"a  b"` then `"a b"` vs `"a b"` then `"a  b"`).
+    struct WhitespaceSensitiveEmbedder;
+    #[async_trait::async_trait]
+    impl DenseEmbedder for WhitespaceSensitiveEmbedder {
+        fn dimension(&self) -> usize {
+            2
+        }
+        fn max_length(&self) -> usize {
+            128
+        }
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+            Ok(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect())
+        }
+    }
+    let cache_cfg = EmbeddingCacheConfig::default();
+    let cache_a =
+        CachedDenseEmbedder::new(WhitespaceSensitiveEmbedder, cache_cfg).expect("cache a");
+    let v_a1 = cache_a.embed(&["a  b".to_string()]).await.expect("a1");
+    let v_a2 = cache_a.embed(&["a b".to_string()]).await.expect("a2");
+    assert_eq!(v_a1, v_a2);
+
+    let cache_b =
+        CachedDenseEmbedder::new(WhitespaceSensitiveEmbedder, cache_cfg).expect("cache b");
+    let v_b1 = cache_b.embed(&["a b".to_string()]).await.expect("b1");
+    let v_b2 = cache_b.embed(&["a  b".to_string()]).await.expect("b2");
+    assert_eq!(v_b1, v_b2);
+    assert_eq!(v_a1, v_b1, "cached vector must not depend on fill order");
+}
+
+#[tokio::test]
+async fn h10_reindex_approved_asset_caption_exceeds_32_chunk_document_limit() {
+    let emb = Arc::new(HashEmbedder::new(16));
+    let transport = Arc::new(QueryFakeTransport::default());
+    // Seed 40 chunks for one SOP document, placing the pending image asset on chunk #38 (>32).
+    for idx in 0..40usize {
+        let mut pt = make_stored_point(
+            &emb,
+            ("doc_large_h10", 1, &format!("doc_large_h10:v1:{idx}")),
+            SopSegment::Ebis,
+            true,
+            &["user_kantor"],
+            &format!("langkah operasional gateway nomor {idx}"),
+        );
+        pt.payload.chunk_index = idx;
+        if idx == 38 {
+            pt.payload.asset_ids = vec!["asset-deep-38".to_string()];
+            pt.payload.asset_captions = vec![String::new()];
+        }
+        transport.add_point(pt);
+    }
+
+    let store = sop_memory_rag::QdrantSopStore::new(
+        SopMemoryConfig::default(),
+        transport.clone(),
+        emb.clone(),
+    )
+    .expect("store");
+    let updated = sop_memory_rag::SopVectorStore::reindex_approved_asset_caption(
+        &store,
+        "doc_large_h10",
+        NonZeroU32::new(1).expect("v1"),
+        "asset-deep-38",
+        "Tangkapan layar error TNS-12541 pada chunk 38",
+    )
+    .await
+    .expect("reindex");
+    assert_eq!(
+        updated, 1,
+        "chunk #38 (>32) must be scrolled and reindexed on asset approval"
+    );
+
+    let scrolled = transport
+        .scroll_chunks(
+            &SopMemoryConfig::default().collection,
+            &PointFilter {
+                doc_id: Some("doc_large_h10".to_string()),
+                doc_version_eq: Some(1),
+                ..Default::default()
+            },
+            100,
+        )
+        .await
+        .expect("scroll");
+    let chunk38 = scrolled
+        .iter()
+        .find(|c| c.chunk_id == "doc_large_h10:v1:38")
+        .expect("chunk 38 present");
+    assert!(chunk38.strict_tokens.contains(&"tns-12541".to_string()));
+    assert!(chunk38.lexical_text.contains("TNS-12541"));
+}
+
+#[tokio::test]
+async fn h9_bm25_lexical_gate_rejects_spelled_out_version_conflict() {
+    let emb = Arc::new(HashEmbedder::new(16));
+    let transport = Arc::new(QueryFakeTransport::default());
+    transport.add_point(make_stored_point(
+        &emb,
+        ("doc_ver_h9", 1, "doc_ver_h9:v1:0"),
+        SopSegment::Ebis,
+        true,
+        &["user_kantor"],
+        "prosedur restart siebel gateway versi 1",
+    ));
+    let cfg = SopMemoryConfig {
+        min_dense_cosine: 0.99,
+        min_domain_pack_dense_cosine: 0.99,
+        min_bm25_solo_score: 0.1,
+        min_lexical_floor_cosine: -1.0,
+        ..SopMemoryConfig::default()
+    };
+    let ret = HybridRetriever::new(cfg, transport, emb, Arc::new(NoopReranker)).expect("ret");
+    let matched = ret
+        .search(SearchRequest::new(
+            "restart siebel gateway versi 1",
+            "user_kantor",
+        ))
+        .await
+        .expect("search matched");
+    assert_eq!(matched.status, MatchStatus::Matched);
+    let conflict = ret
+        .search(SearchRequest::new(
+            "restart siebel gateway versi 2",
+            "user_kantor",
+        ))
+        .await
+        .expect("search conflict");
+    assert_eq!(conflict.status, MatchStatus::NoSopMatch);
 }

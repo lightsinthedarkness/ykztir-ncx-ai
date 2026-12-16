@@ -36,6 +36,10 @@ pub const REQUIRED_PAYLOAD_INDEXES: &[PayloadIndexSpec] = &[
         kind: PayloadIndexKind::Integer,
     },
     PayloadIndexSpec {
+        field_name: "chunk_index",
+        kind: PayloadIndexKind::Integer,
+    },
+    PayloadIndexSpec {
         field_name: "is_active",
         kind: PayloadIndexKind::Bool,
     },
@@ -76,6 +80,18 @@ pub trait SopVectorStore: Send + Sync {
         archived_at: DateTime<Utc>,
     ) -> Result<u64, SopMemoryError>;
     async fn active_version(&self, doc_id: &str) -> Result<Option<NonZeroU32>, SopMemoryError>;
+
+    /// Reindexes an approved asset's scrubbed caption into `asset_captions`, `lexical_text`,
+    /// `strict_tokens`, and dense vectors for matching chunks (H10).
+    async fn reindex_approved_asset_caption(
+        &self,
+        _doc_id: &str,
+        _doc_version: NonZeroU32,
+        _asset_id: &str,
+        _approved_caption: &str,
+    ) -> Result<u64, SopMemoryError> {
+        Ok(0)
+    }
 }
 
 pub struct QdrantSopStore<T: QdrantTransport, E: DenseEmbedder> {
@@ -339,6 +355,13 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
             .map(|(stem, _)| stem)
             .unwrap_or(&scrubbed_filename)
             .trim();
+        let approved_asset_ids: std::collections::HashSet<&str> = result
+            .assets
+            .iter()
+            .filter(|a| a.review_status == sop_core::AssetReviewStatus::Approved)
+            .map(|a| a.asset_id.as_str())
+            .collect();
+        let enforce_asset_review = !result.assets.is_empty();
         for chunk in &result.chunks {
             let scrubbed_path: Vec<String> = chunk
                 .section_path
@@ -347,12 +370,24 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
                 .collect();
             let scrubbed_heading = scrub_secrets(&chunk.section_heading);
             let scrubbed_content = scrub_secrets(&chunk.content);
-            // Preserve 1:1 parallel length with `chunk.asset_ids`; `join_lexical_text` filters
-            // out `[NOOP_VISION]` placeholders from embeddings and BM25 automatically.
+            // H10: Gate captions by AssetReviewStatus::Approved at index time as well as chunking
+            // time so PendingReview/Rejected captions never leak into lexical_text or strict_tokens.
             let scrubbed_captions: Vec<String> = chunk
                 .asset_captions
                 .iter()
-                .map(|s| scrub_secrets(s))
+                .enumerate()
+                .map(|(idx, s)| {
+                    if enforce_asset_review {
+                        let is_approved = chunk
+                            .asset_ids
+                            .get(idx)
+                            .is_some_and(|id| approved_asset_ids.contains(id.as_str()));
+                        if !is_approved {
+                            return String::new();
+                        }
+                    }
+                    scrub_secrets(s)
+                })
                 .collect();
             let content_sha256 = sha256_text(&scrubbed_content);
             // Prepend the cleaned document title stem to lexical_text so BGE-M3 dense vectors,
@@ -403,6 +438,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
                 lexical_text,
                 strict_tokens,
                 ingest_run_id: run_id.clone(),
+                source_span: chunk.source_span,
             });
         }
 
@@ -634,5 +670,83 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
         self.transport
             .max_doc_version(&self.config.collection, doc_id, true)
             .await
+    }
+
+    async fn reindex_approved_asset_caption(
+        &self,
+        doc_id: &str,
+        doc_version: NonZeroU32,
+        asset_id: &str,
+        approved_caption: &str,
+    ) -> Result<u64, SopMemoryError> {
+        Self::validate_doc_id(doc_id)?;
+        let scrubbed_caption = scrub_secrets(approved_caption).trim().to_string();
+        if scrubbed_caption.is_empty() {
+            return Ok(0);
+        }
+        let doc_lock = self.doc_lock(doc_id);
+        let _guard = doc_lock.lock().await;
+        let filter = PointFilter {
+            doc_id: Some(doc_id.to_string()),
+            doc_version_eq: Some(doc_version.get()),
+            ..Default::default()
+        };
+        let chunks = self
+            .transport
+            .scroll_chunks(&self.config.collection, &filter, 2_048)
+            .await?;
+        let mut updated_payloads = Vec::new();
+        for mut payload in chunks {
+            let Some(pos) = payload.asset_ids.iter().position(|id| id == asset_id) else {
+                continue;
+            };
+            if payload.asset_captions.len() < payload.asset_ids.len() {
+                payload
+                    .asset_captions
+                    .resize(payload.asset_ids.len(), String::new());
+            }
+            payload.asset_captions[pos] = scrubbed_caption.clone();
+            let filename_stem = std::path::Path::new(&payload.source_filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim();
+            let mut lexical_path = Vec::with_capacity(payload.section_path.len() + 1);
+            if !filename_stem.is_empty()
+                && !payload
+                    .section_path
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(filename_stem))
+            {
+                lexical_path.push(filename_stem.to_string());
+            }
+            lexical_path.extend(payload.section_path.iter().cloned());
+            payload.lexical_text =
+                join_lexical_text(&lexical_path, &payload.content, &payload.asset_captions);
+            payload.strict_tokens = extract_strict_tokens(&payload.lexical_text).all_tokens();
+            updated_payloads.push(payload);
+        }
+        if updated_payloads.is_empty() {
+            return Ok(0);
+        }
+        let texts: Vec<String> = updated_payloads
+            .iter()
+            .map(|p| p.lexical_text.clone())
+            .collect();
+        let vecs = self.embed_batch_checked(&texts).await?;
+        let mut points = Vec::with_capacity(updated_payloads.len());
+        for (payload, dense_vector) in updated_payloads.into_iter().zip(vecs) {
+            let point_id = chunk_point_id(&payload.doc_id, payload.doc_version, &payload.chunk_id);
+            points.push(StoredPoint {
+                point_id,
+                dense_vector,
+                payload,
+            });
+        }
+        let count = points.len() as u64;
+        self.transport
+            .upsert_points(&self.config.collection, points)
+            .await?;
+        Ok(count)
     }
 }

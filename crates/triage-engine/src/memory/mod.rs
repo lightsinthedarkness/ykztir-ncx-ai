@@ -350,6 +350,16 @@ pub trait TemporalMemoryRepository: Send + Sync {
         invalidated_at: DateTime<Utc>,
     ) -> Result<u64, TriageError>;
 
+    /// Soft-invalidates active `no_sop_match` incident edges referencing any of `error_codes`
+    /// when a new or revised SOP covering those codes becomes active (H6).
+    async fn invalidate_no_sop_match_edges_for_codes(
+        &self,
+        _error_codes: &[String],
+        _invalidated_at: DateTime<Utc>,
+    ) -> Result<u64, TriageError> {
+        Ok(0)
+    }
+
     async fn query_provenance(
         &self,
         filter: ProvenanceFilter,

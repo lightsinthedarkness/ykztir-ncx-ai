@@ -530,6 +530,7 @@ async fn f13_wave1_confirmation_no_clears_stale_symptom_and_component() {
         .expect("to analyze");
     let citation = Citation {
         doc_id: "ebis-ohs-docx-123456".to_string(),
+        chunk_id: None,
         source_filename: "ohs.docx".to_string(),
         segment: SopSegment::Ebis,
         doc_version: NonZeroU32::new(1).expect("nz"),

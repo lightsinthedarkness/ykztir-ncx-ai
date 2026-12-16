@@ -589,6 +589,7 @@ async fn stage_guidance_grounds_each_triage_stage_and_forbids_raw_xml_echo() {
         if with_citation {
             input.citations.push(triage_engine::Citation {
                 doc_id: "doc-1".to_string(),
+                chunk_id: None,
                 source_filename: "sop-ebis-https-handover.md".to_string(),
                 segment: sop_core::SopSegment::Ebis,
                 doc_version: std::num::NonZeroU32::new(2).expect("nonzero"),

@@ -1,5 +1,9 @@
 # Verified false positive: official Cloudflare workers-best-practices doc anti-pattern example ("Secret in version control")
 bbf6f5bec3d71cc129144e4591da541dfa040c17:.agents/skills/workers-best-practices/references/configuration.md:generic-api-key:82
+# Verified false positive (identical file/rule as bbf6f5b above): Orca turn-checkpoint ref
+# refs/orca/checkpoints/cc0904bc1563a1b99a0ce027/turn-d27fc6115a3deaf1ebe9 re-materializes the same
+# Cloudflare anti-pattern example in a full-tree snapshot commit. Checkpoint refs are not branch history.
+b2b4e9b1b1e3bd42ce69097ffe414825deaaccc5:.agents/skills/workers-best-practices/references/configuration.md:generic-api-key:82
 # Verified false positive: synthetic sequential-hex JWT test fixture ("0123456789abcdef" x 2) in U2 tests, replaced at HEAD with low-entropy repeat
 10b2ae3604c9ec5cdd05f3eb8a2bbd542279404f:crates/triage-engine/tests/feedback_api_test.rs:generic-api-key:59
 c8de7e883398249a5510060d625eedb1df5a51ed:crates/triage-engine/tests/verifier_test.rs:generic-api-key:281

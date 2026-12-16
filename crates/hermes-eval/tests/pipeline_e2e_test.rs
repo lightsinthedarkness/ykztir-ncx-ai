@@ -507,6 +507,7 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
 
     let hit_old_dup = CitationHit {
         doc_id: "sop-dup-001".to_string(),
+        chunk_id: None,
         source_filename: "SOP_Dup.docx".to_string(),
         segment: "EBIS".to_string(),
         doc_version: 1,
@@ -514,9 +515,12 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
         content_sha256: "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             .to_string(),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
     let hit_v2 = CitationHit {
         doc_id: "sop-ver-002".to_string(),
+        chunk_id: None,
         source_filename: "SOP_Ver.docx".to_string(),
         segment: "EBIS".to_string(),
         doc_version: 2,
@@ -524,9 +528,12 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
         content_sha256: "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             .to_string(),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
     let hit_v10 = CitationHit {
         doc_id: "sop-ver-002".to_string(),
+        chunk_id: None,
         source_filename: "SOP_Ver.docx".to_string(),
         segment: "EBIS".to_string(),
         doc_version: 10,
@@ -534,9 +541,12 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
         content_sha256: "333333333333cccccccccccccccccccccccccccccccccccccccccccccccccccc"
             .to_string(),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
     let hit_latest = CitationHit {
         doc_id: "sop-latest-009".to_string(),
+        chunk_id: None,
         source_filename: "SOP_Latest_Turn.docx".to_string(),
         segment: "EBIS".to_string(),
         doc_version: 3,
@@ -544,6 +554,8 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
         content_sha256: "999999999999dddddddddddddddddddddddddddddddddddddddddddddddddddd"
             .to_string(),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
 
     // Turn 0: 10 repeated identical citations in actual backend object format {status, hits, gap}.
@@ -557,6 +569,7 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
     // missing optional metadata entry, non-object elements, plus 6 extra unique docs to test LIMIT 8.
     let hit_u32_max = CitationHit {
         doc_id: "sop-ver-002".to_string(),
+        chunk_id: None,
         source_filename: "SOP_Ver.docx".to_string(),
         segment: "EBIS".to_string(),
         doc_version: u32::MAX,
@@ -564,6 +577,8 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
         content_sha256: "444444444444eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
             .to_string(),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
     let mut legacy_items = vec![
         serde_json::to_value(&hit_v2).expect("v2"),
@@ -2470,4 +2485,100 @@ async fn postgres_hermes_synthesizer_evidence_identity_and_midnight_window() {
         assert_eq!(sink.successful_sink_submissions.load(Ordering::SeqCst), 2);
         assert!(count_mem_episodes().await > mem_before_gh);
     }
+}
+
+#[test]
+fn h7_hermes_build_judge_evidence_supports_old_and_new_jsonb_and_records_truncation() {
+    use hermes_eval::source::build_judge_evidence_from_citations;
+    use sop_core::{EvidenceStage, EvidenceTruncationReason};
+
+    // Old legacy JSONB array without chunk_id / visible_evidence_sha256 / truncated
+    let legacy = serde_json::json!([
+        {
+            "doc_id": "ebis-legacy-01",
+            "source_filename": "legacy.docx",
+            "doc_version": 1,
+            "section_heading": "Prosedur Lama",
+            "content_sha256": "a".repeat(64)
+        }
+    ]);
+    let legacy_recs = build_judge_evidence_from_citations(&legacy, "Ringkasan singkat.", 100);
+    assert_eq!(legacy_recs.len(), 1);
+    assert_eq!(legacy_recs[0].stage, EvidenceStage::JudgeEvidence);
+    assert_eq!(legacy_recs[0].doc_id, "ebis-legacy-01");
+    assert!(!legacy_recs[0].truncated);
+    assert!(legacy_recs[0].visible_evidence_sha256.is_some());
+
+    // New JSONB object with chunk_id & long multibyte excerpt -> records Unicode scalar truncation
+    let modern = serde_json::json!({
+        "status": "matched",
+        "hits": [{
+            "doc_id": "ebis-modern-02",
+            "chunk_id": "ebis-modern-02:v2:1",
+            "source_filename": "modern.md",
+            "doc_version": 2,
+            "section_heading": "Handover 🔐",
+            "content_sha256": "b".repeat(64),
+            "truncated": false
+        }]
+    });
+    let long_excerpt = "🔐".repeat(25);
+    let modern_recs = build_judge_evidence_from_citations(&modern, &long_excerpt, 10);
+    assert_eq!(modern_recs.len(), 1);
+    assert_eq!(modern_recs[0].chunk_id, "ebis-modern-02:v2:1");
+    assert!(modern_recs[0].truncated);
+    assert_eq!(
+        modern_recs[0].truncation_reason,
+        Some(EvidenceTruncationReason::HermesExcerptCap)
+    );
+    assert_eq!(
+        modern_recs[0]
+            .visible_span
+            .map(|s| (s.end_char, s.total_chars)),
+        Some((10, 25))
+    );
+
+    // H7: All 6 TurnEvidenceTrail stages populated + verifier early-exit (`verifier_evidence = []`).
+    let nz1 = std::num::NonZeroU32::new(1).expect("nz");
+    let mk = |stage| sop_core::EvidenceRecord {
+        stage,
+        doc_id: "ebis-modern-02".to_string(),
+        doc_version: nz1,
+        chunk_id: "ebis-modern-02:v1:0".to_string(),
+        content_sha256: "b".repeat(64),
+        source_filename: "modern.md".to_string(),
+        section_heading: "Handover".to_string(),
+        source_span: None,
+        visible_span: modern_recs[0].visible_span,
+        visible_evidence_sha256: modern_recs[0].visible_evidence_sha256.clone(),
+        truncated: false,
+        truncation_reason: None,
+        exclusion_reason: None,
+    };
+    let full_trail = sop_core::TurnEvidenceTrail {
+        retrieved_chunks: vec![mk(EvidenceStage::RetrievedChunks)],
+        selected_chunks: vec![mk(EvidenceStage::SelectedChunks)],
+        prompt_included_chunks: vec![mk(EvidenceStage::PromptIncludedChunks)],
+        verifier_evidence: vec![mk(EvidenceStage::VerifierEvidence)],
+        final_citations: vec![mk(EvidenceStage::FinalCitations)],
+        judge_evidence: modern_recs.clone(),
+    };
+    let summary = full_trail.redacted_summary();
+    assert_eq!(summary.retrieved_count, 1);
+    assert_eq!(summary.selected_count, 1);
+    assert_eq!(summary.prompt_included_count, 1);
+    assert_eq!(summary.verifier_count, 1);
+    assert_eq!(summary.final_citations_count, 1);
+    assert_eq!(summary.judge_evidence_count, 1);
+    assert!(summary.generator_verifier_parity);
+
+    // Verifier early-exit path: verifier_evidence MUST stay empty (not reconstructed!).
+    let early_exit_trail = sop_core::TurnEvidenceTrail {
+        prompt_included_chunks: vec![mk(EvidenceStage::PromptIncludedChunks)],
+        verifier_evidence: vec![],
+        judge_evidence: modern_recs,
+        ..Default::default()
+    };
+    assert_eq!(early_exit_trail.verifier_evidence.len(), 0);
+    assert!(!early_exit_trail.has_generator_verifier_parity());
 }

@@ -845,6 +845,7 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
         return;
     };
     let repo = SqlxTemporalMemoryRepository::new(database.pool().clone());
+    let docs = SqlxDocumentRepository::new(database.pool().clone());
     let tag = Uuid::new_v4().simple().to_string();
     let doc_id = format!("tm-{tag}");
     let t1 = Utc::now() - chrono::Duration::minutes(30);
@@ -852,6 +853,23 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
     let t3 = Utc::now() - chrono::Duration::minutes(10);
     let sha1 = format!("{:0<64}", format!("a{tag}"));
     let sha2 = format!("{:0<64}", format!("b{tag}"));
+
+    // Authoritative registry (`sop_documents`) is the source of truth for `active_doc_version` (H6).
+    let promote = |new_version: i32, allow_rollback: bool, ts| DocumentPromotion {
+        doc_id: doc_id.clone(),
+        source_filename: format!("SOP {doc_id}.docx"),
+        segment: SopSegment::Ebis,
+        source_type: SourceType::Sop,
+        role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
+        new_version,
+        allow_rollback,
+        valid_from: ts,
+        chunk_count: 1,
+        updated_at: ts,
+    };
+    docs.promote_version(&promote(1, false, t1))
+        .await
+        .expect("seed sop_documents v1");
 
     let v1_input = RecordEpisodeInput {
         episode_id: Uuid::new_v4(),
@@ -899,6 +917,9 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
     );
 
     // v2 invalidates v1 and links sop:doc:v2 -> sop:doc:v1.
+    docs.promote_version(&promote(2, false, t2))
+        .await
+        .expect("promote sop_documents v2");
     let r2 = repo
         .record_episode(RecordEpisodeInput {
             episode_id: Uuid::new_v4(),
@@ -942,6 +963,9 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
     );
 
     // Gate G1 v2 minor #1: identical-bytes rollback v2 -> v1 with disambiguated source_ref.
+    docs.promote_version(&promote(1, true, t3))
+        .await
+        .expect("rollback sop_documents v1");
     let r3 = repo
         .record_episode(RecordEpisodeInput {
             episode_id: Uuid::new_v4(),

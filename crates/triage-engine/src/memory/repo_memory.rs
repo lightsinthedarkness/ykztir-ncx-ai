@@ -222,6 +222,39 @@ impl TemporalMemoryRepository for InMemoryTemporalMemoryRepository {
         Ok(invalidated)
     }
 
+    async fn invalidate_no_sop_match_edges_for_codes(
+        &self,
+        error_codes: &[String],
+        invalidated_at: DateTime<Utc>,
+    ) -> Result<u64, TriageError> {
+        if error_codes.is_empty() {
+            return Ok(0);
+        }
+        let target_keys: std::collections::HashSet<String> = error_codes
+            .iter()
+            .map(|code| format!("err:{code}"))
+            .collect();
+        let mut state = self.state.lock().await;
+        let mut invalidated = 0u64;
+        for edge in &mut state.edges {
+            if edge.view.doc_id.is_none()
+                && edge.view.invalid_at.is_none()
+                && edge.expired_at.is_none()
+                && edge.view.fact.starts_with("Unmatched incident (")
+                && target_keys.contains(&edge.view.source_key)
+            {
+                let clamped = if invalidated_at < edge.view.valid_at {
+                    edge.view.valid_at
+                } else {
+                    invalidated_at
+                };
+                edge.view.invalid_at = Some(clamped);
+                invalidated = invalidated.saturating_add(1);
+            }
+        }
+        Ok(invalidated)
+    }
+
     async fn query_provenance(
         &self,
         filter: ProvenanceFilter,

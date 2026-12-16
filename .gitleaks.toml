@@ -1,0 +1,13 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Vendored Cloudflare workers-best-practices anti-pattern documentation example (line 82: generic-api-key)"
+condition = "AND"
+regexTarget = "line"
+paths = [
+    '''^\.agents/skills/workers-best-practices/references/configuration\.md$''',
+]
+regexes = [
+    '''"API_KEY"\s*:\s*"[^"]+"\s*//\s*Secret in version control''',
+]

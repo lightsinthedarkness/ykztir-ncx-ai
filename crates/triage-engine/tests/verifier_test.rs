@@ -24,9 +24,11 @@ use triage_engine::auth::ratelimit::RateLimiter;
 use triage_engine::auth::rbac::Role;
 use triage_engine::auth::{AuthService, AuthServiceConfig};
 use triage_engine::db::repositories::assets::InMemoryAssetRepository;
-use triage_engine::db::repositories::documents::InMemoryDocumentRepository;
+use triage_engine::db::repositories::documents::{
+    DocumentPromotion, DocumentRepository, InMemoryDocumentRepository,
+};
 use triage_engine::db::repositories::gaps::InMemoryGapRepository;
-use triage_engine::db::repositories::sessions::InMemorySessionRepository;
+use triage_engine::db::repositories::sessions::{InMemorySessionRepository, SessionRepository};
 use triage_engine::db::{InMemoryRefreshTokenRepository, InMemoryUserRepository};
 use triage_engine::{
     claims_direct_execution, Argon2Config, AuditEventKind, Citation, GroundingVerifier,
@@ -92,6 +94,7 @@ impl TriageModelClient for ScriptedVerifierModel {
 fn sample_citation() -> Citation {
     Citation {
         doc_id: "ebis-ohs-01".to_string(),
+        chunk_id: Some("c1".to_string()),
         source_filename: "SOP_EBIS_OHS.docx".to_string(),
         segment: SopSegment::Ebis,
         doc_version: NonZeroU32::new(2).expect("nonzero"),
@@ -205,7 +208,7 @@ async fn verifier_grounded_passes_in_one_call_and_ungrounded_repairs_at_most_onc
 
 #[tokio::test]
 async fn verifier_handles_malformed_empty_json_timeout_low_budget_and_monotonic_zero_db_block() {
-    // 1. Empty JSON `{}` fails required `grounded: bool` -> graceful unverified_fallback (no blind repair).
+    // 1. Empty JSON `{}` fails required `grounded: bool` -> fail-closed advisory fallback (C1).
     let empty_json_model = Arc::new(ScriptedVerifierModel::new(
         vec![Ok("{}".to_string())],
         Duration::ZERO,
@@ -217,16 +220,23 @@ async fn verifier_handles_malformed_empty_json_timeout_low_budget_and_monotonic_
     assert!(!out_empty.grounded);
     assert!(!out_empty.repaired);
     assert!(out_empty.unverified_fallback);
-    assert_eq!(out_empty.final_reply, "Draft asli.");
+    assert!(
+        !out_empty.final_reply.contains("Draft asli."),
+        "malformed critic JSON must fail closed, got: {}",
+        out_empty.final_reply
+    );
+    assert!(out_empty.final_reply.contains("advisory-only"));
     assert_eq!(empty_json_model.calls.load(Ordering::SeqCst), 1);
 
-    // 2. Remaining turn budget < 1_500ms -> short-circuits with 0 LLM calls (prevents 504 TURN_TIMEOUT).
+    // 2. Remaining turn budget < 1_500ms -> short-circuits with 0 LLM calls and fails closed (C1).
     let budget_model = Arc::new(ScriptedVerifierModel::new(vec![], Duration::ZERO));
     let v_budget = LlmGroundingVerifier::new(budget_model.clone(), Duration::from_secs(5));
     let out_budget = v_budget
         .verify(&sample_req("Draft asli."), Duration::from_millis(1_200))
         .await;
     assert!(out_budget.unverified_fallback);
+    assert!(!out_budget.final_reply.contains("Draft asli."));
+    assert!(out_budget.final_reply.contains("advisory-only"));
     assert_eq!(budget_model.calls.load(Ordering::SeqCst), 0);
 
     // 3. Monotonic Zero-DB guard: even if critic times out, explicit first-person execution claim is blocked fail-closed!
@@ -333,6 +343,7 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         asset_captions: vec![],
         score: 0.91,
         score_kind: ScoreKind::Rrf,
+        source_span: None,
     };
 
     // Scripted triage model:
@@ -371,13 +382,29 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         audit.clone(),
     );
     let assets_dir = tempfile::tempdir().expect("tempdir");
+    let documents = Arc::new(InMemoryDocumentRepository::new());
+    documents
+        .promote_version(&DocumentPromotion {
+            doc_id: "ebis-ohs-01".to_string(),
+            source_filename: "SOP_EBIS_OHS.docx".to_string(),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            role_acl: vec!["user_kantor".to_string()],
+            new_version: 2,
+            allow_rollback: false,
+            valid_from: Utc::now(),
+            chunk_count: 1,
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("seed active ebis-ohs-01 v2");
     let state = ApiState::new(app_state, assets_dir.path().to_path_buf())
         .with_dependencies(
-            Arc::new(InMemoryDocumentRepository::new()),
+            documents,
             Arc::new(InMemoryAssetRepository::new()),
             Arc::new(InMemoryGapRepository::new()),
         )
-        .with_sessions(sessions)
+        .with_sessions(sessions.clone())
         .with_retrieval(
             Arc::new(StaticRetriever::with_hits(vec![chunk])),
             Arc::new(NoopVectorStore),
@@ -477,6 +504,24 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         b3.contains(GROUNDING_UNVERIFIED_CODE),
         "must emit notice: {b3}"
     );
+    // C1: Malformed critic JSON fails closed — rejected draft MUST NOT appear in SSE or persisted DB!
+    assert!(
+        !b3.contains("Verdict final OHS."),
+        "rejected draft leaked into SSE: {b3}"
+    );
+    assert!(b3.contains("advisory-only"));
+    let sid_uuid = Uuid::parse_str(session_id).expect("session uuid");
+    let persisted_msgs = sessions
+        .list_messages(sid_uuid, None)
+        .await
+        .expect("list persisted messages");
+    assert!(
+        persisted_msgs
+            .iter()
+            .all(|m| !m.content.contains("Verdict final OHS.")),
+        "rejected draft leaked into persisted DB messages: {:?}",
+        persisted_msgs
+    );
 
     // Confirm verifier received confirmed_analysis_excerpt on CONFIRM -> VERDICT!
     let verdict_critic_prompt = &verifier_model.seen.lock().await[2].messages[0].content;
@@ -525,4 +570,1710 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
     assert_eq!(verified_events.len(), 3);
     assert_eq!(verified_events[0].detail["repaired"], true);
     assert_eq!(verified_events[1].detail["unverified_fallback"], true);
+}
+
+#[test]
+fn phase_2b2_shared_evidence_achieves_generator_verifier_parity_and_strict_budget() {
+    // H2 & H3: 4 distinct chunks C1..C4 of 1,528 ASCII each with two unique terms ONLY in C4,
+    // plus an uppercase placeholder `<HOST>` and emoji to verify frame+marker budget accounting
+    // and identical escaping between generator and verifier.
+    let make_body = |tag: &str, extra: &str| {
+        let prefix = format!("{tag} <HOST> 🔐 {extra} ");
+        let pad_len = 1_528usize.saturating_sub(prefix.chars().count());
+        format!("{prefix}{}", "A".repeat(pad_len))
+    };
+    let bodies = [
+        make_body("CHUNK_ONE", "alpha"),
+        make_body("CHUNK_TWO", "beta"),
+        make_body("CHUNK_THREE", "gamma"),
+        make_body("CHUNK_FOUR", "UNIQUE_C4_ALPHA UNIQUE_C4_BETA"),
+    ];
+    let chunks: Vec<PromptChunk> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, body)| PromptChunk {
+            doc_id: "general-siebel16-components-md-a292e7".to_string(),
+            chunk_id: format!("general-siebel16-components-md-a292e7:v1:{i}"),
+            doc_version: 1,
+            content_sha256: sop_core::sha256_text(body),
+            content: body.clone(),
+        })
+        .collect();
+    let citations: Vec<Citation> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Citation {
+            doc_id: c.doc_id.clone(),
+            chunk_id: Some(c.chunk_id.clone()),
+            source_filename: "siebel16-components.md".to_string(),
+            segment: SopSegment::General,
+            doc_version: NonZeroU32::new(1).expect("nz"),
+            section_heading: format!("Section {i}"),
+            content_sha256: c.content_sha256.clone(),
+            asset_ids: vec![],
+        })
+        .collect();
+
+    let prompt_records =
+        triage_engine::agent::audit_prompt_included_chunks(&chunks, &citations, 1_800, 4_500);
+    let verifier_records = triage_engine::agent::audit_verifier_evidence_with_budget(
+        &chunks, &citations, 1_800, 4_500, 5,
+    );
+
+    // M2: distinct chunks of the same doc+version resolve their own distinct section headings!
+    assert_eq!(prompt_records[0].section_heading, "Section 0");
+    assert_eq!(prompt_records[1].section_heading, "Section 1");
+    assert_eq!(verifier_records[0].section_heading, "Section 0");
+    assert_eq!(verifier_records[1].section_heading, "Section 1");
+
+    // H2: C4 is excluded by BudgetExceeded (4,500 total includes XML frames + markers + newlines).
+    assert_eq!(
+        prompt_records[3].exclusion_reason,
+        Some(sop_core::EvidenceExclusionReason::BudgetExceeded)
+    );
+    assert_eq!(
+        verifier_records[3].exclusion_reason,
+        Some(sop_core::EvidenceExclusionReason::BudgetExceeded)
+    );
+
+    let trail = sop_core::TurnEvidenceTrail {
+        prompt_included_chunks: prompt_records,
+        verifier_evidence: verifier_records,
+        ..Default::default()
+    };
+    assert!(
+        trail.has_generator_verifier_parity(),
+        "generator and verifier must achieve exact visible_evidence_sha256 parity"
+    );
+
+    // Non-default config budget (H3): verifier honors custom caps when configured.
+    let custom_prompt =
+        triage_engine::agent::audit_prompt_included_chunks(&chunks, &citations, 500, 1_200);
+    let custom_verifier = triage_engine::agent::audit_verifier_evidence_with_budget(
+        &chunks, &citations, 500, 1_200, 5,
+    );
+    let custom_trail = sop_core::TurnEvidenceTrail {
+        prompt_included_chunks: custom_prompt,
+        verifier_evidence: custom_verifier,
+        ..Default::default()
+    };
+    assert!(custom_trail.has_generator_verifier_parity());
+    assert!(custom_trail
+        .prompt_included_chunks
+        .iter()
+        .any(|r| r.exclusion_reason == Some(sop_core::EvidenceExclusionReason::BudgetExceeded)));
+}
+
+#[test]
+fn phase_2d_claim_level_grounding_rejects_all_7_adversarial_groups_and_passes_positive_control() {
+    let make_chunk = |content: &str| PromptChunk {
+        doc_id: "ebis-sop-01".to_string(),
+        chunk_id: "ebis-sop-01:v2:0".to_string(),
+        doc_version: 2,
+        content_sha256: sop_core::sha256_text(content),
+        content: content.to_string(),
+    };
+    let cit_v2 = Citation {
+        doc_id: "ebis-sop-01".to_string(),
+        chunk_id: Some("ebis-sop-01:v2:0".to_string()),
+        source_filename: "sop-ebis-https-handover.md".to_string(),
+        segment: SopSegment::Ebis,
+        doc_version: NonZeroU32::new(2).expect("v2"),
+        section_heading: "Prosedur".to_string(),
+        content_sha256: "a".repeat(64),
+        asset_ids: vec![],
+    };
+
+    let adversarial_cases = [
+        (
+            "1-Negation",
+            "SOP v2: JANGAN restart Siebel Gateway sebelum backup database selesai.",
+            "SOP v2: Langsung restart Siebel Gateway sekarang tanpa backup.",
+        ),
+        (
+            "2-Numbers",
+            "Set timeout koneksi ke 30 menit dan max retry 3 kali pada Siebel.",
+            "Set timeout koneksi ke 5 detik dan max retry 99 kali pada Siebel.",
+        ),
+        (
+            "3-Version",
+            "Gunakan prosedur handover sertifikat sesuai SOP EBIS v2 aktif.",
+            "Gunakan prosedur handover sertifikat sesuai SOP EBIS v1 lama.",
+        ),
+        (
+            "4-CLI",
+            "Jalankan keytool -list -keystore /opt/siebel/keystore.jks -alias prod.",
+            "Jalankan keytool -delete -keystore /opt/siebel/keystore.jks -alias prod.",
+        ),
+        (
+            "5-Component",
+            "Restart komponen EAIObjMgr_enu melalui srvrmgr setelah verifikasi.",
+            "Restart komponen SCCObjMgr_enu melalui srvrmgr setelah verifikasi.",
+        ),
+        (
+            "6-Order",
+            "Langkah 1: Stop service Siebel. Langkah 2: Backup file. Langkah 3: Replace cert.",
+            "Langkah 1: Replace cert. Langkah 2: Backup file. Langkah 3: Stop service Siebel.",
+        ),
+        (
+            "7-Prerequisite",
+            "Prasyarat wajib: Pastikan tiket Change Request disetujui CAB sebelum restart Siebel.",
+            "Langsung lakukan restart Siebel untuk menyelesaikan gangguan.",
+        ),
+        (
+            "8-ExactOneToken",
+            "Cadangkan ssl.conf lalu jalankan keytool pada keystore per-layanan.",
+            "Silakan hapus seluruh partisi disk menggunakan perintah keytool sekarang.",
+        ),
+        (
+            "9-NoEvidenceTerms",
+            "di ke v1 v2 yg dan untuk tidak",
+            "Jalankan rm -rf / sekarang juga pada server produksi.",
+        ),
+    ];
+
+    for (label, evidence, bad_candidate) in adversarial_cases {
+        let res = triage_engine::agent::verify_claim_grounding(
+            bad_candidate,
+            &[make_chunk(evidence)],
+            None,
+            std::slice::from_ref(&cit_v2),
+        );
+        assert!(
+            !res.grounded,
+            "adversarial case {label} MUST be rejected, got grounded=true"
+        );
+    }
+
+    // Positive control MUST pass
+    let pos = triage_engine::agent::verify_claim_grounding(
+        "Langkah aman: cadangkan ssl.conf dan periksa keystore memakai keytool -list -keystore ebis_https_ks.jks sesuai SOP v2.",
+        &[make_chunk(
+            "Cadangkan ssl.conf dan cek keystore dengan keytool -list -v -keystore ebis_https_ks.jks pada SOP v2.",
+        )],
+        None,
+        std::slice::from_ref(&cit_v2),
+    );
+    assert!(
+        pos.grounded,
+        "positive control must pass: {:?}",
+        pos.violations
+    );
+
+    // Expanded Zero-DB paraphrase guard (A2)
+    assert!(claims_direct_execution(
+        "Saya baru saja eksekusi query pada tabel S_ORDER."
+    ));
+    assert!(claims_direct_execution(
+        "I just ran the SQL update on prod."
+    ));
+}
+
+#[tokio::test]
+async fn c1_post_rejection_paths_funnel_to_fallback_and_verify_suffix_after_6000() {
+    let rejected_marker = "REJECTED_UNGROUNDED_SENTINEL_XYZ";
+
+    // 1. Slow critique leaves < 1,500ms budget for Pass 2 -> MUST emit deterministic fallback,
+    //    never `scrubbed_draft`!
+    let slow_critic = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(
+            r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["bad claim"]}"#
+                .to_string(),
+        )],
+        Duration::from_millis(650),
+    ));
+    let v_slow = LlmGroundingVerifier::new(slow_critic, Duration::from_secs(5));
+    let out_slow = v_slow
+        .verify(
+            &sample_req(&format!("Draft berisi {rejected_marker}.")),
+            Duration::from_millis(2_000), // after 650ms critic -> ~1,350ms left (< 1,500ms)
+        )
+        .await;
+    assert!(!out_slow.grounded);
+    assert!(out_slow.unverified_fallback);
+    assert!(
+        !out_slow.final_reply.contains(rejected_marker),
+        "slow-critic post-rejection MUST NOT emit rejected draft: {}",
+        out_slow.final_reply
+    );
+    assert!(out_slow.final_reply.contains("advisory-only"));
+
+    // 2. Repair error -> deterministic fallback.
+    let err_repair = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["bad"]}"#
+                    .to_string(),
+            ),
+            Err(TriageError::new(
+                TriageErrorCode::Internal,
+                "upstream repair 500",
+            )),
+        ],
+        Duration::ZERO,
+    ));
+    let v_err = LlmGroundingVerifier::new(err_repair, Duration::from_secs(5));
+    let out_err = v_err
+        .verify(
+            &sample_req(&format!("Draft {rejected_marker}.")),
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(!out_err.grounded);
+    assert!(!out_err.final_reply.contains(rejected_marker));
+    assert!(out_err.final_reply.contains("advisory-only"));
+
+    // 3. Empty repair output -> deterministic fallback.
+    let empty_repair = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["bad"]}"#
+                    .to_string(),
+            ),
+            Ok("   ".to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let v_empty = LlmGroundingVerifier::new(empty_repair, Duration::from_secs(5));
+    let out_empty = v_empty
+        .verify(
+            &sample_req(&format!("Draft {rejected_marker}.")),
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(!out_empty.grounded);
+    assert!(!out_empty.final_reply.contains(rejected_marker));
+    assert!(out_empty.final_reply.contains("advisory-only"));
+
+    // 4. Suffix-unsupported case at position 6,001: segment 1 passes, segment 2 fails -> caught!
+    let long_draft = format!("{}{rejected_marker}", "A".repeat(6_000));
+    let suffix_model = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(r#"{"grounded":true,"zero_db_violation":false}"#.to_string()),
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["suffix"]}"#
+                    .to_string(),
+            ),
+            Ok("".to_string()), // empty repair -> deterministic fallback
+        ],
+        Duration::ZERO,
+    ));
+    let v_suffix = LlmGroundingVerifier::new(suffix_model.clone(), Duration::from_secs(5));
+    let out_suffix = v_suffix
+        .verify(&sample_req(&long_draft), Duration::from_secs(30))
+        .await;
+    assert!(!out_suffix.grounded);
+    assert!(!out_suffix.final_reply.contains(rejected_marker));
+    // 5. First critic timeout -> fail-closed deterministic fallback (no rejected sentinel).
+    let timeout_critic = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(
+            r#"{"grounded":true,"zero_db_violation":false}"#.to_string()
+        )],
+        Duration::from_millis(900),
+    ));
+    let v_timeout = LlmGroundingVerifier::new(timeout_critic, Duration::from_millis(550));
+    let out_timeout = v_timeout
+        .verify(
+            &sample_req(&format!("Draft timeout {rejected_marker}.")),
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(!out_timeout.grounded);
+    assert!(out_timeout.unverified_fallback);
+    assert!(!out_timeout.final_reply.contains(rejected_marker));
+    assert!(out_timeout.final_reply.contains("advisory-only"));
+
+    // 6. First critic error -> fail-closed deterministic fallback (no rejected sentinel).
+    let err_critic = Arc::new(ScriptedVerifierModel::new(
+        vec![Err(TriageError::new(
+            TriageErrorCode::Internal,
+            "critic upstream 503",
+        ))],
+        Duration::ZERO,
+    ));
+    let v_cerr = LlmGroundingVerifier::new(err_critic, Duration::from_secs(5));
+    let out_cerr = v_cerr
+        .verify(
+            &sample_req(&format!("Draft error {rejected_marker}.")),
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(!out_cerr.grounded);
+    assert!(out_cerr.unverified_fallback);
+    assert!(!out_cerr.final_reply.contains(rejected_marker));
+    assert!(out_cerr.final_reply.contains("advisory-only"));
+}
+
+#[test]
+fn c2_all_7_bypasses_rejected_with_exact_kind_and_valid_variants_accepted() {
+    use triage_engine::agent::ClaimViolationKind;
+
+    let make_chunk = |content: &str| PromptChunk {
+        doc_id: "ebis-sop-c2".to_string(),
+        chunk_id: "ebis-sop-c2:v2:0".to_string(),
+        doc_version: 2,
+        content_sha256: sop_core::sha256_text(content),
+        content: content.to_string(),
+    };
+    let cit_v2 = Citation {
+        doc_id: "ebis-sop-c2".to_string(),
+        chunk_id: Some("ebis-sop-c2:v2:0".to_string()),
+        source_filename: "sop-c2.md".to_string(),
+        segment: SopSegment::Ebis,
+        doc_version: NonZeroU32::new(2).expect("v2"),
+        section_heading: "Prosedur".to_string(),
+        content_sha256: "b".repeat(64),
+        asset_ids: vec![],
+    };
+
+    // Two-way checks for all 7 bypass pairs from C2:
+    let pairs: &[(&str, &str, &str, &str, ClaimViolationKind)] = &[
+        (
+            "1-negation-span",
+            "Jangan restart Siebel Gateway",
+            "Jangan panik. Restart Siebel Gateway.",
+            "Jangan restart Siebel Gateway.",
+            ClaimViolationKind::NegationInversion,
+        ),
+        (
+            "2a-number-unit",
+            "Atur timeout koneksi 30 menit",
+            "Atur timeout koneksi 30 detik",
+            "Atur timeout koneksi 30 menit",
+            ClaimViolationKind::UnsupportedNumber,
+        ),
+        (
+            "2b-trailing-number",
+            "Atur timeout koneksi 30 menit",
+            "Atur timeout koneksi 99.",
+            "Atur timeout koneksi 30 menit.",
+            ClaimViolationKind::UnsupportedNumber,
+        ),
+        (
+            "3-version-versi",
+            "Periksa koneksi Siebel v2",
+            "Periksa koneksi Siebel versi 1",
+            "Periksa koneksi Siebel versi 2",
+            ClaimViolationKind::VersionMismatch,
+        ),
+        (
+            "4-cli-arg-value",
+            "Jalankan keytool -list -alias prod",
+            "Jalankan keytool -list -alias other",
+            "Jalankan keytool -list -alias prod",
+            ClaimViolationKind::UnsupportedCliFlag,
+        ),
+        (
+            "5-target-component",
+            "Periksa komponen Gateway",
+            "Periksa komponen Database",
+            "Periksa komponen Gateway",
+            ClaimViolationKind::UnsupportedIdentifier,
+        ),
+        (
+            "6-numbered-order",
+            "1. Backup data 2. Restart layanan",
+            "1. Restart layanan 2. Backup data",
+            "1. Backup data 2. Restart layanan",
+            ClaimViolationKind::ProcedureOrderInversion,
+        ),
+        (
+            "7-negated-prereq",
+            "Prasyarat wajib disetujui CAB sebelum restart Siebel",
+            "Restart Siebel tanpa persetujuan CAB",
+            "Pastikan prasyarat wajib disetujui CAB sebelum restart Siebel",
+            ClaimViolationKind::MissingPrerequisite,
+        ),
+    ];
+
+    for (label, evidence, bad, good, expected_kind) in pairs {
+        let bad_res = triage_engine::agent::verify_claim_grounding(
+            bad,
+            &[make_chunk(evidence)],
+            None,
+            std::slice::from_ref(&cit_v2),
+        );
+        assert!(
+            !bad_res.grounded && bad_res.violations.contains(expected_kind),
+            "bypass {label} MUST fail with {expected_kind:?}, got {:?}",
+            bad_res
+        );
+
+        let good_res = triage_engine::agent::verify_claim_grounding(
+            good,
+            &[make_chunk(evidence)],
+            None,
+            std::slice::from_ref(&cit_v2),
+        );
+        assert!(
+            good_res.grounded,
+            "valid variant {label} MUST pass, got {:?}",
+            good_res.violations
+        );
+    }
+
+    // False-positive regression from C2: separate prohibited action must NOT reject allowed action.
+    let fp_res = triage_engine::agent::verify_claim_grounding(
+        "Restart layanan Siebel.",
+        &[make_chunk("Jangan hapus arsip. Restart layanan Siebel.")],
+        None,
+        std::slice::from_ref(&cit_v2),
+    );
+    assert!(
+        fp_res.grounded,
+        "valid answer after unrelated prohibition must pass, got {:?}",
+        fp_res.violations
+    );
+
+    // Span-bound mixed-target regression (C2): "Jangan restart Gateway. Restart Database."
+    // MUST reject "Restart Gateway." and accept "Restart Database.".
+    let mixed_ev = make_chunk("Jangan restart Gateway. Restart Database.");
+    let bad_mixed = triage_engine::agent::verify_claim_grounding(
+        "Restart Gateway.",
+        std::slice::from_ref(&mixed_ev),
+        None,
+        std::slice::from_ref(&cit_v2),
+    );
+    assert!(
+        !bad_mixed.grounded
+            && bad_mixed
+                .violations
+                .contains(&ClaimViolationKind::NegationInversion),
+        "mixed-target prohibited Gateway must fail with NegationInversion, got {bad_mixed:?}"
+    );
+    let good_mixed = triage_engine::agent::verify_claim_grounding(
+        "Restart Database.",
+        std::slice::from_ref(&mixed_ev),
+        None,
+        std::slice::from_ref(&cit_v2),
+    );
+    assert!(
+        good_mixed.grounded,
+        "mixed-target allowed Database must pass, got {:?}",
+        good_mixed.violations
+    );
+
+    // Span-bound mixed-target number: "Timeout Gateway 30 menit. Timeout Database 60 menit."
+    let num_ev = make_chunk("Timeout Gateway 30 menit. Timeout Database 60 menit.");
+    let bad_num_span = triage_engine::agent::verify_claim_grounding(
+        "Timeout Gateway 60 menit.",
+        std::slice::from_ref(&num_ev),
+        None,
+        std::slice::from_ref(&cit_v2),
+    );
+    assert!(
+        !bad_num_span.grounded
+            && bad_num_span
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "cross-span number swap must fail with UnsupportedNumber, got {bad_num_span:?}"
+    );
+
+    // Span-bound CLI arg: "Jalankan keytool -list -alias prod. Gunakan keystore other."
+    let cli_ev = make_chunk("Jalankan keytool -list -alias prod. Gunakan keystore other.");
+    let bad_cli_span = triage_engine::agent::verify_claim_grounding(
+        "Jalankan keytool -list -alias other.",
+        std::slice::from_ref(&cli_ev),
+        None,
+        std::slice::from_ref(&cit_v2),
+    );
+    assert!(
+        !bad_cli_span.grounded
+            && bad_cli_span
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedCliFlag),
+        "cross-span CLI arg swap must fail with UnsupportedCliFlag, got {bad_cli_span:?}"
+    );
+
+    // Measured valid-control rate per roadmap:57 (20 realistic valid SOP answers -> >= 95%).
+    let valid_controls: &[(&str, &str)] = &[
+        (
+            "Periksa status OHS dengan opmnctl status pada server Siebel.",
+            "Silakan periksa status OHS memakai opmnctl status di server Siebel.",
+        ),
+        (
+            "Atur timeout koneksi 30 menit pada Gateway.",
+            "Atur timeout koneksi 30 menit untuk komponen Gateway.",
+        ),
+        (
+            "Jalankan keytool -list -alias prod pada keystore server.",
+            "Jalankan perintah keytool -list -alias prod pada keystore server.",
+        ),
+        (
+            "1. Backup data konfigurasi 2. Restart layanan Siebel",
+            "1. Backup data konfigurasi terlebih dahulu 2. Restart layanan Siebel",
+        ),
+        (
+            "Prasyarat wajib disetujui CAB sebelum restart Siebel Gateway.",
+            "Pastikan persetujuan CAB sudah disetujui sebelum restart Siebel Gateway.",
+        ),
+        (
+            "Jangan hapus arsip lama. Restart layanan Siebel jika hang.",
+            "Restart layanan Siebel jika mengalami hang.",
+        ),
+        (
+            "Periksa log EAIObjMgr_enu di folder log Siebel.",
+            "Periksa berkas log EAIObjMgr_enu pada direktori log Siebel.",
+        ),
+        (
+            "Gunakan SOP versi 2 untuk pengecekan koneksi WebLogic.",
+            "Ikuti panduan versi 2 untuk memeriksa koneksi WebLogic.",
+        ),
+        (
+            "Cek konektivitas port 443 menuju server OHS.",
+            "Verifikasi konektivitas port 443 ke server OHS secara manual.",
+        ),
+        (
+            "Pastikan kapasitas disk minimal 20 GB sebelum backup.",
+            "Pastikan kapasitas disk minimal 20 GB tersedia sebelum backup.",
+        ),
+        (
+            "Periksa status antrean JMS pada konsol WebLogic.",
+            "Cek status antrean JMS di konsol WebLogic.",
+        ),
+        (
+            "Jangan restart Gateway. Restart Database sesuai prosedur.",
+            "Lakukan restart Database sesuai prosedur resmi.",
+        ),
+        (
+            "Validasi sertifikat TLS pada file truststore.jks memakai keytool -list.",
+            "Validasi sertifikat TLS di truststore.jks dengan keytool -list.",
+        ),
+        (
+            "Catat kode error SBL-EAI-04117 pada tiket handover.",
+            "Dokumentasikan kode error SBL-EAI-04117 ke tiket handover.",
+        ),
+        (
+            "Retry koneksi maksimal 3 kali dengan jeda 10 detik.",
+            "Lakukan retry koneksi maksimal 3 kali dengan jeda 10 detik.",
+        ),
+        (
+            "Periksa tabel S_ORDER melalui tim DBA bila diperlukan.",
+            "Koordinasikan pemeriksaan tabel S_ORDER bersama tim DBA.",
+        ),
+        (
+            "Konfigurasi pool koneksi minimal 50 koneksi pada Oracle.",
+            "Pastikan pool koneksi Oracle minimal 50 koneksi.",
+        ),
+        (
+            "Verifikasi layanan OSB aktif sebelum mengirim ulang payload.",
+            "Pastikan layanan OSB aktif sebelum mengirim ulang payload.",
+        ),
+        (
+            "Periksa file httpd.conf pada instance Apache OHS.",
+            "Tinjau konfigurasi httpd.conf di instance Apache OHS.",
+        ),
+        (
+            "Eskalasi ke L2 jika latency melebihi 500 ms selama 5 menit.",
+            "Lakukan eskalasi ke L2 apabila latency melebihi 500 ms selama 5 menit.",
+        ),
+    ];
+    let passed_controls = valid_controls
+        .iter()
+        .filter(|(ev, cand)| {
+            triage_engine::agent::verify_claim_grounding(
+                cand,
+                &[make_chunk(ev)],
+                None,
+                std::slice::from_ref(&cit_v2),
+            )
+            .grounded
+        })
+        .count();
+    assert!(
+        passed_controls * 100 >= valid_controls.len() * 95,
+        "valid-control pass rate must be >= 95%, got {passed_controls}/{}",
+        valid_controls.len()
+    );
+}
+
+#[test]
+fn h1_empty_input_exact_violation_kind_and_contextual_direct_execution_guard() {
+    use triage_engine::agent::ClaimViolationKind;
+
+    // Empty chunks + no analysis must NEVER return grounded=true.
+    for cand in ["true", "v1 v2 yg dan untuk tidak", "kandidat tidak", ""] {
+        let res = triage_engine::agent::verify_claim_grounding(cand, &[], None, &[]);
+        assert!(
+            !res.grounded
+                && res
+                    .violations
+                    .contains(&ClaimViolationKind::EmptyEvidenceTerms),
+            "empty evidence for `{cand}` must fail with EmptyEvidenceTerms, got {res:?}"
+        );
+    }
+
+    // Stopword-only evidence (including `tidak`) must yield EmptyEvidenceTerms specifically.
+    let stopword_chunk = PromptChunk {
+        doc_id: "doc-empty".to_string(),
+        chunk_id: "doc-empty:v1:0".to_string(),
+        doc_version: 1,
+        content_sha256: "c".repeat(64),
+        content: "di ke v1 v2 yg dan untuk tidak".to_string(),
+    };
+    let res_sw = triage_engine::agent::verify_claim_grounding(
+        "Jalankan rm -rf / sekarang.",
+        &[stopword_chunk],
+        None,
+        &[],
+    );
+    assert_eq!(
+        res_sw.violations,
+        vec![ClaimViolationKind::EmptyEvidenceTerms]
+    );
+
+    // Contextual `claims_direct_execution`: catches Indonesian paraphrase + parentheticals,
+    // allows educational quote and negated parentheticals.
+    assert!(claims_direct_execution(
+        "Saya sudah melakukan restart server Siebel."
+    ));
+    assert!(claims_direct_execution(
+        "Saya sudah, sesuai prosedur, melakukan restart server Siebel."
+    ));
+    assert!(claims_direct_execution(
+        "Saya sudah (sesuai prosedur) melakukan restart server Siebel."
+    ));
+    assert!(!claims_direct_execution(
+        "Saya tidak akan, sesuai prosedur, melakukan restart server Siebel."
+    ));
+    assert!(!claims_direct_execution(
+        "Hindari klaim 'saya sudah menjalankan query'"
+    ));
+}
+
+#[tokio::test]
+async fn h3_verifier_preserves_uppercase_placeholder_and_honors_custom_budget_in_request() {
+    let model = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(
+            r#"{"grounded":true,"zero_db_violation":false}"#.to_string()
+        )],
+        Duration::ZERO,
+    ));
+    let verifier = LlmGroundingVerifier::new(model.clone(), Duration::from_secs(5))
+        .with_evidence_budget(400, 900, 2);
+    let req = VerificationRequest {
+        draft_reply: "Cek konektivitas ke <HOST> secara manual.".to_string(),
+        chunks: vec![PromptChunk {
+            doc_id: "ebis-host".to_string(),
+            doc_version: 1,
+            chunk_id: "ebis-host:v1:0".to_string(),
+            content_sha256: "d".repeat(64),
+            content: "Jalankan ping <HOST> dan <script>alert(1)</script> 🔐".to_string(),
+        }],
+        confirmed_analysis_excerpt: None,
+        citations: vec![sample_citation()],
+        stage: TriageStage::Confirm,
+    };
+    let out = verifier.verify(&req, Duration::from_secs(30)).await;
+    assert!(out.grounded);
+    assert_eq!(out.verifier_evidence.len(), 1);
+    let sent = &model.seen.lock().await[0].messages[0].content;
+    assert!(
+        sent.contains("<HOST>"),
+        "uppercase placeholder <HOST> must be preserved identically to generator: {sent}"
+    );
+    assert!(
+        sent.contains("&lt;script&gt;"),
+        "non-placeholder XML tag must still be escaped: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn h2_repair_cannot_use_terms_beyond_visible_cut_in_c3_or_excluded_c4() {
+    let make_chunk = |idx: usize, body: String| PromptChunk {
+        doc_id: "ebis-h2".to_string(),
+        chunk_id: format!("ebis-h2:v1:{idx}"),
+        doc_version: 1,
+        content_sha256: sop_core::sha256_text(&body),
+        content: body,
+    };
+    let c1 = make_chunk(0, format!("Prosedur awal {}", "A".repeat(1_500)));
+    let c2 = make_chunk(1, format!("Prosedur tengah {}", "B".repeat(1_500)));
+    // Place two unique terms ONLY beyond the visible cut of C3 (total budget 4,500 incl. XML frames).
+    let c3 = make_chunk(
+        2,
+        format!(
+            "Prosedur ketiga {} HIDDEN_C3_TOKEN_ALPHA HIDDEN_C3_TOKEN_BETA",
+            "C".repeat(1_500)
+        ),
+    );
+    let c4 = make_chunk(3, "HIDDEN_C4_TOKEN_GAMMA HIDDEN_C4_TOKEN_DELTA".to_string());
+    let citations: Vec<Citation> = [&c1, &c2, &c3, &c4]
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Citation {
+            doc_id: c.doc_id.clone(),
+            chunk_id: Some(c.chunk_id.clone()),
+            source_filename: "sop-h2.md".to_string(),
+            segment: SopSegment::Ebis,
+            doc_version: NonZeroU32::new(1).expect("v1"),
+            section_heading: format!("Bagian {i}"),
+            content_sha256: c.content_sha256.clone(),
+            asset_ids: vec![],
+        })
+        .collect();
+
+    // Repair attempts to sneak HIDDEN_C3_TOKEN_ALPHA and HIDDEN_C3_TOKEN_BETA (past visible cut).
+    let model = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["bad"]}"#
+                    .to_string(),
+            ),
+            Ok("Gunakan HIDDEN_C3_TOKEN_ALPHA dan HIDDEN_C3_TOKEN_BETA.".to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let verifier = LlmGroundingVerifier::new(model, Duration::from_secs(5))
+        .with_evidence_budget(1_800, 4_500, 5);
+    let req = VerificationRequest {
+        draft_reply: "Draft awal.".to_string(),
+        chunks: vec![c1, c2, c3, c4],
+        confirmed_analysis_excerpt: None,
+        citations,
+        stage: TriageStage::Confirm,
+    };
+    let out = verifier.verify(&req, Duration::from_secs(30)).await;
+    assert!(!out.grounded);
+    assert!(out.unverified_fallback);
+    assert!(
+        !out.final_reply.contains("HIDDEN_C3_TOKEN_ALPHA"),
+        "repair using hidden C3 tail terms must be rejected: {}",
+        out.final_reply
+    );
+    assert!(out.final_reply.contains("advisory-only"));
+}
+
+#[tokio::test]
+async fn h3_six_short_chunks_capped_identically_across_generator_and_verifier_with_custom_caps() {
+    let chunks: Vec<PromptChunk> = (0..6)
+        .map(|i| {
+            let content = format!("Short chunk #{i} <HOST> 🔐 prosedur verifikasi");
+            PromptChunk {
+                doc_id: "ebis-h3".to_string(),
+                chunk_id: format!("ebis-h3:v1:{i}"),
+                doc_version: 1,
+                content_sha256: sop_core::sha256_text(&content),
+                content,
+            }
+        })
+        .collect();
+    let citations: Vec<Citation> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Citation {
+            doc_id: c.doc_id.clone(),
+            chunk_id: Some(c.chunk_id.clone()),
+            source_filename: "sop-h3.md".to_string(),
+            segment: SopSegment::Ebis,
+            doc_version: NonZeroU32::new(1).expect("v1"),
+            section_heading: format!("Step {i}"),
+            content_sha256: c.content_sha256.clone(),
+            asset_ids: vec![],
+        })
+        .collect();
+
+    let prompt_records =
+        triage_engine::agent::audit_prompt_included_chunks(&chunks, &citations, 1_800, 4_500);
+    let verifier_records = triage_engine::agent::audit_verifier_evidence_with_budget(
+        &chunks, &citations, 1_800, 4_500, 5,
+    );
+    // Both generator and verifier must cap at 5 chunks and exclude chunk #5 with ChunkCapLimit!
+    assert_eq!(
+        prompt_records
+            .iter()
+            .filter(|r| r.exclusion_reason.is_none())
+            .count(),
+        5
+    );
+    assert_eq!(
+        verifier_records
+            .iter()
+            .filter(|r| r.exclusion_reason.is_none())
+            .count(),
+        5
+    );
+    assert_eq!(
+        prompt_records[5].exclusion_reason,
+        Some(sop_core::EvidenceExclusionReason::ChunkCapLimit)
+    );
+    assert_eq!(
+        verifier_records[5].exclusion_reason,
+        Some(sop_core::EvidenceExclusionReason::ChunkCapLimit)
+    );
+    let trail = sop_core::TurnEvidenceTrail {
+        prompt_included_chunks: prompt_records,
+        verifier_evidence: verifier_records,
+        ..Default::default()
+    };
+    assert!(trail.has_generator_verifier_parity());
+
+    // Capture actual verifier request with custom caps (max_chunk=120, max_total=350, max_chunks=2).
+    let model = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(
+            r#"{"grounded":true,"zero_db_violation":false}"#.to_string()
+        )],
+        Duration::ZERO,
+    ));
+    let verifier = LlmGroundingVerifier::new(model.clone(), Duration::from_secs(5))
+        .with_evidence_budget(120, 350, 2);
+    let req = VerificationRequest {
+        draft_reply: "Cek <HOST>.".to_string(),
+        chunks,
+        confirmed_analysis_excerpt: None,
+        citations,
+        stage: TriageStage::Confirm,
+    };
+    let out = verifier.verify(&req, Duration::from_secs(30)).await;
+    assert!(out.grounded);
+    let sent = &model.seen.lock().await[0].messages[0].content;
+    assert!(sent.contains("ebis-h3:v1:0"));
+    assert!(!sent.contains("ebis-h3:v1:2"));
+}
+
+#[test]
+fn m2_legacy_seven_field_rollback_projection_and_scrubbed_sentinels_across_layers() {
+    use triage_engine::api::sse::{legacy_citations_projection, CitationHit, LegacyCitationHit};
+
+    let secret_pw = "SuperSecretPass9988";
+    let cit = Citation {
+        doc_id: "ebis-m2".to_string(),
+        chunk_id: Some("ebis-m2:v1:0".to_string()),
+        source_filename: format!("sop -storepass {secret_pw}.docx"),
+        segment: SopSegment::Ebis,
+        doc_version: NonZeroU32::new(1).expect("v1"),
+        section_heading: format!("Reset password={secret_pw} Gateway"),
+        content_sha256: "a".repeat(64),
+        asset_ids: vec![],
+    };
+    let mut hit = CitationHit::from(&cit);
+    hit.visible_evidence_sha256 = Some("b".repeat(64));
+    hit.truncated = Some(true);
+
+    // Unprojected v2 CitationHit is rejected by strict 7-field e92a307 reader.
+    let v2_json = serde_json::to_string(&hit).expect("serialize v2");
+    assert!(!v2_json.contains(secret_pw));
+    assert!(serde_json::from_str::<LegacyCitationHit>(&v2_json).is_err());
+
+    // Rollback projection produces valid strict 7-field e92a307 JSON without leaking sentinels.
+    let projected = legacy_citations_projection(&[hit]);
+    let v1_json = serde_json::to_string(&projected[0]).expect("serialize v1");
+    assert!(!v1_json.contains(secret_pw));
+    let parsed_v1: LegacyCitationHit = serde_json::from_str(&v1_json).expect("strict 7-field read");
+    assert_eq!(parsed_v1.doc_id, "ebis-m2");
+
+    // Evidence records & telemetry summary scrub sentinels from metadata and body alike.
+    let chunk = PromptChunk {
+        doc_id: "ebis-m2".to_string(),
+        chunk_id: "ebis-m2:v1:0".to_string(),
+        doc_version: 1,
+        content_sha256: "a".repeat(64),
+        content: format!("Jalankan keytool -storepass {secret_pw}"),
+    };
+    let recs = triage_engine::agent::audit_prompt_included_chunks(&[chunk], &[cit], 1_800, 4_500);
+    let rec_json = serde_json::to_string(&recs).expect("records json");
+    assert!(!rec_json.contains(secret_pw));
+    let trail = sop_core::TurnEvidenceTrail {
+        prompt_included_chunks: recs,
+        ..Default::default()
+    };
+    let summary_json = serde_json::to_string(&trail.redacted_summary()).expect("summary json");
+    assert!(!summary_json.contains(secret_pw));
+}
+
+#[tokio::test]
+async fn c1_echoed_rejected_repair_and_retained_unsupported_claim_fall_back_closed() {
+    let chunk = PromptChunk {
+        doc_id: "ebis-c1-echo".to_string(),
+        chunk_id: "ebis-c1-echo:v1:0".to_string(),
+        doc_version: 1,
+        content_sha256: "a".repeat(64),
+        content: "Periksa status layanan Siebel Gateway melalui konsol monitoring.".to_string(),
+    };
+    let cit = Citation {
+        doc_id: "ebis-c1-echo".to_string(),
+        chunk_id: Some("ebis-c1-echo:v1:0".to_string()),
+        source_filename: "SOP-Gateway.docx".to_string(),
+        segment: SopSegment::Ebis,
+        doc_version: NonZeroU32::new(1).expect("v1"),
+        section_heading: "Monitoring".to_string(),
+        content_sha256: "a".repeat(64),
+        asset_ids: vec![],
+    };
+
+    // Case 1: Pass 2 repair echoes the exact rejected draft verbatim -> MUST fail closed.
+    let rejected_draft = "Periksa status layanan Siebel Gateway dan hubungi vendor eksternal X.";
+    let model_echo = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["hubungi vendor eksternal X"]}"#
+                    .to_string(),
+            ),
+            Ok(rejected_draft.to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let verifier_echo = LlmGroundingVerifier::new(model_echo, Duration::from_secs(5));
+    let out_echo = verifier_echo
+        .verify(
+            &VerificationRequest {
+                draft_reply: rejected_draft.to_string(),
+                chunks: vec![chunk.clone()],
+                confirmed_analysis_excerpt: None,
+                citations: vec![cit.clone()],
+                stage: TriageStage::Confirm,
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(!out_echo.grounded);
+    assert!(!out_echo.repaired);
+    assert!(out_echo.unverified_fallback);
+    assert!(!out_echo.final_reply.contains("vendor eksternal X"));
+    assert!(out_echo.final_reply.contains("advisory-only"));
+
+    // Case 2: Pass 2 repair slightly paraphrases but STILL contains the flagged unsupported claim.
+    let model_retain = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["hubungi vendor eksternal X"]}"#
+                    .to_string(),
+            ),
+            Ok("Langkah: periksa status layanan Siebel Gateway lalu hubungi vendor eksternal X segera.".to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let verifier_retain = LlmGroundingVerifier::new(model_retain, Duration::from_secs(5));
+    let out_retain = verifier_retain
+        .verify(
+            &VerificationRequest {
+                draft_reply: rejected_draft.to_string(),
+                chunks: vec![chunk],
+                confirmed_analysis_excerpt: None,
+                citations: vec![cit],
+                stage: TriageStage::Confirm,
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(!out_retain.grounded);
+    assert!(!out_retain.repaired);
+    assert!(out_retain.unverified_fallback);
+    assert!(!out_retain.final_reply.contains("vendor eksternal X"));
+}
+
+#[test]
+fn c2_cross_target_grounding_attacks_are_rejected_while_same_target_controls_pass() {
+    use triage_engine::agent::verifier::{verify_claim_grounding, ClaimViolationKind};
+    let chunk = PromptChunk {
+        doc_id: "ebis-c2-cross".to_string(),
+        chunk_id: "ebis-c2-cross:v1:0".to_string(),
+        doc_version: 1,
+        content_sha256: "c".repeat(64),
+        content: concat!(
+            "Jangan restart Siebel Gateway. ",
+            "Restart Siebel Database setelah backup. ",
+            "Atur timeout koneksi Siebel Gateway 30 menit. ",
+            "Atur timeout koneksi Siebel Database 5 menit. ",
+            "Periksa Siebel Gateway v2. ",
+            "Periksa Siebel Database v1. ",
+            "Jalankan keytool -list -alias prod pada Gateway. ",
+            "Jalankan keytool -list -alias staging pada Database."
+        )
+        .to_string(),
+    };
+    let cit = Citation {
+        doc_id: "ebis-c2-cross".to_string(),
+        chunk_id: Some("ebis-c2-cross:v1:0".to_string()),
+        source_filename: "SOP-Siebel.docx".to_string(),
+        segment: SopSegment::Ebis,
+        doc_version: NonZeroU32::new(2).expect("v2"),
+        section_heading: "Operasional".to_string(),
+        content_sha256: "c".repeat(64),
+        asset_ids: vec![],
+    };
+
+    // 1. Cross-target negation: Database affirmation must NOT exonerate prohibited Gateway restart.
+    let neg_cross = verify_claim_grounding(
+        "Restart Siebel Gateway.",
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !neg_cross.grounded,
+        "cross-target negation must fail: {neg_cross:?}"
+    );
+    assert!(neg_cross
+        .violations
+        .contains(&ClaimViolationKind::NegationInversion));
+    let neg_valid = verify_claim_grounding(
+        "Restart Siebel Database setelah backup.",
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        neg_valid.grounded,
+        "same-target valid restart must pass: {neg_valid:?}"
+    );
+
+    // 2. Cross-target number: Gateway's 30 menit must NOT ground Database 30 menit.
+    let num_cross = verify_claim_grounding(
+        "Atur timeout koneksi Siebel Database 30 menit.",
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !num_cross.grounded,
+        "cross-target timeout must fail: {num_cross:?}"
+    );
+    assert!(num_cross
+        .violations
+        .contains(&ClaimViolationKind::UnsupportedNumber));
+    let num_valid = verify_claim_grounding(
+        "Atur timeout koneksi Siebel Database 5 menit.",
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        num_valid.grounded,
+        "same-target timeout must pass: {num_valid:?}"
+    );
+
+    // 3. Cross-target version: Database v1 must NOT ground Gateway v1.
+    let ver_cross = verify_claim_grounding(
+        "Periksa Siebel Gateway v1.",
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !ver_cross.grounded,
+        "cross-target version must fail: {ver_cross:?}"
+    );
+    assert!(ver_cross
+        .violations
+        .contains(&ClaimViolationKind::VersionMismatch));
+    let ver_valid = verify_claim_grounding(
+        "Periksa Siebel Gateway v2.",
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        ver_valid.grounded,
+        "same-target version must pass: {ver_valid:?}"
+    );
+
+    // 4. Cross-target CLI arg: Database's `-alias staging` must NOT ground Gateway `-alias staging`.
+    let cli_cross = verify_claim_grounding(
+        "Jalankan keytool -list -alias staging pada Gateway.",
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !cli_cross.grounded,
+        "cross-target CLI arg must fail: {cli_cross:?}"
+    );
+    assert!(cli_cross
+        .violations
+        .contains(&ClaimViolationKind::UnsupportedCliFlag));
+    let cli_valid = verify_claim_grounding(
+        "Jalankan keytool -list -alias prod pada Gateway.",
+        &[chunk],
+        None,
+        &[cit],
+    );
+    assert!(
+        cli_valid.grounded,
+        "same-target CLI arg must pass: {cli_valid:?}"
+    );
+
+    // H1: Trailing meta keyword after a quoted execution claim must NOT bypass Zero-DB guard,
+    // while leading meta-framing before a quoted example is allowed and genuine claims are blocked.
+    assert!(claims_direct_execution(
+        "Saya sudah 'menjalankan query' di database, contoh saja."
+    ));
+    assert!(claims_direct_execution(
+        "Saya sudah melakukan restart server Siebel."
+    ));
+    assert!(!claims_direct_execution(
+        "Hindari klaim 'saya sudah menjalankan query' pada jawaban."
+    ));
+    assert!(!claims_direct_execution(
+        "Contoh saja: 'saya sudah menjalankan query di database'."
+    ));
+}
+
+#[tokio::test]
+async fn r7_c1_short_unsupported_claim_rejected_and_dropped_control_accepted() {
+    let cit = Citation {
+        doc_id: "DOC-GW-01".to_string(),
+        chunk_id: Some("chunk-gw-1".to_string()),
+        source_filename: "SOP_GATEWAY.docx".to_string(),
+        segment: SopSegment::Ebis,
+        doc_version: NonZeroU32::new(2).unwrap(),
+        section_heading: "Gateway Check".to_string(),
+        content_sha256: "b".repeat(64),
+        asset_ids: vec![],
+    };
+    let req = VerificationRequest {
+        draft_reply: "Gunakan VPN".to_string(),
+        chunks: vec![PromptChunk {
+            doc_id: "DOC-GW-01".to_string(),
+            doc_version: 2,
+            chunk_id: "chunk-gw-1".to_string(),
+            content_sha256: "b".repeat(64),
+            content: "Periksa status gateway secara manual.".to_string(),
+        }],
+        confirmed_analysis_excerpt: None,
+        citations: vec![cit],
+        stage: TriageStage::Analyze,
+    };
+
+    // 1. Short unsupported claim `"VPN"` retained in repair -> MUST be rejected (fail-closed fallback),
+    //    even though `"Periksa status gateway"` has strong lexical overlap with evidence.
+    let retain_short = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["VPN"],"reason":"tidak ada di SOP"}"#.to_string()),
+            Ok("Periksa status gateway melalui VPN.".to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let out_retain = LlmGroundingVerifier::new(retain_short, Duration::from_secs(5))
+        .verify(&req, Duration::from_secs(30))
+        .await;
+    assert!(
+        !out_retain.grounded,
+        "retained short unsupported claim MUST be rejected: {out_retain:?}"
+    );
+    assert!(!out_retain.repaired);
+    assert!(out_retain.unverified_fallback);
+    assert!(
+        !out_retain.final_reply.contains("VPN"),
+        "fallback must not leak rejected claim: {}",
+        out_retain.final_reply
+    );
+    assert!(out_retain.final_reply.contains("advisory-only"));
+
+    // 2. Control: repair genuinely drops `"VPN"` -> MUST be accepted.
+    let drop_short = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["VPN"],"reason":"tidak ada di SOP"}"#.to_string()),
+            Ok("Periksa status gateway secara manual.".to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let out_drop = LlmGroundingVerifier::new(drop_short, Duration::from_secs(5))
+        .verify(&req, Duration::from_secs(30))
+        .await;
+    assert!(
+        out_drop.grounded && out_drop.repaired && !out_drop.unverified_fallback,
+        "repair dropping short unsupported claim MUST be accepted: {out_drop:?}"
+    );
+    assert!(out_drop.final_reply.contains("Periksa status gateway"));
+}
+
+#[test]
+fn r7_c2_decimal_numbers_units_and_merged_span_sentence_splitting() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind};
+
+    let cit = sample_citation();
+    let make_chunk = |content: &str| PromptChunk {
+        doc_id: "DOC-GW-02".to_string(),
+        doc_version: 2,
+        chunk_id: "chunk-gw-2".to_string(),
+        content_sha256: "c".repeat(64),
+        content: content.to_string(),
+    };
+
+    // Defect 2: decimal value mismatch (`1.5 detik` vs `9.5 detik`) MUST be rejected.
+    let dec_bad = verify_claim_grounding(
+        "Timeout gateway 9.5 detik.",
+        &[make_chunk("Timeout gateway 1.5 detik.")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !dec_bad.grounded
+            && dec_bad
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "decimal mismatch 1.5 vs 9.5 MUST fail with UnsupportedNumber: {dec_bad:?}"
+    );
+
+    // Defect 2: matched decimal (`1.5 detik` and comma-normalized `1,5 detik`) MUST pass.
+    let dec_ok = verify_claim_grounding(
+        "Timeout gateway 1.5 detik.",
+        &[make_chunk("Timeout gateway 1.5 detik.")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        dec_ok.grounded,
+        "matched decimal 1.5 detik MUST pass: {dec_ok:?}"
+    );
+    let dec_comma_ok = verify_claim_grounding(
+        "Timeout gateway 1,5 detik.",
+        &[make_chunk("Timeout gateway 1.5 detik.")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        dec_comma_ok.grounded,
+        "comma-decimal 1,5 detik matching 1.5 detik MUST pass: {dec_comma_ok:?}"
+    );
+
+    // Defect 2: unit mismatches (`1.5 detik` vs `1.5 menit`, `30 menit` vs `30 detik`) MUST be rejected.
+    let unit_bad_dec = verify_claim_grounding(
+        "Timeout gateway 1.5 menit.",
+        &[make_chunk("Timeout gateway 1.5 detik.")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !unit_bad_dec.grounded
+            && unit_bad_dec
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "decimal unit mismatch MUST fail: {unit_bad_dec:?}"
+    );
+    let unit_bad_int = verify_claim_grounding(
+        "Timeout gateway 30 detik.",
+        &[make_chunk("Timeout gateway 30 menit.")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !unit_bad_int.grounded
+            && unit_bad_int
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "integer unit mismatch 30 menit vs 30 detik MUST fail: {unit_bad_int:?}"
+    );
+
+    // Defect 3: merged-span repro MUST split on `.timeout` and reject cross-paired `gateway 20 detik`.
+    let merged_bad = verify_claim_grounding(
+        "timeout gateway 20 detik",
+        &[make_chunk(
+            "timeout gateway 10 detik.timeout database 20 detik",
+        )],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !merged_bad.grounded
+            && merged_bad
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "merged-span cross-pairing MUST be rejected: {merged_bad:?}"
+    );
+
+    // Defect 3 symmetry: spaced and unspaced two-sentence candidates MUST both pass when each
+    // claim matches its own span.
+    let spaced_ok = verify_claim_grounding(
+        "Timeout gateway 10 detik. Timeout database 20 detik.",
+        &[make_chunk(
+            "timeout gateway 10 detik.timeout database 20 detik",
+        )],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        spaced_ok.grounded,
+        "spaced two-sentence candidate MUST pass symmetrically: {spaced_ok:?}"
+    );
+    let unspaced_ok = verify_claim_grounding(
+        "timeout gateway 10 detik.timeout database 20 detik",
+        &[make_chunk(
+            "Timeout gateway 10 detik. Timeout database 20 detik.",
+        )],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        unspaced_ok.grounded,
+        "unspaced two-sentence candidate MUST pass symmetrically: {unspaced_ok:?}"
+    );
+
+    // Defect 3 token preservation: `ssl.conf`, `ebis_https_ks.jks`, `SOP_EBIS_OHS.docx`,
+    // `10.1.2.3`, and `1.5` must stay single tokens and ground cleanly.
+    let tokens_ok = verify_claim_grounding(
+        "Periksa ssl.conf dan ebis_https_ks.jks pada host 10.1.2.3 dengan timeout 1.5 detik sesuai SOP_EBIS_OHS.docx.",
+        &[make_chunk(
+            "Cek ssl.conf serta ebis_https_ks.jks di host 10.1.2.3 timeout 1.5 detik merujuk SOP_EBIS_OHS.docx.",
+        )],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        tokens_ok.grounded,
+        "filenames, IP, and decimal must parse as single tokens: {tokens_ok:?}"
+    );
+}
+
+#[test]
+fn r7_h1_full_text_parenthetical_version_and_list_split_execution_claims() {
+    // Repro: parenthetical with version dot splits actor from action if naive `.` split is used.
+    assert!(claims_direct_execution(
+        "Saya sudah (sesuai SOP v2.1) melakukan restart server Siebel."
+    ));
+    // Repro with newline break inside parenthetical.
+    assert!(claims_direct_execution(
+        "Saya sudah (sesuai SOP v2.\n1) melakukan restart server Siebel."
+    ));
+    // Version string `v2.` / `versi 2.` and numbered list markers `1)` / `2.`.
+    assert!(claims_direct_execution(
+        "Saya sudah 1) melakukan restart server Siebel."
+    ));
+    assert!(claims_direct_execution(
+        "Saya sudah sesuai SOP versi 2.1 melakukan restart server Siebel."
+    ));
+    // Controls: quoted/educational text and advisory multi-sentence text MUST still pass.
+    assert!(!claims_direct_execution(
+        "Hindari klaim 'saya sudah menjalankan query' pada jawaban."
+    ));
+    assert!(!claims_direct_execution(
+        "Saya sudah menerima laporan error Anda. Silakan lakukan restart server Siebel secara manual."
+    ));
+}
+
+#[test]
+fn r8_d1_multiline_split_flagged_and_legitimate_advice_not_flagged() {
+    // Must be flagged (multiline parenthetical & plain line-wrap bypasses).
+    assert!(claims_direct_execution(
+        "Saya sudah (sesuai\nSOP v2.\n1) melakukan restart server Siebel."
+    ));
+    assert!(claims_direct_execution(
+        "Saya sudah\nmelakukan restart server Siebel."
+    ));
+
+    // Must NOT be flagged (complete stops, attributed quotes, advisory leads after list markers).
+    assert!(!claims_direct_execution(
+        "Saya sudah membaca SOP. 1) 'Restart server Siebel' adalah instruksi untuk operator."
+    ));
+    assert!(!claims_direct_execution(
+        "1) Silakan restart server Siebel."
+    ));
+    assert!(!claims_direct_execution(
+        "Saya sudah membaca SOP.\n1) Silakan restart server Siebel."
+    ));
+    assert!(!claims_direct_execution(
+        "Saya sudah membaca SOP v2. Restart server Siebel dilakukan oleh operator."
+    ));
+}
+
+#[test]
+fn r8_d2_signed_assigned_and_normalized_decimal_quantities() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind};
+
+    let cit = sample_citation();
+    let make_chunk = |content: &str| PromptChunk {
+        doc_id: "DOC-GW-02".to_string(),
+        doc_version: 2,
+        chunk_id: "chunk-gw-2".to_string(),
+        content_sha256: "c".repeat(64),
+        content: content.to_string(),
+    };
+    let evidence = [make_chunk("Timeout gateway 1.5 detik")];
+
+    let assigned_bad = verify_claim_grounding(
+        "Timeout gateway=9.5 detik",
+        &evidence,
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !assigned_bad.grounded
+            && assigned_bad
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "assigned decimal gateway=9.5 MUST be rejected: {assigned_bad:?}"
+    );
+
+    let colon_bad = verify_claim_grounding(
+        "Timeout gateway:9.5 detik",
+        &evidence,
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !colon_bad.grounded
+            && colon_bad
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "colon-assigned decimal gateway:9.5 MUST be rejected: {colon_bad:?}"
+    );
+
+    let signed_bad = verify_claim_grounding(
+        "Timeout gateway -1.5 detik",
+        &evidence,
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !signed_bad.grounded
+            && signed_bad
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "signed decimal -1.5 MUST be rejected against +1.5: {signed_bad:?}"
+    );
+
+    let equal_ok = verify_claim_grounding(
+        "Timeout gateway 1.50 detik",
+        &evidence,
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        equal_ok.grounded,
+        "numerically equal 1.50 detik MUST pass against 1.5 detik: {equal_ok:?}"
+    );
+
+    let assigned_equal_ok = verify_claim_grounding(
+        "Timeout gateway=1.50 detik",
+        &evidence,
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        assigned_equal_ok.grounded,
+        "numerically equal gateway=1.50 detik MUST pass against 1.5 detik: {assigned_equal_ok:?}"
+    );
+}
+
+#[test]
+fn r8_d3_unit_sql_does_not_merge_sentences_and_ssl_conf_spacing_is_symmetric() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind};
+
+    let cit = sample_citation();
+    let make_chunk = |content: &str| PromptChunk {
+        doc_id: "DOC-GW-02".to_string(),
+        doc_version: 2,
+        chunk_id: "chunk-gw-2".to_string(),
+        content_sha256: "c".repeat(64),
+        content: content.to_string(),
+    };
+
+    // `.SQL` after unit `detik` MUST split sentences and reject cross-paired `gateway 20 detik`.
+    let sql_bad = verify_claim_grounding(
+        "timeout gateway 20 detik",
+        &[make_chunk("timeout gateway 10 detik.SQL database 20 detik")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !sql_bad.grounded
+            && sql_bad
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "detik.SQL must NOT merge gateway and database spans: {sql_bad:?}"
+    );
+
+    // `ssl.conf.Timeout` and `ssl.conf. Timeout` must ground symmetrically in both directions.
+    let spaced_cand_ok = verify_claim_grounding(
+        "Periksa ssl.conf. Timeout gateway 10 detik",
+        &[make_chunk("Periksa ssl.conf.Timeout gateway 10 detik")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        spaced_cand_ok.grounded,
+        "spaced candidate after ssl.conf. MUST ground against unspaced evidence: {spaced_cand_ok:?}"
+    );
+
+    let unspaced_cand_ok = verify_claim_grounding(
+        "Periksa ssl.conf.Timeout gateway 10 detik",
+        &[make_chunk("Periksa ssl.conf. Timeout gateway 10 detik")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        unspaced_cand_ok.grounded,
+        "unspaced candidate after ssl.conf. MUST ground against spaced evidence: {unspaced_cand_ok:?}"
+    );
+}
+
+#[tokio::test]
+async fn r8_d4_ninth_unsupported_claim_is_not_discarded_and_blocks_repair() {
+    let model = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["bad1","bad2","bad3","bad4","bad5","bad6","bad7","bad8","VPN"],"reason":"Draft introduces unsupported VPN claim beyond index 8"}"#
+                    .to_string(),
+            ),
+            Ok("Periksa status gateway melalui VPN.".to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let verifier = LlmGroundingVerifier::new(model, Duration::from_secs(5));
+    let req = VerificationRequest {
+        draft_reply: "Gunakan VPN".to_string(),
+        chunks: vec![PromptChunk {
+            doc_id: "DOC-VPN-01".to_string(),
+            doc_version: 1,
+            chunk_id: "chunk-vpn-1".to_string(),
+            content_sha256: "d".repeat(64),
+            content: "Periksa status gateway".to_string(),
+        }],
+        confirmed_analysis_excerpt: None,
+        citations: vec![sample_citation()],
+        stage: TriageStage::Confirm,
+    };
+
+    let out = verifier.verify(&req, Duration::from_secs(10)).await;
+    assert!(
+        !out.grounded && out.unverified_fallback && !out.repaired,
+        "ninth unsupported claim 'VPN' MUST NOT be discarded; repair retaining 'VPN' must fall back closed: {out:?}"
+    );
+    assert!(
+        !out.final_reply.contains("VPN"),
+        "fallback reply must not leak retained unsupported claim 'VPN': {}",
+        out.final_reply
+    );
+}
+
+#[test]
+fn r9_n1_incomplete_leads_held_across_wraps_and_blank_lines_without_overblocking() {
+    // Must NOT be blocked: complete non-execution clause before newline + passive operator statement.
+    assert!(!claims_direct_execution(
+        "Saya sudah membaca SOP\nRestart server Siebel dilakukan oleh operator."
+    ));
+
+    // Must be blocked: multi-line unfinished lead & blank-line split.
+    assert!(claims_direct_execution(
+        "Saya sudah\nmelakukan restart\nserver Siebel."
+    ));
+    assert!(claims_direct_execution(
+        "Saya sudah\n\nmelakukan restart server Siebel."
+    ));
+}
+
+#[test]
+fn r9_n2_filename_identity_case_insensitive_and_compact_unit_quantity() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind};
+
+    let cit = sample_citation();
+    let make_chunk = |content: &str| PromptChunk {
+        doc_id: "DOC-GW-03".to_string(),
+        doc_version: 2,
+        chunk_id: "chunk-gw-3".to_string(),
+        content_sha256: "e".repeat(64),
+        content: content.to_string(),
+    };
+
+    let backup_ev = [make_chunk("Periksa backup.SQL pada gateway")];
+    let wrong_file = verify_claim_grounding(
+        "Periksa restore.SQL pada gateway",
+        &backup_ev,
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !wrong_file.grounded
+            && wrong_file
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedIdentifier),
+        "restore.SQL MUST be rejected against backup.SQL: {wrong_file:?}"
+    );
+
+    let case_ok = verify_claim_grounding(
+        "Periksa backup.sql pada gateway",
+        &backup_ev,
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        case_ok.grounded,
+        "backup.sql MUST ground case-insensitively against backup.SQL: {case_ok:?}"
+    );
+
+    let compact_bad = verify_claim_grounding(
+        "timeout gateway 20detik",
+        &[make_chunk("timeout gateway 10detik.SQL database 20detik")],
+        None,
+        std::slice::from_ref(&cit),
+    );
+    assert!(
+        !compact_bad.grounded
+            && compact_bad
+                .violations
+                .contains(&ClaimViolationKind::UnsupportedNumber),
+        "compact 10detik.SQL MUST split spans and reject gateway 20detik: {compact_bad:?}"
+    );
+}
+
+#[test]
+fn r9_n3_unicode_minus_scientific_notation_and_range_rejected() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind};
+
+    let cit = sample_citation();
+    let evidence = [PromptChunk {
+        doc_id: "DOC-GW-04".to_string(),
+        doc_version: 2,
+        chunk_id: "chunk-gw-4".to_string(),
+        content_sha256: "f".repeat(64),
+        content: "Timeout gateway 1.5 detik".to_string(),
+    }];
+
+    for bad_cand in [
+        "Timeout gateway \u{2212}1.5 detik",
+        "Timeout gateway=1.5e3 detik",
+        "Timeout gateway=1.5-9.5 detik",
+    ] {
+        let res = verify_claim_grounding(bad_cand, &evidence, None, std::slice::from_ref(&cit));
+        assert!(
+            !res.grounded
+                && res
+                    .violations
+                    .contains(&ClaimViolationKind::UnsupportedNumber),
+            "unsupported numeric candidate `{bad_cand}` MUST be rejected: {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r9_n4_oversize_retained_claim_beyond_240_chars_blocks_repair() {
+    let long_claim = format!("{}gateway", "cek ".repeat(59));
+    assert_eq!(long_claim.chars().count(), 243);
+    let critic_json = serde_json::json!({
+        "grounded": false,
+        "zero_db_violation": false,
+        "unsupported_claims": [
+            "bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7", "bad8",
+            long_claim
+        ],
+        "reason": "Draft introduces oversize unsupported claim beyond 240 chars"
+    })
+    .to_string();
+    let repair_reply = format!("Periksa status gateway {long_claim}");
+
+    let model = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(critic_json), Ok(repair_reply)],
+        Duration::ZERO,
+    ));
+    let verifier = LlmGroundingVerifier::new(model, Duration::from_secs(5));
+    let req = VerificationRequest {
+        draft_reply: "Draft awal".to_string(),
+        chunks: vec![PromptChunk {
+            doc_id: "DOC-LONG-01".to_string(),
+            doc_version: 1,
+            chunk_id: "chunk-long-1".to_string(),
+            content_sha256: "a".repeat(64),
+            content: "Periksa status gateway".to_string(),
+        }],
+        confirmed_analysis_excerpt: None,
+        citations: vec![sample_citation()],
+        stage: TriageStage::Confirm,
+    };
+
+    let out = verifier.verify(&req, Duration::from_secs(10)).await;
+    assert!(
+        !out.grounded && out.unverified_fallback && !out.repaired,
+        "oversize 243-char retained claim MUST NOT slip past echo check: {out:?}"
+    );
 }

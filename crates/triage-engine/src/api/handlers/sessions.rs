@@ -519,6 +519,7 @@ async fn stored_analysis(
                 })?;
                 citations.push(Citation {
                     doc_id: parsed.doc_id,
+                    chunk_id: parsed.chunk_id,
                     source_filename: parsed.source_filename,
                     segment,
                     doc_version,
@@ -550,6 +551,14 @@ async fn stored_analysis(
                     occurrence_count,
                 })
             });
+        if status == "error" || status == "stale_version" {
+            return Ok(Some(StoredAnalysis {
+                citations: Vec::new(),
+                gap: None,
+                status,
+                content: message.content.clone(),
+            }));
+        }
         if citations.is_empty() && gap.is_none() {
             // A VERDICT follow-up stores no new analysis; keep looking for the ANALYZE one.
             continue;
@@ -588,24 +597,125 @@ impl TurnEmitter {
     }
 }
 
-/// Bridges the agent loop's token sink to SSE `token` events.
+const STREAM_LOOKBACK_CHARS: usize = 256;
+
+/// Bridges the agent loop's token sink to SSE `token` events with sentence-buffered
+/// pre-stream Zero-DB claim gating (H1): direct-execution claims never stream to SSE
+/// even when Self-RAG verification is disabled.
 struct EmitterTokenSink<'a> {
     emitter: &'a mut TurnEmitter,
     emitted: &'a mut bool,
+    pending: String,
+    recent_window: String,
+    blocked: bool,
+}
+
+impl<'a> EmitterTokenSink<'a> {
+    fn new(emitter: &'a mut TurnEmitter, emitted: &'a mut bool) -> Self {
+        Self {
+            emitter,
+            emitted,
+            pending: String::new(),
+            recent_window: String::new(),
+            blocked: false,
+        }
+    }
+
+    fn with_lookback(&self, segment: &str) -> String {
+        if self.recent_window.is_empty() {
+            segment.to_string()
+        } else {
+            format!("{}{}", self.recent_window, segment)
+        }
+    }
+
+    fn record_lookback(&mut self, segment: &str) {
+        self.recent_window.push_str(segment);
+        let char_count = self.recent_window.chars().count();
+        if char_count > STREAM_LOOKBACK_CHARS {
+            let skip = char_count - STREAM_LOOKBACK_CHARS;
+            if let Some((byte_idx, _)) = self.recent_window.char_indices().nth(skip) {
+                self.recent_window.drain(..byte_idx);
+            }
+        }
+    }
+
+    fn flushable_prefix_end(&self) -> Option<usize> {
+        // Flush up to the last safe sentence boundary outside open parentheses.
+        // For `.`, require a terminating dot (not a version/decimal/file-ext/list marker)
+        // followed by whitespace so a split delta like `"v2."` + `"1)"` never flushes early.
+        // For `\n`, inspect the entire uncommitted clause since the previous flushable boundary
+        // (including across blank lines) so multi-line unfinished first-person leads are held.
+        let mut last_end = None;
+        let mut clause_start = 0usize;
+        let mut paren_depth = 0usize;
+        let bytes = self.pending.as_bytes();
+        for (idx, ch) in self.pending.char_indices() {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '\n' if paren_depth == 0 => {
+                    let clause = &self.pending[clause_start..idx];
+                    if !crate::agent::verifier::has_incomplete_first_person_lead(clause) {
+                        let end = idx + 1;
+                        last_end = Some(end);
+                        clause_start = end;
+                    }
+                }
+                '!' | '?' if paren_depth == 0 => {
+                    let mut end = idx + ch.len_utf8();
+                    while end < bytes.len() && bytes[end] == b' ' {
+                        end += 1;
+                    }
+                    last_end = Some(end);
+                    clause_start = end;
+                }
+                '.' if paren_depth == 0 => {
+                    if crate::agent::verifier::is_non_terminating_dot(&self.pending, idx) {
+                        continue;
+                    }
+                    let next_idx = idx + 1;
+                    if next_idx < bytes.len() && bytes[next_idx].is_ascii_whitespace() {
+                        let mut end = next_idx;
+                        while end < bytes.len() && bytes[end] == b' ' {
+                            end += 1;
+                        }
+                        last_end = Some(end);
+                        clause_start = end;
+                    }
+                }
+                _ => {}
+            }
+        }
+        last_end
+    }
 }
 
 #[async_trait::async_trait]
 impl TokenSink for EmitterTokenSink<'_> {
     async fn emit(&mut self, delta: &str) {
-        if delta.is_empty() {
+        if delta.is_empty() || self.blocked {
             return;
         }
-        *self.emitted = true;
-        self.emitter
-            .emit(SseEvent::Token(TokenEvent {
-                delta: delta.to_string(),
-            }))
-            .await;
+        self.pending.push_str(delta);
+        if let Some(end) = self.flushable_prefix_end() {
+            let segment = self.pending[..end].to_string();
+            let combined = self.with_lookback(&segment);
+            if crate::agent::verifier::claims_direct_execution(&segment)
+                || crate::agent::verifier::claims_direct_execution(&combined)
+            {
+                self.blocked = true;
+                self.pending.clear();
+                self.recent_window.clear();
+                return;
+            }
+            self.pending.drain(..end);
+            self.record_lookback(&segment);
+            *self.emitted = true;
+            self.emitter
+                .emit(SseEvent::Token(TokenEvent { delta: segment }))
+                .await;
+        }
     }
 }
 
@@ -705,16 +815,82 @@ fn is_substantive_confirm_followup(raw: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopicIdentity {
+    doc_id: String,
+    doc_version: u32,
+    chunk_id: Option<String>,
+    section_heading: String,
+}
+
+impl TopicIdentity {
+    fn from_citation(c: &Citation) -> Self {
+        Self {
+            doc_id: c.doc_id.clone(),
+            doc_version: c.doc_version.get(),
+            chunk_id: c.chunk_id.clone(),
+            section_heading: c.section_heading.clone(),
+        }
+    }
+
+    fn from_message_citations(raw: &serde_json::Value) -> Option<Self> {
+        let first = raw
+            .get("hits")
+            .and_then(serde_json::Value::as_array)?
+            .first()?;
+        let doc_id = first.get("doc_id")?.as_str()?.to_string();
+        let doc_version = first
+            .get("doc_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(1);
+        let chunk_id = first
+            .get("chunk_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let section_heading = first
+            .get("section_heading")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Some(Self {
+            doc_id,
+            doc_version,
+            chunk_id,
+            section_heading,
+        })
+    }
+}
+
 async fn conversation_history(
     state: &ApiState,
     session_id: Uuid,
     stage: TriageStage,
+    current_topic: Option<&TopicIdentity>,
 ) -> Result<Vec<ConversationTurn>, TriageError> {
     let messages = state
         .sessions
         .list_recent_messages(session_id, MAX_HISTORY_TURNS)
         .await?;
-    let start = messages.len().saturating_sub(MAX_HISTORY_TURNS);
+    let mut start = messages.len().saturating_sub(MAX_HISTORY_TURNS);
+    // Scope history strictly to the current topic boundary (H5): walk backward from the latest
+    // message and cut off any earlier turns belonging to a different doc/version/chunk/section.
+    if let Some(target_topic) = current_topic {
+        let mut topic_boundary = start;
+        for idx in (start..messages.len()).rev() {
+            if messages[idx].role == "assistant" {
+                if let Some(raw_cits) = messages[idx].citations.as_ref() {
+                    if let Some(msg_topic) = TopicIdentity::from_message_citations(raw_cits) {
+                        if &msg_topic != target_topic {
+                            topic_boundary = idx + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        start = topic_boundary;
+    }
     Ok(messages[start..]
         .iter()
         .enumerate()
@@ -772,6 +948,7 @@ struct AgentTurnContext<'a> {
     triage: &'a crate::state::TriageState,
     tools_disabled: bool,
     fresh_topic_retrieval: bool,
+    current_topic: Option<TopicIdentity>,
     elapsed: std::time::Duration,
     initial_session_tokens: u32,
     initial_session_digest: Option<SessionDigest>,
@@ -838,18 +1015,41 @@ async fn run_agent_turn(
     // the same session, skip seeding stale prior-topic assistant prose so small local models
     // answer strictly from the newly retrieved SOP chunks instead of repeating Turn 1's steps.
     if !ctx.fresh_topic_retrieval {
-        agent.seed_history(conversation_history(state, ctx.session_id, ctx.triage.stage).await?);
+        agent.seed_history(
+            conversation_history(
+                state,
+                ctx.session_id,
+                ctx.triage.stage,
+                ctx.current_topic.as_ref(),
+            )
+            .await?,
+        );
     }
 
     let mut streamed = false;
     let outcome = match sink {
         Some(emitter) => {
             let mut emitted = false;
-            let mut token_sink = EmitterTokenSink {
-                emitter,
-                emitted: &mut emitted,
-            };
+            let mut token_sink = EmitterTokenSink::new(emitter, &mut emitted);
             let outcome = agent.run_turn_streaming(&input, &mut token_sink).await?;
+            // Flush any safe trailing fragment that had no sentence terminator.
+            if !token_sink.blocked && !token_sink.pending.is_empty() {
+                let combined = token_sink.with_lookback(&token_sink.pending);
+                if crate::agent::verifier::claims_direct_execution(&token_sink.pending)
+                    || crate::agent::verifier::claims_direct_execution(&combined)
+                {
+                    token_sink.blocked = true;
+                    token_sink.pending.clear();
+                    token_sink.recent_window.clear();
+                } else {
+                    let tail = std::mem::take(&mut token_sink.pending);
+                    *token_sink.emitted = true;
+                    token_sink
+                        .emitter
+                        .emit(SseEvent::Token(TokenEvent { delta: tail }))
+                        .await;
+                }
+            }
             streamed = emitted;
             outcome
         }
@@ -1134,9 +1334,11 @@ async fn run_turn(
 
         let mut citations: Vec<crate::state::Citation> = Vec::new();
         let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
+        let mut evidence_trail = sop_core::TurnEvidenceTrail::default();
         let mut confirmed_analysis_excerpt: Option<String> = None;
         let mut retrieval_status: Option<String> = None;
-        let mut prior_top_doc_id: Option<String> = None;
+        let mut prior_topic: Option<TopicIdentity> = None;
+        let mut prior_was_error_boundary = false;
         let mut reply;
         if let Some(refusal) = decision.refusal {
             let signal = match refusal {
@@ -1171,7 +1373,7 @@ async fn run_turn(
                                 opentelemetry::global::tracer("triage-engine")
                                     .start_with_context("retrieval.hybrid", cx)
                             });
-                            let outcome = match retrieval
+                            match retrieval
                                 .for_turn(TurnQuery {
                                     principal,
                                     query: &retrieval_query,
@@ -1184,58 +1386,76 @@ async fn run_turn(
                                 })
                                 .await
                             {
-                                Ok(outcome) => outcome,
+                                Ok(outcome) => {
+                                    if let Some(mut span) = retrieval_span.take() {
+                                        let status = if outcome.is_match() {
+                                            "matched"
+                                        } else {
+                                            "no_sop_match"
+                                        };
+                                        attach_span_attributes(
+                                            &mut span,
+                                            crate::telemetry::retrieval_span_attributes(
+                                                status,
+                                                outcome.citations.len(),
+                                                u64::try_from(
+                                                    retrieval_started.elapsed().as_millis(),
+                                                )
+                                                .unwrap_or(u64::MAX),
+                                            ),
+                                        );
+                                        span.end();
+                                    }
+                                    machine.apply(
+                                        &mut triage,
+                                        StageSignal::RetrievalDone {
+                                            matched: outcome.is_match(),
+                                            citations: outcome.citations.clone(),
+                                            gap: outcome.recorded_gap.clone(),
+                                        },
+                                    )?;
+                                    citations = triage.citations.clone();
+                                    prompt_chunks = outcome.prompt_chunks.clone();
+                                    evidence_trail = outcome.evidence_trail.clone();
+                                    retrieval_status = Some(
+                                        if outcome.is_match() {
+                                            "matched"
+                                        } else {
+                                            "no_sop_match"
+                                        }
+                                        .to_string(),
+                                    );
+                                    reply = if outcome.is_match() {
+                                        format!(
+                                            "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
+                                            citations.len()
+                                        )
+                                    } else {
+                                        "Tidak ada SOP yang cocok; saya siapkan handover note."
+                                            .to_string()
+                                    };
+                                }
                                 Err(err) => {
+                                    // H4: Persist a hard retrieval-error retry boundary with HTTP 200
+                                    // and non-VERDICT stage (blocking generation and stale confirm).
                                     let elapsed =
                                         u64::try_from(retrieval_started.elapsed().as_millis())
                                             .unwrap_or(u64::MAX);
                                     finish_child_span_error(&mut retrieval_span, &err, elapsed);
-                                    return Err(err);
+                                    citations = Vec::new();
+                                    prompt_chunks = Vec::new();
+                                    confirmed_analysis_excerpt = None;
+                                    triage.citations = Vec::new();
+                                    triage.pending_gap = None;
+                                    retrieval_status = Some("error".to_string());
+                                    tracing::warn!(
+                                        session_id = %session.session_id,
+                                        error_code = err.code.as_str(),
+                                        "ANALYZE retrieval failed; persisted error retry boundary"
+                                    );
+                                    reply = "Pencarian SOP sementara gagal. Mohon ulangi pertanyaan Anda setelah layanan pencarian pulih; analisis lama tidak digunakan.".to_string();
                                 }
-                            };
-                            if let Some(mut span) = retrieval_span.take() {
-                                let status = if outcome.is_match() {
-                                    "matched"
-                                } else {
-                                    "no_sop_match"
-                                };
-                                attach_span_attributes(
-                                    &mut span,
-                                    crate::telemetry::retrieval_span_attributes(
-                                        status,
-                                        outcome.citations.len(),
-                                        u64::try_from(retrieval_started.elapsed().as_millis())
-                                            .unwrap_or(u64::MAX),
-                                    ),
-                                );
-                                span.end();
                             }
-                            machine.apply(
-                                &mut triage,
-                                StageSignal::RetrievalDone {
-                                    matched: outcome.is_match(),
-                                    citations: outcome.citations.clone(),
-                                    gap: outcome.recorded_gap.clone(),
-                                },
-                            )?;
-                            citations = triage.citations.clone();
-                            prompt_chunks = outcome.prompt_chunks.clone();
-                            retrieval_status = Some(
-                                if outcome.is_match() {
-                                    "matched"
-                                } else {
-                                    "no_sop_match"
-                                }
-                                .to_string(),
-                            );
-                            reply = if outcome.is_match() {
-                                format!(
-                                    "Ditemukan {} referensi SOP. Konfirmasi apakah analisis ini sesuai.",
-                                    citations.len()
-                                )
-                            } else {
-                                "Tidak ada SOP yang cocok; saya siapkan handover note.".to_string()
-                            };
                         }
                     }
                 }
@@ -1251,35 +1471,44 @@ async fn run_turn(
                             )
                             .with_details(json!({ "reason": "NO_PENDING_ANALYSIS" }))
                         })?;
-                    let matched = analysis_snapshot.gap.is_none();
-                    prior_top_doc_id = analysis_snapshot.citations.first().map(|c| c.doc_id.clone());
-                    machine.apply(
-                        &mut triage,
-                        StageSignal::RetrievalDone {
-                            matched,
-                            citations: analysis_snapshot.citations.clone(),
-                            gap: analysis_snapshot.gap.clone(),
-                        },
-                    )?;
-                    citations = triage.citations.clone();
-                    confirmed_analysis_excerpt = Some(analysis_snapshot.content.clone());
-                    retrieval_status = Some(analysis_snapshot.status.clone());
-                    let analysis = if matched {
-                        ConfirmedAnalysis::grounded(citations.clone(), turn_index)?
-                    } else {
-                        let gap = analysis_snapshot.gap.clone().ok_or_else(|| {
-                            TriageError::new(
-                                TriageErrorCode::Internal,
-                                "a no-SOP-match turn must carry the recorded gap",
-                            )
-                        })?;
-                        ConfirmedAnalysis::no_sop_match(gap, turn_index)
-                    };
-                    machine.confirm_analysis(&mut triage, analysis)?;
                     let decision_value = decision.confirmation.unwrap_or(Confirmation::Ambiguous);
-                    if decision_value == Confirmation::Ambiguous
+                    prior_topic = analysis_snapshot
+                        .citations
+                        .first()
+                        .map(TopicIdentity::from_citation);
+                    let prior_failed =
+                        matches!(analysis_snapshot.status.as_str(), "error" | "stale_version");
+                    prior_was_error_boundary |= prior_failed;
+                    if prior_failed
+                        && !(decision_value == Confirmation::Ambiguous
+                            && is_substantive_confirm_followup(&scrubbed_request))
+                    {
+                        // H4/H6: Hard retrieval-error / stale-version boundary — never confirm
+                        // stale prior analysis; require a fresh search first.
+                        citations = Vec::new();
+                        prompt_chunks = Vec::new();
+                        confirmed_analysis_excerpt = None;
+                        retrieval_status = Some(analysis_snapshot.status.clone());
+                        reply = if analysis_snapshot.status == "stale_version" {
+                            "Versi dokumen SOP yang dirujuk sebelumnya sudah berubah atau diarsipkan. Mohon kirim ulang pertanyaan Anda agar analisis diperbarui memakai versi SOP aktif terbaru sebelum konfirmasi.".to_string()
+                        } else {
+                            "Pencarian SOP sebelumnya gagal sehingga belum ada analisis valid untuk dikonfirmasi. Mohon kirim ulang pertanyaan atau detail insiden Anda setelah layanan pencarian pulih.".to_string()
+                        };
+                    } else if decision_value == Confirmation::Ambiguous
                         && is_substantive_confirm_followup(&scrubbed_request)
                     {
+                        if !prior_failed {
+                            let matched = analysis_snapshot.gap.is_none();
+                            machine.apply(
+                                &mut triage,
+                                StageSignal::RetrievalDone {
+                                    matched,
+                                    citations: analysis_snapshot.citations.clone(),
+                                    gap: analysis_snapshot.gap.clone(),
+                                },
+                            )?;
+                            confirmed_analysis_excerpt = Some(analysis_snapshot.content.clone());
+                        }
                         // Substantive follow-up question while in CONFIRM (e.g. "bukannya buat
                         // quote dulu?"): stay in CONFIRM without incrementing
                         // `ambiguous_confirmations`, retrieve fresh SOP chunks for the question,
@@ -1302,20 +1531,26 @@ async fn run_turn(
                                 if outcome.is_match() {
                                     citations = outcome.citations.clone();
                                     prompt_chunks = outcome.prompt_chunks.clone();
+                                    evidence_trail = outcome.evidence_trail.clone();
                                     triage.pending_gap = None;
                                     retrieval_status = Some("matched".to_string());
                                 } else {
                                     citations = Vec::new();
                                     prompt_chunks = Vec::new();
+                                    confirmed_analysis_excerpt = None;
                                     triage.pending_gap = outcome.recorded_gap.clone();
                                     retrieval_status = Some("no_sop_match".to_string());
                                 }
                             }
                             Err(err) => {
+                                citations = Vec::new();
+                                prompt_chunks = Vec::new();
+                                confirmed_analysis_excerpt = None;
+                                retrieval_status = Some("error".to_string());
                                 tracing::warn!(
                                     session_id = %session.session_id,
                                     error_code = err.code.as_str(),
-                                    "CONFIRM follow-up retrieval failed"
+                                    "CONFIRM follow-up retrieval failed; cleared stale citations"
                                 );
                             }
                         }
@@ -1326,31 +1561,93 @@ async fn run_turn(
                             )
                         } else if retrieval_status.as_deref() == Some("no_sop_match") {
                             "Tidak ada SOP yang cocok untuk pertanyaan lanjutan tersebut; saya siapkan handover note.".to_string()
+                        } else if retrieval_status.as_deref() == Some("error") {
+                            "Pencarian SOP sementara gagal. Mohon ulangi pertanyaan Anda setelah layanan pencarian pulih; analisis lama tidak digunakan.".to_string()
                         } else {
                             "Silakan tinjau kembali referensi SOP di atas dan konfirmasi apakah analisis sudah sesuai.".to_string()
                         };
                     } else {
-                        machine.apply(
-                            &mut triage,
-                            StageSignal::Confirmation {
-                                decision: decision_value,
-                            },
-                        )?;
-                        reply = if triage.stage == TriageStage::Verdict {
-                            verdict_reply(&triage)
-                        } else if triage.stage == TriageStage::Interview
-                            && decision_value == Confirmation::No
+                        // H6: Before confirming a grounded snapshot into VERDICT/handover, re-validate
+                        // that every cited SOP version is still active and not archived (fail-closed
+                        // if the authoritative document record is missing/unavailable).
+                        let mut stale_version_detected = false;
+                        if decision_value == Confirmation::Yes
+                            && !analysis_snapshot.citations.is_empty()
                         {
-                            // P0-6: Preserve any inline correction clause sent with `Confirmation::No`
-                            // (e.g. "Belum sesuai, errornya SBL-EAI-04117 di EAIObjMgr_enu").
-                            let remainder = strip_refusal_prefix(&scrubbed_request);
-                            if !remainder.is_empty() {
-                                let correction = crate::state::StructuredRouter::classify(
-                                    &crate::state::HeuristicRouter,
-                                    &RouterRequest {
-                                        stage: TriageStage::Interview,
-                                        turn_index,
-                                        message: &remainder,
+                            for cit in &analysis_snapshot.citations {
+                                let cited_ver =
+                                    i32::try_from(cit.doc_version.get()).unwrap_or(0);
+                                match state.documents.get(&cit.doc_id).await? {
+                                    Some(doc)
+                                        if !doc.is_archived && doc.active_version == cited_ver => {}
+                                    other => {
+                                        stale_version_detected = true;
+                                        tracing::warn!(
+                                            session_id = %session.session_id,
+                                            doc_id = %cit.doc_id,
+                                            cited_version = cited_ver,
+                                            active_version = other.as_ref().map(|d| d.active_version),
+                                            archived = other.as_ref().map(|d| d.is_archived),
+                                            "blocking CONFIRM->VERDICT because cited SOP version changed or is unavailable"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if stale_version_detected {
+                            citations = Vec::new();
+                            prompt_chunks = Vec::new();
+                            confirmed_analysis_excerpt = None;
+                            triage.pending_gap = None;
+                            retrieval_status = Some("stale_version".to_string());
+                            reply = "Versi dokumen SOP yang dirujuk sebelumnya sudah berubah atau diarsipkan. Mohon kirim ulang pertanyaan Anda agar analisis diperbarui memakai versi SOP aktif terbaru sebelum konfirmasi.".to_string();
+                        } else {
+                            let matched = analysis_snapshot.gap.is_none();
+                            machine.apply(
+                                &mut triage,
+                                StageSignal::RetrievalDone {
+                                    matched,
+                                    citations: analysis_snapshot.citations.clone(),
+                                    gap: analysis_snapshot.gap.clone(),
+                                },
+                            )?;
+                            citations = triage.citations.clone();
+                            confirmed_analysis_excerpt = Some(analysis_snapshot.content.clone());
+                            retrieval_status = Some(analysis_snapshot.status.clone());
+                            let analysis = if matched {
+                                ConfirmedAnalysis::grounded(citations.clone(), turn_index)?
+                            } else {
+                                let gap = analysis_snapshot.gap.clone().ok_or_else(|| {
+                                    TriageError::new(
+                                        TriageErrorCode::Internal,
+                                        "a no-SOP-match turn must carry the recorded gap",
+                                    )
+                                })?;
+                                ConfirmedAnalysis::no_sop_match(gap, turn_index)
+                            };
+                            machine.confirm_analysis(&mut triage, analysis)?;
+                            machine.apply(
+                                &mut triage,
+                                StageSignal::Confirmation {
+                                    decision: decision_value,
+                                },
+                            )?;
+                            reply = if triage.stage == TriageStage::Verdict {
+                                verdict_reply(&triage)
+                            } else if triage.stage == TriageStage::Interview
+                                && decision_value == Confirmation::No
+                            {
+                                // P0-6: Preserve any inline correction clause sent with `Confirmation::No`
+                                // (e.g. "Belum sesuai, errornya SBL-EAI-04117 di EAIObjMgr_enu").
+                                let remainder = strip_refusal_prefix(&scrubbed_request);
+                                if !remainder.is_empty() {
+                                    let correction = crate::state::StructuredRouter::classify(
+                                        &crate::state::HeuristicRouter,
+                                        &RouterRequest {
+                                            stage: TriageStage::Interview,
+                                            turn_index,
+                                            message: &remainder,
                                         slots: &triage.slots,
                                     },
                                 )
@@ -1385,7 +1682,7 @@ async fn run_turn(
                                     opentelemetry::global::tracer("triage-engine")
                                         .start_with_context("retrieval.hybrid", cx)
                                 });
-                                let outcome = match retrieval
+                                match retrieval
                                     .for_turn(TurnQuery {
                                         principal,
                                         query: &correction_query,
@@ -1398,8 +1695,58 @@ async fn run_turn(
                                     })
                                     .await
                                 {
-                                    Ok(outcome) => outcome,
+                                    Ok(outcome) => {
+                                        if let Some(mut span) = retrieval_span.take() {
+                                            let status = if outcome.is_match() {
+                                                "matched"
+                                            } else {
+                                                "no_sop_match"
+                                            };
+                                            attach_span_attributes(
+                                                &mut span,
+                                                crate::telemetry::retrieval_span_attributes(
+                                                    status,
+                                                    outcome.citations.len(),
+                                                    u64::try_from(
+                                                        retrieval_started.elapsed().as_millis(),
+                                                    )
+                                                    .unwrap_or(u64::MAX),
+                                                ),
+                                            );
+                                            span.end();
+                                        }
+                                        machine.apply(
+                                            &mut triage,
+                                            StageSignal::RetrievalDone {
+                                                matched: outcome.is_match(),
+                                                citations: outcome.citations.clone(),
+                                                gap: outcome.recorded_gap.clone(),
+                                            },
+                                        )?;
+                                        citations = triage.citations.clone();
+                                        prompt_chunks = outcome.prompt_chunks.clone();
+                                        evidence_trail = outcome.evidence_trail.clone();
+                                        retrieval_status = Some(
+                                            if outcome.is_match() {
+                                                "matched"
+                                            } else {
+                                                "no_sop_match"
+                                            }
+                                            .to_string(),
+                                        );
+                                        if outcome.is_match() {
+                                            format!(
+                                                "Ditemukan {} referensi SOP untuk topik koreksi Anda. Konfirmasi apakah analisis ini sesuai.",
+                                                citations.len()
+                                            )
+                                        } else {
+                                            "Tidak ada SOP yang cocok untuk topik koreksi tersebut; saya siapkan handover note.".to_string()
+                                        }
+                                    }
                                     Err(err) => {
+                                        // H4: Persist a hard retrieval-error retry boundary instead
+                                        // of returning Err before persisting, so stale topic A can
+                                        // never be silently confirmed on the next "yes".
                                         let elapsed = u64::try_from(
                                             retrieval_started.elapsed().as_millis(),
                                         )
@@ -1409,51 +1756,19 @@ async fn run_turn(
                                             &err,
                                             elapsed,
                                         );
-                                        return Err(err);
+                                        citations = Vec::new();
+                                        prompt_chunks = Vec::new();
+                                        confirmed_analysis_excerpt = None;
+                                        triage.citations = Vec::new();
+                                        triage.pending_gap = None;
+                                        retrieval_status = Some("error".to_string());
+                                        tracing::warn!(
+                                            session_id = %session.session_id,
+                                            error_code = err.code.as_str(),
+                                            "negative correction retrieval failed; persisted error retry boundary"
+                                        );
+                                        "Pencarian SOP sementara gagal. Mohon ulangi pertanyaan Anda setelah layanan pencarian pulih; analisis lama tidak digunakan.".to_string()
                                     }
-                                };
-                                if let Some(mut span) = retrieval_span.take() {
-                                    let status = if outcome.is_match() {
-                                        "matched"
-                                    } else {
-                                        "no_sop_match"
-                                    };
-                                    attach_span_attributes(
-                                        &mut span,
-                                        crate::telemetry::retrieval_span_attributes(
-                                            status,
-                                            outcome.citations.len(),
-                                            u64::try_from(retrieval_started.elapsed().as_millis())
-                                                .unwrap_or(u64::MAX),
-                                        ),
-                                    );
-                                    span.end();
-                                }
-                                machine.apply(
-                                    &mut triage,
-                                    StageSignal::RetrievalDone {
-                                        matched: outcome.is_match(),
-                                        citations: outcome.citations.clone(),
-                                        gap: outcome.recorded_gap.clone(),
-                                    },
-                                )?;
-                                citations = triage.citations.clone();
-                                prompt_chunks = outcome.prompt_chunks.clone();
-                                retrieval_status = Some(
-                                    if outcome.is_match() {
-                                        "matched"
-                                    } else {
-                                        "no_sop_match"
-                                    }
-                                    .to_string(),
-                                );
-                                if outcome.is_match() {
-                                    format!(
-                                        "Ditemukan {} referensi SOP untuk topik koreksi Anda. Konfirmasi apakah analisis ini sesuai.",
-                                        citations.len()
-                                    )
-                                } else {
-                                    "Tidak ada SOP yang cocok untuk topik koreksi tersebut; saya siapkan handover note.".to_string()
                                 }
                             } else {
                                 "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
@@ -1461,6 +1776,7 @@ async fn run_turn(
                         } else {
                             "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
                         };
+                        }
                     }
                 }
                 TriageStage::Verdict => {
@@ -1486,36 +1802,211 @@ async fn run_turn(
                             if outcome.is_match() {
                                 citations = outcome.citations.clone();
                                 prompt_chunks = outcome.prompt_chunks.clone();
+                                evidence_trail = outcome.evidence_trail.clone();
                                 triage.pending_gap = None;
                                 retrieval_status = Some("matched".to_string());
                             } else {
                                 citations = Vec::new();
                                 prompt_chunks = Vec::new();
+                                confirmed_analysis_excerpt = None;
                                 triage.pending_gap = outcome.recorded_gap.clone();
                                 retrieval_status = Some("no_sop_match".to_string());
                             }
                         }
                         Err(err) => {
+                            citations = Vec::new();
+                            prompt_chunks = Vec::new();
+                            confirmed_analysis_excerpt = None;
+                            retrieval_status = Some("error".to_string());
                             tracing::warn!(
                                 session_id = %session.session_id,
                                 error_code = err.code.as_str(),
-                                "VERDICT follow-up retrieval failed"
+                                "VERDICT follow-up retrieval failed; cleared stale citations"
                             );
                         }
                     }
                     reply = if retrieval_status.as_deref() == Some("no_sop_match") {
                         "Tidak ada SOP yang cocok untuk pertanyaan lanjutan tersebut; saya siapkan handover note.".to_string()
+                    } else if retrieval_status.as_deref() == Some("error") {
+                        "Pencarian SOP sementara gagal. Mohon coba lagi setelah layanan pencarian pulih.".to_string()
                     } else {
                         verdict_reply(&triage)
                     };
                 }
             }
         }
+        // H2: Select evidence ONCE under the configured prompt budget BEFORE emitting SSE
+        // citations, running the generator, running the verifier, or persisting JSONB so all
+        // layers agree on the exact included chunks, hashes, and truncation flags.
+        let mut hits: Vec<CitationHit> = Vec::new();
+        if !prompt_chunks.is_empty() {
+            let cfg = state.agent_config();
+            let (included_slices, excluded_indices) =
+                crate::agent::agent_loop::select_shared_evidence_slices(
+                    &prompt_chunks,
+                    cfg.max_sop_chunk_prompt_chars,
+                    cfg.max_sop_total_prompt_chars,
+                    crate::agent::verifier::MAX_VERIFIER_CHUNKS,
+                    sop_core::EvidenceTruncationReason::GeneratorChunkCap,
+                    sop_core::EvidenceTruncationReason::GeneratorTotalBudget,
+                );
+            let mut selected_prompt_chunks = Vec::with_capacity(included_slices.len());
+            let mut selected_citations = Vec::with_capacity(included_slices.len());
+            let mut prompt_records = Vec::with_capacity(prompt_chunks.len());
+            let mut final_citation_records = Vec::with_capacity(included_slices.len());
+
+            for slice in &included_slices {
+                let chunk = &prompt_chunks[slice.chunk_index];
+                selected_prompt_chunks.push(chunk.clone());
+                let (doc_version, source_filename, section_heading) =
+                    crate::agent::agent_loop::resolve_citation_metadata(chunk, &citations);
+                let scrubbed_full = scrub_secrets(&chunk.content);
+                let (visible_span, _core_sha, span_truncated) =
+                    sop_core::visible_slice_audit_for_existing(&scrubbed_full, &slice.visible_core);
+                let truncated = slice.truncated || span_truncated;
+                prompt_records.push(sop_core::EvidenceRecord {
+                    stage: sop_core::EvidenceStage::PromptIncludedChunks,
+                    doc_id: chunk.doc_id.clone(),
+                    doc_version,
+                    chunk_id: chunk.chunk_id.clone(),
+                    content_sha256: chunk.content_sha256.clone(),
+                    source_filename: source_filename.clone(),
+                    section_heading: section_heading.clone(),
+                    source_span: None,
+                    visible_span: Some(visible_span),
+                    visible_evidence_sha256: Some(slice.visible_evidence_sha256.clone()),
+                    truncated,
+                    truncation_reason: slice.truncation_reason,
+                    exclusion_reason: None,
+                });
+                final_citation_records.push(sop_core::EvidenceRecord {
+                    stage: sop_core::EvidenceStage::FinalCitations,
+                    doc_id: chunk.doc_id.clone(),
+                    doc_version,
+                    chunk_id: chunk.chunk_id.clone(),
+                    content_sha256: chunk.content_sha256.clone(),
+                    source_filename,
+                    section_heading,
+                    source_span: None,
+                    visible_span: Some(visible_span),
+                    visible_evidence_sha256: Some(slice.visible_evidence_sha256.clone()),
+                    truncated,
+                    truncation_reason: slice.truncation_reason,
+                    exclusion_reason: None,
+                });
+                if let Some(cit) = citations
+                    .iter()
+                    .find(|c| c.chunk_id.as_deref() == Some(chunk.chunk_id.as_str()))
+                    .or_else(|| {
+                        let mut legacy = citations.iter().filter(|c| {
+                            c.chunk_id.is_none()
+                                && c.doc_id == chunk.doc_id
+                                && c.doc_version.get() == chunk.doc_version
+                        });
+                        let first = legacy.next();
+                        if legacy.next().is_none() {
+                            first
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    selected_citations.push(cit.clone());
+                    let mut hit = CitationHit::from(cit);
+                    hit.visible_evidence_sha256 = Some(slice.visible_evidence_sha256.clone());
+                    hit.truncated = Some(truncated);
+                    hits.push(hit);
+                }
+            }
+            for (idx, reason) in excluded_indices {
+                let chunk = &prompt_chunks[idx];
+                let (doc_version, source_filename, section_heading) =
+                    crate::agent::agent_loop::resolve_citation_metadata(chunk, &citations);
+                prompt_records.push(sop_core::EvidenceRecord {
+                    stage: sop_core::EvidenceStage::PromptIncludedChunks,
+                    doc_id: chunk.doc_id.clone(),
+                    doc_version,
+                    chunk_id: chunk.chunk_id.clone(),
+                    content_sha256: chunk.content_sha256.clone(),
+                    source_filename,
+                    section_heading,
+                    source_span: None,
+                    visible_span: None,
+                    visible_evidence_sha256: None,
+                    truncated: false,
+                    truncation_reason: None,
+                    exclusion_reason: Some(reason),
+                });
+            }
+            prompt_chunks = selected_prompt_chunks;
+            citations = selected_citations;
+            triage.citations = citations.clone();
+            evidence_trail.prompt_included_chunks = prompt_records;
+            evidence_trail.final_citations = final_citation_records;
+        } else {
+            hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
+            evidence_trail.final_citations = citations
+                .iter()
+                .map(|c| sop_core::EvidenceRecord {
+                    stage: sop_core::EvidenceStage::FinalCitations,
+                    doc_id: c.doc_id.clone(),
+                    doc_version: c.doc_version,
+                    chunk_id: c.chunk_id.clone().unwrap_or_default(),
+                    content_sha256: c.content_sha256.clone(),
+                    source_filename: scrub_secrets(&c.source_filename),
+                    section_heading: scrub_secrets(&c.section_heading),
+                    source_span: None,
+                    visible_span: None,
+                    visible_evidence_sha256: None,
+                    truncated: false,
+                    truncation_reason: None,
+                    exclusion_reason: None,
+                })
+                .collect();
+        }
+        // H5: Detect topic shift (doc_id, version, chunk_id, or section_heading) and reset
+        // persistent digest, excerpts, and stale slots.component BEFORE emitting SSE Slots,
+        // querying temporal provenance, or checking skip_llm — even when no model is attached.
+        let mut persisted_session_tokens: i64 = session.session_tokens.max(0);
+        let mut persisted_session_digest: Option<serde_json::Value> =
+            session.session_digest.clone();
+        if session.turn_count > 0 && !prompt_chunks.is_empty() && prior_topic.is_none() {
+            if let Some(prev) = stored_analysis(state, session.session_id).await? {
+                if matches!(prev.status.as_str(), "error" | "stale_version") {
+                    prior_was_error_boundary = true;
+                } else {
+                    prior_topic = prev.citations.first().map(TopicIdentity::from_citation);
+                }
+            }
+        }
+        let current_topic = citations.first().map(TopicIdentity::from_citation);
+        let topic_doc_shifted =
+            prior_topic.is_some() && current_topic.is_some() && prior_topic != current_topic;
+        let fresh_topic_retrieval = topic_doc_shifted && !prompt_chunks.is_empty();
+        // H5 (D6): Clear persisted digest & stale slots at error/stale_version boundaries (and
+        // on the first recovery turn after an error boundary when `prior_topic` was lost) so
+        // Topic A's digest can never survive an error on Topic B.
+        let boundary_topic_reset = matches!(
+            retrieval_status.as_deref(),
+            Some("error") | Some("stale_version")
+        ) || prior_was_error_boundary
+            || (prior_topic.is_some() && retrieval_status.as_deref() == Some("no_sop_match"));
+        if fresh_topic_retrieval || boundary_topic_reset {
+            persisted_session_digest = None;
+            confirmed_analysis_excerpt = None;
+            triage.slots.component = decision.patch.component.clone();
+            if fresh_topic_retrieval {
+                triage.slots.symptom = decision
+                    .patch
+                    .symptom
+                    .clone()
+                    .or_else(|| Some(scrubbed_request.clone()));
+            }
+        }
         // Stage, slots, and retrieval citations are known before the model runs, so a streaming
         // client receives them immediately (showing cited SOP cards while CPU/GPU LLM decodes);
         // the refusal path below still never calls the model or the loop.
         let mut citations_emitted = false;
-        let hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
         if let Some(emitter) = sink.as_deref_mut() {
             let missing = triage
                 .missing_slots()
@@ -1552,9 +2043,6 @@ async fn run_turn(
         // never hallucinate procedures, and never echo internal prompt tags.
         let mut tokens_streamed = false;
         let mut verification_outcome: Option<crate::agent::VerificationOutcome> = None;
-        let mut persisted_session_tokens: i64 = session.session_tokens.max(0);
-        let mut persisted_session_digest: Option<serde_json::Value> =
-            session.session_digest.clone();
         let initial_session_tokens = u32::try_from(persisted_session_tokens).unwrap_or(u32::MAX);
         let initial_session_digest: Option<SessionDigest> =
             persisted_session_digest.as_ref().and_then(|raw| {
@@ -1571,6 +2059,10 @@ async fn run_turn(
                 }
             });
         let skip_llm = triage.stage == TriageStage::Interview
+            || matches!(
+                retrieval_status.as_deref(),
+                Some("error") | Some("stale_version")
+            )
             || (triage.stage == TriageStage::Analyze && prompt_chunks.is_empty())
             || (previous_stage == TriageStage::Confirm
                 && triage.stage == TriageStage::Confirm
@@ -1628,7 +2120,7 @@ async fn run_turn(
                 // message would send the same untrusted data twice.
                 user_message: scrubbed_request.clone(),
                 log_paste: log_paste.map(|paste| paste.to_string()),
-                chunks: prompt_chunks,
+                chunks: prompt_chunks.clone(),
                 temporal_provenance,
                 slots: triage.slots.clone(),
                 stage: triage.stage,
@@ -1640,9 +2132,11 @@ async fn run_turn(
                 opentelemetry::global::tracer("triage-engine")
                     .start_with_context("llm.completion", cx)
             });
-            // When Self-RAG verification applies, buffer the model reply (sink = None) so
-            // unverified or ungrounded text never reaches SSE before critic verification + DB save.
-            let stream_sink = if should_verify {
+            // H1/C1: When Self-RAG verification applies, buffer the entire reply (sink = None)
+            // before SSE emission; otherwise stream incrementally through `EmitterTokenSink`,
+            // which buffers sentence-by-sentence and runs `claims_direct_execution` before
+            // emitting each approved segment.
+            let stream_sink: Option<&mut TurnEmitter> = if should_verify {
                 None
             } else {
                 sink.as_deref_mut()
@@ -1658,17 +2152,11 @@ async fn run_turn(
                 || triage.stage == TriageStage::Verdict
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
                 || (triage.stage == TriageStage::Confirm && input.chunks.len() > 1);
-            if prior_top_doc_id.is_none() && session.turn_count > 0 && !input.chunks.is_empty() {
-                if let Some(prev) = stored_analysis(state, session.session_id).await? {
-                    prior_top_doc_id = prev.citations.first().map(|c| c.doc_id.clone());
-                }
-            }
-            let current_top_doc_id = input.citations.first().map(|c| c.doc_id.as_str());
-            let topic_doc_shifted = prior_top_doc_id.as_deref().is_some()
-                && current_top_doc_id != prior_top_doc_id.as_deref();
-            // Only skip prior session history when the retrieved top SOP document actually
-            // shifted to a different topic; keep history on same-topic CONFIRM/VERDICT follow-ups.
-            let fresh_topic_retrieval = topic_doc_shifted && !input.chunks.is_empty();
+            let scoped_session_digest = if fresh_topic_retrieval || boundary_topic_reset {
+                None
+            } else {
+                initial_session_digest
+            };
             let (outcome, streamed) = match run_agent_turn(
                 state,
                 principal,
@@ -1677,9 +2165,10 @@ async fn run_turn(
                     triage: &triage,
                     tools_disabled,
                     fresh_topic_retrieval,
+                    current_topic,
                     elapsed: turn_started.elapsed(),
                     initial_session_tokens,
-                    initial_session_digest,
+                    initial_session_digest: scoped_session_digest,
                 },
                 input,
                 stream_sink,
@@ -1769,6 +2258,7 @@ async fn run_turn(
                         unverified_fallback: true,
                         unsupported_count: 1,
                         duration_ms: 0,
+                        verifier_evidence: Vec::new(),
                     });
                 }
             }
@@ -1791,11 +2281,39 @@ async fn run_turn(
                 "occurrence_count": gap.occurrence_count,
             })
         });
-        let analysis_payload = json!({
+        // H7: Populate verifier_evidence strictly from what the verifier actually rendered
+        // (empty when the verifier was not called or exited before rendering evidence).
+        if let Some(v_out) = &verification_outcome {
+            evidence_trail.verifier_evidence = v_out.verifier_evidence.clone();
+        }
+        if !evidence_trail.is_empty() {
+            let summary = evidence_trail.redacted_summary();
+            tracing::info!(
+                session_id = %session.session_id,
+                turn_index,
+                retrieved = summary.retrieved_count,
+                selected = summary.selected_count,
+                prompt_included = summary.prompt_included_count,
+                prompt_excluded = summary.prompt_excluded_count,
+                verifier = summary.verifier_count,
+                final_citations = summary.final_citations_count,
+                gen_ver_parity = summary.generator_verifier_parity,
+                prompt_cit_discrepancies = summary.prompt_citation_discrepancy_count,
+                "turn evidence trail summary"
+            );
+        }
+        let mut analysis_payload = json!({
             "status": retrieval_status.clone().unwrap_or_else(|| "none".to_string()),
             "hits": hits.clone(),
             "gap": gap_payload,
         });
+        if !evidence_trail.is_empty() {
+            if let Some(obj) = analysis_payload.as_object_mut() {
+                if let Ok(trail_val) = serde_json::to_value(&evidence_trail) {
+                    obj.insert("evidence_trail".to_string(), trail_val);
+                }
+            }
+        }
         let advance = StageAdvance {
             stage: stage.as_str().to_string(),
             fast_path: triage.fast_path,
@@ -1878,15 +2396,18 @@ async fn run_turn(
             // non-fatally (skipping VERDICT follow-ups and refusal turns per spec §5.2).
             if previous_stage == TriageStage::Confirm && decision.refusal.is_none() {
                 if let Some(vk) = triage.verdict_kind {
-                    let cited_docs: Vec<(String, i32)> = citations
-                        .iter()
-                        .map(|c| {
-                            (
-                                c.doc_id.clone(),
-                                i32::try_from(c.doc_version.get()).unwrap_or(1),
-                            )
-                        })
-                        .collect();
+                    let mut cited_docs: Vec<(String, i32)> = Vec::new();
+                    for c in &citations {
+                        let cited_ver = i32::try_from(c.doc_version.get()).unwrap_or(1);
+                        // H6: Fail closed if authoritative document is missing, archived, or
+                        // has moved to a different active version.
+                        match state.documents.get(&c.doc_id).await? {
+                            Some(doc) if !doc.is_archived && doc.active_version == cited_ver => {
+                                cited_docs.push((c.doc_id.clone(), cited_ver));
+                            }
+                            _ => continue,
+                        }
+                    }
                     let mut session_error_codes = decision.error_codes.clone();
                     if let Some(sym) = triage.slots.symptom.as_deref() {
                         for code in crate::state::router::extract_error_codes(sym) {
@@ -2003,6 +2524,21 @@ async fn run_turn(
                         }))
                         .await;
                 }
+            }
+            if retrieval_status.as_deref() == Some("error") {
+                emitter
+                    .emit(SseEvent::Notice(NoticeEvent {
+                        code: "RETRIEVAL_ERROR".to_string(),
+                        message: "Pencarian SOP sementara gagal; silakan ulangi pertanyaan setelah layanan pencarian pulih.".to_string(),
+                    }))
+                    .await;
+            } else if retrieval_status.as_deref() == Some("stale_version") {
+                emitter
+                    .emit(SseEvent::Notice(NoticeEvent {
+                        code: "SOP_VERSION_CHANGED".to_string(),
+                        message: "Versi dokumen SOP berubah atau diarsipkan; mohon jalankan ulang analisis dengan versi aktif.".to_string(),
+                    }))
+                    .await;
             }
             if let Some(v_out) = &verification_outcome {
                 if v_out.unverified_fallback || v_out.zero_db_blocked {
@@ -2238,10 +2774,25 @@ pub async fn handover(
         ));
     }
     // Read the stored analysis; re-running retrieval here would upsert the same gap.
-    let hits: Vec<CitationHit> = stored_analysis(&state, session_id)
+    // H6: Re-validate every cited SOP document against the authoritative registry before issuing
+    // a handover note so a post-verdict promotion or archival fails closed.
+    let stored_citations = stored_analysis(&state, session_id)
         .await?
-        .map(|analysis| analysis.citations.iter().map(CitationHit::from).collect())
+        .map(|analysis| analysis.citations)
         .unwrap_or_default();
+    for cit in &stored_citations {
+        let cited_ver = i32::try_from(cit.doc_version.get()).unwrap_or(0);
+        match state.documents.get(&cit.doc_id).await? {
+            Some(doc) if !doc.is_archived && doc.active_version == cited_ver => {}
+            _ => {
+                return Err(TriageError::new(
+                    TriageErrorCode::StageConflict,
+                    "cited SOP version changed or is unavailable; re-verify session before generating handover",
+                ));
+            }
+        }
+    }
+    let hits: Vec<CitationHit> = stored_citations.iter().map(CitationHit::from).collect();
     let markdown = scrub_secrets(&format!(
         "# Handover Note - MO NCX Triage\n\n- Session: {}\n- Stage: {}\n- Verdict: {}\n- Segment: {}\n\n## Citations\n\n{}\n",
         session.session_id,
@@ -2876,6 +3427,7 @@ mod refusal_prefix_tests {
         s.stage = TriageStage::Confirm;
         let c1 = Citation {
             doc_id: "doc-1".to_string(),
+            chunk_id: None,
             source_filename: "sop.docx".to_string(),
             segment: SopSegment::Ebis,
             doc_version: NonZeroU32::new(1).expect("nz"),
@@ -2886,6 +3438,7 @@ mod refusal_prefix_tests {
         };
         let c2 = Citation {
             doc_id: "doc-2".to_string(),
+            chunk_id: None,
             source_filename: "sop2.docx".to_string(),
             segment: SopSegment::Ebis,
             doc_version: NonZeroU32::new(1).expect("nz"),

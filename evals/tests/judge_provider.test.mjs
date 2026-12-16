@@ -155,3 +155,74 @@ test("createJudge melaporkan error HTTP dan JSON rusak sebagai unmeasured", asyn
   assert.equal(verdict.faithful, null);
   assert.match(verdict.reason, /boolean faithful/);
 });
+
+test("H7: citationList uses last-write-wins per turn (including empty final), slices by Unicode scalar, and emits judge_evidence", async () => {
+  const { citationList, sliceUnicodeScalars } = await import("../providers/judge_provider.mjs");
+
+  // Turn 1 had v1,v1 then v2 then empty final hits:[] -> superseded hits MUST NOT be scored!
+  const supersededMeta = {
+    turns: [
+      {
+        citations: [
+          { hits: [{ doc_id: "d1", doc_version: 1, source_filename: "a.md" }, { doc_id: "d1", doc_version: 1, source_filename: "a.md" }] },
+          { hits: [{ doc_id: "d1", doc_version: 2, source_filename: "a.md" }] },
+          { hits: [] }
+        ]
+      }
+    ]
+  };
+  assert.deepEqual(citationList(supersededMeta), []);
+
+  // Explicit `finalCitations: { hits: [] }` MUST override non-empty `citations` (H7).
+  const explicitEmptyFinalMeta = {
+    turns: [
+      {
+        citations: [{ hits: [{ doc_id: "d1", doc_version: 1, source_filename: "a.md" }] }],
+        finalCitations: { status: "error", hits: [] }
+      }
+    ]
+  };
+  assert.deepEqual(citationList(explicitEmptyFinalMeta), []);
+
+  // Turn 1 superseded v1 with v2 -> only v2 remains.
+  const activeMeta = {
+    turns: [
+      {
+        citations: [
+          { hits: [{ doc_id: "d1", chunk_id: "d1:v1:0", doc_version: 1, source_filename: "a.md" }] },
+          { hits: [{ doc_id: "d1", chunk_id: "d1:v2:0", doc_version: 2, source_filename: "a.md" }] }
+        ]
+      }
+    ]
+  };
+  const listed = citationList(activeMeta);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].doc_version, 2);
+  assert.equal(listed[0].chunk_id, "d1:v2:0");
+
+  // Unicode scalar slicing: 4 emoji = 4 scalars (8 UTF-16 code units); slicing to 3 yields 3 emoji, never broken surrogate.
+  const sliced = sliceUnicodeScalars("🔐🔑🔒🔓", 3);
+  assert.equal(sliced.text, "🔐🔑🔒");
+  assert.equal(sliced.endChar, 3);
+  assert.equal(sliced.totalChars, 4);
+  assert.equal(sliced.truncated, true);
+
+  // grade() records judge_evidence with chunk_id, visible_span, visible_evidence_sha256, truncated.
+  const judge = createJudge({
+    baseUrl: "http://127.0.0.1:8000",
+    model: "test-judge",
+    citationTextLoader: () => "🔐".repeat(20),
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: '{"faithful":true,"reason":"ok"}' } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      })
+  });
+  const res = await judge.grade({ caseDef: { turns: [] }, output: "ok", metadata: activeMeta });
+  assert.equal(res.faithful, true);
+  assert.equal(res.judge_evidence.length, 1);
+  assert.equal(res.judge_evidence[0].stage, "judge_evidence");
+  assert.equal(res.judge_evidence[0].chunk_id, "d1:v2:0");
+  assert.equal(res.judge_evidence[0].visible_span.total_chars, 20);
+  assert.equal(res.judge_evidence[0].visible_evidence_sha256.length, 64);
+});

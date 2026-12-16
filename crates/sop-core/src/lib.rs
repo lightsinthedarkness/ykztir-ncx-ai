@@ -1,8 +1,14 @@
 pub mod error;
+pub mod evidence;
 pub mod models;
 pub mod scrubber;
 
 pub use error::{SopIngestionError, SopIngestionErrorCode};
+pub use evidence::{
+    visible_slice_and_hash, visible_slice_audit_for_existing, EvidenceExclusionReason,
+    EvidenceRecord, EvidenceStage, EvidenceTrailSummary, EvidenceTruncationReason,
+    TurnEvidenceTrail, UnicodeScalarSpan, VisibleSliceAudit,
+};
 pub use models::{
     AssetReviewStatus, BlockType, CaptionStatus, ExtractedAsset, IngestResult, ParsedBlock,
     ParsedDocument, ParsedImage, SopChunk, SopMetadata, SopSegment, SourceType,
@@ -24,6 +30,30 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 
 pub fn sha256_text(text: &str) -> String {
     sha256_bytes(text.as_bytes())
+}
+
+/// Canonical prefix for synthetic chunks emitted when a document has images/assets
+/// but zero extractable text blocks (H10).
+pub const IMAGE_ONLY_PLACEHOLDER_PREFIX: &str = "[Image-backed SOP document:";
+
+/// Formats the canonical placeholder content for an image-only SOP document.
+pub fn format_image_only_placeholder(heading: &str) -> String {
+    format!("{IMAGE_ONLY_PLACEHOLDER_PREFIX} {heading}]")
+}
+
+/// Returns `true` when chunk content is empty or an explicit image-only placeholder
+/// (either the canonical `[Image-backed SOP document: ...]` marker or a legacy `[...visual...]` marker).
+pub fn is_image_only_placeholder(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with(IMAGE_ONLY_PLACEHOLDER_PREFIX) && trimmed.ends_with(']') {
+        return true;
+    }
+    trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && trimmed.to_ascii_lowercase().contains("visual")
 }
 
 fn segment_prefix(segment: SopSegment) -> &'static str {

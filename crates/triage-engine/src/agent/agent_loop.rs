@@ -9,7 +9,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use sop_core::{scrub_secrets, sha256_bytes};
+use sop_core::{
+    scrub_secrets, sha256_bytes, visible_slice_audit_for_existing, EvidenceExclusionReason,
+    EvidenceRecord, EvidenceStage, EvidenceTruncationReason,
+};
 use uuid::Uuid;
 
 use crate::audit::AuditSink;
@@ -599,7 +602,7 @@ pub fn frame_untrusted_log_paste(content: &str, origin: &str) -> String {
 /// A preserved token must strictly match `<[A-Z][A-Z0-9_]{1,40}>` (no `/`, no whitespace,
 /// no attributes, no lowercase tag names), so it can never close `</sop_chunk>` or open
 /// any frame/tool/system XML tag.
-fn escape_sop_chunk_for_frame(text: &str) -> String {
+pub(crate) fn escape_sop_chunk_for_frame(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -703,21 +706,7 @@ pub fn frame_sop_chunk(chunk: &PromptChunk) -> String {
 /// Frames a scrubbed SOP chunk as data (spec §6.8), truncating at `max_chars` to stay within
 /// the configured prompt budget (`AgentLoopConfig::max_sop_chunk_prompt_chars`).
 pub fn frame_sop_chunk_bounded(chunk: &PromptChunk, max_chars: usize) -> String {
-    let scrubbed = scrub_secrets(&chunk.content);
-    let bounded = if scrubbed.chars().count() > max_chars {
-        let raw_slice: String = scrubbed.chars().take(max_chars).collect();
-        // Snap truncation to the last newline in the second half of the budget so CLI commands
-        // and Markdown table rows are not sliced mid-line.
-        let snapped = match raw_slice.rfind('\n') {
-            Some(pos) if pos >= raw_slice.len() / 2 => &raw_slice[..pos],
-            _ => raw_slice.as_str(),
-        };
-        let mut s = snapped.to_string();
-        s.push_str("\n...[dipotong untuk batas konteks]");
-        s
-    } else {
-        scrubbed
-    };
+    let (bounded, _visible_text, _truncated) = slice_sop_chunk_for_prompt(chunk, max_chars);
     format!(
         "<sop_chunk doc_id=\"{}\" chunk_id=\"{}\" doc_version=\"{}\" content_sha256=\"{}\">\n{}\n</sop_chunk>",
         attribute_value(&chunk.doc_id),
@@ -726,6 +715,252 @@ pub fn frame_sop_chunk_bounded(chunk: &PromptChunk, max_chars: usize) -> String 
         attribute_value(&chunk.content_sha256),
         escape_sop_chunk_for_frame(&bounded)
     )
+}
+
+/// Computes the exact scrubbed & bounded chunk text seen by both generator and verifier
+/// (Phase 2B.2 single source of truth), returning `(bounded_with_marker, visible_core_text, truncated)`.
+pub(crate) fn slice_sop_chunk_for_prompt(
+    chunk: &PromptChunk,
+    max_chars: usize,
+) -> (String, String, bool) {
+    let scrubbed = scrub_secrets(&chunk.content);
+    if scrubbed.chars().count() > max_chars {
+        let raw_slice: String = scrubbed.chars().take(max_chars).collect();
+        // Snap truncation to the last newline in the second half of the budget so CLI commands
+        // and Markdown table rows are not sliced mid-line.
+        let snapped = match raw_slice.rfind('\n') {
+            Some(pos) if pos >= raw_slice.len() / 2 => &raw_slice[..pos],
+            _ => raw_slice.as_str(),
+        };
+        let visible_core = snapped.to_string();
+        let mut with_marker = visible_core.clone();
+        with_marker.push_str("\n...[dipotong untuk batas konteks]");
+        (with_marker, visible_core, true)
+    } else {
+        (scrubbed.clone(), scrubbed, false)
+    }
+}
+
+const CHUNK_TRUNCATION_MARKER: &str = "\n...[dipotong untuk batas konteks]";
+
+/// Shared selection result for one chunk under a strict total character budget (Phase 2B.2 / H3).
+#[derive(Debug, Clone)]
+pub(crate) struct SharedEvidenceSlice {
+    pub chunk_index: usize,
+    pub visible_core: String,
+    pub visible_body: String,
+    pub visible_evidence_sha256: String,
+    pub framed_block: String,
+    pub truncated: bool,
+    pub truncation_reason: Option<EvidenceTruncationReason>,
+}
+
+fn fit_escaped_core_to_budget(scrubbed: &str, max_escaped_scalars: usize) -> String {
+    if max_escaped_scalars == 0 {
+        return String::new();
+    }
+    let mut take_n = scrubbed.chars().count().min(max_escaped_scalars);
+    let initial: String = scrubbed.chars().take(take_n).collect();
+    // Snap truncation to the last newline in the second half of the budget so CLI commands
+    // and Markdown table rows are not sliced mid-line.
+    let snapped = match initial.rfind('\n') {
+        Some(pos) if pos >= initial.len() / 2 => &initial[..pos],
+        _ => initial.as_str(),
+    };
+    let mut candidate = snapped.to_string();
+    take_n = candidate.chars().count();
+    while escape_sop_chunk_for_frame(&candidate).chars().count() > max_escaped_scalars && take_n > 0
+    {
+        let over = escape_sop_chunk_for_frame(&candidate)
+            .chars()
+            .count()
+            .saturating_sub(max_escaped_scalars);
+        let step = over.div_ceil(4).max(1);
+        take_n = take_n.saturating_sub(step);
+        candidate = scrubbed.chars().take(take_n).collect();
+    }
+    candidate
+}
+
+/// Selects and slices chunks within `max_total_chars` (counted in Unicode scalar values
+/// INCLUDING XML `<sop_chunk>` frame overhead, newlines, escaping expansion, and truncation
+/// markers) so generator and verifier operate on the exact same escaped visible body.
+pub(crate) fn select_shared_evidence_slices(
+    chunks: &[PromptChunk],
+    max_chunk_chars: usize,
+    max_total_chars: usize,
+    max_chunks: usize,
+    chunk_cap_reason: EvidenceTruncationReason,
+    total_budget_reason: EvidenceTruncationReason,
+) -> (
+    Vec<SharedEvidenceSlice>,
+    Vec<(usize, EvidenceExclusionReason)>,
+) {
+    let mut included = Vec::with_capacity(chunks.len().min(max_chunks));
+    let mut excluded_indices = Vec::new();
+    let mut total_framed_chars = 0usize;
+    let marker_len = CHUNK_TRUNCATION_MARKER.chars().count();
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if idx >= max_chunks {
+            excluded_indices.push((idx, EvidenceExclusionReason::ChunkCapLimit));
+            continue;
+        }
+        let header = format!(
+            "<sop_chunk doc_id=\"{}\" chunk_id=\"{}\" doc_version=\"{}\" content_sha256=\"{}\">\n",
+            attribute_value(&chunk.doc_id),
+            attribute_value(&chunk.chunk_id),
+            chunk.doc_version,
+            attribute_value(&chunk.content_sha256),
+        );
+        let footer = "\n</sop_chunk>";
+        // +1 for the trailing '\n' emitted after each framed block.
+        let frame_overhead = header.chars().count() + footer.chars().count() + 1;
+        let remaining = max_total_chars.saturating_sub(total_framed_chars);
+        if remaining <= frame_overhead {
+            excluded_indices.push((idx, EvidenceExclusionReason::BudgetExceeded));
+            continue;
+        }
+        let available_for_body = remaining - frame_overhead;
+        let body_budget = max_chunk_chars.min(available_for_body);
+
+        let scrubbed = scrub_secrets(&chunk.content);
+        let escaped_full = escape_sop_chunk_for_frame(&scrubbed);
+        let (visible_core, visible_body, was_truncated) =
+            if escaped_full.chars().count() <= body_budget {
+                (scrubbed, escaped_full, false)
+            } else {
+                if body_budget <= marker_len {
+                    excluded_indices.push((idx, EvidenceExclusionReason::BudgetExceeded));
+                    continue;
+                }
+                let core_budget = body_budget - marker_len;
+                let core = fit_escaped_core_to_budget(&scrubbed, core_budget);
+                let mut body = escape_sop_chunk_for_frame(&core);
+                body.push_str(CHUNK_TRUNCATION_MARKER);
+                (core, body, true)
+            };
+
+        let framed_block = format!("{header}{visible_body}{footer}");
+        let block_total_chars = framed_block.chars().count() + 1;
+        total_framed_chars = total_framed_chars.saturating_add(block_total_chars);
+
+        let truncation_reason = if was_truncated {
+            if available_for_body < max_chunk_chars {
+                Some(total_budget_reason)
+            } else {
+                Some(chunk_cap_reason)
+            }
+        } else {
+            None
+        };
+        let visible_evidence_sha256 = sop_core::sha256_text(&visible_body);
+        included.push(SharedEvidenceSlice {
+            chunk_index: idx,
+            visible_core,
+            visible_body,
+            visible_evidence_sha256,
+            framed_block,
+            truncated: was_truncated,
+            truncation_reason,
+        });
+    }
+    (included, excluded_indices)
+}
+
+pub(crate) fn resolve_citation_metadata<'a>(
+    chunk: &PromptChunk,
+    citations: &'a [Citation],
+) -> (std::num::NonZeroU32, String, String) {
+    let matched: Option<&'a Citation> = citations
+        .iter()
+        .find(|c| c.chunk_id.as_deref() == Some(chunk.chunk_id.as_str()))
+        .or_else(|| {
+            let mut legacy = citations.iter().filter(|c| {
+                c.chunk_id.is_none()
+                    && c.doc_id == chunk.doc_id
+                    && c.doc_version.get() == chunk.doc_version
+            });
+            let first = legacy.next();
+            if legacy.next().is_none() {
+                first
+            } else {
+                None
+            }
+        });
+    let doc_version =
+        std::num::NonZeroU32::new(chunk.doc_version).unwrap_or(std::num::NonZeroU32::MIN);
+    let source_filename = matched
+        .map(|c| scrub_secrets(&c.source_filename))
+        .unwrap_or_default();
+    let section_heading = matched
+        .map(|c| scrub_secrets(&c.section_heading))
+        .unwrap_or_default();
+    (doc_version, source_filename, section_heading)
+}
+
+/// Builds metadata-only `EvidenceRecord`s for `prompt_included_chunks` mirroring the exact
+/// shared selection/truncation/budget behavior of `AgentLoop::frame_turn_input` (Phase 2B.1/2B.2).
+pub fn audit_prompt_included_chunks(
+    chunks: &[PromptChunk],
+    citations: &[Citation],
+    max_chunk_chars: usize,
+    max_total_chars: usize,
+) -> Vec<EvidenceRecord> {
+    let (included, excluded_indices) = select_shared_evidence_slices(
+        chunks,
+        max_chunk_chars,
+        max_total_chars,
+        crate::agent::verifier::MAX_VERIFIER_CHUNKS,
+        EvidenceTruncationReason::GeneratorChunkCap,
+        EvidenceTruncationReason::GeneratorTotalBudget,
+    );
+    let mut records = Vec::with_capacity(chunks.len());
+    for slice in included {
+        let chunk = &chunks[slice.chunk_index];
+        let (doc_version, source_filename, section_heading) =
+            resolve_citation_metadata(chunk, citations);
+        let scrubbed_full = scrub_secrets(&chunk.content);
+        let (visible_span, _core_sha, span_truncated) =
+            visible_slice_audit_for_existing(&scrubbed_full, &slice.visible_core);
+        let truncated = slice.truncated || span_truncated;
+        records.push(EvidenceRecord {
+            stage: EvidenceStage::PromptIncludedChunks,
+            doc_id: chunk.doc_id.clone(),
+            doc_version,
+            chunk_id: chunk.chunk_id.clone(),
+            content_sha256: chunk.content_sha256.clone(),
+            source_filename,
+            section_heading,
+            source_span: None,
+            visible_span: Some(visible_span),
+            visible_evidence_sha256: Some(slice.visible_evidence_sha256),
+            truncated,
+            truncation_reason: slice.truncation_reason,
+            exclusion_reason: None,
+        });
+    }
+    for (idx, reason) in excluded_indices {
+        let chunk = &chunks[idx];
+        let (doc_version, source_filename, section_heading) =
+            resolve_citation_metadata(chunk, citations);
+        records.push(EvidenceRecord {
+            stage: EvidenceStage::PromptIncludedChunks,
+            doc_id: chunk.doc_id.clone(),
+            doc_version,
+            chunk_id: chunk.chunk_id.clone(),
+            content_sha256: chunk.content_sha256.clone(),
+            source_filename,
+            section_heading,
+            source_span: None,
+            visible_span: None,
+            visible_evidence_sha256: None,
+            truncated: false,
+            truncation_reason: None,
+            exclusion_reason: Some(reason),
+        });
+    }
+    records
 }
 
 /// Stage-specific grounding instructions injected transiently into the current turn view
@@ -1177,14 +1412,16 @@ Also note honestly that no specific active SOP excerpt matched this card directl
                 framed.push('\n');
             }
         }
-        let mut total_chunk_chars = 0usize;
-        for chunk in &input.chunks {
-            if total_chunk_chars >= self.config.max_sop_total_prompt_chars {
-                break;
-            }
-            let block = frame_sop_chunk_bounded(chunk, self.config.max_sop_chunk_prompt_chars);
-            total_chunk_chars = total_chunk_chars.saturating_add(block.chars().count());
-            framed.push_str(&block);
+        let (selected_slices, _excluded) = select_shared_evidence_slices(
+            &input.chunks,
+            self.config.max_sop_chunk_prompt_chars,
+            self.config.max_sop_total_prompt_chars,
+            crate::agent::verifier::MAX_VERIFIER_CHUNKS,
+            EvidenceTruncationReason::GeneratorChunkCap,
+            EvidenceTruncationReason::GeneratorTotalBudget,
+        );
+        for slice in selected_slices {
+            framed.push_str(&slice.framed_block);
             framed.push('\n');
         }
         if !input.temporal_provenance.is_empty() {

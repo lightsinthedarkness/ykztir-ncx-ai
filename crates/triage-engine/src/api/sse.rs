@@ -42,6 +42,26 @@ pub struct SlotsEvent {
 #[serde(deny_unknown_fields)]
 pub struct CitationHit {
     pub doc_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
+    pub source_filename: String,
+    pub segment: String,
+    pub doc_version: u32,
+    pub section_heading: String,
+    pub content_sha256: String,
+    pub asset_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_evidence_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+/// Rollback projection matching the strict 7-field `e92a307` `CitationHit` schema (M2).
+/// Used when rolling back to an `e92a307` binary or projecting v2 JSONB/SSE rows for legacy readers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyCitationHit {
+    pub doc_id: String,
     pub source_filename: String,
     pub segment: String,
     pub doc_version: u32,
@@ -50,16 +70,40 @@ pub struct CitationHit {
     pub asset_ids: Vec<String>,
 }
 
+impl CitationHit {
+    /// Projects a Phase 2 `CitationHit` down to the strict 7-field `e92a307` schema
+    /// (stripping `chunk_id`, `visible_evidence_sha256`, and `truncated`) for rollback safety.
+    pub fn to_legacy_v1(&self) -> LegacyCitationHit {
+        LegacyCitationHit {
+            doc_id: self.doc_id.clone(),
+            source_filename: sop_core::scrub_secrets(&self.source_filename),
+            segment: self.segment.clone(),
+            doc_version: self.doc_version,
+            section_heading: sop_core::scrub_secrets(&self.section_heading),
+            content_sha256: self.content_sha256.clone(),
+            asset_ids: self.asset_ids.clone(),
+        }
+    }
+}
+
+/// Projects a slice of Phase 2 `CitationHit`s into the strict 7-field `e92a307` schema.
+pub fn legacy_citations_projection(hits: &[CitationHit]) -> Vec<LegacyCitationHit> {
+    hits.iter().map(CitationHit::to_legacy_v1).collect()
+}
+
 impl From<&Citation> for CitationHit {
     fn from(citation: &Citation) -> Self {
         Self {
             doc_id: citation.doc_id.clone(),
+            chunk_id: citation.chunk_id.clone(),
             source_filename: sop_core::scrub_secrets(&citation.source_filename),
             segment: segment_label(citation.segment).to_string(),
             doc_version: citation.doc_version.get(),
             section_heading: sop_core::scrub_secrets(&citation.section_heading),
             content_sha256: citation.content_sha256.clone(),
             asset_ids: citation.asset_ids.clone(),
+            visible_evidence_sha256: None,
+            truncated: None,
         }
     }
 }
@@ -232,6 +276,7 @@ mod tests {
     fn sse_event_variants_encode_names_data_and_terminal_helpers() {
         let citation = Citation {
             doc_id: "doc-1".to_string(),
+            chunk_id: Some("doc-1:v2:0".to_string()),
             source_filename: "sop.docx".to_string(),
             segment: SopSegment::Wibs,
             doc_version: NonZeroU32::new(2).expect("nz"),
@@ -240,11 +285,28 @@ mod tests {
             asset_ids: vec!["asset-1".to_string()],
         };
         let hit = CitationHit::from(&citation);
+        assert_eq!(hit.chunk_id.as_deref(), Some("doc-1:v2:0"));
         assert_eq!(hit.segment, "WIBS");
         assert!(!hit.section_heading.contains("SecretInHeading"));
         assert_eq!(segment_label(SopSegment::Ebis), "EBIS");
         assert_eq!(segment_label(SopSegment::Retail), "RETAIL");
         assert_eq!(segment_label(SopSegment::General), "GENERAL");
+
+        // Backward-compatibility: legacy 7-field JSON without chunk_id/visible_evidence_sha256/truncated.
+        let legacy_json = serde_json::json!({
+            "doc_id": "doc-legacy",
+            "source_filename": "legacy.md",
+            "segment": "EBIS",
+            "doc_version": 1,
+            "section_heading": "Sec 1",
+            "content_sha256": "b".repeat(64),
+            "asset_ids": []
+        });
+        let decoded: CitationHit =
+            serde_json::from_value(legacy_json).expect("legacy 7-field CitationHit must decode");
+        assert_eq!(decoded.chunk_id, None);
+        assert_eq!(decoded.visible_evidence_sha256, None);
+        assert_eq!(decoded.truncated, None);
 
         let done = DoneEvent {
             request_id: "req-1".to_string(),

@@ -32,3 +32,9 @@ ts	id	event	commit	hash	note	result
 2026-12-14T15:47:13Z	sop-doc-id-bounds-and-collision	run	cd0b493	e2b2d927a2605631	exit 0, 0.3 s	holds
 2026-12-14T15:47:14Z	zero-db-and-ssh-policy	sync	cd0b493	c4ba6b15a598f919	Verified Cargo.toml/Cargo.lock after F14/F15 upgrades and LF normalization; zero-db-and-ssh.check.mjs passed exhaustively with 0 banned crates.	holds
 2026-12-14T15:47:15Z	sop-doc-id-bounds-and-collision	sync	cd0b493	e2b2d927a2605631	Verified sop-core lib.rs and scrubber.rs after Wave 1/F14 scrubber expansions and LF normalization; sop-doc-id.check.mjs passed exhaustively.	holds
+2026-12-15T18:14:56Z	sop-doc-id-bounds-and-collision	run	no-commit	82a7faa6a8af4c4b	exit 0, 0.1 s	holds
+2026-12-15T18:14:56Z	sop-doc-id-bounds-and-collision	sync	no-commit	82a7faa6a8af4c4b	Only added pub mod evidence export to sop-core/src/lib.rs; make_doc_id and scrubber unchanged and verified green	holds
+2026-12-16T10:35:14Z	zero-db-and-ssh-policy	run	e92a307	94a251284d48fbcb	exit 0, 0.1 s	holds
+2026-12-16T10:35:14Z	sop-doc-id-bounds-and-collision	run	e92a307	547d1b6c44d985d5	exit 0, 0.2 s	holds
+2026-12-16T10:35:28Z	zero-db-and-ssh-policy	sync	e92a307	94a251284d48fbcb	Re-read all 8 manifests plus Cargo.lock after Phase 2 remediation: no oracle/sibyl/oci crate, no Siebel SSH exec dependency added; only sop-core gained serde_json as a dev-dependency. Checker passes exit 0.	holds
+2026-12-16T10:35:28Z	sop-doc-id-bounds-and-collision	sync	e92a307	547d1b6c44d985d5	Re-read crates/sop-core/src/lib.rs (now re-exports the evidence module) and src/scrubber.rs: make_doc_id bounds/case-idempotence/segment-distinctness and all 9 scrubber rules unchanged; the covered hash moved only because of additive evidence-module exports. Checker passes exit 0.	holds

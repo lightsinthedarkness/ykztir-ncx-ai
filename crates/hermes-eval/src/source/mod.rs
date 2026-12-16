@@ -10,7 +10,7 @@ use triage_engine::TriageError;
 use crate::sampler::TraceCandidate;
 
 pub use langfuse::{LangfuseSourceConfig, LangfuseTraceSource, MAX_LANGFUSE_RESPONSE_BYTES};
-pub use postgres::PostgresTraceSource;
+pub use postgres::{build_judge_evidence_from_citations, PostgresTraceSource};
 
 #[async_trait::async_trait]
 pub trait TraceSource: Send + Sync {

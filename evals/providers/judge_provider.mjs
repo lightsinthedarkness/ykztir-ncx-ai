@@ -5,6 +5,7 @@
 // Hanya teks kasus sintetis + jawaban + daftar sitasi yang dikirim (tanpa system prompt/IP).
 // Qwen3 memakai prefix /no_think agar token jawaban tidak habis untuk reasoning.
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,19 +61,64 @@ export function extractJson(text) {
   return found;
 }
 
-/** Kumpulan sitasi unik dari metadata.turns[*].citations[*].hits. */
+/**
+ * Slice a string by Unicode scalar values (code points), matching Rust `str::chars().take(n)`
+ * rather than UTF-16 code units.
+ */
+export function sliceUnicodeScalars(text, maxScalars) {
+  const scalars = Array.from(String(text ?? ""));
+  const totalChars = scalars.length;
+  const limit = Math.max(0, Math.min(totalChars, maxScalars));
+  return {
+    text: scalars.slice(0, limit).join(""),
+    totalChars,
+    endChar: limit,
+    truncated: limit < totalChars
+  };
+}
+
+function sha256Hex(text) {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+
+/**
+ * Kumpulan sitasi unik dari frame sitasi TERAKHIR (last-write-wins) per turn.
+ * Jika frame sitasi terakhir pada suatu turn memiliki `hits: []`, sitasi sebelumnya
+ * pada turn tersebut dianggap superseded dan tidak ikut dinilai (H7).
+ */
 export function citationList(metadata) {
   const seen = new Set();
   const list = [];
   for (const turn of asArray(metadata && metadata.turns)) {
-    for (const event of asArray(turn && turn.citations)) {
-      for (const hit of asArray(event && event.hits)) {
-        if (!isObject(hit)) continue;
-        const key = String(hit.doc_id ?? "") + "|" + String(hit.source_filename ?? "");
-        if (seen.has(key)) continue;
-        seen.add(key);
-        list.push({ doc_id: hit.doc_id ?? null, source_filename: hit.source_filename ?? null, doc_version: hit.doc_version ?? null });
-      }
+    let finalEvent = null;
+    if (isObject(turn) && Object.prototype.hasOwnProperty.call(turn, "finalCitations") && turn.finalCitations !== undefined) {
+      finalEvent = turn.finalCitations;
+    } else {
+      const events = asArray(turn && turn.citations);
+      if (events.length === 0) continue;
+      finalEvent = events[events.length - 1];
+    }
+    const hits = Array.isArray(finalEvent) ? finalEvent : asArray(finalEvent && finalEvent.hits);
+    for (const hit of hits) {
+      if (!isObject(hit)) continue;
+      const key =
+        String(hit.doc_id ?? "") +
+        "|" +
+        String(hit.chunk_id ?? "") +
+        "|" +
+        String(hit.source_filename ?? "") +
+        "|" +
+        String(hit.doc_version ?? "");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        doc_id: hit.doc_id ?? null,
+        chunk_id: hit.chunk_id ?? null,
+        source_filename: hit.source_filename ?? null,
+        section_heading: hit.section_heading ?? null,
+        doc_version: hit.doc_version ?? null,
+        content_sha256: hit.content_sha256 ?? null
+      });
     }
   }
   return list;
@@ -146,9 +192,10 @@ export function createJudge({
   if (typeof model !== "string" || model.trim() === "") throw new Error("judge model wajib");
   const endpoint = baseUrl.replace(/\/+$/, "") + JUDGE_PATH;
 
-  /** Kumpulkan teks sitasi (dipotong) supaya judge punya bahan verifikasi nyata. */
+  /** Kumpulkan teks sitasi (dipotong per Unicode scalar) + catat metadata `judge_evidence`. */
   const collectCitationTexts = (metadata) => {
     const collected = [];
+    const judgeEvidence = [];
     let budget = MAX_TOTAL_CITATION_CHARS;
     for (const hit of citationList(metadata)) {
       if (budget <= 0) break;
@@ -159,19 +206,38 @@ export function createJudge({
         text = null;
       }
       if (typeof text !== "string" || text.length === 0) continue;
-      const slice = text.slice(0, Math.min(MAX_CITATION_CHARS, budget));
-      budget -= slice.length;
-      collected.push({ source_filename: hit.source_filename, doc_version: hit.doc_version, text: slice });
+      const perDocCap = Math.min(MAX_CITATION_CHARS, budget);
+      const sliced = sliceUnicodeScalars(text, perDocCap);
+      budget -= sliced.endChar;
+      const truncationReason = sliced.truncated
+        ? budget <= 0 && perDocCap < MAX_CITATION_CHARS
+          ? "judge_total_budget"
+          : "judge_per_doc_cap"
+        : null;
+      collected.push({ source_filename: hit.source_filename, doc_version: hit.doc_version, text: sliced.text });
+      judgeEvidence.push({
+        stage: "judge_evidence",
+        doc_id: hit.doc_id ?? "unknown",
+        doc_version: Number.isInteger(hit.doc_version) && hit.doc_version > 0 ? hit.doc_version : 1,
+        chunk_id: hit.chunk_id ?? "",
+        content_sha256: hit.content_sha256 ?? sha256Hex(text),
+        source_filename: hit.source_filename ?? "",
+        section_heading: hit.section_heading ?? "",
+        visible_span: { start_char: 0, end_char: sliced.endChar, total_chars: sliced.totalChars },
+        visible_evidence_sha256: sha256Hex(sliced.text),
+        truncated: sliced.truncated,
+        ...(truncationReason ? { truncation_reason: truncationReason } : {})
+      });
     }
-    return collected;
+    return { collected, judgeEvidence };
   };
 
   const grade = async ({ caseDef, output, metadata }) => {
-    const citationTexts = collectCitationTexts(metadata);
+    const { collected: citationTexts, judgeEvidence } = collectCitationTexts(metadata);
     // Tanpa teks sitasi, dukungan tidak bisa diverifikasi: laporkan unmeasured (null),
     // bukan false - supaya kegagalan instrumen tidak menyamar sebagai "tidak faithful".
     if (citationTexts.length === 0) {
-      return { faithful: null, reason: "teks sitasi tidak tersedia untuk verifikasi" };
+      return { faithful: null, reason: "teks sitasi tidak tersedia untuk verifikasi", judge_evidence: judgeEvidence };
     }
     const body = {
       model,
@@ -186,21 +252,21 @@ export function createJudge({
       signal: AbortSignal.timeout(timeoutMs)
     });
     if (!response.ok) {
-      return { faithful: null, reason: "judge HTTP " + response.status };
+      return { faithful: null, reason: "judge HTTP " + response.status, judge_evidence: judgeEvidence };
     }
     let payload;
     try {
       payload = await response.json();
     } catch {
-      return { faithful: null, reason: "judge response bukan JSON" };
+      return { faithful: null, reason: "judge response bukan JSON", judge_evidence: judgeEvidence };
     }
     const message = asArray(payload && payload.choices)[0] && payload.choices[0].message;
     const parsed = extractJson(message && message.content);
     if (!parsed || typeof parsed.faithful !== "boolean") {
-      return { faithful: null, reason: "judge tidak mengembalikan boolean faithful" };
+      return { faithful: null, reason: "judge tidak mengembalikan boolean faithful", judge_evidence: judgeEvidence };
     }
     const reason = typeof parsed.reason === "string" ? parsed.reason.slice(0, 200) : "";
-    return { faithful: parsed.faithful, reason };
+    return { faithful: parsed.faithful, reason, judge_evidence: judgeEvidence };
   };
 
   return { model, baseUrl, grade };

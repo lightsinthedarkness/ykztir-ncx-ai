@@ -319,5 +319,61 @@ describe("streamMessage hardening", () => {
       "done:partial=false",
     ]);
   });
+
+  it("drains multiple frames at EOF, handles split CRLF/UTF-8 chunks, and stops at first done (H8)", async () => {
+    // Multi-frame payload delivered with split CRLF (`\r` / `\n`) and split 4-byte UTF-8 emoji (`🔐`)
+    // plus a trailing frame after the first `done` that MUST be ignored.
+    const enc = new TextEncoder();
+    const emojiBytes = enc.encode("🔐");
+    const chunks: Uint8Array[] = [
+      enc.encode('event: token\r\ndata: {"delta":"Halo '),
+      emojiBytes.slice(0, 2),
+      emojiBytes.slice(2),
+      enc.encode('"}\r'),
+      enc.encode('\n\r\nevent: token\r\ndata: {"delta":" dunia"}\r\n\r\nevent: done\r\ndata: {"partial":false}\r\n\r\nevent: token\r\ndata: {"delta":"IGNORED_AFTER_DONE"}'),
+    ];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(c);
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })),
+    );
+    const { events, handlers } = recorder();
+
+    const result = await streamMessage("s-1", { content: "halo" }, handlers);
+
+    expect(result.sawDone).toBe(true);
+    expect(events).toEqual(["token:Halo 🔐", "token: dunia", "done:partial=false"]);
+  });
+
+  it("drains multiple frames buffered together at EOF when the final frame has no trailing delimiter (H8)", async () => {
+    // Isolate the EOF flush loop: send split chunks where the final frame lacks `\n\n` at EOF
+    // and is only flushed when `reader.read()` returns `done: true`.
+    const enc = new TextEncoder();
+    const chunks: Uint8Array[] = [
+      enc.encode('event: token\r\ndata: {"delta":"A"}\r\n'),
+      enc.encode('\r\nevent: token\r\ndata: {"delta":"B"}'),
+    ];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(c);
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })),
+    );
+    const { events, handlers } = recorder();
+
+    const result = await streamMessage("s-1", { content: "halo" }, handlers);
+
+    expect(result.sawDone).toBe(false);
+    expect(events).toEqual(["token:A", "token:B"]);
+  });
 });
 

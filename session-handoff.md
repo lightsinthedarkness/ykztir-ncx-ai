@@ -1,11 +1,23 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated** 2026-12-15 (Asia/Jakarta)
-- **Current Objective** Preserve the approved Phase 1A and 1B checkpoint. F5R1 and F1B are done. Phase 2 has not started.
-- **Blockers** Confirm the checkpoint on GitHub before Phase 2A. Phase 3 owns the eight P1B-C04 recovery items. Live model UAT and written T10 sign-off remain pending.
-- **Files** `crates/hermes-eval/src/proposal/engine.rs`, `crates/hermes-eval/src/proposal/mod.rs`, `crates/hermes-eval/src/lib.rs`, `crates/hermes-eval/src/pipeline.rs`, `crates/triage-engine/src/db/repositories/hermes.rs`, `crates/hermes-eval/src/source/postgres.rs`, `crates/hermes-eval/tests/pipeline_e2e_test.rs`, `spec/SPEC-F1B-hermes-postgres-reliability.md`, `tasks/plan-F1B-hermes-postgres-reliability.md`, `tasks/todo-F1B-hermes-postgres-reliability.md`, `docs/audit/PHASE-1B-FINAL-ACCEPTANCE.md`, `feature_list.json`, `progress.md`, `session-handoff.md`.
-- **Recommended Next Step** Verify the remote commit, then follow [the Phase 2A prompt](tasks/PROMPT-AGY-PHASE-2.md) for audit and baseline measurement only.
-- **Active Branch** `main` at baseline `cd0b493` (local uncommitted Phase 0/1A remediation + preserved Codex audit files). No deployment or remote push performed.
+- **Last Updated** `2026-12-16T21:30:00+07:00` (Asia/Jakarta)
+- **Current Objective** Phase 1A (`F5R1`), Phase 1B (`F1B`), and Phase 2A (`F2A`) are CLOSED (`done`). Phase 2 (`2B.1`–`2E`) received **CONDITIONAL APPROVAL (owner decision)** with no cycle 4. Round 10 closes `N6` (documentation reconciliation) and records the exact coordinator-verified gate evidence (`646` passed on workspace + isolated live PG `triage_gate`, `llvm-cov` `81.37%` lines / `79.11` region / `72.07` fn, `zero_db_policy` `3/3`, `gitleaks` `0`, `100x` `2/2`, evals `13/13` & `10/10`, web Vitest `18/18` / `tsc` `0` / Linux `pnpm build` `4.48s`) and the deferred Phase 2F/3 backlog on uncommitted `e92a307` (`59 files changed, 8520 insertions(+), 638 deletions(-)`, 0 commits).
+- **Closed Items** `H3`, `H4`, `H6` (sequential promotion), `H9` (strict codes/versions), `M1`, `M2` (legacy projection), `M3`, `D6/H5`, `N4/C1` (retained claim >240 chars), `N6` (documentation close-out).
+- **Blockers / Deferred Backlog (Phase 2F/3)**
+  - `N1 / H1`: Wrapped execution-claim leak: `"Saya sudah secara manual\n"` + `"melakukan restart server Siebel."` passes; `"Saya sudah membaca panduan restart aplikasi\n"` + `"Server Siebel dikelola oleh operator."` wrongly blocked (adverb discards the subject).
+  - `N2 / C2`: Cross-target quantity: evidence `"Atur timeout 10 detik untuk gateway.SQL database memakai timeout 20 detik."` grounds `"Atur timeout gateway 20 detik"`; mixed-case filenames `backup.Sql` / `restore.Sql` / `backup.sql` still mis-resolve.
+  - `N3 / C2`: `"Timeout gateway=− 1.5 detik"` (separated U+2212) still grounds.
+  - `N5 / H8`: Replayed or contradictory `turn_index` (VERDICT 0 + CONFIRM 0; VERDICT 1 then CONFIRM 0) still reported as `confirm_verdict_handover_verified`.
+  - `H2`: Citation rebuilt on confirmation without `visible_evidence_sha256`/truncation metadata (`sessions.rs:520-529,1946-1962`, `api/sse.rs:94-106`).
+  - `H7`: Hermes judge evidence: `hermes-eval/src/source/postgres.rs:22,32,357-379` hashes a capped excerpt, logs counts, discards records.
+  - `H10`: `store.rs:364,696` asset 2,048 limit + empty-assets exception; `admin.rs:462-476,638` skips reindex on unchanged approval after a failed refresh.
+  - `Version race`: `memory/service.rs:725,916` validates before `memory/repo_postgres.rs:82,165` opens the write transaction.
+  - `BM25 quantity`: `engine.rs:355-398` accepts 3-of-4 term overlap: `timeout koneksi 30 menit` vs `... 99 menit` (predicate only).
+  - `Redesign`: `verify_claim_grounding` needs a span-bound, typed claim representation instead of case-by-case string/clause matching — the recurring N-class leaks are the symptom.
+  - Phase 2F live ablations (`E0`–`E8`) and Live LLM evaluation remain `NOT RUN`; `P1B-C04` 8 crash-recovery items remain in Phase 3 backlog; Production Ready remains `NO`.
+- **Files** `docs/audit/PHASE-2-IMPLEMENTATION-REPORT.md`, `progress.md`, `feature_list.json`, `session-handoff.md`, `tasks/plan-F2B1-evidence-identity-and-traceability.md`, `tasks/todo-F2B1-evidence-identity-and-traceability.md`, plus the uncommitted Phase 2B–2E workspace diff (`59 files changed, 8520 insertions(+), 638 deletions(-)`, 0 commits on `e92a307`).
+- **Recommended Next Step** Proceed per Owner decision: commit/checkpoint Phase 2B–2E on `main` when authorized, then execute Phase 2F controlled ablations (`E0`–`E8`) and address the deferred Phase 2F/3 backlog (starting with the typed span-bound `verify_claim_grounding` redesign and remaining `N1`/`N2`/`N3`/`N5`/`H2`/`H7`/`H10`/tx-race/BM25 items).
+- **Active Branch** `main` at GitHub checkpoint `e92a307` (`origin/main` synced; all Phase 2 changes are uncommitted local changes; no commit/push/merge/deploy performed).
 
 ## Historical UAT evidence before this audit
 

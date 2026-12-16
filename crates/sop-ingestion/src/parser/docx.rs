@@ -232,7 +232,7 @@ pub fn parse_docx(
     let mut buf = Vec::new();
 
     let mut fallback_depth = 0usize;
-    let mut in_table = false;
+    let mut table_depth = 0usize;
     let mut table_rows: Vec<Vec<String>> = Vec::new();
     let mut table_rids: Vec<String> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
@@ -258,14 +258,16 @@ pub fn parse_docx(
                 }
                 match name {
                     b"tbl" => {
-                        in_table = true;
-                        table_rows.clear();
-                        table_rids.clear();
+                        table_depth += 1;
+                        if table_depth == 1 {
+                            table_rows.clear();
+                            table_rids.clear();
+                        }
                     }
-                    b"tr" if in_table => {
+                    b"tr" if table_depth == 1 => {
                         current_row.clear();
                     }
-                    b"tc" if in_table => {
+                    b"tc" if table_depth == 1 => {
                         in_cell = true;
                         cell_parts.clear();
                     }
@@ -430,7 +432,7 @@ pub fn parse_docx(
                     b"p" => {
                         if let Some(para) = para_stack.pop() {
                             let trimmed = para.text.trim();
-                            if in_table && in_cell {
+                            if table_depth > 0 && in_cell {
                                 if !trimmed.is_empty() {
                                     cell_parts.push(trimmed.to_string());
                                 }
@@ -475,38 +477,56 @@ pub fn parse_docx(
                             }
                         }
                     }
-                    b"tc" if in_table && in_cell => {
+                    b"tc" if table_depth > 1 && in_cell => {
+                        if !cell_parts.is_empty() {
+                            cell_parts.push("|".to_string());
+                        }
+                    }
+                    b"tr" if table_depth > 1 && in_cell => {
+                        if cell_parts.last().is_some_and(|p| p == "|") {
+                            cell_parts.pop();
+                        }
+                        if !cell_parts.is_empty() {
+                            cell_parts.push(";".to_string());
+                        }
+                    }
+                    b"tc" if table_depth == 1 && in_cell => {
                         in_cell = false;
+                        while cell_parts.last().is_some_and(|p| p == "|" || p == ";") {
+                            cell_parts.pop();
+                        }
                         current_row.push(cell_parts.join(" "));
                     }
-                    b"tr" if in_table => {
+                    b"tr" if table_depth == 1 => {
                         if !current_row.is_empty() {
                             table_rows.push(std::mem::take(&mut current_row));
                         }
                     }
-                    b"tbl" if in_table => {
-                        in_table = false;
-                        let md = format_markdown_table(&table_rows);
-                        if !md.is_empty() {
-                            let block_index = blocks.len();
-                            blocks.push(ParsedBlock {
-                                block_index,
-                                block_type: BlockType::Table,
-                                section_path: section_path.clone(),
-                                section_heading: section_heading.clone(),
-                                text: md,
-                            });
+                    b"tbl" if table_depth > 0 => {
+                        table_depth -= 1;
+                        if table_depth == 0 {
+                            let md = format_markdown_table(&table_rows);
+                            if !md.is_empty() {
+                                let block_index = blocks.len();
+                                blocks.push(ParsedBlock {
+                                    block_index,
+                                    block_type: BlockType::Table,
+                                    section_path: section_path.clone(),
+                                    section_heading: section_heading.clone(),
+                                    text: md,
+                                });
+                            }
+                            let anchor_idx = blocks.len().saturating_sub(1);
+                            for rid in std::mem::take(&mut table_rids) {
+                                collector.collect_rid(
+                                    &rid,
+                                    anchor_idx,
+                                    &section_path,
+                                    &section_heading,
+                                )?;
+                            }
+                            table_rows.clear();
                         }
-                        let anchor_idx = blocks.len().saturating_sub(1);
-                        for rid in std::mem::take(&mut table_rids) {
-                            collector.collect_rid(
-                                &rid,
-                                anchor_idx,
-                                &section_path,
-                                &section_heading,
-                            )?;
-                        }
-                        table_rows.clear();
                     }
                     _ => {}
                 }
@@ -536,4 +556,100 @@ pub fn parse_docx(
         blocks,
         images: collector.images,
     })
+}
+
+#[cfg(test)]
+mod m1_docx_nested_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn m1_docx_nested_table_preserves_structure_and_image_anchor() {
+        // Minimal 1x1 PNG bytes.
+        let mut png_buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
+            .expect("png");
+
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>OuterHeader</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>NestedCell</w:t></w:r></w:p></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Row1</w:t></w:r></w:p></w:tc>
+        <w:tc>
+          <w:tbl>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>InnerA</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>InnerB</w:t></w:r></w:p></w:tc>
+            </w:tr>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>InnerC</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>InnerD</w:t></w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/>
+</Relationships>"#;
+
+        let mut zip_bytes = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("word/document.xml", opts).expect("doc");
+            zw.write_all(doc_xml.as_bytes()).expect("write doc");
+            zw.start_file("word/_rels/document.xml.rels", opts)
+                .expect("rels");
+            zw.write_all(rels_xml.as_bytes()).expect("write rels");
+            zw.start_file("word/media/img1.png", opts).expect("img");
+            zw.write_all(&png_buf).expect("write img");
+            zw.finish().expect("finish");
+        }
+
+        let parsed = parse_docx(
+            &zip_bytes,
+            "nested.docx",
+            &"a".repeat(64),
+            &ResourceLimits::default(),
+        )
+        .expect("parse nested docx");
+
+        assert_eq!(parsed.blocks.len(), 1);
+        assert_eq!(parsed.blocks[0].block_type, BlockType::Table);
+        let text = &parsed.blocks[0].text;
+        assert!(
+            text.contains("InnerA")
+                && text.contains("InnerB")
+                && text.contains("InnerC")
+                && text.contains("InnerD"),
+            "nested cell values missing: {text}"
+        );
+        assert!(
+            text.contains(';'),
+            "nested table row separator missing: {text}"
+        );
+        assert_eq!(
+            parsed.images.len(),
+            1,
+            "embedded table image must be extracted"
+        );
+        assert_eq!(
+            parsed.images[0].block_index, 0,
+            "embedded image must anchor to table block 0"
+        );
+    }
 }

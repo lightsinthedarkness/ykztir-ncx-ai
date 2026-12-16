@@ -32,6 +32,7 @@ fn slots() -> TriageSlots {
 fn citation() -> Citation {
     Citation {
         doc_id: "ebis-doc".to_string(),
+        chunk_id: None,
         source_filename: "SOP Workflow.docx".to_string(),
         segment: SopSegment::Ebis,
         doc_version: NonZeroU32::new(2).expect("version"),

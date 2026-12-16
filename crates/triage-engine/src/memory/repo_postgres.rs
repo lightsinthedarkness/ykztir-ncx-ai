@@ -54,19 +54,23 @@ impl SqlxTemporalMemoryRepository {
 impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
     async fn active_doc_version(&self, doc_id: &str) -> Result<Option<i32>, TriageError> {
         let row = sqlx::query(
-            "SELECT MAX(doc_version) AS max_ver
-             FROM temporal_edges
+            "SELECT active_version
+             FROM sop_documents
              WHERE doc_id = $1
-               AND invalid_at IS NULL
-               AND expired_at IS NULL",
+               AND is_archived = FALSE",
         )
         .bind(doc_id)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(|e| map_db_error("read active temporal doc_version", e))?;
+        .map_err(|e| map_db_error("read active sop_documents version", e))?;
 
-        row.try_get("max_ver")
-            .map_err(|e| map_db_error("decode active temporal doc_version", e))
+        match row {
+            Some(r) => r
+                .try_get("active_version")
+                .map(Some)
+                .map_err(|e| map_db_error("decode active sop_documents version", e)),
+            None => Ok(None),
+        }
     }
 
     async fn record_episode(
@@ -221,6 +225,37 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| map_db_error("invalidate incident temporal_edges", e))?;
+        Ok(res.rows_affected())
+    }
+
+    async fn invalidate_no_sop_match_edges_for_codes(
+        &self,
+        error_codes: &[String],
+        invalidated_at: DateTime<Utc>,
+    ) -> Result<u64, TriageError> {
+        if error_codes.is_empty() {
+            return Ok(0);
+        }
+        let keys: Vec<String> = error_codes
+            .iter()
+            .map(|code| format!("err:{code}"))
+            .collect();
+        let res = sqlx::query(
+            "UPDATE temporal_edges e
+             SET invalid_at = GREATEST(e.valid_at, $2)
+             FROM temporal_entities src
+             WHERE e.source_entity_id = src.entity_id
+               AND e.doc_id IS NULL
+               AND e.fact LIKE 'Unmatched incident (%'
+               AND src.canonical_key = ANY($1)
+               AND e.invalid_at IS NULL
+               AND e.expired_at IS NULL",
+        )
+        .bind(&keys)
+        .bind(invalidated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_db_error("invalidate no_sop_match temporal_edges", e))?;
         Ok(res.rows_affected())
     }
 

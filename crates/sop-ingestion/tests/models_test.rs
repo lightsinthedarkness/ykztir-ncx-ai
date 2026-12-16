@@ -69,6 +69,7 @@ fn serde_round_trip_and_defaults_for_ingest_result() {
         asset_ids: vec![asset.asset_id.clone()],
         asset_captions: vec![asset.caption.clone()],
         content_sha256: sha256_text("S_ORDER reference"),
+        source_span: None,
     };
 
     let result = IngestResult {

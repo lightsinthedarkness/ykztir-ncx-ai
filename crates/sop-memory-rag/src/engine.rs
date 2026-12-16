@@ -233,9 +233,11 @@ fn title_and_intent_multiplier(
                 || title_stems.contains(&q_stem)
                 || (q.as_str() == "ao" && title_terms.contains("qao"))
                 || (q.as_str() == "qao" && title_terms.contains("ao"))
-                || title_terms
-                    .iter()
-                    .any(|t| within_edit_distance_one(q.as_str(), t.as_str()))
+                || (!is_exact_numeric_or_code_token(q)
+                    && title_terms.iter().any(|t| {
+                        !is_exact_numeric_or_code_token(t)
+                            && within_edit_distance_one(q.as_str(), t.as_str())
+                    }))
         })
         .count();
     let title_coverage = matched_title_terms as f32 / query_terms.len() as f32;
@@ -254,26 +256,145 @@ fn title_and_intent_multiplier(
     multiplier
 }
 
+fn extract_explicit_versions_for_gate(text: &str) -> HashSet<u32> {
+    let mut versions = HashSet::new();
+    let tokens: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if (tok == "versi" || tok == "version") && idx + 1 < tokens.len() {
+            if let Ok(num) = tokens[idx + 1].parse::<u32>() {
+                versions.insert(num);
+            }
+        } else if let Some(rest) = tok.strip_prefix('v') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(num) = rest.parse::<u32>() {
+                    versions.insert(num);
+                }
+            }
+        }
+    }
+    versions
+}
+
+fn is_version_token(term: &str) -> bool {
+    term.len() >= 2 && term.starts_with('v') && term[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_exact_numeric_or_code_token(term: &str) -> bool {
+    term.chars().any(|c| c.is_ascii_digit())
+}
+
+fn error_code_family(term: &str) -> Option<&'static str> {
+    if term.starts_with("ora-") {
+        Some("ora")
+    } else if term.starts_with("tns-") {
+        Some("tns")
+    } else if term.starts_with("osb-") {
+        Some("osb")
+    } else if term.starts_with("sbl-") {
+        Some("sbl")
+    } else {
+        None
+    }
+}
+
 /// Guards the BM25-only fallback clause (`dense_cos < min_dense_cosine`) against single-term
-/// high-IDF incidental overlap on out-of-scope queries (e.g. `"karyawan"` matching a CRM role
-/// glossary slide in an HR leave/reimbursement query).
+/// high-IDF incidental overlap on out-of-scope queries while admitting Indonesian morphological
+/// stems (`normalize_id_stem`, >=5 chars) and 1-char typos (`within_edit_distance_one`, >=5 chars)
+/// ONLY for non-numeric prose words, while enforcing exact matching and explicit conflict
+/// rejection on versions (`v2` vs `v1`) and error codes (`ORA-01017` vs `ORA-01018`) (H9).
 fn has_sufficient_bm25_lexical_coverage(
+    clean_query: &str,
     query_terms: &HashSet<String>,
     lexical_text: &str,
     stopwords: &HashSet<&str>,
 ) -> bool {
-    if query_terms.is_empty() {
+    let doc_terms = extract_lexical_terms(lexical_text, stopwords);
+
+    // H9: Compare canonical strict error codes BEFORE hyphen-splitting so `ORA-01017` vs
+    // `ORA-01018` (and space/tab variants `ORA 01017`, `TNS-12541`, `OSB-380001`, `SBL-*`)
+    // are rejected immediately as explicit same-family conflicts.
+    let q_strict = crate::tokens::extract_strict_tokens(clean_query);
+    if !q_strict.domain_ids.is_empty() {
+        let d_strict = crate::tokens::extract_strict_tokens(lexical_text);
+        for q_code in &q_strict.domain_ids {
+            let q_low = q_code.to_ascii_lowercase();
+            if let Some(fam) = error_code_family(&q_low) {
+                let doc_has_same_family = d_strict
+                    .domain_ids
+                    .iter()
+                    .any(|d| error_code_family(&d.to_ascii_lowercase()) == Some(fam));
+                if doc_has_same_family && !d_strict.domain_ids.contains(q_code) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Explicit version conflict rejection: if query specifies `v2`/`versi 2` and doc specifies
+    // `v1`/`versi 1` (with zero version overlap), reject immediately.
+    let q_versions = extract_explicit_versions_for_gate(clean_query);
+    let d_versions = extract_explicit_versions_for_gate(lexical_text);
+    if !q_versions.is_empty() && !d_versions.is_empty() && q_versions.is_disjoint(&d_versions) {
         return false;
     }
-    let doc_terms = extract_lexical_terms(lexical_text, stopwords);
-    let matched = query_terms
+
+    // Explicit error-code conflict rejection on lexical terms (defense-in-depth).
+    for q in query_terms {
+        if let Some(fam) = error_code_family(q) {
+            let doc_has_same_family = doc_terms.iter().any(|d| error_code_family(d) == Some(fam));
+            if doc_has_same_family && !doc_terms.contains(q.as_str()) {
+                return false;
+            }
+        }
+    }
+
+    let effective_terms: Vec<&str> = query_terms
         .iter()
-        .filter(|t| doc_terms.contains(*t))
+        .map(String::as_str)
+        .filter(|t| !is_version_token(t))
+        .collect();
+    if effective_terms.is_empty() {
+        return false;
+    }
+    let doc_stems: HashSet<String> = doc_terms
+        .iter()
+        .filter(|d| !is_exact_numeric_or_code_token(d))
+        .map(|d| normalize_id_stem(d))
+        .collect();
+    let matched = effective_terms
+        .iter()
+        .filter(|t| {
+            if doc_terms.contains(**t) {
+                return true;
+            }
+            // Never apply stemming or 1-char fuzzy edit distance to numbers, versions, or codes!
+            if is_exact_numeric_or_code_token(t) {
+                return false;
+            }
+            if t.len() >= 5 {
+                let q_stem = normalize_id_stem(t);
+                if q_stem.len() >= 4 && doc_stems.contains(&q_stem) {
+                    return true;
+                }
+                if doc_terms.iter().any(|d| {
+                    d.len() >= 5
+                        && !is_exact_numeric_or_code_token(d)
+                        && within_edit_distance_one(t, d)
+                }) {
+                    return true;
+                }
+            }
+            false
+        })
         .count();
-    if query_terms.len() == 1 {
+    if effective_terms.len() == 1 {
         matched == 1
     } else {
-        matched >= 2 && (matched.saturating_mul(5) >= query_terms.len().saturating_mul(2))
+        matched >= 2 && (matched.saturating_mul(5) >= effective_terms.len().saturating_mul(2))
     }
 }
 
@@ -676,6 +797,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                 let dense_cos = c.dense_cosine.unwrap_or(f32::NEG_INFINITY);
                 let bm25_covered = || {
                     has_sufficient_bm25_lexical_coverage(
+                        clean_query,
                         &query_terms,
                         &c.payload.lexical_text,
                         &stopwords,
@@ -765,6 +887,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
             asset_captions: p.asset_captions,
             score,
             score_kind,
+            source_span: p.source_span,
         }
     }
 }
@@ -868,22 +991,36 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
                     "reranker returned mismatched length or non-finite scores",
                 ));
             }
-            let mut reranked: Vec<(ChunkPayload, f32)> = admitted
+            let stopwords_rerank: HashSet<&str> = custom_stopwords().iter().copied().collect();
+            let query_terms_rerank = extract_lexical_terms(&clean_query, &stopwords_rerank);
+            let query_intents_rerank = extract_lifecycle_intents(&query_terms_rerank, true);
+            let mut reranked: Vec<(ChunkPayload, f32, f32)> = admitted
                 .into_iter()
                 .zip(scores)
                 .filter(|(_, s)| *s >= min_rerank)
-                .map(|(c, s)| (c.payload, s))
+                .map(|(c, s)| {
+                    let mult = title_and_intent_multiplier(
+                        &query_terms_rerank,
+                        &query_intents_rerank,
+                        &c.payload,
+                        &stopwords_rerank,
+                    );
+                    (c.payload, s, mult)
+                })
                 .collect();
             reranked.sort_by(|a, b| {
+                // Pure tie-break (M3): order strictly by primary calibrated reranker score first;
+                // only use lifecycle-intent multiplier to break exact score ties.
                 b.1.total_cmp(&a.1)
+                    .then_with(|| b.2.total_cmp(&a.2))
                     .then_with(|| b.0.doc_version.cmp(&a.0.doc_version))
                     .then_with(|| a.0.doc_id.cmp(&b.0.doc_id))
                     .then_with(|| a.0.chunk_id.cmp(&b.0.chunk_id))
             });
-            let selected = apply_per_doc_diversity_cap(reranked, top_k, 3, |(p, _)| &p.doc_id);
+            let selected = apply_per_doc_diversity_cap(reranked, top_k, 3, |(p, _, _)| &p.doc_id);
             selected
                 .into_iter()
-                .map(|(p, s)| Self::to_retrieved_chunk(p, s, ScoreKind::Reranker))
+                .map(|(p, s, _)| Self::to_retrieved_chunk(p, s, ScoreKind::Reranker))
                 .collect()
         } else {
             // Apply a soft per-document diversity cap (max 3 chunks per doc_id when top_k >= 4)

@@ -93,6 +93,7 @@ fn public_dtos_support_serde_and_json_schema() {
             asset_captions: vec![],
             score: 0.72,
             score_kind: ScoreKind::Rrf,
+            source_span: None,
         }],
     };
     let json = serde_json::to_string(&resp).expect("serialize resp");

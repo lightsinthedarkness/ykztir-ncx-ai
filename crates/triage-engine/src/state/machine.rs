@@ -94,6 +94,8 @@ pub enum StageNotice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Citation {
     pub doc_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_id: Option<String>,
     pub source_filename: String,
     pub segment: SopSegment,
     pub doc_version: NonZeroU32,

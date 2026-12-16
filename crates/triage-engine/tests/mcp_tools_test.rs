@@ -121,6 +121,7 @@ fn chunk(asset_ids: Vec<String>) -> RetrievedChunk {
         asset_captions: Vec::new(),
         score: 0.91,
         score_kind: ScoreKind::Rrf,
+        source_span: None,
     }
 }
 

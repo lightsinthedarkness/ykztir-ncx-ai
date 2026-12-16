@@ -137,7 +137,10 @@ struct StrictRegexes {
 fn strict_regexes() -> &'static StrictRegexes {
     static RE: OnceLock<StrictRegexes> = OnceLock::new();
     RE.get_or_init(|| StrictRegexes {
-        error_codes: Regex::new(r"(?i)\b(?:ORA-\d{4,5}|SBL-[A-Z]{3}-\d{5})\b").ok(),
+        error_codes: Regex::new(
+            r"(?i)\b(?:ORA[- \t]?\d{4,5}|TNS[- \t]?\d{5}|OSB[- \t]?\d{6}|SBL-[A-Z]{3}-\d{5})\b",
+        )
+        .ok(),
         table_names: Regex::new(r"(?i)\b(?:S|CX|EIM)_[A-Z0-9_]{2,}\b").ok(),
         siebel_components: Regex::new(
             r"(?i)\b(?:WfProcMgr|EAIObjMgr(?:_[A-Za-z0-9]+)?|SCCObjMgr(?:_[A-Za-z0-9]+)?|eCommunicationsObjMgr(?:_[A-Za-z0-9]+)?|srvrmgr|opmnctl|keytool)\b",
@@ -161,13 +164,25 @@ pub fn extract_strict_tokens(text: &str) -> StrictTokens {
     let mut paths = Vec::new();
     let mut total = 0usize;
 
-    // Priority 1: error codes
+    // Priority 1: error codes (normalize "ORA 01017" / "ORA01017" -> "ora-01017")
     if let Some(rx) = &re.error_codes {
         for m in rx.find_iter(text) {
             if total >= MAX_STRICT_TOKENS_PER_CHUNK {
                 break;
             }
-            let norm = m.as_str().to_ascii_lowercase();
+            let raw = m.as_str().to_ascii_lowercase();
+            let norm = if let Some(rest) = raw.strip_prefix("ora") {
+                let digits = rest.trim_start_matches(['-', ' ', '\t', '\r', '\n']);
+                format!("ora-{digits}")
+            } else if let Some(rest) = raw.strip_prefix("tns") {
+                let digits = rest.trim_start_matches(['-', ' ', '\t', '\r', '\n']);
+                format!("tns-{digits}")
+            } else if let Some(rest) = raw.strip_prefix("osb") {
+                let digits = rest.trim_start_matches(['-', ' ', '\t', '\r', '\n']);
+                format!("osb-{digits}")
+            } else {
+                raw
+            };
             if seen.insert(norm.clone()) {
                 domain_ids.push(norm);
                 total += 1;
@@ -325,14 +340,16 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// Strips common prefixes/suffixes on tokens >= 6 ASCII chars while preserving short domain codes.
 pub fn normalize_id_stem(token: &str) -> String {
     let lower = token.to_ascii_lowercase();
-    if lower.len() < 6 || !lower.is_ascii() {
+    if lower.len() < 6 || !lower.is_ascii() || lower.chars().any(|c| c.is_ascii_digit()) {
         return lower;
     }
     let mut s = lower.as_str();
-    for suffix in ["kannya", "annya", "nya", "kan", "an"] {
+    let mut stripped_asi = false;
+    for suffix in ["kannya", "annya", "isasi", "asi", "nya", "kan", "an"] {
         if let Some(stripped) = s.strip_suffix(suffix) {
             if stripped.len() >= 4 {
                 s = stripped;
+                stripped_asi = suffix == "asi" || suffix == "isasi";
                 break;
             }
         }
@@ -346,6 +363,11 @@ pub fn normalize_id_stem(token: &str) -> String {
                 break;
             }
         }
+    }
+    if stripped_asi && s.ends_with('v') {
+        let mut out = s[..s.len() - 1].to_string();
+        out.push('f');
+        return out;
     }
     s.to_string()
 }

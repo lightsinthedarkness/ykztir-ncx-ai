@@ -354,11 +354,11 @@ impl TemporalMemoryService {
             });
         }
 
-        for token in tokens {
+        for token in &tokens {
             let err_entity = NewTemporalEntity {
                 entity_kind: EntityKind::ErrorCode,
                 canonical_key: truncate_chars(&format!("err:{token}"), MAX_CANONICAL_KEY_CHARS),
-                display_name: truncate_chars(&token, MAX_DISPLAY_NAME_CHARS),
+                display_name: truncate_chars(token, MAX_DISPLAY_NAME_CHARS),
                 segment: input.segment,
             };
             edges.push(NewTemporalEdge {
@@ -397,6 +397,14 @@ impl TemporalMemoryService {
             })
             .await?;
 
+        let mut invalidated_gaps = 0u64;
+        if !tokens.is_empty() {
+            invalidated_gaps = self
+                .repo
+                .invalidate_no_sop_match_edges_for_codes(&tokens, input.valid_from)
+                .await?;
+        }
+
         if outcome.inserted {
             let _ = self
                 .audit
@@ -409,7 +417,7 @@ impl TemporalMemoryService {
                         "episode_kind": "sop_revision",
                         "doc_id": doc_id,
                         "doc_version": input.doc_version,
-                        "invalidated_edges": outcome.invalidated_edges,
+                        "invalidated_edges": outcome.invalidated_edges.saturating_add(invalidated_gaps),
                         "created_edges": outcome.created_edges,
                     }),
                 })
@@ -700,7 +708,9 @@ impl TemporalMemoryService {
             .and_then(sanitize_single_line_component);
         let scrubbed_excerpt = truncate_chars(&full_scrubbed_excerpt, MAX_INCIDENT_EXCERPT_CHARS);
 
-        // Deduplicate & validate cited docs against DB CHECK bounds (doc_id <= 64, doc_version >= 1).
+        // Deduplicate & validate cited docs against DB CHECK bounds (doc_id <= 64, doc_version >= 1)
+        // AND re-validate against the active version in temporal memory so a stale v1 citation is
+        // never written as active after v2 became active (H6).
         let mut vetted_docs: Vec<(String, i32)> = Vec::new();
         let mut seen_docs = BTreeSet::new();
         for (raw_doc_id, ver) in &input.cited_docs {
@@ -711,6 +721,18 @@ impl TemporalMemoryService {
             let doc_id = truncate_chars(&scrub_secrets(trimmed), MAX_DOC_ID_CHARS);
             if doc_id.is_empty() {
                 continue;
+            }
+            match self.repo.active_doc_version(&doc_id).await? {
+                Some(active_ver) if active_ver == *ver => {}
+                other => {
+                    tracing::warn!(
+                        doc_id = %doc_id,
+                        cited_version = *ver,
+                        active_version = ?other,
+                        "skipping stale or unavailable cited SOP version in sync_incident_summary"
+                    );
+                    continue;
+                }
             }
             if seen_docs.insert((doc_id.clone(), *ver)) {
                 vetted_docs.push((doc_id, *ver));
@@ -1387,6 +1409,25 @@ mod tests {
         let now = Utc::now();
         let sid_bad = Uuid::new_v4();
         let sid_good = Uuid::new_v4();
+
+        for (doc_id, filename) in [
+            ("doc-ebis-1", "SOP-EBIS-1.docx"),
+            ("doc-ebis-2", "SOP-EBIS-2.docx"),
+        ] {
+            svc.record_sop_revision(SopRevisionSyncInput {
+                doc_id: doc_id.to_string(),
+                doc_version: 1,
+                source_filename: filename.to_string(),
+                segment: SopSegment::Ebis,
+                valid_from: now - Duration::minutes(10),
+                allow_rollback: false,
+                chunk_texts: vec![format!("Prosedur {doc_id}")],
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("seed active sop revision");
+        }
 
         svc.sync_incident_summary(IncidentSummarySyncInput {
             session_id: sid_bad,

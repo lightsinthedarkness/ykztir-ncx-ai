@@ -2,7 +2,7 @@ use crate::error::{SopMemoryError, SopMemoryErrorCode};
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sop_core::{SopSegment, SourceType};
+use sop_core::{SopSegment, SourceType, UnicodeScalarSpan};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -329,6 +329,8 @@ pub struct RetrievedChunk {
     pub asset_captions: Vec<String>,
     pub score: f32,
     pub score_kind: ScoreKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_span: Option<UnicodeScalarSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

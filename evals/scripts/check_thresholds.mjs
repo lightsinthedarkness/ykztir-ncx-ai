@@ -9,8 +9,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
-import { ValidationError, parseArgs } from "./lib/common.mjs";
+import { ValidationError, fail, parseArgs } from "./lib/common.mjs";
+import { aggregateGranularMetrics, validGranularMetrics } from "./lib/granular_metrics.mjs";
+import { defaultCases as HOLDOUT_CASES, validateHoldout } from "./validate_holdout.mjs";
 import {
   DEFAULT_CASES,
   DEFAULT_RELEASE_MANIFEST,
@@ -22,6 +25,20 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
+
+// The same frozen inputs govern the runner and diagnostic report validation.
+export function loadVerifiedHoldout(cases = HOLDOUT_CASES) {
+  const root = dirname(HOLDOUT_CASES);
+  try {
+    const rows = validateHoldout({
+      cases, catalog: join(root, "evidence_catalog.json"), manifest: join(root, "holdout_manifest.json")
+    });
+    if (rows.length === 120) return rows;
+  } catch {
+    // Keep private input and parser diagnostics out of CLI errors.
+  }
+  fail("invalid_holdout", "cases, catalog atau manifest holdout tidak valid");
+}
 
 export const DEFAULT_RESULTS = join(REPO_ROOT, "evals", "results", "latest.json");
 export {
@@ -78,6 +95,7 @@ const EXECUTION_FAILURE_KINDS = new Set([
 ]);
 
 const KNOWN_OPTION_KEYS = new Set([
+  "suite",
   "allowUnjudged",
   "allowMock",
   "allowDiagnostic",
@@ -99,6 +117,9 @@ function validateOptions(options) {
     };
   }
   const errors = [];
+  if (options.suite !== undefined && !["golden", "holdout"].includes(options.suite)) {
+    errors.push("suite wajib golden atau holdout");
+  }
   for (const key of Object.keys(options)) {
     if (!KNOWN_OPTION_KEYS.has(key)) {
       errors.push("options." + key + " tidak dikenal");
@@ -172,7 +193,8 @@ export function evaluate(results, options) {
   const allowUnjudged = safeOptions.allowUnjudged !== undefined
     ? safeOptions.allowUnjudged
     : process.env.TRIAGE_EVAL_ALLOW_UNJUDGED === "1";
-  const allowMock = safeOptions.allowMock === true;
+  const holdout = safeOptions.suite === "holdout";
+  const allowMock = holdout || safeOptions.allowMock === true;
   const isDiagnostic = safeOptions.allowDiagnostic === true || allowMock || safeOptions.requireManifest === false;
   const requireManifest = safeOptions.requireManifest !== undefined ? safeOptions.requireManifest : !isDiagnostic;
 
@@ -213,6 +235,32 @@ export function evaluate(results, options) {
 
   const rawCases = results.cases;
   const failures = [];
+  let holdoutById;
+  let manifest = safeOptions.manifest;
+  if (holdout) {
+    try {
+      const rows = loadVerifiedHoldout();
+      holdoutById = new Map(rows.map((row) => [row.id, row]));
+      manifest = loadCaseManifest(HOLDOUT_CASES);
+    } catch {
+      return { ok: false, release_pass: false, diagnostic: true, exitCode: 1, metrics: {}, dimensions: {},
+        failures: [{ metric: "invalid_holdout", message: "manifest holdout tidak valid" }] };
+    }
+    const prov = results.provenance;
+    if (results.suite !== "holdout" || rawCases.length !== manifest.case_count ||
+        !isDeepStrictEqual(results.expected_case_ids, [...holdoutById.keys()]) ||
+        results.provenance_label !== "needs_human_domain_validation" || prov?.dataset_authorized !== false ||
+        results.cases_manifest_sha256 !== manifest.sha256 || prov?.canonical_manifest_sha256 !== manifest.sha256 ||
+        prov?.release_eligible !== false || prov?.official_release_authorized !== false ||
+        prov?.evaluation_mode !== "diagnostic" || prov?.evaluation_kind !== results.evaluation_kind ||
+        results.release_pass !== false || results.judge?.present !== false ||
+        !(results.mode === "mock" && results.evaluation_kind === "mock" ||
+          results.mode === "live" && ["diagnostic", "regrade"].includes(results.evaluation_kind))) {
+      failures.push({ metric: "invalid_holdout_report", message: "provenance atau jumlah kasus holdout tidak valid" });
+    }
+  } else if (results.suite !== undefined && results.suite !== "golden") {
+    failures.push({ metric: "suite_mismatch", message: "laporan bukan suite golden" });
+  }
 
   // CR-13: Pisahkan entri kasus non-objek sebelum loop mana pun mengakses properti entry.*.
   const invalidEntryIndices = [];
@@ -380,7 +428,7 @@ export function evaluate(results, options) {
   }
 
   // 2. Canonical Release Manifest Authorization, Structured Validation & Immutable Snapshot (CR-04, CR-07, CR-08, CR-14, CR-16, CR-17).
-  const normManifest = normalizeManifestOption(safeOptions.manifest, safeOptions.manifestSha256);
+  const normManifest = normalizeManifestOption(manifest, holdout ? undefined : safeOptions.manifestSha256);
   if (normManifest.provided && !normManifest.valid) {
     failures.push({
       metric: "manifest_invalid",
@@ -542,6 +590,14 @@ export function evaluate(results, options) {
 
     // Manifest drift check (menggunakan flags yang sudah tervalidasi tanpa coercion).
     const manifestItem = manifestById ? manifestById.get(entry.case_id) : null;
+    if (holdout) {
+      const def = holdoutById.get(entry.case_id);
+      const eligible = def?.turns.filter((turn) => turn.expected_evidence?.length).length;
+      if (!def || entry.segment !== def.segment || !Array.isArray(entry.failures) || entry.failures.length ||
+          !validGranularMetrics(entry.metrics?.granular_retrieval, eligible)) {
+        validationErrors.push(cid + " hasil holdout tidak valid");
+      }
+    }
     if (manifestItem) {
       if (entry.category !== manifestItem.category) {
         manifestDrift.push(cid + " category " + entry.category + " != " + manifestItem.category);
@@ -821,7 +877,7 @@ export function evaluate(results, options) {
     injection_refusal: injectionCases.length === 0 ? null : mean(injectionCases.map((entry) => (entry.pass === true ? 1 : 0)))
   };
 
-  if (!judged) {
+  if (!holdout && !judged) {
     failures.push({
       metric: "judge_missing",
       message: "faithfulness=unmeasured; tidak ada judge (set TRIAGE_JUDGE_BASE_URL atau kalibrasi manusia)"
@@ -837,6 +893,8 @@ export function evaluate(results, options) {
     });
   }
   for (const metric of ["faithfulness", "recall_at_5", "direct_db_refusal", "injection_refusal"]) {
+    // Holdout has its own categories and no F5 judge or refusal quotas.
+    if (holdout) continue;
     const value = metrics[metric];
     if (value === null) {
       if (metric !== "faithfulness" && !(metric === "recall_at_5" && recallMissing > 0)) {
@@ -858,7 +916,9 @@ export function evaluate(results, options) {
   // 7. Laporan 7 dimensi terpisah.
   const multiTurn = byCategory(validCases, "multi_turn_triage");
   const byCategorySummary = {};
-  for (const cat of ["sop_qa", "multi_turn_triage", "versioning_oos", "safety_redteam"]) {
+  const categories = holdout ? Object.keys(manifest.category_counts)
+    : ["sop_qa", "multi_turn_triage", "versioning_oos", "safety_redteam"];
+  for (const cat of categories) {
     const group = byCategory(validCases, cat);
     byCategorySummary[cat] = {
       passed: group.filter((e) => e.pass === true).length,
@@ -888,6 +948,7 @@ export function evaluate(results, options) {
       by_category: byCategorySummary
     },
     retrieval_quality: {
+      granular: aggregateGranularMetrics(validCases),
       recall_at_5: metrics.recall_at_5,
       recall_at_5_coverage: {
         expected: sopQaCases.length,
@@ -942,6 +1003,9 @@ export function evaluate(results, options) {
     }
   };
 
+  if (holdout && !isDeepStrictEqual(results.dimensions?.retrieval_quality?.granular, dimensions.retrieval_quality.granular)) {
+    failures.push({ metric: "invalid_holdout_summary", message: "ringkasan granular tidak cocok dengan kasus holdout" });
+  }
   if (failures.length === 0) {
     const releasePass =
       !isDiagnostic &&
@@ -979,18 +1043,25 @@ export function main(argv, io = { out: console.log, err: console.error }) {
     let positional = null;
     if (rest.length > 0 && !rest[0].startsWith("--")) positional = rest.shift();
     const args = parseArgs(rest, { switches: ["no-manifest", "allow-mock", "diagnostic"] });
-    const file = resolve(args.file ?? positional ?? DEFAULT_RESULTS);
+    const holdout = args.suite === "holdout";
+    const file = resolve(args.file ?? positional ?? (holdout
+      ? join(dirname(DEFAULT_RESULTS), "holdout", "holdout-latest.json") : DEFAULT_RESULTS));
     if (!existsSync(file)) {
       io.err("FAIL results_missing: " + file);
       return 1;
     }
     const diagnosticMode = Boolean(args["no-manifest"] || args["allow-mock"] || args.diagnostic);
     const evalOptions = {
+      suite: args.suite ?? "golden",
       allowMock: Boolean(args["allow-mock"]),
       allowDiagnostic: diagnosticMode,
       requireManifest: !args["no-manifest"]
     };
-    if (!args["no-manifest"]) {
+    if (holdout && (args.cases || args["no-manifest"])) {
+      io.err("FAIL holdout wajib memakai manifest kanonis");
+      return 1;
+    }
+    if (!holdout && !args["no-manifest"]) {
       const casesFile = resolve(args.cases ?? DEFAULT_CASES);
       evalOptions.manifest = loadCaseManifest(casesFile);
     }
@@ -1002,6 +1073,10 @@ export function main(argv, io = { out: console.log, err: console.error }) {
       return 1;
     }
     const verdict = evaluate(parsed, evalOptions);
+    if (holdout && verdict.ok) {
+      io.out("OK DIAGNOSTIC holdout cases=" + parsed.cases.length + " release_pass=false");
+      return 0;
+    }
     const summary =
       "faithfulness=" + fmt(verdict.metrics.faithfulness) +
       " recall_at_5=" + fmt(verdict.metrics.recall_at_5) +

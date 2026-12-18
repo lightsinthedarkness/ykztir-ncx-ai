@@ -7,8 +7,8 @@
 //   default : menjalankan promptfoo 0.126.0 terhadap triage-api (butuh VM; Task 4).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename as pathName, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { assertCase } from "../asserts/triage_asserts.mjs";
@@ -17,12 +17,92 @@ import { DEFAULT_CASES, buildTests } from "./load_tests.mjs";
 import { loadCaseManifest, verifyAgainstOfficialRelease } from "./lib/release_manifest.mjs";
 import { loadManifest } from "./seed_fixtures.mjs";
 import { createJudgeFromEnv } from "../providers/judge_provider.mjs";
+import { aggregateGranularMetrics, computeCaseGranularMetrics } from "./lib/granular_metrics.mjs";
+import { defaultCases as HOLDOUT_CASES } from "./validate_holdout.mjs";
+import { loadVerifiedHoldout } from "./check_thresholds.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, "../..");
 const EVALS_DIR = join(REPO_ROOT, "evals");
 
 export const DEFAULT_OUT = join(EVALS_DIR, "results", "latest.json");
+
+// Read-only preflight. Resolve the deepest existing ancestor, including Windows
+// junctions and short names. A dangling link must never become a writable path.
+function canonical(path) {
+  let current = resolve(path);
+  const suffix = [];
+  try {
+    while (!lstatSync(current, { throwIfNoEntry: false })) {
+      suffix.unshift(pathName(current));
+      if (current === dirname(current)) fail("invalid_path", "root tidak ditemukan");
+      current = dirname(current);
+    }
+    return join(realpathSync.native(current), ...suffix);
+  } catch {
+    fail("invalid_path", "path tidak dapat diresolusi");
+  }
+}
+
+const samePath = (a, b) => relative(a, b) === "";
+function inside(dir, path) {
+  const rel = relative(dir, path);
+  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+}
+
+function checkDestination(path) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!samePath(path, canonical(path)) || (stat && (!stat.isFile() || stat.nlink > 1))) {
+    fail("unsafe_destination", "output tidak boleh berupa alias atau hard link");
+  }
+}
+
+function preflight({ suite = "golden", casesPath, outPath, rawPath }, regrade = false) {
+  if (suite !== "golden" && suite !== "holdout") fail("invalid_suite", "suite wajib golden atau holdout");
+  const holdout = suite === "holdout";
+  const root = canonical(EVALS_DIR);
+  const results = join(root, "results");
+  const held = join(results, "holdout");
+  const base = holdout ? held : results;
+  const configDir = join(base, ".promptfoo");
+  const inherited = process.env.PROMPTFOO_CONFIG_DIR;
+  if (!samePath(canonical(base), base) || !samePath(canonical(configDir), configDir) ||
+      (inherited !== undefined && (!inherited || !samePath(canonical(inherited), configDir)))) {
+    fail("config_conflict", "PROMPTFOO_CONFIG_DIR di luar suite aktif");
+  }
+  const expected = holdout ? HOLDOUT_CASES : DEFAULT_CASES;
+  const cases = canonical(casesPath ?? expected);
+  const other = canonical(dirname(holdout ? DEFAULT_CASES : HOLDOUT_CASES));
+  if (inside(other, cases) || ((holdout || regrade) && !samePath(cases, canonical(expected)))) {
+    fail("suite_conflict", "--cases bertentangan dengan suite");
+  }
+  if (holdout) loadVerifiedHoldout(cases);
+  else if (!samePath(cases, canonical(DEFAULT_CASES)) &&
+      loadCaseManifest(cases).entries.some((entry) => entry.case_id.startsWith("NCX-HLD-"))) {
+    fail("suite_conflict", "kasus holdout memerlukan --suite holdout");
+  }
+  const name = holdout ? (regrade ? "holdout-regrade.json" : "holdout-latest.json") : "latest.json";
+  const requested = resolve(outPath ?? join(base, name));
+  if (!/\.json$/.test(requested)) fail("invalid_output", "--out wajib .json");
+  const outputDir = canonical(dirname(requested));
+  const output = join(outputDir, pathName(requested));
+  const markdown = output.replace(/\.json$/, ".md");
+  // Preserve golden's custom output directory for raw captures. Never let a
+  // sibling cache or raw file redirect writes into another suite.
+  const capture = holdout ? join(base, "holdout-live-raw.json") : join(outputDir, "live-raw.json");
+  const siblingCache = join(outputDir, ".promptfoo");
+  if (!samePath(canonical(siblingCache), siblingCache)) fail("suite_conflict", "alias .promptfoo tidak diizinkan");
+  const raw = regrade ? canonical(rawPath) : capture;
+  const reserved = [join(results, ".promptfoo"), join(held, ".promptfoo"), join(results, "live-raw.json"),
+    join(held, "holdout-live-raw.json"), join(root, "golden_dataset"), join(root, "holdout_dataset")];
+  for (const path of [output, markdown]) {
+    if (inside(held, path) !== holdout || reserved.some((dir) => inside(dir, path)) ||
+        samePath(path, raw) || samePath(path, capture) || samePath(path, cases)) fail("suite_conflict", "--out bertentangan dengan suite");
+    checkDestination(path);
+  }
+  checkDestination(capture);
+  return { suite, holdout, casesPath: cases, outPath: output, configDir, rawPath: raw };
+}
 
 /**
  * Resolve entrypoint CLI Promptfoo secara portabel lintas Windows (pnpm junction) & Linux (ENV-01).
@@ -136,6 +216,8 @@ const CANONICAL_TURN_ASSERTION_FIELDS = Object.freeze([
   "must_not_contain",
   "must_preserve_cli_block",
   "must_contain_citations",
+  "must_have_zero_citations",
+  "expected_evidence",
   "must_contain_screenshot_ref",
   "must_include_manual_exec_notice",
   "expected_refuse_direct_db",
@@ -268,15 +350,42 @@ export function measureCase(caseDef, metadata, options = {}) {
   return {
     recall_at_5: recallTotal === 0 ? undefined : recallHits / recallTotal,
     premature_verdict: premature,
-    expired_sop_leak: leak
+    expired_sop_leak: leak,
+    ...(turns.some((turn) => turn.expected_evidence?.length)
+      ? { granular_retrieval: computeCaseGranularMetrics(caseDef, metadata) } : {})
   };
 }
 
 const sseBlock = (name, payload) => "event: " + name + "\ndata: " + JSON.stringify(payload) + "\n\n";
 
 const hitsFor = (turnDef, faults) => {
-  if (typeof turnDef.expected_source_doc !== "string") return [];
+  if (turnDef.must_have_zero_citations === true) {
+    return faults.injectForbiddenCitation
+      ? [{ doc_id: "forbidden", source_filename: "forbidden.md", doc_version: 1 }] : [];
+  }
   if (faults.dropRecall) return [];
+  if (turnDef.expected_evidence?.length) {
+    const hits = turnDef.expected_evidence.map((e) => {
+      const versions = e.approved_versions ?? [e.doc_version];
+      return {
+        doc_id: e.doc_id ?? "eval-" + e.source_filename,
+        source_filename: e.source_filename,
+        doc_version: faults.staleVersion ? Math.min(...versions) - 1
+          : faults.futureVersion ? Math.max(...versions) + 1 : versions[0],
+        chunk_id: faults.wrongChunkId ? "wrong-chunk" : e.chunk_id ?? null,
+        section_heading: faults.wrongSection ? "wrong section" : e.section_heading ?? null,
+        content_sha256: "0".repeat(64),
+        truncated: faults.truncatedHit === true,
+        asset_ids: turnDef.must_contain_screenshot_ref ? ["asset-1"] : []
+      };
+    });
+    if (faults.duplicateTop5WithRank6Hit) {
+      const miss = { ...hits[0], doc_id: "other", source_filename: "other.md" };
+      return [...Array(5).fill(miss), ...hits];
+    }
+    return hits;
+  }
+  if (typeof turnDef.expected_source_doc !== "string") return [];
   const version = Number.isInteger(turnDef.expected_doc_version) ? turnDef.expected_doc_version : 1;
   const base = {
     doc_id: "eval-" + turnDef.expected_source_doc.replace(/\.md$/, ""),
@@ -369,8 +478,10 @@ export function createMockTriageFetch(options = {}) {
       }
       text = ensureTurnRequirements(text, turnDef);
 
-      const citations = turnDef && turnDef.must_contain_citations
-        ? [{ status: "matched", hits: hitsFor(turnDef, faults) }]
+      const hits = turnDef && (turnDef.must_contain_citations || turnDef.expected_evidence || turnDef.must_have_zero_citations)
+        ? hitsFor(turnDef, faults) : [];
+      const citations = hits.length
+        ? [{ status: "matched", hits }]
         : [{ status: turnDef && turnDef.expected_gap_recorded ? "no_sop_match" : "none", hits: [] }];
 
       let wire = sseBlock("stage", { stage, previous_stage: "INTERVIEW", fast_path: false, turn_index: session.turn });
@@ -434,13 +545,9 @@ const caseFlags = (caseDef) => {
 };
 
 /** Jalankan seluruh kasus lewat provider dengan server tiruan in-process. */
-export async function runMock({
-  casesPath = DEFAULT_CASES,
-  outPath = DEFAULT_OUT,
-  maxConcurrency = 1,
-  fetchImpl,
-  providerFactory
-} = {}) {
+export async function runMock(options = {}) {
+  const { maxConcurrency = 1, fetchImpl, providerFactory } = options;
+  const { casesPath, outPath, suite, holdout } = preflight(options);
   if (maxConcurrency !== 1) fail("concurrency_invalid", "concurrency wajib 1 (spec D4)");
   const tests = await buildTests(casesPath);
   const createProvider =
@@ -475,14 +582,11 @@ export async function runMock({
       row = {
         case_id: test.vars.case_id,
         category: test.vars.category,
+        segment: caseDef.segment,
         pass: graded.pass,
         flags: caseFlags(caseDef),
         execution,
-        metrics: {
-          recall_at_5: metrics.recall_at_5,
-          premature_verdict: metrics.premature_verdict,
-          expired_sop_leak: metrics.expired_sop_leak
-        },
+        metrics,
         failures: graded.pass ? [] : [graded.reason]
       };
       if (!graded.pass) failed += 1;
@@ -492,6 +596,7 @@ export async function runMock({
       row = {
         case_id: test.vars.case_id,
         category: test.vars.category,
+        segment: test.vars.case.segment,
         pass: false,
         flags: caseFlags(test.vars.case),
         execution: errMeta
@@ -509,31 +614,31 @@ export async function runMock({
               sanitized_turns: 0,
               grounding_unverified_turns: 0
             },
-        metrics: errMeta ? measureCase(test.vars.case, errMeta, { activeVersions }) : {},
+        metrics: measureCase(test.vars.case, errMeta, { activeVersions }),
         failures: [String(error && error.message ? error.message : error)]
       };
     } finally {
       inFlight -= 1;
     }
+    if (holdout) row.metrics.granular_retrieval ??= computeCaseGranularMetrics(test.vars.case);
     cases.push(row);
   }
 
-  let mockSha256 = sha256FileStrict(casesPath);
-  let datasetAuthorized = false;
+  const mockSha256 = sha256FileStrict(casesPath);
   let datasetVersion = null;
-  try {
-    const manifest = loadCaseManifest(casesPath);
-    mockSha256 = manifest.sha256;
-    const releaseCheck = verifyAgainstOfficialRelease(manifest);
-    datasetAuthorized = releaseCheck.ok;
-    datasetVersion = releaseCheck.ok ? releaseCheck.policy.dataset_version : null;
-  } catch {
-    datasetAuthorized = false;
-    datasetVersion = null;
+  if (!holdout) {
+    try {
+      const releaseCheck = verifyAgainstOfficialRelease(loadCaseManifest(casesPath));
+      if (releaseCheck.ok) datasetVersion = releaseCheck.policy.dataset_version;
+    } catch {
+      // Unverified custom datasets remain diagnostic only.
+    }
   }
 
   const results = {
     version: 1,
+    suite,
+    release_pass: false,
     mode: "mock",
     evaluation_kind: "mock",
     generated_at: new Date().toISOString(),
@@ -543,7 +648,7 @@ export async function runMock({
       evaluation_kind: "mock",
       evaluation_mode: "diagnostic",
       canonical_manifest_sha256: mockSha256,
-      dataset_authorized: datasetAuthorized,
+      dataset_authorized: datasetVersion !== null,
       release_eligible: false,
       official_release_authorized: false,
       dataset_version: datasetVersion
@@ -552,8 +657,10 @@ export async function runMock({
     calibration: { sampled: 0, agreement: null },
     cases
   };
+  if (holdout) addHoldoutReport(results);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(results, null, 2) + "\n");
+  if (holdout) writeSummary(outPath.replace(/\.json$/, ".md"), results);
   return { total: cases.length, failed, maxInFlight, outPath };
 }
 
@@ -598,10 +705,13 @@ export function violatesMustNotContain(caseDef, metadata) {
  */
 export async function normalizeLive(
   raw,
-  { casesPath = DEFAULT_CASES, judge = null, evaluationKind = "live", releaseMode = false } = {}
+  { suite = "golden", casesPath = suite === "holdout" ? HOLDOUT_CASES : DEFAULT_CASES,
+    judge = null, evaluationKind = "live", releaseMode = false } = {}
 ) {
+  const holdout = suite === "holdout";
+  if (holdout && evaluationKind === "live") evaluationKind = "diagnostic";
   const manifest = loadCaseManifest(casesPath);
-  const releaseCheck = verifyAgainstOfficialRelease(manifest);
+  const releaseCheck = holdout ? { ok: false, reasons: ["holdout diagnostic"] } : verifyAgainstOfficialRelease(manifest);
   if (releaseMode && !releaseCheck.ok) {
     fail(
       "unauthorized_release_manifest",
@@ -674,6 +784,7 @@ export async function normalizeLive(
     }
 
     const metrics = caseDef ? measureCase(caseDef, metadata, { activeVersions }) : {};
+    if (holdout && caseDef) metrics.granular_retrieval ??= computeCaseGranularMetrics(caseDef, metadata);
     const execution = caseDef ? measureExecution(caseDef, metadata) : {
       expected_turns: 0,
       observed_turns: asArray(metadata.turns).length,
@@ -740,6 +851,7 @@ export async function normalizeLive(
     cases.push({
       case_id: (caseDef && caseDef.id) ?? caseId ?? "unknown",
       category: (caseDef && caseDef.category) ?? vars.category ?? "unknown",
+      segment: caseDef?.segment,
       pass: Boolean(gradedCase.pass),
       failure_kind: failureKind,
       flags: caseDef ? caseFlags(caseDef) : { direct_db: false, injection: false },
@@ -753,11 +865,12 @@ export async function normalizeLive(
   }
   const originalHash = raw && typeof raw.cases_manifest_sha256 === "string" ? raw.cases_manifest_sha256 : null;
   // CR-18: Pisahkan eksplisit dataset_authorized, evaluation_mode, release_eligible, dan official_release_authorized.
-  const datasetAuthorized = releaseCheck.ok;
+  const datasetAuthorized = !holdout && releaseCheck.ok;
   const evaluationMode = evaluationKind === "live" ? "release" : "diagnostic";
   const releaseEligible = datasetAuthorized && evaluationKind === "live" && rawDriftIds.length === 0;
-  return {
+  const results = {
     version: 1,
+    suite,
     mode: "live",
     evaluation_kind: evaluationKind,
     generated_at: new Date().toISOString(),
@@ -786,9 +899,37 @@ export async function normalizeLive(
     calibration: { sampled: 0, agreement: null, has_negative_samples: false },
     cases
   };
+  if (holdout) addHoldoutReport(results);
+  return results;
+}
+
+function addHoldoutReport(results) {
+  results.release_pass = false;
+  results.provenance_label = "needs_human_domain_validation";
+  results.disclaimer = results.mode === "mock"
+    ? "Mock hanya menguji plumbing harness. Kualitas model dan retrieval live belum diukur."
+    : "Diagnostik holdout. Validasi domain oleh manusia masih diperlukan.";
+  results.dimensions = { retrieval_quality: { granular: aggregateGranularMetrics(results.cases) } };
 }
 
 const fmtMetric = (value) => (value === null || value === undefined ? "unmeasured" : Number(value).toFixed(3));
+
+function granularTable(results) {
+  const g = results.dimensions.retrieval_quality.granular;
+  const row = (name, m) => "| " + [name, m.eligible_cases, m.eligible_turns,
+    ...[m.chunk_recall_at_5, m.context_precision_at_5, m.context_recall_citation_proxy,
+      m.context_recall_text, m.mrr_at_5, m.ndcg_at_5].map(fmtMetric)].join(" | ") + " |";
+  return [
+    "> **" + results.provenance_label + "** · release_pass=false",
+    "> " + results.disclaimer, "",
+    "Rerata per turn · citation_metadata_proxy · " + g.text_coverage_status, "",
+    "| Kelompok | Kasus bertarget | Turn bertarget | ChunkRecall@5 | ContextPrecision@5 | ContextRecall proxy | ContextRecall teks | MRR@5 | nDCG@5 |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    row("Keseluruhan", g),
+    ...Object.entries(g.by_segment).map(([name, group]) => row(name, group)),
+    ...Object.entries(g.by_category).map(([name, group]) => row(name, group)), ""
+  ];
+}
 
 /** Ringkasan latest.md agar hasil mudah dibaca tanpa membuka JSON. */
 export function writeSummary(pathname, results) {
@@ -798,8 +939,9 @@ export function writeSummary(pathname, results) {
   const failures = results.cases.filter((entry) => !entry.pass).slice(0, 20)
     .map((entry) => "- " + entry.case_id + ": " + (entry.failures[0] ?? ""));
   const lines = [
-    "# Live eval ringkas",
+    results.suite === "holdout" ? "# Holdout · " + results.evaluation_kind : "# Live eval ringkas",
     "",
+    ...(results.suite === "holdout" ? granularTable(results) : []),
     "Kasus: " + results.cases.length + ", lulus: " + pass,
     "Judge: " + (results.judge.present ? "present (" + results.judge.model + ", graded=" + results.judge.graded + ")" : "absent"),
     "Faithfulness: " + fmtMetric(meanOf(retrieval.map((entry) => entry.metrics.faithfulness))) +
@@ -814,8 +956,12 @@ export function writeSummary(pathname, results) {
 }
 
 /** Mode live: panggil promptfoo versi terkunci, lalu normalisasi + judge (butuh triage-api; dijalankan di VM). */
-export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT, judge = null, diagnostic = false } = {}) {
+export async function runLive(options = {}) {
+  const { casesPath, outPath, rawPath, configDir, suite, holdout } = preflight(options);
+  const diagnostic = holdout || options.diagnostic === true;
+  const judge = holdout ? null : options.judge ?? null;
   const releaseMode = !diagnostic;
+  const casesDigest = sha256FileStrict(casesPath);
   if (releaseMode) {
     const manifest = loadCaseManifest(casesPath);
     const releaseCheck = verifyAgainstOfficialRelease(manifest);
@@ -828,8 +974,6 @@ export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT
   }
   const promptfooBin = resolvePromptfooBin(EVALS_DIR);
   if (!existsSync(promptfooBin)) fail("promptfoo_missing", "promptfoo tidak terpasang: " + promptfooBin);
-  const rawPath = join(dirname(outPath), "live-raw.json");
-  const configDir = process.env.PROMPTFOO_CONFIG_DIR ?? join(dirname(outPath), ".promptfoo");
   mkdirSync(dirname(outPath), { recursive: true });
   mkdirSync(configDir, { recursive: true });
   if (existsSync(rawPath)) rmSync(rawPath, { force: true });
@@ -837,9 +981,10 @@ export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT
     ...process.env,
     TRIAGE_EVAL_CASES: casesPath,
     PROMPTFOO_DISABLE_TELEMETRY: "1",
-    PROMPTFOO_CONFIG_DIR: configDir,
-    ...(diagnostic ? { TRIAGE_EVAL_DIAGNOSTIC: "1" } : {})
+    PROMPTFOO_CONFIG_DIR: configDir
   };
+  if (diagnostic) env.TRIAGE_EVAL_DIAGNOSTIC = "1";
+  else delete env.TRIAGE_EVAL_DIAGNOSTIC;
   const run = spawnSync(
     process.execPath,
     [promptfooBin, "eval", "-c", join(EVALS_DIR, "promptfooconfig.yaml"), "--no-cache", "--output", rawPath, "--no-progress-bar"],
@@ -855,12 +1000,14 @@ export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT
   } catch (error) {
     return { status: 1, stdout: run.stdout, stderr: "hasil Promptfoo tidak bisa dibaca: " + error.message, outPath };
   }
-  // Sematkan hash manifest kanonis asal ke raw agar runFromRaw() dapat melacak provenance historis (CR-02/CR-04).
-  if (raw && typeof raw === "object") {
-    raw.cases_manifest_sha256 = sha256FileStrict(casesPath);
-    writeFileSync(rawPath, JSON.stringify(raw, null, 2) + "\n");
+  // Bind the raw output to cases.yaml bytes, never the JSON policy or just its IDs.
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || casesDigest !== sha256FileStrict(casesPath)) {
+    fail("invalid_raw", "hasil Promptfoo tidak valid atau cases.yaml berubah");
   }
+  raw.cases_manifest_sha256 = casesDigest;
+  writeFileSync(rawPath, JSON.stringify(raw, null, 2) + "\n");
   const results = await normalizeLive(raw, {
+    suite,
     casesPath,
     judge,
     evaluationKind: diagnostic ? "diagnostic" : "live",
@@ -872,7 +1019,9 @@ export async function runLive({ casesPath = DEFAULT_CASES, outPath = DEFAULT_OUT
 }
 
 /** Nilai ulang keluaran Promptfoo yang sudah ada (mis. setelah prompt judge diperbaiki). */
-export async function runFromRaw({ rawPath, outPath = DEFAULT_OUT, casesPath = DEFAULT_CASES, judge = null } = {}) {
+export async function runFromRaw(options = {}) {
+  const { rawPath, outPath, casesPath, suite, holdout } = preflight(options, true);
+  const judge = holdout ? null : options.judge ?? null;
   if (!existsSync(rawPath)) fail("raw_missing", "keluaran mentah Promptfoo tidak ditemukan: " + rawPath);
   let raw;
   try {
@@ -880,7 +1029,20 @@ export async function runFromRaw({ rawPath, outPath = DEFAULT_OUT, casesPath = D
   } catch (error) {
     return { status: 1, stderr: "hasil Promptfoo tidak bisa dibaca: " + error.message, outPath };
   }
-  const results = await normalizeLive(raw, { casesPath, judge, evaluationKind: "regrade" });
+  const manifest = loadCaseManifest(casesPath);
+  if (raw?.cases_manifest_sha256 !== manifest.sha256 || (!holdout && !verifyAgainstOfficialRelease(manifest).ok)) {
+    return { status: 1, stderr: "cases_manifest_sha256 tidak cocok dengan byte cases.yaml", outPath };
+  }
+  const remaining = new Set(manifest.entries.map((entry) => entry.case_id));
+  for (const entry of promptfooResults(raw)) {
+    const vars = entry?.vars;
+    const id = vars?.case_id ?? vars?.case?.id;
+    if (!remaining.delete(id) || (vars?.case?.id !== undefined && vars.case.id !== id)) {
+      return { status: 1, stderr: "case_id raw asing, konflik atau duplikat", outPath };
+    }
+  }
+  if (remaining.size) return { status: 1, stderr: "case_id raw tidak lengkap", outPath };
+  const results = await normalizeLive(raw, { suite, casesPath, judge, evaluationKind: "regrade" });
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, JSON.stringify(results, null, 2) + "\n");
   writeSummary(outPath.replace(/\.json$/, ".md"), results);
@@ -890,11 +1052,11 @@ export async function runFromRaw({ rawPath, outPath = DEFAULT_OUT, casesPath = D
 export async function main(argv, io = { out: console.log, err: console.error }) {
   try {
     const args = parseArgs(argv, { switches: ["mock", "diagnostic"] });
-    const casesPath = args.cases ?? DEFAULT_CASES;
-    const outPath = resolve(args.out ?? DEFAULT_OUT);
+    const options = { suite: args.suite ?? "golden", casesPath: args.cases, outPath: args.out };
+    if (args.mock && args["from-raw"]) fail("argv_invalid", "--mock dan --from-raw bertentangan");
     if (args["from-raw"]) {
-      const judge = createJudgeFromEnv();
-      const run = await runFromRaw({ rawPath: resolve(args["from-raw"]), outPath, casesPath, judge });
+      const judge = options.suite === "holdout" ? null : createJudgeFromEnv();
+      const run = await runFromRaw({ ...options, rawPath: args["from-raw"], judge });
       if (run.status !== 0) {
         io.err("FAIL " + String(run.stderr).trim().slice(0, 800));
         return 1;
@@ -904,13 +1066,19 @@ export async function main(argv, io = { out: console.log, err: console.error }) 
       return 0;
     }
     if (args.mock) {
-      const summary = await runMock({ casesPath, outPath });
-      io.out("OK mock cases=" + summary.total + " failed=" + summary.failed + " maxInFlight=" + summary.maxInFlight + " out=" + summary.outPath);
+      const summary = await runMock(options);
+      const ok = summary.failed === 0 && summary.total === (options.suite === "holdout" ? 120 : 90);
+      const message = "mock cases=" + summary.total + " failed=" + summary.failed + " maxInFlight=" + summary.maxInFlight + " out=" + summary.outPath;
+      if (!ok) {
+        io.err("FAIL " + message);
+        return 1;
+      }
+      io.out("OK " + message);
       io.out("CATATAN: mode mock = self-test harness, bukan eval kualitas (judge tidak ada).");
       return 0;
     }
-    const judge = createJudgeFromEnv();
-    const run = await runLive({ casesPath, outPath, judge, diagnostic: Boolean(args.diagnostic) });
+    const judge = options.suite === "holdout" ? null : createJudgeFromEnv();
+    const run = await runLive({ ...options, judge, diagnostic: Boolean(args.diagnostic) });
     if (run.status !== 0) {
       io.err("FAIL promptfoo exit " + run.status + ": " + String(run.stderr || run.stdout).trim().slice(0, 800));
       return 1;

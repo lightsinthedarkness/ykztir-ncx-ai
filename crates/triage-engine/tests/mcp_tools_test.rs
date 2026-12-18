@@ -182,7 +182,7 @@ async fn harness(max_result_bytes: usize) -> Harness {
         .await
         .expect("document");
 
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
     let approved = format!("{DOC_ID}:v2:img0");
     let pending = format!("{DOC_ID}:v2:img1");
     let long_caption = format!("{DOC_ID}:v2:img2");
@@ -850,7 +850,7 @@ async fn temporal_provenance_tool_enforces_rbac_and_validates_args() {
     let gaps = Arc::new(InMemoryGapRepository::new());
     let sessions = Arc::new(InMemorySessionRepository::new());
     let documents = Arc::new(InMemoryDocumentRepository::new());
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
     let retrieval = RetrievalService::new(
         Arc::new(StaticRetriever::default()),
         assets.clone(),

@@ -185,7 +185,7 @@ fn harness(behaviour: VectorBehaviour, retriever: Arc<StaticRetriever>) -> Harne
         audit.clone(),
     );
     let documents = Arc::new(InMemoryDocumentRepository::new());
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
     let gaps = Arc::new(InMemoryGapRepository::new());
     let vectors = RecordingVectorStore::new(behaviour);
     let assets_root = tempfile::tempdir().expect("temp dir");

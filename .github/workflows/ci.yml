@@ -71,6 +71,10 @@ jobs:
         run: pnpm --dir evals install --frozen-lockfile --ignore-scripts
       - name: Validator dataset golden (90 kasus)
         run: node evals/scripts/validate_cases.mjs
+      - name: Validator katalog dan manifest holdout (120 kasus)
+        run: node evals/scripts/validate_holdout.mjs
+      - name: Isolasi holdout dari data latih dan golden
+        run: node evals/scripts/check_holdout_isolation.mjs
       - name: Validator domain pack (4 dokumen)
         run: node evals/scripts/validate_domain_pack.mjs
       - name: Fixture SOP sinkron (--check)

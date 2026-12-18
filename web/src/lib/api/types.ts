@@ -230,7 +230,18 @@ export interface ArchiveDocumentResponse {
   points_deactivated: number;
 }
 
+export interface AssetListParams {
+  reviewStatus?: AssetReviewStatus;
+  docId?: string;
+  includeArchived?: boolean;
+  includeInactiveVersions?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
 export interface AssetSummaryDto {
+  doc_is_archived: boolean;
+  is_active_version: boolean;
   asset_id: string;
   doc_id: string;
   doc_version: number;
@@ -242,6 +253,7 @@ export interface AssetSummaryDto {
 }
 
 export interface AssetListResponse {
+  total_matching: number;
   items: AssetSummaryDto[];
   next_cursor: string | null;
 }
@@ -261,6 +273,19 @@ export interface ReviewAssetResponse {
   asset_id: string;
   review_status: AssetReviewStatus;
   reviewed_at: string | null;
+  caption_indexed?: boolean;
+}
+
+export interface BulkReviewAssetsResponse {
+  decision: AssetReviewDecision;
+  total: number;
+  applied: number;
+  caption_indexed?: number;
+  caption_suppressed?: number;
+  unchanged: number;
+  conflicts: number;
+  missing: number;
+  skipped_out_of_scope: number;
 }
 
 export interface GapSummaryDto {

@@ -29,7 +29,9 @@ use crate::api::state::ApiState;
 use crate::assets::{read_local_asset, validate_mime_type};
 use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::RequireAdmin;
-use crate::db::repositories::assets::{AssetUpsert, ReviewDecision, ReviewOutcome};
+use crate::db::repositories::assets::{
+    AssetScope, AssetUpsert, CaptionPublication, ReviewDecision, ReviewOutcome,
+};
 use crate::db::repositories::documents::DocumentPromotion;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::models::IngestRegisterRequest;
@@ -520,8 +522,12 @@ pub async fn list_assets(
 ) -> Result<Json<AssetListResponse>, TriageError> {
     let filter = query.filter()?;
     let cursor = query.cursor()?;
-    let page = state.assets.list(&filter, query.limit, cursor).await?;
+    let page = state
+        .assets
+        .list_with_count(&filter, query.limit, cursor)
+        .await?;
     Ok(Json(AssetListResponse {
+        total_matching: page.total_matching,
         items: page.items.into_iter().map(AssetSummaryDto::from).collect(),
         next_cursor: page.next_cursor,
     }))
@@ -535,73 +541,68 @@ pub async fn review_asset(
     Json(request): Json<ReviewAssetRequest>,
 ) -> Result<Json<ReviewAssetResponse>, TriageError> {
     let decision = parse_review_decision(&request.decision)?;
-    let reviewed_at = Utc::now();
     let outcome = state
         .assets
-        .decide_review(&asset_id, decision, principal.user_id, reviewed_at)
+        .decide_review(&asset_id, decision, principal.user_id, Utc::now())
         .await?;
-    match outcome {
+    if matches!(
+        outcome,
+        ReviewOutcome::Applied(_) | ReviewOutcome::AppliedRejected { .. }
+    ) {
+        let kind = match decision {
+            ReviewDecision::Approve => AuditEventKind::AssetApproved,
+            ReviewDecision::Reject => AuditEventKind::AssetRejected,
+        };
+        state
+            .auth
+            .audit
+            .append(
+                AuditEvent::new(
+                    kind,
+                    Some(principal.user_id),
+                    json!({
+                        "asset_id": asset_id,
+                        "note_present": request.note.is_some(),
+                    }),
+                )
+                .with_request_id(request_id_from(&headers)),
+            )
+            .await?;
+    }
+    let (reviewed_at, caption_indexed) = match outcome {
+        ReviewOutcome::OutOfScope => {
+            return Err(TriageError::new(
+                TriageErrorCode::AssetNotFound,
+                "asset is no longer available",
+            ))
+        }
         ReviewOutcome::Conflict => {
             return Err(TriageError::new(
                 TriageErrorCode::ReviewConflict,
                 "this asset was already reviewed with a different decision",
             ));
         }
-        ReviewOutcome::Applied => {
-            let kind = match decision {
-                ReviewDecision::Approve => AuditEventKind::AssetApproved,
-                ReviewDecision::Reject => AuditEventKind::AssetRejected,
-            };
-            state
-                .auth
-                .audit
-                .append(
-                    AuditEvent::new(
-                        kind,
-                        Some(principal.user_id),
-                        json!({
-                            "asset_id": asset_id,
-                            "note_present": request.note.is_some(),
-                        }),
-                    )
-                    .with_request_id(request_id_from(&headers)),
-                )
+        ReviewOutcome::Applied(receipt) => {
+            let publication = state
+                .assets
+                .reindex_if_current(&receipt, state.vector_store.as_ref())
                 .await?;
+            let indexed = publication == CaptionPublication::Published;
+            (Some(receipt.reviewed_at), indexed)
         }
-        ReviewOutcome::Unchanged => {}
-    }
-    let stored =
-        state.assets.get(&asset_id).await?.ok_or_else(|| {
-            TriageError::new(TriageErrorCode::AssetNotFound, "asset does not exist")
-        })?;
-    if outcome == ReviewOutcome::Applied
-        && decision == ReviewDecision::Approve
-        && !stored.caption.trim().is_empty()
-    {
-        if let Ok(ver_u32) = u32::try_from(stored.doc_version) {
-            if let Some(doc_ver) = std::num::NonZeroU32::new(ver_u32) {
-                state
-                    .vector_store
-                    .reindex_approved_asset_caption(
-                        &stored.doc_id,
-                        doc_ver,
-                        &stored.asset_id,
-                        &stored.caption,
-                    )
-                    .await
-                    .map_err(|err| {
-                        TriageError::new(
-                            TriageErrorCode::Internal,
-                            format!("failed to reindex approved asset caption: {}", err.message),
-                        )
-                    })?;
-            }
+        ReviewOutcome::AppliedRejected { reviewed_at } => (Some(reviewed_at), false),
+        ReviewOutcome::Unchanged => {
+            let asset = state.assets.get(&asset_id).await?.ok_or_else(|| {
+                TriageError::new(TriageErrorCode::AssetNotFound, "asset does not exist")
+            })?;
+            (asset.reviewed_at, false)
         }
-    }
+    };
     Ok(Json(ReviewAssetResponse {
         asset_id,
-        review_status: review_status_label(stored.review_status).to_string(),
-        reviewed_at: stored.reviewed_at,
+        review_status: review_status_label(decision.status()).to_string(),
+        reviewed_at,
+        caption_indexed,
     }))
 }
 
@@ -611,6 +612,10 @@ const MAX_AUDIT_BULK_ASSET_IDS: usize = 20;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BulkReviewAssetsRequest {
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub include_inactive_versions: bool,
     pub decision: String,
     #[serde(default)]
     pub asset_ids: Option<Vec<String>>,
@@ -627,14 +632,21 @@ pub struct BulkReviewAssetsResponse {
     pub decision: String,
     pub total: usize,
     pub applied: usize,
+    #[serde(default)]
+    pub caption_indexed: usize,
+    #[serde(default)]
+    pub caption_suppressed: usize,
     pub unchanged: usize,
     pub conflicts: usize,
     pub missing: usize,
+    #[serde(default)]
+    pub skipped_out_of_scope: usize,
 }
 
 /// Audited bulk asset review endpoint (`POST /api/v1/admin/assets/bulk-review`) accepting
 /// either up to 500 explicit `asset_ids` or a 64-char hex `content_sha256` (optionally scoped
 /// by `doc_id`) to approve/reject duplicate or batched screenshots cleanly.
+/// Explicit IDs bypass scope. Only SHA selection accepts a document filter or scope opt-ins.
 pub async fn bulk_review_assets(
     State(state): State<ApiState>,
     RequireAdmin(principal): RequireAdmin,
@@ -642,9 +654,26 @@ pub async fn bulk_review_assets(
     Json(request): Json<BulkReviewAssetsRequest>,
 ) -> Result<Json<BulkReviewAssetsResponse>, TriageError> {
     let decision = parse_review_decision(&request.decision)?;
+    let scope = AssetScope {
+        exclude_archived: !request.include_archived,
+        active_version_only: !request.include_inactive_versions,
+    };
+    let doc_filter = request
+        .doc_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let normalized_sha: Option<String>;
     let target_ids: Vec<String> = match (request.asset_ids, request.content_sha256.as_deref()) {
         (Some(ids), None) => {
+            if request.doc_id.is_some()
+                || request.include_archived
+                || request.include_inactive_versions
+            {
+                return Err(invalid(
+                    "doc_id, include_archived and include_inactive_versions require content_sha256",
+                ));
+            }
             normalized_sha = None;
             if ids.is_empty() || ids.len() > MAX_BULK_REVIEW_ASSETS {
                 return Err(TriageError::new(
@@ -676,15 +705,11 @@ pub async fn bulk_review_assets(
                     "content_sha256 must be a 64-character lowercase hex digest",
                 ));
             }
-            let doc_filter = request
-                .doc_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+
             normalized_sha = Some(sha.clone());
             state
                 .assets
-                .list_ids_by_sha256(&sha, doc_filter, MAX_BULK_REVIEW_ASSETS)
+                .list_ids_by_sha256(&sha, doc_filter, MAX_BULK_REVIEW_ASSETS, scope)
                 .await?
         }
         _ => {
@@ -697,53 +722,60 @@ pub async fn bulk_review_assets(
 
     let reviewed_at = Utc::now();
     let mut applied = 0usize;
+    let mut caption_indexed = 0usize;
+    let mut caption_suppressed = 0usize;
     let mut unchanged = 0usize;
     let mut conflicts = 0usize;
     let mut missing = 0usize;
     let mut applied_sample: Vec<String> = Vec::new();
     let mut loop_error: Option<TriageError> = None;
 
+    let mut skipped_out_of_scope = 0;
     for asset_id in &target_ids {
-        match state
-            .assets
-            .decide_review(asset_id, decision, principal.user_id, reviewed_at)
-            .await
-        {
-            Ok(ReviewOutcome::Applied) => {
+        let outcome = match normalized_sha.as_deref() {
+            Some(sha) => {
+                state
+                    .assets
+                    .decide_review_scoped(
+                        asset_id,
+                        sha,
+                        doc_filter,
+                        scope,
+                        decision,
+                        principal.user_id,
+                        reviewed_at,
+                    )
+                    .await
+            }
+            None => {
+                state
+                    .assets
+                    .decide_review(asset_id, decision, principal.user_id, reviewed_at)
+                    .await
+            }
+        };
+        match outcome {
+            Ok(item @ (ReviewOutcome::Applied(_) | ReviewOutcome::AppliedRejected { .. })) => {
                 applied += 1;
                 if applied_sample.len() < MAX_AUDIT_BULK_ASSET_IDS {
                     applied_sample.push(asset_id.clone());
                 }
-                if decision == ReviewDecision::Approve {
-                    if let Ok(Some(stored)) = state.assets.get(asset_id).await {
-                        if !stored.caption.trim().is_empty() {
-                            if let Ok(ver_u32) = u32::try_from(stored.doc_version) {
-                                if let Some(doc_ver) = std::num::NonZeroU32::new(ver_u32) {
-                                    if let Err(err) = state
-                                        .vector_store
-                                        .reindex_approved_asset_caption(
-                                            &stored.doc_id,
-                                            doc_ver,
-                                            &stored.asset_id,
-                                            &stored.caption,
-                                        )
-                                        .await
-                                    {
-                                        loop_error = Some(TriageError::new(
-                                            TriageErrorCode::Internal,
-                                            format!(
-                                                "failed to reindex approved asset caption: {}",
-                                                err.message
-                                            ),
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
+                if let ReviewOutcome::Applied(receipt) = item {
+                    match state
+                        .assets
+                        .reindex_if_current(&receipt, state.vector_store.as_ref())
+                        .await
+                    {
+                        Ok(CaptionPublication::Published) => caption_indexed += 1,
+                        Ok(CaptionPublication::NotPublished) => caption_suppressed += 1,
+                        Err(err) => {
+                            loop_error = Some(err);
+                            break;
                         }
                     }
                 }
             }
+            Ok(ReviewOutcome::OutOfScope) => skipped_out_of_scope += 1,
             Ok(ReviewOutcome::Unchanged) => unchanged += 1,
             Ok(ReviewOutcome::Conflict) => conflicts += 1,
             Err(err) if err.code == TriageErrorCode::AssetNotFound => missing += 1,
@@ -768,6 +800,12 @@ pub async fn bulk_review_assets(
                     Some(principal.user_id),
                     json!({
                         "bulk": true,
+                        "scope_mode": if normalized_sha.is_some() {"sha256"} else {"explicit_ids"},
+                        "include_archived": normalized_sha.is_some() && request.include_archived,
+                        "include_inactive_versions": normalized_sha.is_some() && request.include_inactive_versions,
+                        "caption_indexed_count": caption_indexed,
+                        "caption_suppressed_count": caption_suppressed,
+                        "skipped_out_of_scope_count":skipped_out_of_scope,
                         "applied_count": applied,
                         "unchanged_count": unchanged,
                         "conflict_count": conflicts,
@@ -791,8 +829,11 @@ pub async fn bulk_review_assets(
         decision: review_status_label(decision.status()).to_string(),
         total: target_ids.len(),
         applied,
+        caption_indexed,
+        caption_suppressed,
         unchanged,
         conflicts,
         missing,
+        skipped_out_of_scope,
     }))
 }

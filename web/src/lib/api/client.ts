@@ -5,9 +5,9 @@ import type {
   AdminFeedbackResponse,
   ApprovalStatus,
   ArchiveDocumentResponse,
+  AssetListParams,
   AssetListResponse,
   AssetReviewDecision,
-  AssetReviewStatus,
   AuditListResponse,
   AuditVerifyResponse,
   AutomationApprovalDto,
@@ -272,15 +272,12 @@ export const api = {
     );
   },
 
-  listAssets(params: {
-    reviewStatus?: AssetReviewStatus;
-    docId?: string;
-    limit?: number;
-    cursor?: string;
-  } = {}): Promise<AssetListResponse> {
+  listAssets(params: AssetListParams = {}): Promise<AssetListResponse> {
     return requestJson<AssetListResponse>(
       withQuery("/api/v1/admin/assets", {
         review_status: params.reviewStatus,
+        include_archived: params.includeArchived?.toString(),
+        include_inactive_versions: params.includeInactiveVersions?.toString(),
         doc_id: params.docId,
         limit: params.limit,
         cursor: params.cursor,

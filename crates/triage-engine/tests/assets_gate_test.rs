@@ -1,4 +1,9 @@
+#[path = "support/asset_review.rs"]
+mod asset_review;
+use asset_review::Captions;
+use serde_json::json;
 use std::sync::Arc;
+use triage_engine::AssetRepository;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -29,6 +34,7 @@ const DOC_ID: &str = "ebis-doc-assets";
 
 struct Harness {
     app: axum::Router,
+    captions: Arc<Captions>,
     audit: Arc<InMemoryAuditSink>,
     documents: Arc<InMemoryDocumentRepository>,
     assets: Arc<InMemoryAssetRepository>,
@@ -190,7 +196,7 @@ async fn harness() -> Harness {
         b"reserved",
     );
 
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
     let approved_id = format!("{DOC_ID}:v2:img0");
     let pending_id = format!("{DOC_ID}:v2:img1");
     let rejected_id = format!("{DOC_ID}:v2:img2");
@@ -222,16 +228,14 @@ async fn harness() -> Harness {
     )
     .await;
 
+    let captions = Arc::new(Captions::default());
     let state = ApiState::new(auth, assets_root.path().to_path_buf())
         .with_dependencies(
             documents.clone(),
             assets.clone(),
             Arc::new(InMemoryGapRepository::new()),
         )
-        .with_retrieval(
-            Arc::new(StaticRetriever::default()),
-            Arc::new(triage_engine::api::state::NoopVectorStore),
-        );
+        .with_retrieval(Arc::new(StaticRetriever::default()), captions.clone());
     let (admin_token, _) = jwt
         .issue_access_token(&admin, Uuid::new_v4(), Utc::now())
         .expect("admin token");
@@ -240,6 +244,7 @@ async fn harness() -> Harness {
         .expect("engineer token");
     Harness {
         app: triage_engine::api::router(state),
+        captions,
         audit,
         documents,
         assets,
@@ -649,6 +654,7 @@ async fn reject_decision_is_audited_once_and_unknown_fields_are_rejected() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&bytes)["review_status"], "rejected");
+    assert_eq!(json_body(&bytes)["caption_indexed"], false);
     let rejected = |kinds: Vec<AuditEventKind>| {
         kinds
             .into_iter()
@@ -771,6 +777,8 @@ async fn review_endpoint_is_idempotent_and_reports_conflicts() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&bytes)["review_status"], "approved");
+    assert_eq!(json_body(&bytes)["caption_indexed"], true);
+    assert_eq!(*harness.captions.writes.lock().await, ["konfigurasi"]);
     assert!(
         harness
             .audit
@@ -789,6 +797,8 @@ async fn review_endpoint_is_idempotent_and_reports_conflicts() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&bytes)["review_status"], "approved");
+    assert_eq!(json_body(&bytes)["caption_indexed"], false);
+    assert_eq!(harness.captions.writes.lock().await.len(), 1);
 
     // A conflicting decision is refused.
     let (status, _, bytes) = send(
@@ -934,4 +944,363 @@ async fn asset_denial_audit_uses_validated_request_id_for_oversized_or_spaced_as
         assert!(!req_id.is_empty() && req_id.len() <= 128);
         assert!(!req_id.chars().any(char::is_whitespace));
     }
+}
+
+async fn queue() -> Harness {
+    let h = harness().await;
+    let mut archived = promotion(vec!["user_kantor".into()]);
+    archived.doc_id = "archived".into();
+    h.documents
+        .promote_version(&archived)
+        .await
+        .expect("promote");
+    h.documents
+        .archive("archived", Utc::now())
+        .await
+        .expect("archive");
+    let pending = h.assets.get(&h.pending_id).await.unwrap().unwrap();
+    for (id, doc, version) in [
+        ("old", DOC_ID, 1),
+        ("archive", "archived", 2),
+        ("both", "archived", 1),
+        ("orphan", "missing", 2),
+    ] {
+        h.assets
+            .seed(AssetRecord {
+                asset_id: id.into(),
+                doc_id: doc.into(),
+                doc_version: version,
+                reviewed_at: None,
+                reviewed_by: None,
+                ..pending.clone()
+            })
+            .await;
+    }
+    h
+}
+
+async fn admin_assets(h: &Harness, query: &str) -> Value {
+    let (status, _, bytes) = send(
+        &h.app,
+        "GET",
+        &format!("/api/v1/admin/assets?{query}"),
+        &h.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    json_body(&bytes)
+}
+
+const BULK: &str = "/api/v1/admin/assets/bulk-review";
+async fn bulk(h: &Harness, body: Value) -> Value {
+    let (status, _, bytes) = send(&h.app, "POST", BULK, &h.admin_token, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", json_body(&bytes));
+    json_body(&bytes)
+}
+
+#[tokio::test]
+async fn admin_asset_list_four_flag_combinations_and_hidden_version_not_marked_archived() {
+    let h = queue().await;
+    for archived in [false, true] {
+        for inactive in [false, true] {
+            let page = admin_assets(&h,&format!("review_status=pending_review&include_archived={archived}&include_inactive_versions={inactive}")).await;
+            let rows = page["items"].as_array().unwrap();
+            let count = (1 + usize::from(archived)) * (1 + usize::from(inactive));
+            assert_eq!(rows.len(), count);
+            assert_eq!(page["total_matching"], count);
+            for (id, is_archive, active) in [
+                (h.pending_id.as_str(), false, true),
+                ("old", false, false),
+                ("archive", true, true),
+                ("both", true, false),
+            ] {
+                let found = rows.iter().find(|row| row["asset_id"] == id);
+                assert_eq!(
+                    found.is_some(),
+                    (archived || !is_archive) && (inactive || active)
+                );
+                if let Some(row) = found {
+                    assert_eq!(row["doc_is_archived"], is_archive);
+                    assert_eq!(row["is_active_version"], active);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn admin_asset_list_rejects_unknown_fields_enforces_admin_role_and_preserves_user_gate() {
+    let h = queue().await;
+    for (method, path, body, token, expected) in [
+        (
+            "GET",
+            "/api/v1/admin/assets?unknown=true",
+            None,
+            &h.admin_token,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "GET",
+            "/api/v1/admin/assets?include_archived=true",
+            None,
+            &h.engineer_token,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            BULK,
+            Some(json!({"decision":"approved","asset_ids":["old"]})),
+            &h.engineer_token,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            BULK,
+            Some(json!({"decision":"approved","asset_ids":["old"],"typo":true})),
+            &h.admin_token,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(send(&h.app, method, path, token, body).await.0, expected);
+    }
+    let result = bulk(
+        &h,
+        json!({"decision":"approved","asset_ids":["old","archive"]}),
+    )
+    .await;
+    assert_eq!(result["applied"], 2);
+    for id in ["old", "archive", h.pending_id.as_str()] {
+        assert_eq!(
+            send(
+                &h.app,
+                "GET",
+                &format!("/api/v1/assets/{id}"),
+                &h.engineer_token,
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(h
+        .assets
+        .approved_ids(DOC_ID, 1, &["user_kantor".into()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(h
+        .assets
+        .approved_ids("archived", 2, &["user_kantor".into()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(h
+        .assets
+        .approved_ids(DOC_ID, 2, &["other".into()])
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn bulk_review_preserves_repository_error_before_first_mutation() {
+    let h = harness().await;
+    // A malformed document key causes a real registry error, not a missing asset.
+    let pending = h.assets.get(&h.pending_id).await.unwrap().unwrap();
+    h.assets
+        .seed(AssetRecord {
+            asset_id: "invalid-doc".into(),
+            doc_id: " ".into(),
+            ..pending.clone()
+        })
+        .await;
+    let body = json!({"decision":"approved","asset_ids":["invalid-doc",h.pending_id]});
+    let (status, _, bytes) = send(&h.app, "POST", BULK, &h.admin_token, Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(&bytes)["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(h.assets.get(&h.pending_id).await.unwrap(), Some(pending));
+    assert_eq!(h.audit.count().await, 0);
+    assert!(h.captions.writes.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn archived_asset_approval_reports_no_caption_publication() {
+    let h = queue().await;
+    let page = admin_assets(&h, "review_status=pending_review&include_archived=true").await;
+    assert!(page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["asset_id"] == "archive" && row["doc_is_archived"] == true));
+    let (status, _, bytes) = send(
+        &h.app,
+        "POST",
+        "/api/v1/admin/assets/archive/review",
+        &h.admin_token,
+        Some(json!({"decision":"approved"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&bytes)["review_status"], "approved");
+    assert_eq!(json_body(&bytes)["caption_indexed"], false);
+    assert!(h.captions.writes.lock().await.is_empty());
+    assert!(h.audit.contains_kind(AuditEventKind::AssetApproved).await);
+}
+
+#[tokio::test]
+async fn approval_publication_requires_the_same_review_and_document_revision() {
+    use triage_engine::api::state::NoopVectorStore;
+    use triage_engine::db::repositories::assets::CaptionPublication;
+    use triage_engine::{ReviewDecision, ReviewOutcome};
+
+    let h = harness().await;
+    let approved_at = Utc::now();
+    let outcome = h
+        .assets
+        .decide_review(
+            &h.pending_id,
+            ReviewDecision::Approve,
+            Uuid::new_v4(),
+            approved_at,
+        )
+        .await
+        .unwrap();
+    let ReviewOutcome::Applied(receipt) = outcome else {
+        panic!("expected approval receipt");
+    };
+    assert_eq!(receipt.reviewed_at, approved_at);
+    assert_eq!(receipt.doc_id, DOC_ID);
+    assert_eq!(receipt.doc_version, 2);
+    assert_eq!(receipt.content_sha256, sha256_bytes(b"pending-png"));
+    assert_eq!(receipt.approved_caption, "konfigurasi");
+    let empty = h
+        .assets
+        .reindex_if_current(&receipt, &NoopVectorStore)
+        .await
+        .unwrap();
+    assert_eq!(empty, CaptionPublication::NotPublished);
+    let mut wrong_time = receipt.clone();
+    wrong_time.reviewed_at += chrono::Duration::seconds(1);
+    let mut wrong_reviewer = receipt.clone();
+    wrong_reviewer.reviewed_by = Uuid::new_v4();
+    let mut wrong_doc = receipt.clone();
+    wrong_doc.doc_id = "different".into();
+    for stale in [wrong_time, wrong_reviewer, wrong_doc] {
+        let publication = h
+            .assets
+            .reindex_if_current(&stale, h.captions.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(publication, CaptionPublication::NotPublished);
+    }
+    let mut next = promotion(vec!["user_kantor".into()]);
+    next.updated_at = approved_at + chrono::Duration::seconds(1);
+    h.documents.promote_version(&next).await.unwrap();
+    h.assets
+        .reindex_if_current(&receipt, h.captions.as_ref())
+        .await
+        .unwrap();
+    assert!(h.captions.writes.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn admin_asset_list_pagination_and_exact_total_matching() {
+    let h = queue().await;
+    let filter = "review_status=pending_review&include_inactive_versions=true&limit=1";
+    let first = admin_assets(&h, filter).await;
+    let second = admin_assets(
+        &h,
+        &format!("{filter}&cursor={}", first["next_cursor"].as_str().unwrap()),
+    )
+    .await;
+    assert_ne!(
+        first["items"][0]["asset_id"],
+        second["items"][0]["asset_id"]
+    );
+    assert!(second["next_cursor"].is_null());
+    let end = triage_engine::PageCursor::new(
+        Utc::now(),
+        second["items"][0]["asset_id"].as_str().unwrap(),
+    )
+    .encode();
+    let empty = admin_assets(&h, &format!("{filter}&cursor={end}")).await;
+    assert_eq!(empty["items"], json!([]));
+    for page in [first, second, empty] {
+        assert_eq!(page["total_matching"], 2);
+    }
+    assert_eq!(h.assets.count(&Default::default()).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn bulk_review_by_sha256_excludes_archived_and_inactive_and_audits_opt_in_and_noop() {
+    let h = queue().await;
+    let mut body = json!({"decision":"approved","content_sha256":sha256_bytes(b"pending-png")});
+    let default = bulk(&h, body.clone()).await;
+    assert_eq!(default["total"], 1);
+    assert_eq!(default["applied"], 1);
+    assert_eq!(default["caption_indexed"], 1);
+    assert_eq!(default["caption_suppressed"], 0);
+    assert_eq!(default["skipped_out_of_scope"], 0);
+    let replay = bulk(&h, body.clone()).await;
+    assert_eq!(replay["applied"], 0);
+    assert_eq!(replay["caption_indexed"], 0);
+    assert_eq!(replay["caption_suppressed"], 0);
+    assert_eq!(h.audit.count().await, 1);
+    body["include_archived"] = json!(true);
+    body["include_inactive_versions"] = json!(true);
+    let opted_in = bulk(&h, body).await;
+    assert_eq!(opted_in["applied"], 3);
+    assert_eq!(opted_in["caption_indexed"], 0);
+    assert_eq!(opted_in["caption_suppressed"], 3);
+    let events = h.audit.events().await;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].detail["caption_indexed_count"], 1);
+    assert_eq!(events[1].detail["caption_suppressed_count"], 3);
+    for (event, opt_in) in events.iter().zip([false, true]) {
+        assert_eq!(event.kind, AuditEventKind::AssetApproved);
+        assert_eq!(event.detail["bulk"], true);
+        assert_eq!(event.detail["scope_mode"], "sha256");
+        assert_eq!(event.detail["include_archived"], opt_in);
+        assert_eq!(event.detail["include_inactive_versions"], opt_in);
+        assert_eq!(event.detail["skipped_out_of_scope_count"], 0);
+    }
+    assert_eq!(*h.captions.writes.lock().await, ["konfigurasi"]);
+}
+
+#[tokio::test]
+async fn bulk_review_explicit_ids_bypasses_scope_by_design_and_skips_reindex_on_reject() {
+    let h = queue().await;
+    for mut body in [
+        json!({"doc_id":"another-document"}),
+        json!({"doc_id":" "}),
+        json!({"include_archived":true}),
+        json!({"include_inactive_versions":true}),
+    ] {
+        body["asset_ids"] = json!([h.pending_id]);
+        body["decision"] = json!("approved");
+        let (status, _, bytes) = send(&h.app, "POST", BULK, &h.admin_token, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(&bytes)["error"]["code"], "INVALID_ARGUMENT");
+    }
+    assert_eq!(h.audit.count().await, 0);
+    let body =
+        json!({"asset_ids":["old","archive","both",h.pending_id,"missing"],"decision":"rejected"});
+    let result = bulk(&h, body.clone()).await;
+    assert_eq!(result["applied"], 4);
+    assert_eq!(result["caption_indexed"], 0);
+    assert_eq!(result["caption_suppressed"], 0);
+    assert_eq!(result["missing"], 1);
+    assert_eq!(result["skipped_out_of_scope"], 0);
+    assert_eq!(bulk(&h, body).await["unchanged"], 4);
+    let approval = json!({"asset_ids":[h.pending_id],"decision":"approved"});
+    assert_eq!(bulk(&h, approval).await["conflicts"], 1);
+    let events = h.audit.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, AuditEventKind::AssetRejected);
+    assert_eq!(events[0].detail["scope_mode"], "explicit_ids");
+    assert_eq!(events[0].detail["include_archived"], false);
+    assert_eq!(events[0].detail["include_inactive_versions"], false);
+    assert!(h.captions.writes.lock().await.is_empty());
 }

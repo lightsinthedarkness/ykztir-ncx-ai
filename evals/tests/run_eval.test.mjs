@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -169,7 +170,7 @@ test("mock sehat: seluruh metrik bersih (bukan hardcode yang menyembunyikan bug)
   assert.ok(sopQa.every((entry) => entry.metrics.recall_at_5 === 1));
 });
 
-test("runFromRaw menilai ulang keluaran mentah dan menulis latest.json", async () => {
+test("runFromRaw menolak satu kasus tanpa digest dan tidak menulis laporan", async () => {
   const dir = mkdtempSync(join(tmpdir(), "f5-raw-"));
   const rawPath = join(dir, "live-raw.json");
   const outPath = join(dir, "latest.json");
@@ -191,11 +192,33 @@ test("runFromRaw menilai ulang keluaran mentah dan menulis latest.json", async (
   );
   const judge = { model: "stub", grade: async () => ({ faithful: true, reason: "ok" }) };
   const run = await runFromRaw({ rawPath, outPath, casesPath: CASES, judge });
+  assert.equal(run.status, 1);
+  assert.equal(existsSync(outPath), false);
+  assert.equal(existsSync(join(dir, "latest.md")), false);
+});
+
+test("runFromRaw menilai ulang seluruh ID kanonis dengan digest byte cases.yaml dan judge", async () => {
+  const outPath = freshOut();
+  const rawPath = join(dirname(outPath), "live-raw.json");
+  const bytes = readFileSync(CASES);
+  const raw = {
+    cases_manifest_sha256: createHash("sha256").update(bytes).digest("hex"),
+    results: parse(bytes.toString()).map(({ id }) => ({
+      vars: { case_id: id },
+      response: { output: "jawaban", metadata: { turns: [metaTurn({ tokens: "jawaban" })] } }
+    }))
+  };
+  writeFileSync(rawPath, JSON.stringify(raw));
+  const judge = { model: "stub", grade: async () => ({ faithful: true, reason: "ok" }) };
+  const run = await runFromRaw({ rawPath, outPath, casesPath: CASES, judge });
   assert.equal(run.status, 0);
   const written = JSON.parse(readFileSync(outPath, "utf8"));
+  assert.equal(written.cases.length, 90);
+  assert.ok(existsSync(join(dirname(outPath), "latest.md")));
   assert.equal(written.mode, "live");
   assert.equal(written.judge.present, true);
-  assert.equal(written.cases[0].metrics.faithfulness, 1);
+  assert.equal(written.cases.find((c) => c.case_id === "NCX-SOP-004").metrics.faithfulness, 1);
+  assert.equal(written.provenance.original_cases_manifest_sha256, raw.cases_manifest_sha256);
 });
 
 test("normalizeLive tidak memanggil judge untuk kasus yang gagal transport", async () => {

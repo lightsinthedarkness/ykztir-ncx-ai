@@ -125,10 +125,11 @@ async fn harness(dist: PathBuf) -> Harness {
         .await
         .expect("seed audit record");
 
+    let documents = Arc::new(InMemoryDocumentRepository::new());
     let state = ApiState::new(app_state, std::env::temp_dir())
         .with_dependencies(
-            Arc::new(InMemoryDocumentRepository::new()),
-            Arc::new(InMemoryAssetRepository::new()),
+            documents.clone(),
+            Arc::new(InMemoryAssetRepository::with_documents(documents)),
             Arc::new(InMemoryGapRepository::new()),
         )
         .with_sessions(Arc::new(InMemorySessionRepository::new()))

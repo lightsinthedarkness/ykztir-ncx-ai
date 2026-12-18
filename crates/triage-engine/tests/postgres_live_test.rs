@@ -376,13 +376,13 @@ async fn asset_review_state_survives_only_identical_reingest() {
         .expect("upsert asset");
 
     let reviewer = seeded_user(&database).await;
-    assert_eq!(
+    assert!(matches!(
         assets
             .decide_review(&asset_id, ReviewDecision::Approve, reviewer, Utc::now())
             .await
             .expect("approve"),
-        ReviewOutcome::Applied
-    );
+        ReviewOutcome::Applied(_)
+    ));
     assert_eq!(
         assets
             .approved_ids(&doc_id, 1, &["user_kantor".to_string()])
@@ -635,6 +635,7 @@ async fn asset_and_document_pagination_walk_every_row_once() {
                 &triage_engine::AssetFilter {
                     review_status: Some(AssetReviewStatus::PendingReview),
                     doc_id: Some(doc_ids[0].clone()),
+                    ..Default::default()
                 },
                 2,
                 asset_cursor.clone(),
@@ -2334,4 +2335,987 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
         .await
         .expect("list workflows");
     assert!(wfs.items.iter().any(|w| w.workflow_id == wf_id));
+}
+
+#[path = "support/asset_review.rs"]
+mod asset_review;
+
+mod asset_queue {
+    use super::*;
+    use asset_review::Captions;
+    use axum::{
+        extract::{Path, State},
+        Json,
+    };
+    use sqlx::{postgres::PgPoolOptions, PgPool};
+    use tokio::{
+        sync::Barrier,
+        time::{timeout, Duration as Wait},
+    };
+    use triage_engine::{
+        api::{
+            handlers::admin::{bulk_review_assets, review_asset, BulkReviewAssetsResponse},
+            models::ReviewAssetRequest,
+            ApiState,
+        },
+        db::{repositories::assets::AssetScope, InMemoryUserRepository},
+        AppState, AssetFilter, AssetGate, InMemoryAuditSink, JwtConfig, JwtSigner, LocalAssetGate,
+        PageCursor, Principal, RateLimitConfig, RateLimiter, RequireAdmin, Role, StaticRetriever,
+    };
+
+    struct Queue {
+        pool: PgPool,
+        state: ApiState,
+        actor: Principal,
+        row: AssetUpsert,
+        audit: Arc<InMemoryAuditSink>,
+        captions: Arc<Captions>,
+        root: tempfile::TempDir,
+    }
+    fn promotion(id: &str, version: i32) -> DocumentPromotion {
+        DocumentPromotion {
+            doc_id: id.into(),
+            source_filename: "fixture.docx".into(),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            role_acl: vec!["user_kantor".into()],
+            new_version: version,
+            allow_rollback: false,
+            valid_from: Utc::now(),
+            chunk_count: 1,
+            updated_at: Utc::now(),
+        }
+    }
+    impl Queue {
+        async fn new() -> Option<Self> {
+            let db = database().await?;
+            let pool = PgPoolOptions::new()
+                .max_connections(6)
+                .connect_with((*db.pool().connect_options()).clone())
+                .await
+                .unwrap();
+            let actor = Principal::new(
+                seeded_user(&db).await,
+                "fixture",
+                Role::AdminSop,
+                Uuid::new_v4(),
+            );
+            let audit = Arc::new(InMemoryAuditSink::new());
+            let auth = AppState::new(
+                Arc::new(
+                    JwtSigner::new(JwtConfig {
+                        secret: Uuid::new_v4().to_string().repeat(2),
+                        issuer: "fixture".into(),
+                        audience: "fixture".into(),
+                        access_token_ttl_secs: 900,
+                    })
+                    .unwrap(),
+                ),
+                Arc::new(InMemoryUserRepository::new(vec![])),
+                Arc::new(RateLimiter::new()),
+                RateLimitConfig::default(),
+                audit.clone(),
+            );
+            let root = tempfile::tempdir().unwrap();
+            let captions = Arc::new(Captions::default());
+            let state = ApiState::new(auth, root.path().into())
+                .with_dependencies(
+                    Arc::new(SqlxDocumentRepository::new(pool.clone())),
+                    Arc::new(SqlxAssetRepository::new(pool.clone())),
+                    Arc::new(SqlxGapRepository::new(pool.clone())),
+                )
+                .with_retrieval(Arc::new(StaticRetriever::default()), captions.clone());
+            let id = format!("queue-{}", Uuid::new_v4().simple());
+            state
+                .documents
+                .promote_version(&promotion(&id, 1))
+                .await
+                .unwrap();
+            let row = AssetUpsert {
+                asset_id: format!("{id}:v1:img0"),
+                doc_id: id.clone(),
+                doc_version: 1,
+                storage_uri: format!("local://{id}/v1/step.png"),
+                mime_type: "image/png".into(),
+                content_sha256: sop_core::sha256_bytes(id.as_bytes()),
+                caption: "caption A".into(),
+                section_heading: "Diagram".into(),
+                section_path: vec!["Diagram".into()],
+            };
+            state
+                .assets
+                .upsert_many(std::slice::from_ref(&row))
+                .await
+                .unwrap();
+            Some(Self {
+                pool,
+                state,
+                actor,
+                row,
+                audit,
+                captions,
+                root,
+            })
+        }
+        fn replacement(&self) -> AssetUpsert {
+            AssetUpsert {
+                content_sha256: sha(0xbb),
+                caption: "caption B".into(),
+                ..self.row.clone()
+            }
+        }
+        async fn bulk(&self, archived: bool) -> BulkReviewAssetsResponse {
+            let body = json!({"decision":"approved","content_sha256":self.row.content_sha256,"include_archived":archived});
+            bulk_review_assets(
+                State(self.state.clone()),
+                RequireAdmin(self.actor.clone()),
+                Default::default(),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+            .await
+            .unwrap()
+            .0
+        }
+        async fn approve(&self, bulk: bool) {
+            if bulk {
+                assert_eq!(self.bulk(false).await.applied, 1);
+            } else {
+                let _ = review_asset(
+                    State(self.state.clone()),
+                    RequireAdmin(self.actor.clone()),
+                    Default::default(),
+                    Path(self.row.asset_id.clone()),
+                    Json(ReviewAssetRequest {
+                        decision: "approved".into(),
+                        note: None,
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        async fn pending(&self) {
+            let row = self
+                .state
+                .assets
+                .get(&self.row.asset_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.review_status, AssetReviewStatus::PendingReview);
+            assert!(row.reviewed_at.is_none() && row.reviewed_by.is_none());
+        }
+        async fn skipped(&self, r: BulkReviewAssetsResponse) {
+            assert_eq!((r.total, r.applied, r.skipped_out_of_scope), (1, 0, 1));
+            self.pending().await;
+            assert!(self.captions.writes.lock().await.is_empty());
+            assert_eq!(self.audit.count().await, 0);
+        }
+    }
+
+    // Observe an actual wait edge instead of assuming a task is blocked after a sleep.
+    async fn blocked_by(pool: &PgPool, pid: i32) -> i32 {
+        timeout(Wait::from_secs(10), async {
+            loop {
+                if let Some(waiter) = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(pid)
+                .fetch_optional(pool)
+                .await
+                .unwrap()
+                {
+                    return waiter;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("no conflicting lock observed")
+    }
+
+    #[tokio::test]
+    async fn pg_asset_list_with_count_uses_single_repeatable_read_snapshot_including_empty_page() {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let reader = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*q.pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let mut writer = q.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(i64::from(pid))
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        // Only this reader sees the temporary view. Freeze its first statement after snapshot acquisition.
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TEMP VIEW sop_assets AS SELECT a.* FROM public.sop_assets a
+        CROSS JOIN (SELECT pg_advisory_xact_lock({pid}::bigint)) barrier
+        WHERE current_setting('transaction_isolation')='repeatable read' AND current_setting('transaction_read_only')='on'")))
+        .execute(&reader).await.unwrap();
+        let repo = SqlxAssetRepository::new(reader);
+        let filter = AssetFilter {
+            doc_id: Some(q.row.doc_id.clone()),
+            ..Default::default()
+        };
+        let (page, ()) = tokio::join!(repo.list_with_count(&filter, 1, None), async {
+            blocked_by(&q.pool, pid).await;
+            sqlx::query("UPDATE sop_documents SET is_archived=true WHERE doc_id=$1")
+                .bind(&q.row.doc_id)
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            writer.commit().await.unwrap();
+        });
+        let page = page.unwrap();
+        assert_eq!((page.items.len(), page.total_matching), (1, 1));
+        assert!(page.next_cursor.is_none());
+        assert_eq!(q.state.assets.count(&filter).await.unwrap(), 0);
+        let filter = AssetFilter {
+            exclude_archived: false,
+            ..filter
+        };
+        let end = q
+            .state
+            .assets
+            .list_with_count(
+                &filter,
+                1,
+                Some(PageCursor::new(Utc::now(), &q.row.asset_id)),
+            )
+            .await
+            .unwrap();
+        assert!(end.items.is_empty() && end.next_cursor.is_none());
+        assert_eq!(end.total_matching, 1);
+    }
+
+    #[tokio::test]
+    async fn pg_bulk_review_list_ids_by_sha256_excludes_archived_and_inactive() {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let ids = |scope| {
+            q.state.assets.list_ids_by_sha256(
+                &q.row.content_sha256,
+                Some(&q.row.doc_id),
+                500,
+                scope,
+            )
+        };
+        assert_eq!(
+            ids(AssetScope::default()).await.unwrap(),
+            std::slice::from_ref(&q.row.asset_id)
+        );
+        q.state
+            .documents
+            .promote_version(&promotion(&q.row.doc_id, 2))
+            .await
+            .unwrap();
+        assert!(ids(AssetScope::default()).await.unwrap().is_empty());
+        let inactive = AssetScope {
+            active_version_only: false,
+            ..Default::default()
+        };
+        assert_eq!(ids(inactive).await.unwrap().len(), 1);
+        q.state
+            .documents
+            .archive(&q.row.doc_id, Utc::now())
+            .await
+            .unwrap();
+        assert!(ids(inactive).await.unwrap().is_empty());
+        assert_eq!(
+            ids(AssetScope {
+                exclude_archived: false,
+                ..inactive
+            })
+            .await
+            .unwrap()
+            .len(),
+            1
+        );
+        let decide = |digest: &'static str| {
+            q.state.assets.decide_review_scoped(
+                &q.row.asset_id,
+                digest,
+                None,
+                AssetScope {
+                    exclude_archived: false,
+                    ..inactive
+                },
+                ReviewDecision::Approve,
+                q.actor.user_id,
+                Utc::now(),
+            )
+        };
+        assert_eq!(decide("wrong").await.unwrap(), ReviewOutcome::OutOfScope);
+        q.pending().await;
+    }
+
+    async fn writer_first(archive: bool, opt_in: bool) {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let mut writer = q.pool.begin().await.unwrap();
+        let pid:i32=sqlx::query_scalar("UPDATE sop_documents SET is_archived=$2, active_version=CASE WHEN $2 THEN 1 ELSE 2 END,
+        latest_ingested_version=CASE WHEN $2 THEN 1 ELSE 2 END,revision_seq=revision_seq+1,updated_at=now()
+        WHERE doc_id=$1 RETURNING pg_backend_pid()").bind(&q.row.doc_id).bind(archive).fetch_one(&mut *writer).await.unwrap();
+        let (r, ()) = tokio::join!(q.bulk(opt_in), async {
+            blocked_by(&q.pool, pid).await;
+            writer.commit().await.unwrap();
+        });
+        if opt_in {
+            assert_eq!((r.applied, r.skipped_out_of_scope), (1, 0));
+            assert_eq!((r.caption_indexed, r.caption_suppressed), (0, 1));
+            assert_eq!(
+                q.state
+                    .assets
+                    .get(&q.row.asset_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .review_status,
+                AssetReviewStatus::Approved
+            );
+            assert_eq!(q.audit.count().await, 1);
+            assert!(q.captions.writes.lock().await.is_empty());
+        } else {
+            q.skipped(r).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_bulk_review_sha256_race_concurrent_archive_skips_mutation_and_reindex() {
+        writer_first(true, false).await;
+    }
+    #[tokio::test]
+    async fn pg_bulk_review_sha256_race_concurrent_v2_promotion_skips_v1_mutation_and_reindex() {
+        writer_first(false, false).await;
+    }
+    #[tokio::test]
+    async fn pg_bulk_review_archive_only_change_remains_eligible_with_opt_in() {
+        writer_first(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn pg_rejection_returns_persisted_review_timestamp() {
+        let Some(q) = Queue::new().await else {
+            return;
+        };
+        let requested = chrono::DateTime::from_timestamp(1_800_000_000, 123_456_789).unwrap();
+        let id = &q.row.asset_id;
+        let outcome = q
+            .state
+            .assets
+            .decide_review(id, ReviewDecision::Reject, q.actor.user_id, requested)
+            .await
+            .unwrap();
+        let stored = q.state.assets.get(id).await.unwrap().unwrap();
+        let reviewed_at = stored.reviewed_at.unwrap();
+        assert_ne!(requested, reviewed_at);
+        assert_eq!(outcome, ReviewOutcome::AppliedRejected { reviewed_at });
+    }
+
+    #[tokio::test]
+    async fn pg_bulk_review_sha256_race_reviewer_lock_blocks_writer_until_commit_and_join_recheck()
+    {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let mut gate = q.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM sop_assets WHERE asset_id=$1 FOR UPDATE",
+        )
+        .bind(&q.row.asset_id)
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+        let (r, ()) = tokio::join!(q.bulk(false), async {
+            let reviewer = blocked_by(&q.pool, pid).await;
+            let (archived, ()) = tokio::join!(
+                q.state.documents.archive(&q.row.doc_id, Utc::now()),
+                async {
+                    blocked_by(&q.pool, reviewer).await;
+                    gate.commit().await.unwrap();
+                }
+            );
+            assert!(archived.unwrap());
+        });
+        assert_eq!((r.applied, r.skipped_out_of_scope), (1, 0));
+        assert_eq!(
+            q.state
+                .assets
+                .get(&q.row.asset_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .review_status,
+            AssetReviewStatus::Approved
+        );
+
+        // Move a second asset between discovery and locking without a request doc filter.
+        let other = Queue::new().await.unwrap();
+        let mut mover = other.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM sop_documents WHERE doc_id=$1 FOR UPDATE",
+        )
+        .bind(&other.row.doc_id)
+        .fetch_one(&mut *mover)
+        .await
+        .unwrap();
+        let destination = format!("other-{}", Uuid::new_v4().simple());
+        other
+            .state
+            .documents
+            .promote_version(&promotion(&destination, 1))
+            .await
+            .unwrap();
+        let (r, ()) = tokio::join!(other.bulk(false), async {
+            blocked_by(&other.pool, pid).await;
+            sqlx::query("UPDATE sop_assets SET doc_id=$2 WHERE asset_id=$1")
+                .bind(&other.row.asset_id)
+                .bind(&destination)
+                .execute(&mut *mover)
+                .await
+                .unwrap();
+            mover.commit().await.unwrap();
+        });
+        other.skipped(r).await;
+    }
+
+    #[tokio::test]
+    async fn pg_approval_post_commit_upsert_barrier_suppresses_stale_reindex_and_never_indexes_new_caption(
+    ) {
+        for bulk in [false, true] {
+            let Some(mut q) = Queue::new().await else {
+                eprintln!("{SKIP}");
+                return;
+            };
+            let barrier = Arc::new(Barrier::new(2));
+            let hook = barrier.clone();
+            let id = q.row.asset_id.clone();
+            // Pause the very first checkout after the approval commits, before receipt validation.
+            let reader = PgPoolOptions::new()
+                .max_connections(1)
+                .before_acquire(move |conn, _| {
+                    let hook = hook.clone();
+                    let id = id.clone();
+                    Box::pin(async move {
+                        if sqlx::query_scalar::<_, bool>(
+                            "SELECT review_status='approved' FROM sop_assets WHERE asset_id=$1",
+                        )
+                        .bind(id)
+                        .fetch_one(conn)
+                        .await?
+                        {
+                            hook.wait().await;
+                            hook.wait().await;
+                        }
+                        Ok(true)
+                    })
+                })
+                .connect_with((*q.pool.connect_options()).clone())
+                .await
+                .unwrap();
+            q.state.assets = Arc::new(SqlxAssetRepository::new(reader));
+            timeout(Wait::from_secs(10), async {
+                tokio::join!(q.approve(bulk), async {
+                    barrier.wait().await;
+                    SqlxAssetRepository::new(q.pool.clone())
+                        .upsert_many(&[q.replacement()])
+                        .await
+                        .unwrap();
+                    barrier.wait().await;
+                });
+            })
+            .await
+            .expect("approval/check barrier");
+            q.pending().await;
+            assert!(q.captions.writes.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_verified_approval_blocks_replacement_until_caption_publication_single_and_bulk() {
+        for bulk in [false, true] {
+            let Some(mut q) = Queue::new().await else {
+                eprintln!("{SKIP}");
+                return;
+            };
+            let barrier = Arc::new(Barrier::new(2));
+            q.captions = Arc::new(Captions {
+                before_write: Some(barrier.clone()),
+                ..Default::default()
+            });
+            q.state.vector_store = q.captions.clone();
+            let reader = PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with((*q.pool.connect_options()).clone())
+                .await
+                .unwrap();
+            let reviewer: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&reader)
+                .await
+                .unwrap();
+            q.state.assets = Arc::new(SqlxAssetRepository::new(reader));
+            timeout(Wait::from_secs(15), async {
+                tokio::join!(q.approve(bulk), async {
+                    barrier.wait().await;
+                    let writer = SqlxAssetRepository::new(q.pool.clone());
+                    let replacement = [q.replacement()];
+                    let (written, ()) = tokio::join!(writer.upsert_many(&replacement), async {
+                        blocked_by(&q.pool, reviewer).await;
+                        assert!(q.captions.writes.lock().await.is_empty());
+                        barrier.wait().await;
+                    });
+                    assert_eq!(written.unwrap(), 1);
+                });
+            })
+            .await
+            .expect("verification/publication barrier");
+            q.pending().await;
+            assert_eq!(*q.captions.writes.lock().await, ["caption A"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_user_asset_serving_gate_unchanged_across_archive_and_version_promotion() {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let root = q.root.path().join(&q.row.doc_id).join("v1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("step.png"), q.row.doc_id.as_bytes()).unwrap();
+        let gate = LocalAssetGate::new(
+            q.state.assets.clone(),
+            q.state.documents.clone(),
+            q.root.path().into(),
+        );
+        let user = Principal::new(Uuid::new_v4(), "fixture", Role::UserKantor, Uuid::new_v4());
+        let check = async |visible: bool| {
+            let response = gate.authorize_user(&user, &q.row.asset_id).await;
+            if visible {
+                assert_eq!(response.unwrap().bytes, q.row.doc_id.as_bytes());
+            } else {
+                assert_eq!(response.err().unwrap().code, TriageErrorCode::AssetNotFound);
+            }
+            let ids = q
+                .state
+                .assets
+                .approved_ids(&q.row.doc_id, 1, &["user_kantor".into()])
+                .await
+                .unwrap();
+            assert_eq!(ids.len(), usize::from(visible));
+        };
+        check(false).await;
+        q.approve(false).await;
+        check(true).await;
+        q.state
+            .documents
+            .archive(&q.row.doc_id, Utc::now())
+            .await
+            .unwrap();
+        check(false).await;
+        q.state
+            .documents
+            .promote_version(&promotion(&q.row.doc_id, 1))
+            .await
+            .unwrap();
+        check(true).await;
+        q.state
+            .documents
+            .promote_version(&promotion(&q.row.doc_id, 2))
+            .await
+            .unwrap();
+        check(false).await;
+    }
+}
+
+mod t10_reconcile {
+    use super::{database, Uuid, SKIP};
+    use sqlx::{postgres::PgPoolOptions, AssertSqlSafe, ConnectOptions, PgPool};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::{Command, Output},
+    };
+
+    const SCRIPT: &str = "reconcile-t10-assets.sh";
+    const SQL: &str = "reconcile-t10-assets.sql";
+    const PPTX: &str = "general-overview1-new-crm-2-pptx-e5205a";
+    const IMG9: &str = "wibs-wibs-sop-suspend-aps-010818-pdf-7c80a5:v1:img9";
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    struct Fixture {
+        pool: PgPool,
+        schema: String,
+        db: String,
+    }
+
+    impl Fixture {
+        async fn new() -> Option<Self> {
+            let database = database().await?;
+            let schema = format!("t10_{}", Uuid::new_v4().simple());
+            let options = (*database.pool().connect_options())
+                .clone()
+                .options([("search_path", schema.as_str())]);
+            let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+            sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let db = sqlx::query_scalar("SELECT current_database()::text")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            Some(Self { pool, schema, db })
+        }
+
+        async fn cleanup(self) {
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP SCHEMA {} CASCADE",
+                self.schema
+            )))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            self.pool.close().await;
+        }
+
+        fn wrapper(&self, dir: &Path) -> Command {
+            let repo_root = repo_root();
+            let options = self.pool.connect_options();
+            let mut cmd = Command::new("bash");
+            cmd.current_dir(&repo_root)
+                .arg(dir.join(SCRIPT))
+                .env_remove("TRIAGE_TEST_DATABASE_URL")
+                .env_remove("DATABASE_URL")
+                .env_remove("EXPECTED_SQL_SHA256")
+                .env(
+                    "PGHOST",
+                    options
+                        .get_socket()
+                        .map_or_else(|| Path::new(options.get_host()), PathBuf::as_path),
+                )
+                .env("PGPORT", options.get_port().to_string())
+                .env("PGDATABASE", &self.db)
+                .env("PGUSER", options.get_username())
+                .env("T10_SCHEMA", &self.schema)
+                .env("EXPECTED_PGDATABASE", &self.db);
+            // SQLx percent-encodes all non-alphanumerics (including literal '+').
+            if let Some(encoded) = options.to_url_lossy().password() {
+                cmd.env(
+                    "PGPASSWORD",
+                    triage_engine::auth::middleware::percent_decode_key(encoded),
+                );
+            }
+            cmd
+        }
+
+        fn staged(&self) -> Command {
+            self.wrapper(&repo_root().join("infra/scripts"))
+        }
+
+        async fn seed(&self) {
+            sqlx::raw_sql(
+                "CREATE TABLE sop_documents (LIKE public.sop_documents INCLUDING ALL);
+                 CREATE TABLE sop_assets (LIKE public.sop_assets INCLUDING ALL);",
+            )
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO sop_documents
+                 (doc_id, source_filename, segment, source_type, role_acl, active_version,
+                  latest_ingested_version, valid_from, is_archived)
+                 VALUES ($1,'fixture','GENERAL','sop','[]',2,2,now(),false),
+                        ($2,'fixture','WIBS','sop','[]',1,2,now(),true)",
+            )
+            .bind(PPTX)
+            .bind(IMG9.split(':').next().unwrap())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            // Distinct counts expose swapped bucket labels. Only one row is in the default queue.
+            sqlx::query(
+                "INSERT INTO sop_assets
+                 (asset_id, doc_id, doc_version, storage_uri, mime_type, content_sha256, caption,
+                  review_status, reviewed_by, reviewed_at)
+                 SELECT CASE WHEN n=2 THEN $1 ELSE 'asset-' || n END, d.doc_id,
+                        CASE WHEN n=1 OR n>6 THEN 2 ELSE 1 END,
+                        'fixture','image/png',repeat('a',64),
+                        CASE WHEN n=1 THEN 'diagram' WHEN n=11 THEN '[NOOPxVISION]'
+                             ELSE '[NOOP_VISION] fixture' END,
+                        CASE WHEN n=11 THEN 'approved' ELSE 'pending_review' END,
+                        CASE WHEN n=11 THEN $2::uuid END, CASE WHEN n=11 THEN now() END
+                 FROM generate_series(1,11) n
+                 JOIN sop_documents d ON d.is_archived = (n IN (2,3) OR n>6)",
+            )
+            .bind(IMG9)
+            .bind(Uuid::new_v4())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn fingerprint(conn: &mut sqlx::PgConnection) -> (i64, String, i64, String) {
+        sqlx::query_as(
+            "SELECT * FROM
+             (SELECT count(*), md5(string_agg(d::text, '' ORDER BY doc_id))
+              FROM sop_documents d) docs,
+             (SELECT count(*), md5(string_agg(a::text, '' ORDER BY asset_id))
+              FROM sop_assets a) assets",
+        )
+        .fetch_one(conn)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pg_t10_reconciliation_wrapper_runs_repeatable_read_isolated_pg_with_concurrent_writer_and_zero_mutations(
+    ) {
+        let Some(f) = Fixture::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        f.seed().await;
+        let mut writer = f.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        sqlx::query("LOCK TABLE sop_assets IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let mut cmd = f.staged();
+        let reader = tokio::task::spawn_blocking(move || cmd.output().unwrap());
+        // Wait for the actual reader after its target check has established the snapshot.
+        let blocked = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                       WHERE $1 = ANY(pg_blocking_pids(pid)))";
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sqlx::query_scalar::<_, bool>(blocked)
+                .bind(pid)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap()
+            {
+                assert!(
+                    !reader.is_finished(),
+                    "wrapper exited before reaching the lock"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader never reached the fixture lock");
+        let changed = sqlx::query(
+            "UPDATE sop_assets SET review_status='approved', reviewed_by=$1, reviewed_at=now()
+             WHERE asset_id=$2",
+        )
+        .bind(Uuid::new_v4())
+        .bind(IMG9)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        // Capture the writer's exact intended state before releasing the reader.
+        let expected = fingerprint(&mut writer).await;
+        writer.commit().await.unwrap();
+        let output = reader.await.unwrap();
+        let after = fingerprint(&mut f.pool.acquire().await.unwrap()).await;
+        f.cleanup().await;
+        assert_eq!(expected, after);
+        assert!(output.status.success(), "wrapper failed: {}", output.status);
+        let report = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<_> = report.lines().collect();
+        assert!(lines.contains(&"segment|source_type|active_documents|archived_documents"));
+        assert!(lines.contains(&"GENERAL|sop|1|0"));
+        assert!(lines.contains(&"WIBS|sop|0|1"));
+        assert!(lines.contains(&"review_status|doc_is_archived|is_active_version|assets"));
+        assert!(lines.contains(&"approved|t|f|1"));
+        let pending: u64 = lines
+            .iter()
+            .filter(|l| l.starts_with("pending_review|"))
+            .map(|l| l.rsplit('|').next().unwrap().parse::<u64>().unwrap())
+            .sum();
+        let header = concat!(
+            "active_default_queue|hidden_archived_active_version|",
+            "hidden_inactive_version_unarchived|hidden_archived_and_inactive_version|total_pending"
+        );
+        let buckets = lines.iter().position(|l| *l == header).unwrap();
+        let counts: Vec<u64> = lines[buckets + 1]
+            .split('|')
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(counts, [1, 2, 3, 4, 10]);
+        assert_eq!(counts[..4].iter().sum::<u64>(), pending);
+        assert!(report.contains("noop_vision|non_noop\n9|2\n"));
+        assert!(lines.contains(&"doc_id|is_archived|active_version|pending|active_pending"));
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("general-")).count(),
+            10
+        );
+        assert!(lines.contains(&format!("{PPTX}|f|2|4|1").as_str()));
+        assert!(report.contains(&format!("asset_id|review_status\n{IMG9}|pending_review")));
+    }
+
+    fn rejected(output: Output, reason: &str) {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+    }
+
+    #[tokio::test]
+    async fn pg_t10_reconciliation_wrapper_fails_closed_on_missing_or_wrong_target_db() {
+        let Some(f) = Fixture::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        f.seed().await;
+        let url_only = f
+            .staged()
+            .env("DATABASE_URL", "postgresql://url_marker@localhost/unused")
+            .env_remove("PGHOST")
+            .env_remove("PGPORT")
+            .env_remove("PGDATABASE")
+            .env_remove("PGUSER")
+            .env_remove("PGPASSWORD")
+            .env_remove("PGPASSFILE")
+            .output()
+            .unwrap();
+        let bad_schema = f
+            .staged()
+            .env("T10_SCHEMA", "public,other")
+            .output()
+            .unwrap();
+        let missing = f
+            .staged()
+            .env_remove("EXPECTED_PGDATABASE")
+            .output()
+            .unwrap();
+        let wrong = f
+            .staged()
+            .args(["--expected-db", "wrong_name"])
+            .output()
+            .unwrap();
+        let ok = f
+            .staged()
+            .env_remove("EXPECTED_PGDATABASE")
+            .args(["--expected-db", &f.db])
+            .output()
+            .unwrap();
+        sqlx::query("DROP TABLE sop_assets")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let absent = f.staged().output().unwrap();
+        f.cleanup().await;
+        assert!(!String::from_utf8_lossy(&url_only.stderr).contains("url_marker"));
+        rejected(url_only, "explicit libpq connection required");
+        rejected(bad_schema, "invalid schema");
+        rejected(missing, "expected database required");
+        rejected(wrong, "database check or report failed");
+        assert!(ok.status.success());
+        rejected(absent, "database check or report failed");
+    }
+
+    #[tokio::test]
+    async fn pg_t10_reconciliation_wrapper_fails_on_absent_or_stale_staged_files() {
+        let Some(f) = Fixture::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let staged = repo_root().join("infra/scripts");
+        let copy = tempfile::tempdir().unwrap();
+        fs::copy(staged.join(SCRIPT), copy.path().join(SCRIPT)).unwrap();
+        let sql = copy.path().join(SQL);
+        let original = fs::read_to_string(staged.join(SQL)).unwrap();
+        let digest = sop_core::sha256_text(&original);
+        let run = || f.wrapper(copy.path());
+        let absent = run().output().unwrap();
+        f.seed().await;
+        fs::write(&sql, &original).unwrap();
+        let pinned = run().output().unwrap();
+
+        // Change the staged file at psql entry, before it reads the -f path.
+        let stub = copy.path().join("psql.bash");
+        fs::write(
+            &stub,
+            r#"psql() {
+    while [[ $# -gt 1 && $1 != -f ]]; do shift; done
+    [[ $1 == -f ]] || return 1
+    printf 'SELECT 2;' > "$STAGED_SQL"
+    cmp -s "$2" "$ORIGINAL_SQL" || return 1
+    printf '%s\n' "$2"
+}
+"#,
+        )
+        .unwrap();
+        let snapshot = run()
+            .env("BASH_ENV", stub)
+            .env("STAGED_SQL", &sql)
+            .env("ORIGINAL_SQL", staged.join(SQL))
+            .output()
+            .unwrap();
+        let replaced = fs::read_to_string(&sql).unwrap();
+        let edited = format!("{original}\n-- UPDATE in comment only\n/* outer /* DELETE */ */\n");
+        fs::write(&sql, &edited).unwrap();
+        let default_stale = run().output().unwrap();
+        let stale = run().env("EXPECTED_SQL_SHA256", digest).output().unwrap();
+        let accepted = run()
+            .env("EXPECTED_SQL_SHA256", sop_core::sha256_text(&edited))
+            .output()
+            .unwrap();
+        let mut scan = run();
+        scan.env("PGHOST", copy.path());
+        f.cleanup().await;
+        rejected(absent, "SQL file missing");
+        assert!(pinned.status.success());
+        assert_eq!(replaced, "SELECT 2;");
+        assert!(snapshot.status.success());
+        let path = String::from_utf8(snapshot.stdout).unwrap();
+        assert!(!Path::new(path.trim()).try_exists().unwrap());
+        rejected(default_stale, "SQL digest mismatch");
+        rejected(stale, "SQL digest mismatch");
+        assert!(accepted.status.success());
+        assert_eq!(accepted.stdout, pinned.stdout);
+
+        // Match each digest so the scanner must reject it. The temp directory
+        // has no PostgreSQL socket even if a probe slips through.
+        for probe in [
+            "/* comment */ DeLeTe FROM sop_assets WHERE false;",
+            "DE/*c*/LETE FROM sop_assets;",
+            "CO\nPY sop_assets TO PROGRAM 'id';",
+            r"SELECT E'x\' ' ; DELETE FROM sop_assets; -- '",
+            r"SELECT 'bad\escape';",
+            "SELECT pg_read_file('marker');",
+            "SELECT pg_/* outer /* nested */ */ls_dir('marker');",
+            "SELECT dblink('marker', 'SELECT 1');",
+            "LISTEN marker;",
+        ] {
+            let modified = format!("{original}\n{probe}\n");
+            fs::write(&sql, &modified).unwrap();
+            let output = scan
+                .env("EXPECTED_SQL_SHA256", sop_core::sha256_text(&modified))
+                .output()
+                .unwrap();
+            assert_eq!(output.stderr, b"T10: unsafe SQL\n");
+            rejected(output, "unsafe SQL");
+        }
+    }
 }

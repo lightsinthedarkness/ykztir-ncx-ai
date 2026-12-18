@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { ASSET_REVIEW_STATUSES } from "../../lib/api/wire";
-import type { AssetListResponse, AssetReviewStatus, AssetSummaryDto } from "../../lib/api/types";
+import type { AssetListParams, AssetListResponse, AssetReviewStatus, AssetSummaryDto } from "../../lib/api/types";
 import { AuthenticatedImage } from "../../components/AuthenticatedImage";
 import type { ImageState } from "../../components/AuthenticatedImage";
 import { ScreenshotLightbox } from "../../components/ScreenshotLightbox";
@@ -38,6 +38,8 @@ function failureText(failure: StreamFailure): string {
 
 export function AssetsReviewPage() {
   const [reviewStatus, setReviewStatus] = useState<ReviewFilter>("pending_review");
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [totalMatching, setTotalMatching] = useState<number | null>(null);
   const [docIdInput, setDocIdInput] = useState("");
   const [docId, setDocId] = useState("");
   const [items, setItems] = useState<AssetSummaryDto[]>([]);
@@ -54,17 +56,12 @@ export function AssetsReviewPage() {
   const generation = useRef(0);
 
   const load = useCallback(
-    async (cursor: string | null) => {
+    async (cursor: string | null): Promise<boolean> => {
       const requestGeneration = ++generation.current;
       setLoading(true);
       setFailure(null);
       try {
-        const params: {
-          reviewStatus?: AssetReviewStatus;
-          docId?: string;
-          limit: number;
-          cursor?: string;
-        } = { limit: 25 };
+        const params: AssetListParams = { limit: 25, includeArchived };
         if (reviewStatus !== "") {
           params.reviewStatus = reviewStatus;
         }
@@ -76,29 +73,45 @@ export function AssetsReviewPage() {
         }
         const page: AssetListResponse = await api.listAssets(params);
         if (generation.current !== requestGeneration) {
-          return;
+          return false;
         }
         setItems((previous) => (cursor === null ? page.items : mergeAssets(previous, page.items)));
         setNextCursor(page.next_cursor);
+        setTotalMatching(page.total_matching);
         if (cursor === null) {
           setServerStatus({});
         }
+        return true;
       } catch (caught) {
         if (generation.current === requestGeneration) {
           setFailure(toFailure(caught));
         }
+        return false;
       } finally {
         if (generation.current === requestGeneration) {
           setLoading(false);
         }
       }
     },
-    [docId, reviewStatus],
+    [docId, reviewStatus, includeArchived],
   );
 
   useEffect(() => {
+    setItems([]);
+    setNextCursor(null);
+    setTotalMatching(null);
     void load(null);
   }, [load]);
+
+  const refreshAfterDecision = async () => {
+    setNextCursor(null);
+    setTotalMatching(null);
+    if (!(await load(null))) {
+      // A failed refresh must never leave pre-decision rows actionable.
+      setItems([]);
+      setServerStatus({});
+    }
+  };
 
   const decide = async (asset: AssetSummaryDto, decision: "approved" | "rejected") => {
     if (savingRef.current !== null) {
@@ -114,15 +127,12 @@ export function AssetsReviewPage() {
         asset.asset_id,
         note.length === 0 ? { decision } : { decision, note },
       );
-      setItems((previous) =>
-        previous.map((item) =>
-          item.asset_id === asset.asset_id
-            ? { ...item, review_status: result.review_status }
-            : item,
-        ),
+      setNotice(
+        result.review_status === "approved" && result.caption_indexed === false
+          ? `Aset ${asset.asset_id} disetujui. Caption tidak diindeks pada tinjauan ini.`
+          : `Aset ${asset.asset_id} ditandai ${result.review_status}.`,
       );
-      setServerStatus((previous) => ({ ...previous, [asset.asset_id]: result.review_status }));
-      setNotice("Aset " + asset.asset_id + " ditandai " + result.review_status + ".");
+      await refreshAfterDecision();
     } catch (caught) {
       const conflict = toFailure(caught);
       if (conflict.code === "REVIEW_CONFLICT") {
@@ -131,7 +141,7 @@ export function AssetsReviewPage() {
           delete next[asset.asset_id];
           return next;
         });
-        await load(null);
+        await refreshAfterDecision();
         setFailure({
           ...conflict,
           message: "Aset sudah ditinjau dengan keputusan berbeda. Daftar dimuat ulang.",
@@ -163,6 +173,7 @@ export function AssetsReviewPage() {
           <label htmlFor="asset-status">Status review</label>
           <select
             id="asset-status"
+            disabled={savingId !== null}
             className={styles.select}
             value={reviewStatus}
             onChange={(event) => setReviewStatus(event.target.value as ReviewFilter)}
@@ -186,11 +197,24 @@ export function AssetsReviewPage() {
         <button
           type="button"
           className={styles.button}
+          disabled={savingId !== null}
           onClick={() => setDocId(docIdInput)}
         >
           Terapkan filter
         </button>
+        <label>
+          <input
+            type="checkbox"
+            checked={includeArchived}
+            disabled={savingId !== null}
+            onChange={(event) => setIncludeArchived(event.target.checked)}
+          />{" "}
+          Sertakan dokumen arsip
+        </label>
       </div>
+      {totalMatching === null ? null : (
+        <p aria-live="polite">Menampilkan {items.length} dari {totalMatching} aset</p>
+      )}
       <ul className={styles.cards}>
         {items.map((asset) => {
           const status = serverStatus[asset.asset_id] ?? asset.review_status;
@@ -204,6 +228,9 @@ export function AssetsReviewPage() {
               <span className={styles.muted}>
                 {asset.doc_id + " · v" + String(asset.doc_version)}
               </span>
+              {asset.doc_is_archived === true ? (
+                <span className={styles.badge}>Dokumen Arsip</span>
+              ) : null}
               <span>{asset.section_heading}</span>
               <span className={styles.muted}>{asset.caption}</span>
               <span className={styles.badge}>{status}</span>
@@ -297,7 +324,7 @@ export function AssetsReviewPage() {
         <button
           type="button"
           className={styles.button}
-          disabled={loading}
+          disabled={loading || savingId !== null}
           onClick={() => void load(nextCursor)}
         >
           Muat lebih banyak

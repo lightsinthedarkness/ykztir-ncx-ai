@@ -272,10 +272,10 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     fn test_registry() -> Arc<ToolRegistry> {
-        let assets = Arc::new(InMemoryAssetRepository::new());
         let gaps = Arc::new(InMemoryGapRepository::new());
         let sessions = Arc::new(InMemorySessionRepository::new());
         let documents = Arc::new(InMemoryDocumentRepository::new());
+        let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
         let audit: Arc<dyn AuditSink> = Arc::new(InMemoryAuditSink::new());
         let retrieval = RetrievalService::new(
             Arc::new(StaticRetriever::default()),

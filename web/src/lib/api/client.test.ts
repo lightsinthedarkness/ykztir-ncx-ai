@@ -132,6 +132,16 @@ describe("api client", () => {
     expect(archived.points_deactivated).toBe(4);
   });
 
+  it("serializes_asset_list_archive_and_version_query_flags", async () => {
+    const calls = stubFetch(jsonOk({ items: [], next_cursor: null, total_matching: 0 }));
+    await api.listAssets({ includeArchived: true, includeInactiveVersions: false });
+    await api.listAssets({ includeArchived: false, includeInactiveVersions: true });
+    expect(calls.map(({ url }) => url)).toEqual([
+      "/api/v1/admin/assets?include_archived=true&include_inactive_versions=false",
+      "/api/v1/admin/assets?include_archived=false&include_inactive_versions=true",
+    ]);
+  });
+
   it("lists assets and reviews them with and without a note", async () => {
     const calls = stubFetch(jsonOk({ items: [], next_cursor: null }));
     await api.listAssets({ reviewStatus: "pending_review", docId: "d-1", limit: 5 });

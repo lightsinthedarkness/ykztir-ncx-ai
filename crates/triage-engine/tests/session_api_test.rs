@@ -67,8 +67,29 @@ struct Fixture {
     admin: Principal,
 }
 
-fn fixture(hits: Vec<RetrievedChunk>) -> Fixture {
-    let assets = Arc::new(InMemoryAssetRepository::new());
+async fn linked_assets(id: &str, version: i32) -> Arc<InMemoryAssetRepository> {
+    use triage_engine::{DocumentPromotion, DocumentRepository, InMemoryDocumentRepository};
+    let documents = Arc::new(InMemoryDocumentRepository::new());
+    documents
+        .promote_version(&DocumentPromotion {
+            doc_id: id.into(),
+            source_filename: "fixture.docx".into(),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            role_acl: vec!["user_kantor".into(), "admin_sop".into()],
+            new_version: version,
+            allow_rollback: false,
+            valid_from: Utc::now(),
+            chunk_count: 1,
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    Arc::new(InMemoryAssetRepository::with_documents(documents))
+}
+
+async fn fixture(hits: Vec<RetrievedChunk>) -> Fixture {
+    let assets = linked_assets("ebis-doc", 2).await;
     let gaps = Arc::new(InMemoryGapRepository::new());
     let service = RetrievalService::new(
         Arc::new(StaticRetriever::with_hits(hits)),
@@ -104,7 +125,7 @@ fn query<'a>(principal: &'a Principal, text: &'a str) -> TurnQuery<'a> {
 
 #[tokio::test]
 async fn include_inactive_is_reserved_for_admins() {
-    let fixture = fixture(vec![chunk("ebis-doc", Vec::new())]);
+    let fixture = fixture(vec![chunk("ebis-doc", Vec::new())]).await;
     let mut request = query(&fixture.engineer, "HTTPS Ebis error");
     request.include_inactive = true;
     let error = fixture
@@ -121,7 +142,7 @@ async fn include_inactive_is_reserved_for_admins() {
 
 #[tokio::test]
 async fn empty_queries_are_rejected_before_the_retriever() {
-    let fixture = fixture(vec![chunk("ebis-doc", Vec::new())]);
+    let fixture = fixture(vec![chunk("ebis-doc", Vec::new())]).await;
     let error = fixture
         .service
         .for_turn(query(&fixture.engineer, "   "))
@@ -135,7 +156,8 @@ async fn citations_keep_only_approved_assets() {
     let fixture = fixture(vec![chunk(
         "ebis-doc",
         vec!["ebis-doc:v2:img0", "ebis-doc:v2:img1"],
-    )]);
+    )])
+    .await;
     fixture
         .assets
         .upsert_many(&[
@@ -172,7 +194,7 @@ async fn citations_keep_only_approved_assets() {
 
 #[tokio::test]
 async fn pending_assets_are_filtered_out_but_the_citation_survives() {
-    let fixture = fixture(vec![chunk("ebis-doc", vec!["ebis-doc:v2:img0"])]);
+    let fixture = fixture(vec![chunk("ebis-doc", vec!["ebis-doc:v2:img0"])]).await;
     fixture
         .assets
         .upsert_many(&[asset("ebis-doc", "ebis-doc:v2:img0")])
@@ -193,7 +215,7 @@ async fn pending_assets_are_filtered_out_but_the_citation_survives() {
 
 #[tokio::test]
 async fn no_sop_match_records_one_gap_and_returns_its_proof() {
-    let fixture = fixture(Vec::new());
+    let fixture = fixture(Vec::new()).await;
     let first = fixture
         .service
         .for_turn(query(&fixture.engineer, "cara reset password SAP"))
@@ -226,7 +248,7 @@ async fn similar_documents_requires_admin_and_scrubs_the_title() {
         valid_from: Utc::now(),
         score: 0.8,
     }];
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = linked_assets("ebis-doc", 2).await;
     let gaps = Arc::new(InMemoryGapRepository::new());
     let service = RetrievalService::new(
         Arc::new(StaticRetriever::with_similar(similar)),
@@ -330,7 +352,7 @@ impl SopRetriever for SpyRetriever {
 #[tokio::test]
 async fn the_retriever_receives_the_jwt_role_and_scrubbed_text() {
     let spy = Arc::new(SpyRetriever::with_hits(vec![chunk("ebis-doc", Vec::new())]));
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = linked_assets("ebis-doc", 2).await;
     let gaps = Arc::new(InMemoryGapRepository::new());
     let service = RetrievalService::new(spy.clone(), assets, gaps.clone());
     let engineer = Principal::new(
@@ -369,7 +391,7 @@ async fn the_retriever_receives_the_jwt_role_and_scrubbed_text() {
     let gaps_two = Arc::new(InMemoryGapRepository::new());
     let service_two = RetrievalService::new(
         spy_empty,
-        Arc::new(InMemoryAssetRepository::new()),
+        linked_assets("ebis-doc", 2).await,
         gaps_two.clone(),
     );
     service_two
@@ -395,7 +417,7 @@ async fn similar_titles_are_scrubbed_before_reaching_the_retriever() {
     let spy = Arc::new(SpyRetriever::default());
     let service = RetrievalService::new(
         spy.clone(),
-        Arc::new(InMemoryAssetRepository::new()),
+        linked_assets("ebis-doc", 2).await,
         Arc::new(InMemoryGapRepository::new()),
     );
     let admin = Principal::new(Uuid::new_v4(), "admin.sop", Role::AdminSop, Uuid::new_v4());
@@ -436,7 +458,7 @@ async fn h10_unapproved_asset_placeholder_chunk_is_excluded_and_m3_expansion_wir
         source_span: None,
     };
     let spy = Arc::new(SpyRetriever::with_hits(vec![placeholder_hit]));
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = linked_assets("img-only", 1).await;
     let gaps = Arc::new(InMemoryGapRepository::new());
     let service = RetrievalService::new(spy.clone(), assets.clone(), gaps.clone())
         .with_expand_adjacent_chunks(true);
@@ -482,7 +504,7 @@ async fn h10_unapproved_asset_placeholder_chunk_is_excluded_and_m3_expansion_wir
     assert!(rejected_outcome.citations.is_empty());
 
     // 3. Approved asset: placeholder chunk with approved caption is now admitted!
-    let approved_assets = Arc::new(InMemoryAssetRepository::new());
+    let approved_assets = linked_assets("img-only", 1).await;
     approved_assets
         .upsert_many(&[img_asset])
         .await

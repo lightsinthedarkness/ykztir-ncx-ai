@@ -43,7 +43,7 @@ describe("routes", () => {
     vi.restoreAllMocks();
     vi.spyOn(api, "listSessions").mockResolvedValue({ items: [], next_cursor: null });
     vi.spyOn(api, "listDocuments").mockResolvedValue({ items: [], next_cursor: null });
-    vi.spyOn(api, "listAssets").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listAssets").mockResolvedValue({ total_matching: 0, items: [], next_cursor: null });
     vi.spyOn(api, "listGaps").mockResolvedValue({ items: [], next_cursor: null });
     vi.spyOn(api, "listAudit").mockResolvedValue({ items: [], next_cursor: null });
     vi.spyOn(api, "listAdminFeedback").mockResolvedValue({ items: [], next_cursor: null });

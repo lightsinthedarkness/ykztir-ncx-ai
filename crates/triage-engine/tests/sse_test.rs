@@ -212,7 +212,7 @@ async fn harness_with_agent(
     );
     let documents = Arc::new(InMemoryDocumentRepository::new());
     seed_document(&documents).await;
-    let assets = Arc::new(InMemoryAssetRepository::new());
+    let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
     seed_asset(&assets).await;
     let gaps = Arc::new(InMemoryGapRepository::new());
     let sessions = Arc::new(InMemorySessionRepository::new());

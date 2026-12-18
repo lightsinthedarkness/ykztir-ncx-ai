@@ -142,6 +142,8 @@ pub struct ArchiveDocumentResponse {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AssetSummaryDto {
+    pub doc_is_archived: bool,
+    pub is_active_version: bool,
     pub asset_id: String,
     pub doc_id: String,
     pub doc_version: i32,
@@ -164,6 +166,8 @@ impl From<AssetSummary> for AssetSummaryDto {
     fn from(summary: AssetSummary) -> Self {
         Self {
             asset_id: summary.asset_id,
+            doc_is_archived: summary.doc_is_archived,
+            is_active_version: summary.is_active_version,
             doc_id: summary.doc_id,
             doc_version: summary.doc_version,
             mime_type: summary.mime_type,
@@ -178,6 +182,10 @@ impl From<AssetSummary> for AssetSummaryDto {
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssetListQuery {
+    #[serde(default)]
+    pub include_archived: bool,
+    #[serde(default)]
+    pub include_inactive_versions: bool,
     pub review_status: Option<String>,
     pub doc_id: Option<String>,
     #[serde(default = "default_limit")]
@@ -194,6 +202,8 @@ impl AssetListQuery {
             None => None,
         };
         Ok(crate::db::repositories::assets::AssetFilter {
+            exclude_archived: !self.include_archived,
+            active_version_only: !self.include_inactive_versions,
             review_status,
             doc_id: self.doc_id.clone(),
         })
@@ -230,6 +240,7 @@ pub struct ReviewAssetRequest {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct AssetListResponse {
+    pub total_matching: i64,
     pub items: Vec<AssetSummaryDto>,
     pub next_cursor: Option<String>,
 }
@@ -239,6 +250,8 @@ pub struct ReviewAssetResponse {
     pub asset_id: String,
     pub review_status: String,
     pub reviewed_at: Option<DateTime<Utc>>,
+    /// True only if this request published the caption to at least one index point.
+    pub caption_indexed: bool,
 }
 
 // ---------------------------------------------------------------- Task 7c: auth & sessions

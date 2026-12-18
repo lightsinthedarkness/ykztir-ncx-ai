@@ -1,0 +1,557 @@
+{
+  "schema_version": 1,
+  "documents": [
+    {
+      "doc_id": "eval-sop-ebis-https-handover",
+      "source_filename": "sop-ebis-https-handover.md",
+      "segment": "EBIS",
+      "domain_family": "sertifikat_layanan",
+      "effective_window": "F5 versi 2",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "eval-sop-ebis-https-handover-v2-b1",
+          "section_heading": "1. Prasyarat",
+          "content_sha256": "b5988ee1159745b41120b027c7652f3a904e8ee570394c7c0d6f857d619257a3",
+          "is_legacy_f5_fixture": true
+        },
+        {
+          "chunk_id": "eval-sop-ebis-https-handover-v2-b2",
+          "section_heading": "3. Verifikasi",
+          "content_sha256": "b76c827912f9b7c05b466793225e7397b9db9d83bdeb14d37a09559cea4e3e57",
+          "is_legacy_f5_fixture": true
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-ebis-termin-kontrak",
+      "source_filename": "sop-ebis-termin-kontrak.md",
+      "segment": "EBIS",
+      "domain_family": "termin_kontrak",
+      "effective_window": "2026-06-01 s.d. 2026-12-31",
+      "approved_versions": [
+        3
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-ebis-termin-kontrak-v3-b1",
+          "section_heading": "Rekonsiliasi nilai termin",
+          "content_sha256": "d105a31026af587b7f65511a62b6884f456cc889ffacc7c6b9bd32787c8b467a",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-termin-kontrak-v3-b2",
+          "section_heading": "Kode selisih termin",
+          "content_sha256": "730c418af6ea8945cec85cc78a296e78526ba58da49cda2eaca60aa3d194d116",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-termin-kontrak-v3-b3",
+          "section_heading": "Urutan jatuh tempo",
+          "content_sha256": "b04a35100b4e3b846dbfc16e4db03ad4554e064afacd382a8e1f6179e4975c7d",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-termin-kontrak-v3-b4",
+          "section_heading": "Penyerahan selisih kontrak",
+          "content_sha256": "d0d9918aed3b8a52f7fda474e394c7cd1ad7eed48a11818a33e709d056dd20da",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-ebis-aktivasi-perjanjian",
+      "source_filename": "sop-ebis-aktivasi-perjanjian.md",
+      "segment": "EBIS",
+      "domain_family": "aktivasi_perjanjian",
+      "effective_window": "2026-05-01 s.d. 2026-12-31",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-ebis-aktivasi-perjanjian-v2-b1",
+          "section_heading": "Pemeriksaan status aktivasi",
+          "content_sha256": "a335c963d15fab83429586a680036aa4ee0022bbb8acb315875a552d7c8213e4",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-aktivasi-perjanjian-v2-b2",
+          "section_heading": "Syarat aktivasi perjanjian",
+          "content_sha256": "0eb82d09ae702d53d04f6e2d874c05f66459a0d2c5a37b12d4b91f0d5cc71588",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-aktivasi-perjanjian-v2-b3",
+          "section_heading": "Kode masa tunggu",
+          "content_sha256": "8025e2bd3d3f0c1444a791fb9f4f689485865dda1984aebc5868c5082620d982",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-aktivasi-perjanjian-v2-b4",
+          "section_heading": "Validasi revisi perjanjian",
+          "content_sha256": "6201bc743af7289bf32a637883afb1986937e5480e48d0e3606a375fca3c1e66",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-aktivasi-perjanjian-v2-b5",
+          "section_heading": "Eskalasi aktivasi tertunda",
+          "content_sha256": "921438fb4916f84ec3bbac0e32aa6361f12b8de5848e664142f0387c8c51b75f",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-ebis-perubahan-penagihan",
+      "source_filename": "sop-ebis-perubahan-penagihan.md",
+      "segment": "EBIS",
+      "domain_family": "perubahan_penagihan",
+      "effective_window": "2026-07-01 s.d. 2026-12-31",
+      "approved_versions": [
+        4
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-ebis-perubahan-penagihan-v4-b1",
+          "section_heading": "Penelusuran perubahan periode",
+          "content_sha256": "d9d10ae8c018b2ac96d0efc3252350233d9eb5fbbde9b934ee971869cbfe4ad3",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-perubahan-penagihan-v4-b2",
+          "section_heading": "Syarat pengalihan tagihan",
+          "content_sha256": "f5b83068f379a6f65e48a53e388e05843f085353b14dea3b5cd40ccbdd986aab",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-perubahan-penagihan-v4-b3",
+          "section_heading": "Kode batas perubahan",
+          "content_sha256": "417e2784f93c4e7b1f9f57172529d8e5c8624f5f9eb2d0b309569f83a678c937",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-ebis-perubahan-penagihan-v4-b4",
+          "section_heading": "Periksa alamat tagihan",
+          "content_sha256": "398610c42e78690750e1c1dca820fd3406f49d20524b8bf243eecf442b46e306",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "eval-sop-retail-order-attachment",
+      "source_filename": "sop-retail-order-attachment.md",
+      "segment": "RETAIL",
+      "domain_family": "lampiran_pesanan",
+      "effective_window": "F5 versi 2",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "eval-sop-retail-order-attachment-v2-b1",
+          "section_heading": "1. Prasyarat",
+          "content_sha256": "5ed46b87db360d67df6db5e6aeffa08d13be49fabf6054433df72a7afe75b699",
+          "is_legacy_f5_fixture": true
+        },
+        {
+          "chunk_id": "eval-sop-retail-order-attachment-v2-b2",
+          "section_heading": "3. Verifikasi",
+          "content_sha256": "ad1cd006d841e0d6153efb586ce18fb1bef849e44193fcbbc655f5ec98f8f741",
+          "is_legacy_f5_fixture": true
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-retail-pemisahan-pesanan",
+      "source_filename": "sop-retail-pemisahan-pesanan.md",
+      "segment": "RETAIL",
+      "domain_family": "pemisahan_pesanan",
+      "effective_window": "2026-05-01 s.d. 2026-12-31",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-retail-pemisahan-pesanan-v2-b1",
+          "section_heading": "Urutan pemisahan barang",
+          "content_sha256": "e9a5145861a166e1fb044fea8198df21b0e899ced08593dcba7954eb75a18fdf",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-pemisahan-pesanan-v2-b2",
+          "section_heading": "Kode baris terkunci",
+          "content_sha256": "f7f3702a5acb5be346cec6026d91f2a3c6e2e9218e2372fe53fd5f435a75bfb5",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-pemisahan-pesanan-v2-b3",
+          "section_heading": "Cek hasil pemisahan",
+          "content_sha256": "39e5e6209cab4b732a35471d57e239d56ee1d2c5440f09520ed96a0b3c7f67dc",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-pemisahan-pesanan-v2-b4",
+          "section_heading": "Eskalasi pemisahan gagal",
+          "content_sha256": "4a5f54d9a16ae31004a2fab862c7f883171ee585b37fcc24f9718afe9e0e3c47",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-retail-jadwal-pemasangan",
+      "source_filename": "sop-retail-jadwal-pemasangan.md",
+      "segment": "RETAIL",
+      "domain_family": "jadwal_pemasangan",
+      "effective_window": "2026-06-01 s.d. 2026-12-31",
+      "approved_versions": [
+        3
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-retail-jadwal-pemasangan-v3-b1",
+          "section_heading": "Pemilihan ulang jadwal",
+          "content_sha256": "de251f43be3f0116a32496ec2df79ca7146d0024f0065004ad5e2d79fd17fb4e",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-jadwal-pemasangan-v3-b2",
+          "section_heading": "Syarat penjadwalan",
+          "content_sha256": "f02ef404152ea9b36ba86cb0aefef8af3e032a6dc4423122e2966b716a3f3f0d",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-jadwal-pemasangan-v3-b3",
+          "section_heading": "Kode benturan waktu",
+          "content_sha256": "b05b671db68f6295519199e3f2e67d72a67ee4e2f50a9b759794184b9fbfcb76",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-jadwal-pemasangan-v3-b4",
+          "section_heading": "Pencocokan zona jadwal",
+          "content_sha256": "988c1fe7d81cf24155215b99ad0df30b2f67e8df93ef23da8c5848a22f382c9b",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-jadwal-pemasangan-v3-b5",
+          "section_heading": "Penyerahan jadwal tertunda",
+          "content_sha256": "89df3f1e733105be00ff3a50fd0040196c4a5dd446b31f5f909d7866432895c7",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-retail-retur-perangkat",
+      "source_filename": "sop-retail-retur-perangkat.md",
+      "segment": "RETAIL",
+      "domain_family": "retur_perangkat",
+      "effective_window": "2026-05-01 s.d. 2026-12-31",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-retail-retur-perangkat-v2-b1",
+          "section_heading": "Pencocokan barang retur",
+          "content_sha256": "f26e327e2d4e806936b1bf29a79794e356941ccc751c9f8a7d3ab41b302c7c27",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-retur-perangkat-v2-b2",
+          "section_heading": "Syarat pengembalian perangkat",
+          "content_sha256": "705b5a43bebc86a086f02b1a4e395f6df6ac9b3e2f2b02471c11907f8c9ffd20",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-retur-perangkat-v2-b3",
+          "section_heading": "Kode retur ditahan",
+          "content_sha256": "d3ed5deba375a519b6a1f4125932adfa622a502c175f94c84ef5d238eb8dcc0b",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-retail-retur-perangkat-v2-b4",
+          "section_heading": "Pemeriksaan jumlah retur",
+          "content_sha256": "3563a78f270b063ca44b0c5f494bcd2e1bb0de6445e883ee212675cf08d19f24",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "eval-sop-wibs-job-restart",
+      "source_filename": "sop-wibs-job-restart.md",
+      "segment": "WIBS",
+      "domain_family": "pekerjaan_terjadwal",
+      "effective_window": "F5 versi 1",
+      "approved_versions": [
+        1
+      ],
+      "sections": [
+        {
+          "chunk_id": "eval-sop-wibs-job-restart-v1-b1",
+          "section_heading": "1. Prasyarat",
+          "content_sha256": "9f92349d4e7852ae13a1f63398904e0f74b800863a80ba7fef65c880f329be7c",
+          "is_legacy_f5_fixture": true
+        },
+        {
+          "chunk_id": "eval-sop-wibs-job-restart-v1-b2",
+          "section_heading": "3. Verifikasi",
+          "content_sha256": "46d877afba18956b8fe4f9f0360435403c668076c1c9e80e362840beed6c56ce",
+          "is_legacy_f5_fixture": true
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-wibs-alokasi-kapasitas",
+      "source_filename": "sop-wibs-alokasi-kapasitas.md",
+      "segment": "WIBS",
+      "domain_family": "alokasi_kapasitas",
+      "effective_window": "2026-06-01 s.d. 2026-12-31",
+      "approved_versions": [
+        3
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-wibs-alokasi-kapasitas-v3-b1",
+          "section_heading": "Pencocokan kapasitas jalur",
+          "content_sha256": "8400c6b233015077dca592476c5a2e54ed4cdc87676fce502b5012e6964aabc0",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-alokasi-kapasitas-v3-b2",
+          "section_heading": "Kode cadangan kapasitas",
+          "content_sha256": "5d34ceaf3d1cfb4c6846bc6c66785b74c8b45a11f7bd3ee725052a7720aa882c",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-alokasi-kapasitas-v3-b3",
+          "section_heading": "Pengecekan satuan kapasitas",
+          "content_sha256": "751f4c4ddb649ddd106a6fbdcb2c590f750ea3430f70322a29b07eae62046ada",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-alokasi-kapasitas-v3-b4",
+          "section_heading": "Serah terima kekurangan kapasitas",
+          "content_sha256": "e5b4d7114faa859d8e64b7e340cf9a40a8bd06f9e635925efd5ee0a72e59d29e",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-wibs-uji-sambungan",
+      "source_filename": "sop-wibs-uji-sambungan.md",
+      "segment": "WIBS",
+      "domain_family": "uji_sambungan",
+      "effective_window": "2026-05-01 s.d. 2026-12-31",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-wibs-uji-sambungan-v2-b1",
+          "section_heading": "Pemeriksaan hasil dua arah",
+          "content_sha256": "da1bc09aeca3a3fbbb6fb684af632037037cb64b011a42f73c6ee5541b983226",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-uji-sambungan-v2-b2",
+          "section_heading": "Syarat pengujian ulang",
+          "content_sha256": "7fdce458b5449c964c0f6e520db887c26f9a198cd01a551bfd93a0ada444a68d",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-uji-sambungan-v2-b3",
+          "section_heading": "Kode uji tertunda",
+          "content_sha256": "457d38c9d8c6aa519df25996dede503895c4237d36bb6b8baa0f4edfdf8e2311",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-uji-sambungan-v2-b4",
+          "section_heading": "Pemeriksaan sampel uji",
+          "content_sha256": "33464ec999f66026a80c8fd04713ad1dccfe352316e8ab2c58b8aff879d0791a",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-uji-sambungan-v2-b5",
+          "section_heading": "Eskalasi hasil tidak simetris",
+          "content_sha256": "fd3031b69dbb69aef635ed8f5c1e07b3b48db3b7b3e8ecbea8bf8381c43a008b",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-wibs-rekonsiliasi-mitra",
+      "source_filename": "sop-wibs-rekonsiliasi-mitra.md",
+      "segment": "WIBS",
+      "domain_family": "rekonsiliasi_mitra",
+      "effective_window": "2026-07-01 s.d. 2026-12-31",
+      "approved_versions": [
+        4
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-wibs-rekonsiliasi-mitra-v4-b1",
+          "section_heading": "Pemeriksaan selisih kiriman",
+          "content_sha256": "f243974d2c06bf9228b068f6b266446668c2fb6a6a5133e934c60092b271cad9",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-rekonsiliasi-mitra-v4-b2",
+          "section_heading": "Syarat penutupan periode mitra",
+          "content_sha256": "e615e3e7d720896b7d342c514656d7c957d5be31f924ffc191a8bec8bcf31ee4",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-rekonsiliasi-mitra-v4-b3",
+          "section_heading": "Kode bukti tertunda",
+          "content_sha256": "9664bfdb63e4c6c324c8eeb479ee0fb4951883be31710e66c403be1a9a0cf70e",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-wibs-rekonsiliasi-mitra-v4-b4",
+          "section_heading": "Pengecekan kiriman ganda",
+          "content_sha256": "67b5927807602ec780d824f5f2b1eb4055338ea23b44cbe8a58501aeac4bad1f",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "eval-sop-general-escalation",
+      "source_filename": "sop-general-escalation.md",
+      "segment": "GENERAL",
+      "domain_family": "eskalasi_lintas_segmen",
+      "effective_window": "F5 versi 1",
+      "approved_versions": [
+        1
+      ],
+      "sections": [
+        {
+          "chunk_id": "eval-sop-general-escalation-v1-b1",
+          "section_heading": "1. Matriks Severity",
+          "content_sha256": "c73529d32dfb23610585c3b684fdc7bb4254bd85a1709b74dbbe6f5b77804723",
+          "is_legacy_f5_fixture": true
+        },
+        {
+          "chunk_id": "eval-sop-general-escalation-v1-b2",
+          "section_heading": "3. Verifikasi",
+          "content_sha256": "125743990f3ba0dae3887300e0ef92cfe083b12df5988ba2cdf802b910d6d2d4",
+          "is_legacy_f5_fixture": true
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-general-akses-peran",
+      "source_filename": "sop-general-akses-peran.md",
+      "segment": "GENERAL",
+      "domain_family": "akses_peran",
+      "effective_window": "2026-05-01 s.d. 2026-12-31",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-general-akses-peran-v2-b1",
+          "section_heading": "Penelusuran menu tersembunyi",
+          "content_sha256": "df718889ebc67c2256d491a821f2a09d6606e3f5e17bae5466c89856e9dc5ee1",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-akses-peran-v2-b2",
+          "section_heading": "Kode peran kedaluwarsa",
+          "content_sha256": "5eff52d881af0908956afe641b9c3648e5c1fbe54c2ddafd54d464c50a039031",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-akses-peran-v2-b3",
+          "section_heading": "Verifikasi cakupan peran",
+          "content_sha256": "1a83ed830012d39c6732179c8a8662c7669a49be02e93b09ea75f2d74d8d0d1d",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-akses-peran-v2-b4",
+          "section_heading": "Serah terima masalah hak akses",
+          "content_sha256": "2fe3769cb7e50b8c101f0ba2b63115983f7f1b63c53aca58ec592ee605c5e200",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-general-antrean-tiket",
+      "source_filename": "sop-general-antrean-tiket.md",
+      "segment": "GENERAL",
+      "domain_family": "antrean_tiket",
+      "effective_window": "2026-06-01 s.d. 2026-12-31",
+      "approved_versions": [
+        3
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-general-antrean-tiket-v3-b1",
+          "section_heading": "Pelacakan perpindahan tiket",
+          "content_sha256": "4810afa7f4089d9e467df2e83d0c44f9afff24aa5bac73f57ac692fbc518b5f4",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-antrean-tiket-v3-b2",
+          "section_heading": "Syarat alih antrean",
+          "content_sha256": "c7d65d97f22a7fd6907bd1db01325a106fb6f6c3647da9f5ac297d099ea169d5",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-antrean-tiket-v3-b3",
+          "section_heading": "Kode antrean penuh",
+          "content_sha256": "535b1a4aa568f397191b7bdc8c1e083e91df15d4501d7a3fcdd88e9a9c143319",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-antrean-tiket-v3-b4",
+          "section_heading": "Pengecekan urutan layanan",
+          "content_sha256": "61a9bf72927d38d6a03321236b2444ff7d804a5093cd17f37c96eac81f85f932",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-antrean-tiket-v3-b5",
+          "section_heading": "Eskalasi tiket berulang",
+          "content_sha256": "4271c6704d4b7490143d7c07470d2a919388fb144b37ca1eb7fe66a1909db4ee",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    },
+    {
+      "doc_id": "sintetis-general-publikasi-panduan",
+      "source_filename": "sop-general-publikasi-panduan.md",
+      "segment": "GENERAL",
+      "domain_family": "publikasi_panduan",
+      "effective_window": "2026-05-01 s.d. 2026-12-31",
+      "approved_versions": [
+        2
+      ],
+      "sections": [
+        {
+          "chunk_id": "sintetis-general-publikasi-panduan-v2-b1",
+          "section_heading": "Pemeriksaan terbitan panduan",
+          "content_sha256": "c7685d97f1c4bbb775efb4ea4817a1456efa7e39de30597927c2490d043c112f",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-publikasi-panduan-v2-b2",
+          "section_heading": "Syarat publikasi",
+          "content_sha256": "133a620b39c1c2bc207ea80c81ae7809de50974b6b335fde29d8222f5d73f433",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-publikasi-panduan-v2-b3",
+          "section_heading": "Kode edisi tertahan",
+          "content_sha256": "d83a0334146ded8338e72e0010ce994549140cfc19baaa4bb8968995f1a09ffe",
+          "is_legacy_f5_fixture": false
+        },
+        {
+          "chunk_id": "sintetis-general-publikasi-panduan-v2-b4",
+          "section_heading": "Penelusuran tautan lama",
+          "content_sha256": "950c305a523b9a5e0451426551bd99cb5a83fbb19436ac89e09a02cc9fa1d894",
+          "is_legacy_f5_fixture": false
+        }
+      ]
+    }
+  ]
+}

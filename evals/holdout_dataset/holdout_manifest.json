@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "dataset_version": "1.0.0",
+  "holdout_only": true,
+  "allow_training": false,
+  "case_count": 120,
+  "cases_sha256": "c84df8dd2dda5333dd189d3e4b382fe3f55dd6b612a69bdc983607c5a6b68ab3",
+  "case_ids_sha256": "9248ab41d8130a101cd2e9963e4a0a2f874ac5daa9e9faa3559da2c3bc83224b",
+  "evidence_catalog_sha256": "07c6743d23bfb29b4f968e130285b2d69eb3b515b599ac591cc6d834bd17b4e5",
+  "category_counts": {
+    "operational": 60,
+    "ambiguous_conflict": 20,
+    "no_answer": 20,
+    "long_horizon_multi_turn": 20
+  },
+  "segment_counts": {
+    "EBIS": 30,
+    "RETAIL": 30,
+    "WIBS": 30,
+    "GENERAL": 30
+  },
+  "subtype_counts": {
+    "procedure_steps": 12,
+    "prerequisite_check": 12,
+    "table_or_code_lookup": 12,
+    "typo_or_abbrev_query": 12,
+    "escalation_handover": 12,
+    "version_conflict": 7,
+    "similar_title_conflict": 5,
+    "error_code_near_collision": 4,
+    "conflicting_prerequisites": 4,
+    "slot_clarification": 8,
+    "sop_gap_abstention": 6,
+    "out_of_scope_refusal": 6,
+    "topic_switch_a_b_a": 8,
+    "negative_correction_and_confirm_reject": 6,
+    "multi_constraint_handover_verdict": 6
+  },
+  "provenance_counts": {
+    "needs_human_domain_validation": 120
+  },
+  "exposed_case_replacement_policy": "retire_and_replace_via_versioned_pr",
+  "governance": {
+    "responsible_author": "Penulis kasus sintetis fase 4B",
+    "independent_adjudicator": "Ketua tim admin SOP",
+    "frozen_source_mapping": "evidence_catalog.json"
+  }
+}

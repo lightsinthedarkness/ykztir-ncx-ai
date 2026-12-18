@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 import {
   ADMIN_CREDS,
@@ -102,4 +103,47 @@ test.describe("Admin RBAC, Asset Review and Audit Hash-Chain E2E", () => {
 
     guard.assertClean();
   });
+});
+
+test("admin_assets_queue_desktop_mobile_390px_and_axe_a11y", async ({ page }) => {
+  const guard = await attachSecurityGuard(page);
+  const asset = {
+    asset_id: "fixture-active", doc_id: "fixture-sop", doc_version: 1,
+    mime_type: "image/png", content_sha256: "a".repeat(64), caption: "Diagram sintetis",
+    section_heading: "Diagram", review_status: "pending_review",
+    doc_is_archived: false, is_active_version: true,
+  };
+  await page.route(/\/api\/v1\/admin\/assets(?:\?.*)?$/, async (route) => {
+    const archived = new URL(route.request().url()).searchParams.get("include_archived") === "true";
+    const items = archived
+      ? [asset, { ...asset, asset_id: "fixture-archive", doc_id: "old", doc_is_archived: true }]
+      : [asset];
+    await route.fulfill({ json: { items, next_cursor: null, total_matching: items.length } });
+  });
+  await page.route("**/api/v1/admin/assets/fixture-*/preview", async (route) => {
+    await route.fulfill({
+      contentType: "image/png",
+      body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+    });
+  });
+  await loginViaUi(page, ADMIN_CREDS, "/app/login?next=/app/admin/assets", /\/app\/admin\/assets$/);
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const box = page.getByRole("checkbox", { name: "Sertakan dokumen arsip" });
+    await expect(box).not.toBeChecked();
+    await expect(page.getByText("Menampilkan 1 dari 1 aset")).toBeVisible();
+    await expect(page.getByText("Dokumen Arsip", { exact: true })).toHaveCount(0);
+    await box.check();
+    await expect(page.getByText("Menampilkan 2 dari 2 aset")).toBeVisible();
+    await expect(page.getByText("Dokumen Arsip", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: /Perbesar pratinjau fixture-archive/ }).scrollIntoViewIfNeeded();
+    await expect(page.getByRole("img", { name: "Diagram" })).toHaveCount(2);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const result = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
+    expect(result.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+    await box.uncheck();
+    await expect(page.getByText("Menampilkan 1 dari 1 aset")).toBeVisible();
+  }
+  guard.assertClean();
 });

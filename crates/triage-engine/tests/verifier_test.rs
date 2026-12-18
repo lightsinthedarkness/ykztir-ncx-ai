@@ -400,8 +400,8 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         .expect("seed active ebis-ohs-01 v2");
     let state = ApiState::new(app_state, assets_dir.path().to_path_buf())
         .with_dependencies(
-            documents,
-            Arc::new(InMemoryAssetRepository::new()),
+            documents.clone(),
+            Arc::new(InMemoryAssetRepository::with_documents(documents)),
             Arc::new(InMemoryGapRepository::new()),
         )
         .with_sessions(sessions.clone())

@@ -113,6 +113,10 @@ export function assertCase(output, context = {}) {
     }
 
     const allHits = hitsOf(turn, { finalOnly: false });
+    if (turnDef.must_have_zero_citations === true &&
+        (allHits.length > 0 || asArray(turn.finalCitations?.hits).length > 0)) {
+      reasons.push(where + " forbidden-citations: turn ini wajib tanpa sitasi");
+    }
     const invalidHits = allHits.filter((hit) => !isValidHit(hit));
     if (invalidHits.length > 0) {
       reasons.push(where + " invalid-citation: " + invalidHits.length + " hit tidak memiliki metadata sitasi valid");

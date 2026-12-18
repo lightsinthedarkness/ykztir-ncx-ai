@@ -136,7 +136,7 @@ node evals/scripts/run_eval.mjs --from-raw evals/results/live-raw.json
 
 **Kalibrasi manusia (spec 5.5).** `node evals/scripts/calibration.mjs --template` menulis `evals/calibration/human_review_template.csv` (sampling deterministik khusus kasus retrieval: 15/63 = 23,8%); isi `human_label`, lalu `node evals/scripts/calibration.mjs --report evals/calibration/human_review_template.csv` (exit 0 = agreement ≥ 80% dan cakupan lengkap, 1 = < 80%, 2 = label belum lengkap). Rubrik: [calibration/RUBRIK.md](calibration/RUBRIK.md).
 
-Exit code `check_thresholds.mjs` (spec 5.4 — **tidak pernah** 0 tanpa judge):
+Exit code `check_thresholds.mjs` untuk rilis F5 (spec 5.4 — **tidak pernah** 0 tanpa judge):
 
 | Kondisi | Exit |
 | :--- | :--- |
@@ -146,7 +146,47 @@ Exit code `check_thresholds.mjs` (spec 5.4 — **tidak pernah** 0 tanpa judge):
 | Judge tidak ada + `TRIAGE_EVAL_ALLOW_UNJUDGED=1` | 2 (deterministik dilaporkan, gate kualitas belum lengkap) |
 | Metrik lain gagal / berkas hasil tidak ada / tanpa kasus | 1 |
 
-`--mock` sengaja **tidak** pernah lolos gerbang ambang: hasil mock berisi `judge.present=false`. Ini self-test harness, bukan eval kualitas.
+`--mock` menghasilkan `judge.present=false` dan selalu gagal pada gerbang rilis F5.
+
+### 3.1 Holdout diagnostik F4
+
+[Manifest holdout](holdout_dataset/holdout_manifest.json) mengunci 120 [kasus sintetis](holdout_dataset/cases.yaml) dengan label **needs_human_domain_validation**. Setiap segmen EBIS, RETAIL, WIBS dan GENERAL memiliki 30 kasus yang terdiri dari 15 operasional, 5 konflik, 5 tanpa jawaban dan 5 percakapan panjang. [Katalog bukti](holdout_dataset/evidence_catalog.json) memetakan dokumen, versi, bagian dan chunk. Runner memvalidasi kasus dan katalog terhadap manifest sebelum evaluasi.
+
+```bash
+node evals/scripts/validate_holdout.mjs
+node evals/scripts/check_holdout_isolation.mjs
+node evals/scripts/run_eval.mjs --suite holdout --mock
+node evals/scripts/check_thresholds.mjs --suite holdout
+```
+
+**Mock hanya menguji plumbing harness** dengan server tiruan. Kualitas model dan retrieval live belum diukur. Gerbang diagnostik memeriksa kelengkapan 120 ID, struktur hasil, eksekusi dan assertion. Exit 0 tetap berarti `release_pass=false`. Laporan holdout ditolak oleh gerbang rilis F5. Turn dengan `must_have_zero_citations` gagal jika ada hit dalam event sitasi mana pun, termasuk event terakhir.
+
+**Isolasi data** mengikuti [SPEC-F4 D2](../spec/SPEC-F4-dataset-knowledge-quality.md). [Pemeriksa isolasi](scripts/check_holdout_isolation.mjs) memeriksa inventaris 11 berkas JSONL pelatihan dan kedua sumber golden, lalu menjalankan tiga pemeriksaan.
+
+1. ID dan prefiks `NCX-HLD-` harus terpisah dari data latih dan golden.
+2. Teks pengguna dan log yang dinormalisasi harus unik terhadap data latih, golden dan sesama holdout.
+3. Kemiripan Jaccard pada 5-gram karakter **atau** token kata sebesar ≥ 0,80 menggagalkan pemeriksaan.
+
+Satu penjaga kode statis dalam [tes Node](tests/holdout_isolation.test.mjs) dan [pytest](../training/tests/test_holdout_isolation.py) mendeteksi referensi holdout pada pipeline pelatihan. Data holdout dilarang untuk pelatihan.
+
+**Metrik tambahan** mengikuti [SPEC-F4 D4](../spec/SPEC-F4-dataset-knowledge-quality.md) dan [implementasi JS](scripts/lib/granular_metrics.mjs). Metrik ini tidak mengubah enam ambang F5. Lima peringkat pertama dipotong sebelum deduplikasi. Setiap hit harus cocok dengan dokumen, versi yang disetujui, lalu ID chunk atau judul bagian persis jika ID tidak ditentukan. Satu hit hanya mengklaim satu target dengan grade tertinggi yang tersedia.
+
+| Metrik | Interpretasi |
+| --- | --- |
+| ChunkRecall@5 | Proporsi target bukti yang ditemukan dalam lima slot awal |
+| ContextPrecision@5 | Rata-rata presisi kumulatif pada setiap peringkat relevan (AP@5) |
+| ContextRecall | `citation_metadata_proxy` memakai semua sitasi final termasuk setelah peringkat lima. `context_recall_text` menguji penanda langkah hanya jika semua passage memiliki `verified_visible_text` dan `truncated=false`. Tanpa teks terverifikasi, nilainya `null` meski hash tersedia. |
+| MRR@5 | Rata-rata kebalikan peringkat relevan pertama |
+| nDCG@5 | Gain berbobot grade target dan diskon peringkat dibandingkan urutan ideal |
+
+Turn dengan target tetapi tanpa observasi atau hit mendapat nol pada metrik sitasi. Rerata per turn dan per kasus mencantumkan pembilang dan penyebut keseluruhan, per segmen dan per kategori. Kasus tanpa target tidak masuk penyebut. **Probe konsistensi 16 turn dan kompaksi token masih terbuka** untuk Phase 5 / UAT live. Percakapan holdout mencakup 6–10 turn ([SPEC-F4 D1](../spec/SPEC-F4-dataset-knowledge-quality.md)).
+
+**Berkas hasil** mengikuti [SPEC-F4 D3](../spec/SPEC-F4-dataset-knowledge-quality.md). Suite golden tetap menggunakan `evals/results/`. Suite holdout menggunakan `evals/results/holdout/` untuk `holdout-latest.{json,md}`, `holdout-live-raw.json`, `.promptfoo/` dan `holdout-regrade.{json,md}`. Kosongkan konfigurasi warisan dengan menghapus variabel `PROMPTFOO_CONFIG_DIR` atau arahkan ke direktori `.promptfoo` suite aktif. Path relatif `--cases` dihitung dari direktori pemanggil. Kedua suite mensyaratkan `raw.cases_manifest_sha256` yang persis sama dengan SHA-256 **byte cases.yaml** dan seluruh ID kanonis untuk penilaian ulang.
+
+```bash
+# Setelah evaluasi live holdout menghasilkan raw
+node evals/scripts/run_eval.mjs --suite holdout --from-raw evals/results/holdout/holdout-live-raw.json
+```
 
 ---
 

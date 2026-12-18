@@ -125,12 +125,16 @@ impl ApiState {
         ));
         let (kanban_events, _) = tokio::sync::broadcast::channel(64);
         // Placeholder repositories/retriever are injected by `with_dependencies`.
+        let documents =
+            Arc::new(crate::db::repositories::documents::InMemoryDocumentRepository::new());
         Self {
             auth,
-            documents: Arc::new(
-                crate::db::repositories::documents::InMemoryDocumentRepository::new(),
+            assets: Arc::new(
+                crate::db::repositories::assets::InMemoryAssetRepository::with_documents(
+                    documents.clone(),
+                ),
             ),
-            assets: Arc::new(crate::db::repositories::assets::InMemoryAssetRepository::new()),
+            documents,
             gaps: Arc::new(crate::db::repositories::gaps::InMemoryGapRepository::new()),
             hermes: Arc::new(crate::db::repositories::hermes::InMemoryHermesRepository::new()),
             automation: Arc::new(InMemoryAutomationRepository::new()),

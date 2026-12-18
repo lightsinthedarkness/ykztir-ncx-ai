@@ -73,10 +73,11 @@ async fn setup() -> FeedbackHarness {
         audit.clone(),
     );
     let assets_dir = tempfile::tempdir().expect("tempdir");
+    let documents = Arc::new(InMemoryDocumentRepository::new());
     let state = ApiState::new(app_state, assets_dir.path().to_path_buf())
         .with_dependencies(
-            Arc::new(InMemoryDocumentRepository::new()),
-            Arc::new(InMemoryAssetRepository::new()),
+            documents.clone(),
+            Arc::new(InMemoryAssetRepository::with_documents(documents)),
             Arc::new(InMemoryGapRepository::new()),
         )
         .with_sessions(Arc::new(InMemorySessionRepository::new()));

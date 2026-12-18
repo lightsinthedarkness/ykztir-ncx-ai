@@ -237,10 +237,10 @@ mod tests {
     use crate::retrieval::{RetrievalService, StaticRetriever};
 
     async fn seed_registry() -> (ToolRegistry, Uuid, Uuid) {
-        let assets = Arc::new(InMemoryAssetRepository::new());
         let gaps = Arc::new(InMemoryGapRepository::new());
         let sessions = Arc::new(InMemorySessionRepository::new());
         let documents = Arc::new(InMemoryDocumentRepository::new());
+        let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
         let audit = Arc::new(InMemoryAuditSink::new());
         let kanban = Arc::new(InMemoryKanbanRepository::new());
         let now = Utc::now();

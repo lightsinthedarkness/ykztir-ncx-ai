@@ -395,12 +395,12 @@ async fn asset_review_gate_rules() {
         .expect("approved ids")
         .is_empty());
 
-    assert_eq!(
+    assert!(matches!(
         repo.decide_review(&seed.asset_id, ReviewDecision::Approve, admin, Utc::now())
             .await
             .expect("approve"),
-        ReviewOutcome::Applied
-    );
+        ReviewOutcome::Applied(_)
+    ));
     assert_eq!(
         repo.decide_review(&seed.asset_id, ReviewDecision::Approve, admin, Utc::now())
             .await
@@ -463,6 +463,7 @@ async fn asset_review_gate_rules() {
             &AssetFilter {
                 review_status: Some(AssetReviewStatus::PendingReview),
                 doc_id: None,
+                ..Default::default()
             },
             10,
             None,
@@ -660,18 +661,19 @@ async fn asset_listing_paginates_and_filters() {
         upserts.push(candidate);
     }
     repo.upsert_many(&upserts).await.expect("upsert");
-    assert_eq!(
+    assert!(matches!(
         repo.decide_review("asset-0", ReviewDecision::Approve, admin, Utc::now())
             .await
             .expect("approve"),
-        ReviewOutcome::Applied
-    );
+        ReviewOutcome::Applied(_)
+    ));
 
     let approved = repo
         .list(
             &AssetFilter {
                 review_status: Some(AssetReviewStatus::Approved),
                 doc_id: Some("ebis-sop-https-docx-abc123".to_string()),
+                ..Default::default()
             },
             10,
             None,
@@ -853,4 +855,25 @@ async fn list_messages_uses_a_deterministic_role_tie_breaker() {
     let listed = repo.list_messages(session_id, None).await.expect("list");
     let roles: Vec<&str> = listed.iter().map(|message| message.role.as_str()).collect();
     assert_eq!(roles, vec!["user", "tool", "assistant"]);
+}
+
+#[tokio::test]
+async fn rejection_is_applied_without_an_approval_receipt() {
+    let repo = InMemoryAssetRepository::new();
+    let row = asset("reject", 5);
+    repo.upsert_many(&[row]).await.expect("seed");
+    let reviewed_at = Utc::now();
+    assert_eq!(
+        repo.decide_review(
+            "reject",
+            ReviewDecision::Reject,
+            Uuid::new_v4(),
+            reviewed_at
+        )
+        .await
+        .expect("reject"),
+        ReviewOutcome::AppliedRejected { reviewed_at }
+    );
+    let stored = repo.get("reject").await.unwrap().unwrap();
+    assert_eq!(stored.reviewed_at, Some(reviewed_at));
 }

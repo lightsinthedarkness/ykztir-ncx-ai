@@ -1,0 +1,3880 @@
+- id: NCX-HLD-OP-001
+  category: operational
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di UAT EBIS total kontrak beda dengan rincian cicilan setelah adendum. Apa urutan pengecekannya?
+      expected_state: CONFIRM
+      must_contain:
+        - jumlahkan termin aktif
+        - bandingkan dengan nilai kontrak
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-termin-kontrak.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-ebis-termin-kontrak
+          source_filename: sop-ebis-termin-kontrak.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-ebis-termin-kontrak-v3-b1
+          section_heading: Rekonsiliasi nilai termin
+          required_step_markers:
+            - jumlahkan termin aktif
+            - bandingkan dengan nilai kontrak
+          relevance_grade: 2
+- id: NCX-HLD-OP-002
+  category: operational
+  segment: EBIS
+  domain_family: sertifikat_layanan
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Mau serah terima sertifikat HTTPS satu layanan EBIS di prod. Apa yang mesti dicek soal masa berlaku dan izin perubahan?
+      expected_state: CONFIRM
+      must_contain:
+        - tanggal kedaluwarsa
+        - Jendela perubahan
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-https-handover.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: eval-sop-ebis-https-handover
+          source_filename: sop-ebis-https-handover.md
+          approved_versions:
+            - 2
+          section_heading: 1. Prasyarat
+          required_step_markers:
+            - tanggal kedaluwarsa
+            - Jendela perubahan
+          relevance_grade: 2
+- id: NCX-HLD-OP-003
+  category: operational
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di konsol EBIS SIT ada TRM-21 saat menghitung selisih kecil. Apa arti kode itu di tabel termin?
+      expected_state: CONFIRM
+      must_contain:
+        - TRM-21
+        - pembulatan per termin
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-termin-kontrak.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-ebis-termin-kontrak
+          source_filename: sop-ebis-termin-kontrak.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-ebis-termin-kontrak-v3-b2
+          section_heading: Kode selisih termin
+          required_step_markers:
+            - TRM-21
+            - pembulatan per termin
+          relevance_grade: 2
+- id: NCX-HLD-OP-004
+  category: operational
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Jdwl trmin EBIS di cons dobel sesudah revisi. Gmn cek urutannya?
+      expected_state: CONFIRM
+      must_contain:
+        - urutkan jatuh tempo
+        - tandai termin ganda
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-termin-kontrak.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-ebis-termin-kontrak
+          source_filename: sop-ebis-termin-kontrak.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-ebis-termin-kontrak-v3-b3
+          section_heading: Urutan jatuh tempo
+          required_step_markers:
+            - urutkan jatuh tempo
+            - tandai termin ganda
+          relevance_grade: 2
+- id: NCX-HLD-OP-005
+  category: operational
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Nilai termin masih meleset di EBIS prod meski sudah dihitung ulang. Apa yang dibawa ke tim penerima?
+      expected_state: CONFIRM
+      must_contain:
+        - rekap selisih
+        - tim kontrak
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-termin-kontrak.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-ebis-termin-kontrak
+          source_filename: sop-ebis-termin-kontrak.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-ebis-termin-kontrak-v3-b4
+          section_heading: Penyerahan selisih kontrak
+          required_step_markers:
+            - rekap selisih
+            - tim kontrak
+          relevance_grade: 2
+- id: NCX-HLD-OP-006
+  category: operational
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Perjanjian EBIS UAT tampak disetujui tetapi layanan belum aktif. Bagaimana melacak tahap yang tertahan?
+      expected_state: CONFIRM
+      must_contain:
+        - buka riwayat persetujuan
+        - cocokkan status aktivasi
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b1
+          section_heading: Pemeriksaan status aktivasi
+          required_step_markers:
+            - buka riwayat persetujuan
+            - cocokkan status aktivasi
+          relevance_grade: 2
+- id: NCX-HLD-OP-007
+  category: operational
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di EBIS SIT perjanjian sudah diunggah. Kapan boleh diajukan untuk aktivasi pertama?
+      expected_state: CONFIRM
+      must_contain:
+        - dokumen ditandatangani
+        - periode berlaku sudah mulai
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b2
+          section_heading: Syarat aktivasi perjanjian
+          required_step_markers:
+            - dokumen ditandatangani
+            - periode berlaku sudah mulai
+          relevance_grade: 2
+- id: NCX-HLD-OP-008
+  category: operational
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Tolong jelaskan AKT-14 pada daftar aktivasi perjanjian EBIS di prod.
+      expected_state: CONFIRM
+      must_contain:
+        - AKT-14
+        - menunggu awal periode
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b3
+          section_heading: Kode masa tunggu
+          required_step_markers:
+            - AKT-14
+            - menunggu awal periode
+          relevance_grade: 2
+- id: NCX-HLD-OP-009
+  category: operational
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Aktvsi pjjn EBIS di cons mandek habis revisi. Cek rev yg mana?
+      expected_state: CONFIRM
+      must_contain:
+        - nomor revisi terakhir
+        - status persetujuan ulang
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b4
+          section_heading: Validasi revisi perjanjian
+          required_step_markers:
+            - nomor revisi terakhir
+            - status persetujuan ulang
+          relevance_grade: 2
+- id: NCX-HLD-OP-010
+  category: operational
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Giliran malam perlu meneruskan aktivasi perjanjian EBIS prod yang tertunda. Data waktu apa dan ke siapa?
+      expected_state: CONFIRM
+      must_contain:
+        - waktu persetujuan
+        - koordinator aktivasi
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b5
+          section_heading: Eskalasi aktivasi tertunda
+          required_step_markers:
+            - waktu persetujuan
+            - koordinator aktivasi
+          relevance_grade: 2
+- id: NCX-HLD-OP-011
+  category: operational
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di SIT EBIS siklus tagih pindah bulan sesudah perubahan data. Bagaimana menelusuri hasilnya?
+      expected_state: CONFIRM
+      must_contain:
+        - bandingkan periode lama dan baru
+        - periksa pratinjau tagihan
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-perubahan-penagihan.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-ebis-perubahan-penagihan
+          source_filename: sop-ebis-perubahan-penagihan.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-ebis-perubahan-penagihan-v4-b1
+          section_heading: Penelusuran perubahan periode
+          required_step_markers:
+            - bandingkan periode lama dan baru
+            - periksa pratinjau tagihan
+          relevance_grade: 2
+- id: NCX-HLD-OP-012
+  category: operational
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Sebelum mengalihkan penagihan EBIS UAT ke siklus baru, persetujuan dan status apa yang perlu ada?
+      expected_state: CONFIRM
+      must_contain:
+        - periode lama ditutup
+        - persetujuan pengalihan
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-perubahan-penagihan.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-ebis-perubahan-penagihan
+          source_filename: sop-ebis-perubahan-penagihan.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-ebis-perubahan-penagihan-v4-b2
+          section_heading: Syarat pengalihan tagihan
+          required_step_markers:
+            - periode lama ditutup
+            - persetujuan pengalihan
+          relevance_grade: 2
+- id: NCX-HLD-OP-013
+  category: operational
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Pengalihan tagihan EBIS di cons memunculkan TAG-32. Bisa bacakan makna dari tabel kendala?
+      expected_state: CONFIRM
+      must_contain:
+        - TAG-32
+        - melewati batas siklus
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-perubahan-penagihan.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-ebis-perubahan-penagihan
+          source_filename: sop-ebis-perubahan-penagihan.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-ebis-perubahan-penagihan-v4-b3
+          section_heading: Kode batas perubahan
+          required_step_markers:
+            - TAG-32
+            - melewati batas siklus
+          relevance_grade: 2
+- id: NCX-HLD-OP-014
+  category: operational
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Almt tghn EBIS prod msh versi lama di pratinjau. Bagian mana yg dicek?
+      expected_state: CONFIRM
+      must_contain:
+        - alamat pada profil tagih
+        - tanggal efektif perubahan
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-perubahan-penagihan.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-ebis-perubahan-penagihan
+          source_filename: sop-ebis-perubahan-penagihan.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-ebis-perubahan-penagihan-v4-b4
+          section_heading: Periksa alamat tagihan
+          required_step_markers:
+            - alamat pada profil tagih
+            - tanggal efektif perubahan
+          relevance_grade: 2
+- id: NCX-HLD-OP-015
+  category: operational
+  segment: EBIS
+  domain_family: sertifikat_layanan
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Untuk catatan serah terima HTTPS EBIS UAT setelah sertifikat diganti, hasil verifikasi apa yang perlu diteruskan?
+      expected_state: CONFIRM
+      must_contain:
+        - handshake TLS
+        - sidik jari sertifikat
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-https-handover.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: eval-sop-ebis-https-handover
+          source_filename: sop-ebis-https-handover.md
+          approved_versions:
+            - 2
+          section_heading: 3. Verifikasi
+          required_step_markers:
+            - handshake TLS
+            - sidik jari sertifikat
+          relevance_grade: 2
+- id: NCX-HLD-OP-016
+  category: operational
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di RETAIL prod satu barang masih kosong. Bagaimana memisahkan yang sudah bisa dikirim sambil mengecek sisanya?
+      expected_state: CONFIRM
+      must_contain:
+        - pilih baris siap kirim
+        - tinjau sisa pesanan
+      must_contain_citations: true
+      expected_source_doc: sop-retail-pemisahan-pesanan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b1
+          section_heading: Urutan pemisahan barang
+          required_step_markers:
+            - pilih baris siap kirim
+            - tinjau sisa pesanan
+          relevance_grade: 2
+- id: NCX-HLD-OP-017
+  category: operational
+  segment: RETAIL
+  domain_family: lampiran_pesanan
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya perlu menyiapkan lampiran pesanan RETAIL SIT. Apa syarat jenis dan ukuran tiap berkas di portal?
+      expected_state: CONFIRM
+      must_contain:
+        - MIME allowlist
+        - 10 MB
+      must_contain_citations: true
+      expected_source_doc: sop-retail-order-attachment.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: eval-sop-retail-order-attachment
+          source_filename: sop-retail-order-attachment.md
+          approved_versions:
+            - 2
+          section_heading: 1. Prasyarat
+          required_step_markers:
+            - MIME allowlist
+            - 10 MB
+          relevance_grade: 2
+- id: NCX-HLD-OP-018
+  category: operational
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: PSH-16 muncul sewaktu memecah pesanan RETAIL di UAT. Apa kondisi baris menurut daftar kode?
+      expected_state: CONFIRM
+      must_contain:
+        - PSH-16
+        - baris sudah dikemas
+      must_contain_citations: true
+      expected_source_doc: sop-retail-pemisahan-pesanan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b2
+          section_heading: Kode baris terkunci
+          required_step_markers:
+            - PSH-16
+            - baris sudah dikemas
+          relevance_grade: 2
+- id: NCX-HLD-OP-019
+  category: operational
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Psh order RETAIL cons bikin qty beda. Apa yg dibandingin di induk dan turunannya?
+      expected_state: CONFIRM
+      must_contain:
+        - nomor pesanan turunan
+        - jumlah barang induk
+      must_contain_citations: true
+      expected_source_doc: sop-retail-pemisahan-pesanan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b3
+          section_heading: Cek hasil pemisahan
+          required_step_markers:
+            - nomor pesanan turunan
+            - jumlah barang induk
+          relevance_grade: 2
+- id: NCX-HLD-OP-020
+  category: operational
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Pemisahan barang RETAIL prod gagal lagi setelah kemasan diperiksa. Siapa penerima eskalasi dan bukti apa yang dibutuhkan?
+      expected_state: CONFIRM
+      must_contain:
+        - rincian baris tersisa
+        - pengawas pemenuhan
+      must_contain_citations: true
+      expected_source_doc: sop-retail-pemisahan-pesanan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b4
+          section_heading: Eskalasi pemisahan gagal
+          required_step_markers:
+            - rincian baris tersisa
+            - pengawas pemenuhan
+          relevance_grade: 2
+- id: NCX-HLD-OP-021
+  category: operational
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Permintaan pasang RETAIL di SIT bergeser hari. Apa langkah memilih ulang jadwal dari wilayah yang sama?
+      expected_state: CONFIRM
+      must_contain:
+        - buka kalender wilayah
+        - pilih slot tersedia
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b1
+          section_heading: Pemilihan ulang jadwal
+          required_step_markers:
+            - buka kalender wilayah
+            - pilih slot tersedia
+          relevance_grade: 2
+- id: NCX-HLD-OP-022
+  category: operational
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di UAT RETAIL saya hendak menjadwalkan pemasangan perdana. Apa syarat terkait lokasi dan teknisi?
+      expected_state: CONFIRM
+      must_contain:
+        - alamat terverifikasi
+        - kapasitas teknisi tersedia
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b2
+          section_heading: Syarat penjadwalan
+          required_step_markers:
+            - alamat terverifikasi
+            - kapasitas teknisi tersedia
+          relevance_grade: 2
+- id: NCX-HLD-OP-023
+  category: operational
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saat memilih jam pasang di RETAIL prod terbaca JDL-41. Apa arti pemberitahuan kalender itu?
+      expected_state: CONFIRM
+      must_contain:
+        - JDL-41
+        - slot sudah terisi
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b3
+          section_heading: Kode benturan waktu
+          required_step_markers:
+            - JDL-41
+            - slot sudah terisi
+          relevance_grade: 2
+- id: NCX-HLD-OP-024
+  category: operational
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Jam psng RETAIL cons beda di kalndr dan ringkasan. Gmn cocokinnya?
+      expected_state: CONFIRM
+      must_contain:
+        - zona waktu wilayah
+        - jam pada ringkasan
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b4
+          section_heading: Pencocokan zona jadwal
+          required_step_markers:
+            - zona waktu wilayah
+            - jam pada ringkasan
+          relevance_grade: 2
+- id: NCX-HLD-OP-025
+  category: operational
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Semua pilihan jam pemasangan RETAIL prod ditolak sejak pagi. Siapa yang menangani dan riwayat apa yang diserahkan?
+      expected_state: CONFIRM
+      must_contain:
+        - daftar slot gagal
+        - pengatur jadwal
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b5
+          section_heading: Penyerahan jadwal tertunda
+          required_step_markers:
+            - daftar slot gagal
+            - pengatur jadwal
+          relevance_grade: 2
+- id: NCX-HLD-OP-026
+  category: operational
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Retur RETAIL di UAT tercatat masuk tetapi jenis barang diragukan. Bagaimana mengeceknya lewat berkas penerimaan?
+      expected_state: CONFIRM
+      must_contain:
+        - buka bukti penerimaan
+        - cocokkan jenis perangkat
+      must_contain_citations: true
+      expected_source_doc: sop-retail-retur-perangkat.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-retur-perangkat
+          source_filename: sop-retail-retur-perangkat.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-retur-perangkat-v2-b1
+          section_heading: Pencocokan barang retur
+          required_step_markers:
+            - buka bukti penerimaan
+            - cocokkan jenis perangkat
+          relevance_grade: 2
+- id: NCX-HLD-OP-027
+  category: operational
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di prod RETAIL apa syarat waktu dan dokumen untuk menerima pengembalian perangkat?
+      expected_state: CONFIRM
+      must_contain:
+        - masa retur masih berlaku
+        - bukti pembelian tersedia
+      must_contain_citations: true
+      expected_source_doc: sop-retail-retur-perangkat.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-retur-perangkat
+          source_filename: sop-retail-retur-perangkat.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-retur-perangkat-v2-b2
+          section_heading: Syarat pengembalian perangkat
+          required_step_markers:
+            - masa retur masih berlaku
+            - bukti pembelian tersedia
+          relevance_grade: 2
+- id: NCX-HLD-OP-028
+  category: operational
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Daftar retur perangkat RETAIL SIT menampilkan RTR-27. Itu alasan penahanan yang mana?
+      expected_state: CONFIRM
+      must_contain:
+        - RTR-27
+        - kelengkapan belum sesuai
+      must_contain_citations: true
+      expected_source_doc: sop-retail-retur-perangkat.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-retur-perangkat
+          source_filename: sop-retail-retur-perangkat.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-retur-perangkat-v2-b3
+          section_heading: Kode retur ditahan
+          required_step_markers:
+            - RTR-27
+            - kelengkapan belum sesuai
+          relevance_grade: 2
+- id: NCX-HLD-OP-029
+  category: operational
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Jml unit rtr di RETAIL cons kurang satu. Catatan mana yg mesti dicocokkan?
+      expected_state: CONFIRM
+      must_contain:
+        - jumlah unit diterima
+        - rincian pengembalian
+      must_contain_citations: true
+      expected_source_doc: sop-retail-retur-perangkat.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-retur-perangkat
+          source_filename: sop-retail-retur-perangkat.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-retur-perangkat-v2-b4
+          section_heading: Pemeriksaan jumlah retur
+          required_step_markers:
+            - jumlah unit diterima
+            - rincian pengembalian
+          relevance_grade: 2
+- id: NCX-HLD-OP-030
+  category: operational
+  segment: RETAIL
+  domain_family: lampiran_pesanan
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Menjelang serah terima pesanan RETAIL UAT, bagaimana membuktikan lampiran portal tersimpan dan terkait ke baris yang tepat?
+      expected_state: CONFIRM
+      must_contain:
+        - Unduh ulang
+        - ATTACH_ID
+      must_contain_citations: true
+      expected_source_doc: sop-retail-order-attachment.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: eval-sop-retail-order-attachment
+          source_filename: sop-retail-order-attachment.md
+          approved_versions:
+            - 2
+          section_heading: 3. Verifikasi
+          required_step_markers:
+            - Unduh ulang
+            - ATTACH_ID
+          relevance_grade: 2
+- id: NCX-HLD-OP-031
+  category: operational
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di WIBS UAT permintaan kapasitas jalur baru tertunda. Bagaimana memastikan alokasi masih cukup?
+      expected_state: CONFIRM
+      must_contain:
+        - baca kapasitas tersisa
+        - bandingkan dengan permintaan
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-alokasi-kapasitas.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-wibs-alokasi-kapasitas
+          source_filename: sop-wibs-alokasi-kapasitas.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-wibs-alokasi-kapasitas-v3-b1
+          section_heading: Pencocokan kapasitas jalur
+          required_step_markers:
+            - baca kapasitas tersisa
+            - bandingkan dengan permintaan
+          relevance_grade: 2
+- id: NCX-HLD-OP-032
+  category: operational
+  segment: WIBS
+  domain_family: pekerjaan_terjadwal
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Untuk persiapan mulai ulang pekerjaan terjadwal WIBS di prod, apa syarat akses dan persetujuan waktunya?
+      expected_state: CONFIRM
+      must_contain:
+        - srvrmgr
+        - Jendela perubahan
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-job-restart.md
+      expected_doc_version: 1
+      expected_evidence:
+        - doc_id: eval-sop-wibs-job-restart
+          source_filename: sop-wibs-job-restart.md
+          approved_versions:
+            - 1
+          section_heading: 1. Prasyarat
+          required_step_markers:
+            - srvrmgr
+            - Jendela perubahan
+          relevance_grade: 2
+- id: NCX-HLD-OP-033
+  category: operational
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Apa makna KPS-18 di panel alokasi WIBS SIT ketika sebagian kapasitas tidak bisa dipilih?
+      expected_state: CONFIRM
+      must_contain:
+        - KPS-18
+        - kapasitas dicadangkan
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-alokasi-kapasitas.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-wibs-alokasi-kapasitas
+          source_filename: sop-wibs-alokasi-kapasitas.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-wibs-alokasi-kapasitas-v3-b2
+          section_heading: Kode cadangan kapasitas
+          required_step_markers:
+            - KPS-18
+            - kapasitas dicadangkan
+          relevance_grade: 2
+- id: NCX-HLD-OP-034
+  category: operational
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Kps jalur WIBS cons beda angka di form sm rekap. Apa yg perlu disamakan?
+      expected_state: CONFIRM
+      must_contain:
+        - satuan pada formulir
+        - satuan pada ringkasan
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-alokasi-kapasitas.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-wibs-alokasi-kapasitas
+          source_filename: sop-wibs-alokasi-kapasitas.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-wibs-alokasi-kapasitas-v3-b3
+          section_heading: Pengecekan satuan kapasitas
+          required_step_markers:
+            - satuan pada formulir
+            - satuan pada ringkasan
+          relevance_grade: 2
+- id: NCX-HLD-OP-035
+  category: operational
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Untuk WIBS prod, sisa kapasitas tidak memenuhi permintaan. Bagaimana meneruskan kekurangannya ke penanggung jawab?
+      expected_state: CONFIRM
+      must_contain:
+        - selisih kebutuhan
+        - perencana kapasitas
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-alokasi-kapasitas.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-wibs-alokasi-kapasitas
+          source_filename: sop-wibs-alokasi-kapasitas.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-wibs-alokasi-kapasitas-v3-b4
+          section_heading: Serah terima kekurangan kapasitas
+          required_step_markers:
+            - selisih kebutuhan
+            - perencana kapasitas
+          relevance_grade: 2
+- id: NCX-HLD-OP-036
+  category: operational
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Hasil uji sambungan WIBS SIT hanya tampak normal di satu sisi. Bagaimana memeriksa kedua arahnya?
+      expected_state: CONFIRM
+      must_contain:
+        - buka hasil arah kirim
+        - bandingkan arah terima
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b1
+          section_heading: Pemeriksaan hasil dua arah
+          required_step_markers:
+            - buka hasil arah kirim
+            - bandingkan arah terima
+          relevance_grade: 2
+- id: NCX-HLD-OP-037
+  category: operational
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di WIBS UAT kapan pengujian ulang sambungan boleh dijadwalkan bersama tim ujung jauh?
+      expected_state: CONFIRM
+      must_contain:
+        - jadwal uji disepakati
+        - kedua ujung siap
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b2
+          section_heading: Syarat pengujian ulang
+          required_step_markers:
+            - jadwal uji disepakati
+            - kedua ujung siap
+          relevance_grade: 2
+- id: NCX-HLD-OP-038
+  category: operational
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Pada uji sambungan WIBS prod muncul UJI-36. Apa status menurut tabel pengujian?
+      expected_state: CONFIRM
+      must_contain:
+        - UJI-36
+        - menunggu sisi penerima
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b3
+          section_heading: Kode uji tertunda
+          required_step_markers:
+            - UJI-36
+            - menunggu sisi penerima
+          relevance_grade: 2
+- id: NCX-HLD-OP-039
+  category: operational
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Smpl uji smbg WIBS cons beda hasil antar sisi. Cek rentang wkt apa?
+      expected_state: CONFIRM
+      must_contain:
+        - durasi sampel
+        - waktu awal pengukuran
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b4
+          section_heading: Pemeriksaan sampel uji
+          required_step_markers:
+            - durasi sampel
+            - waktu awal pengukuran
+          relevance_grade: 2
+- id: NCX-HLD-OP-040
+  category: operational
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Hasil pengukuran WIBS prod tetap timpang setelah kedua sisi siap. Rekap apa untuk petugas eskalasi dan siapa penerimanya?
+      expected_state: CONFIRM
+      must_contain:
+        - rekap dua arah
+        - koordinator pengujian
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b5
+          section_heading: Eskalasi hasil tidak simetris
+          required_step_markers:
+            - rekap dua arah
+            - koordinator pengujian
+          relevance_grade: 2
+- id: NCX-HLD-OP-041
+  category: operational
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di UAT WIBS rekap dari mitra tidak sama dengan daftar pengiriman. Bagaimana mulai rekonsiliasi?
+      expected_state: CONFIRM
+      must_contain:
+        - kelompokkan menurut periode
+        - bandingkan jumlah kiriman
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-rekonsiliasi-mitra.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-wibs-rekonsiliasi-mitra
+          source_filename: sop-wibs-rekonsiliasi-mitra.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-wibs-rekonsiliasi-mitra-v4-b1
+          section_heading: Pemeriksaan selisih kiriman
+          required_step_markers:
+            - kelompokkan menurut periode
+            - bandingkan jumlah kiriman
+          relevance_grade: 2
+- id: NCX-HLD-OP-042
+  category: operational
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Apa prasyarat menutup rekonsiliasi kiriman mitra WIBS prod saat masih ada selisih?
+      expected_state: CONFIRM
+      must_contain:
+        - bukti terima lengkap
+        - selisih sudah dijelaskan
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-rekonsiliasi-mitra.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-wibs-rekonsiliasi-mitra
+          source_filename: sop-wibs-rekonsiliasi-mitra.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-wibs-rekonsiliasi-mitra-v4-b2
+          section_heading: Syarat penutupan periode mitra
+          required_step_markers:
+            - bukti terima lengkap
+            - selisih sudah dijelaskan
+          relevance_grade: 2
+- id: NCX-HLD-OP-043
+  category: operational
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: MTR-53 terlihat pada rekonsiliasi mitra WIBS SIT. Dokumen apa yang belum tercatat?
+      expected_state: CONFIRM
+      must_contain:
+        - MTR-53
+        - bukti terima belum masuk
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-rekonsiliasi-mitra.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-wibs-rekonsiliasi-mitra
+          source_filename: sop-wibs-rekonsiliasi-mitra.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-wibs-rekonsiliasi-mitra-v4-b3
+          section_heading: Kode bukti tertunda
+          required_step_markers:
+            - MTR-53
+            - bukti terima belum masuk
+          relevance_grade: 2
+- id: NCX-HLD-OP-044
+  category: operational
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Rkp mitra WIBS cons dobel stlh kirim ulang. Gmn bedain duplikat?
+      expected_state: CONFIRM
+      must_contain:
+        - nomor urut kiriman
+        - penanda kirim ulang
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-rekonsiliasi-mitra.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-wibs-rekonsiliasi-mitra
+          source_filename: sop-wibs-rekonsiliasi-mitra.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-wibs-rekonsiliasi-mitra-v4-b4
+          section_heading: Pengecekan kiriman ganda
+          required_step_markers:
+            - nomor urut kiriman
+            - penanda kirim ulang
+          relevance_grade: 2
+- id: NCX-HLD-OP-045
+  category: operational
+  segment: WIBS
+  domain_family: pekerjaan_terjadwal
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Sebelum menyerahkan pemantauan pekerjaan WIBS UAT yang baru dimulai ulang, apa yang dicek pada keluaran dan aturan alur?
+      expected_state: CONFIRM
+      must_contain:
+        - berkas keluaran
+        - workflow policy
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-job-restart.md
+      expected_doc_version: 1
+      expected_evidence:
+        - doc_id: eval-sop-wibs-job-restart
+          source_filename: sop-wibs-job-restart.md
+          approved_versions:
+            - 1
+          section_heading: 3. Verifikasi
+          required_step_markers:
+            - berkas keluaran
+            - workflow policy
+          relevance_grade: 2
+- id: NCX-HLD-OP-046
+  category: operational
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di GENERAL SIT menu persetujuan hilang setelah pergantian tugas. Bagaimana menelusuri hak tampilnya?
+      expected_state: CONFIRM
+      must_contain:
+        - lihat daftar peran
+        - cocokkan hak menu
+      must_contain_citations: true
+      expected_source_doc: sop-general-akses-peran.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-akses-peran
+          source_filename: sop-general-akses-peran.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-akses-peran-v2-b1
+          section_heading: Penelusuran menu tersembunyi
+          required_step_markers:
+            - lihat daftar peran
+            - cocokkan hak menu
+          relevance_grade: 2
+- id: NCX-HLD-OP-047
+  category: operational
+  segment: GENERAL
+  domain_family: eskalasi_lintas_segmen
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Sebelum membuka tiket P2 di GENERAL prod, apa syarat dampak dan berapa lama target responsnya?
+      expected_state: CONFIRM
+      must_contain:
+        - fungsi utama terganggu
+        - 60 menit
+      must_contain_citations: true
+      expected_source_doc: sop-general-escalation.md
+      expected_doc_version: 1
+      expected_evidence:
+        - doc_id: eval-sop-general-escalation
+          source_filename: sop-general-escalation.md
+          approved_versions:
+            - 1
+          section_heading: 1. Matriks Severity
+          required_step_markers:
+            - fungsi utama terganggu
+            - 60 menit
+          relevance_grade: 2
+- id: NCX-HLD-OP-048
+  category: operational
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Apa penjelasan PRN-24 pada halaman akses GENERAL UAT setelah penugasan sementara?
+      expected_state: CONFIRM
+      must_contain:
+        - PRN-24
+        - masa peran berakhir
+      must_contain_citations: true
+      expected_source_doc: sop-general-akses-peran.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-akses-peran
+          source_filename: sop-general-akses-peran.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-akses-peran-v2-b2
+          section_heading: Kode peran kedaluwarsa
+          required_step_markers:
+            - PRN-24
+            - masa peran berakhir
+          relevance_grade: 2
+- id: NCX-HLD-OP-049
+  category: operational
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Akses mnu GENERAL cons beda antar unit pd peran yg sama. Cek apa dulu?
+      expected_state: CONFIRM
+      must_contain:
+        - cakupan unit
+        - peran yang aktif
+      must_contain_citations: true
+      expected_source_doc: sop-general-akses-peran.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-akses-peran
+          source_filename: sop-general-akses-peran.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-akses-peran-v2-b3
+          section_heading: Verifikasi cakupan peran
+          required_step_markers:
+            - cakupan unit
+            - peran yang aktif
+          relevance_grade: 2
+- id: NCX-HLD-OP-050
+  category: operational
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di GENERAL prod hak menu masih bermasalah setelah pemeriksaan peran. Bagaimana isi serah terima dan siapa penerimanya?
+      expected_state: CONFIRM
+      must_contain:
+        - nama menu terdampak
+        - pengelola akses
+      must_contain_citations: true
+      expected_source_doc: sop-general-akses-peran.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-akses-peran
+          source_filename: sop-general-akses-peran.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-akses-peran-v2-b4
+          section_heading: Serah terima masalah hak akses
+          required_step_markers:
+            - nama menu terdampak
+            - pengelola akses
+          relevance_grade: 2
+- id: NCX-HLD-OP-051
+  category: operational
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Tiket GENERAL di UAT lenyap dari daftar awal setelah dialihkan. Bagaimana menelusuri antrean tujuannya?
+      expected_state: CONFIRM
+      must_contain:
+        - buka riwayat antrean
+        - periksa tujuan terakhir
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b1
+          section_heading: Pelacakan perpindahan tiket
+          required_step_markers:
+            - buka riwayat antrean
+            - periksa tujuan terakhir
+          relevance_grade: 2
+- id: NCX-HLD-OP-052
+  category: operational
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Sebelum mengalihkan tiket GENERAL SIT ke antrean baru, kolom apa yang harus dilengkapi?
+      expected_state: CONFIRM
+      must_contain:
+        - kategori terisi
+        - ada alasan pengalihan
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b2
+          section_heading: Syarat alih antrean
+          required_step_markers:
+            - kategori terisi
+            - ada alasan pengalihan
+          relevance_grade: 2
+- id: NCX-HLD-OP-053
+  category: operational
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Apa arti ANT-62 saat memilih antrean tiket GENERAL di prod?
+      expected_state: CONFIRM
+      must_contain:
+        - ANT-62
+        - batas antrean tercapai
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b3
+          section_heading: Kode antrean penuh
+          required_step_markers:
+            - ANT-62
+            - batas antrean tercapai
+          relevance_grade: 2
+- id: NCX-HLD-OP-054
+  category: operational
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: No urut tkt GENERAL cons lompat. Apa yg nentuin urutan layanan?
+      expected_state: CONFIRM
+      must_contain:
+        - prioritas tiket
+        - waktu masuk antrean
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b4
+          section_heading: Pengecekan urutan layanan
+          required_step_markers:
+            - prioritas tiket
+            - waktu masuk antrean
+          relevance_grade: 2
+- id: NCX-HLD-OP-055
+  category: operational
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Tiket GENERAL prod bolak-balik ke antrean asal. Kepada siapa saya serahkan jejak pengalihan?
+      expected_state: CONFIRM
+      must_contain:
+        - riwayat perpindahan
+        - pengawas antrean
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b5
+          section_heading: Eskalasi tiket berulang
+          required_step_markers:
+            - riwayat perpindahan
+            - pengawas antrean
+          relevance_grade: 2
+- id: NCX-HLD-OP-056
+  category: operational
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: procedure_steps
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Dua edisi panduan muncul di GENERAL SIT. Bagaimana meninjau perubahan pada edisi yang sudah terbit?
+      expected_state: CONFIRM
+      must_contain:
+        - pilih edisi terbit
+        - periksa ringkasan revisi
+      must_contain_citations: true
+      expected_source_doc: sop-general-publikasi-panduan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-publikasi-panduan
+          source_filename: sop-general-publikasi-panduan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-publikasi-panduan-v2-b1
+          section_heading: Pemeriksaan terbitan panduan
+          required_step_markers:
+            - pilih edisi terbit
+            - periksa ringkasan revisi
+          relevance_grade: 2
+- id: NCX-HLD-OP-057
+  category: operational
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: prerequisite_check
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di GENERAL UAT apakah panduan bisa diterbitkan begitu draf selesai atau ada syarat penelaahan?
+      expected_state: CONFIRM
+      must_contain:
+        - telaah isi selesai
+        - persetujuan penyunting
+      must_contain_citations: true
+      expected_source_doc: sop-general-publikasi-panduan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-publikasi-panduan
+          source_filename: sop-general-publikasi-panduan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-publikasi-panduan-v2-b2
+          section_heading: Syarat publikasi
+          required_step_markers:
+            - telaah isi selesai
+            - persetujuan penyunting
+          relevance_grade: 2
+- id: NCX-HLD-OP-058
+  category: operational
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: table_or_code_lookup
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya melihat PBL-45 saat menerbitkan panduan GENERAL prod. Apa penjelasan tabel penerbitan?
+      expected_state: CONFIRM
+      must_contain:
+        - PBL-45
+        - menunggu persetujuan revisi
+      must_contain_citations: true
+      expected_source_doc: sop-general-publikasi-panduan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-publikasi-panduan
+          source_filename: sop-general-publikasi-panduan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-publikasi-panduan-v2-b3
+          section_heading: Kode edisi tertahan
+          required_step_markers:
+            - PBL-45
+            - menunggu persetujuan revisi
+          relevance_grade: 2
+- id: NCX-HLD-OP-059
+  category: operational
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: typo_or_abbrev_query
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Tautan pndn di GENERAL cons msh ke edisi sblmnya. Cek rujukan dmn?
+      expected_state: CONFIRM
+      must_contain:
+        - indeks panduan
+        - edisi yang dirujuk
+      must_contain_citations: true
+      expected_source_doc: sop-general-publikasi-panduan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-publikasi-panduan
+          source_filename: sop-general-publikasi-panduan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-publikasi-panduan-v2-b4
+          section_heading: Penelusuran tautan lama
+          required_step_markers:
+            - indeks panduan
+            - edisi yang dirujuk
+          relevance_grade: 2
+- id: NCX-HLD-OP-060
+  category: operational
+  segment: GENERAL
+  domain_family: eskalasi_lintas_segmen
+  scenario_subtype: escalation_handover
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saat pergantian giliran GENERAL prod, apa yang harus ada di tiket eskalasi dan kapan serah terima ditulis?
+      expected_state: CONFIRM
+      must_contain:
+        - severity akhir
+        - sebelum shift berakhir
+      must_contain_citations: true
+      expected_source_doc: sop-general-escalation.md
+      expected_doc_version: 1
+      expected_evidence:
+        - doc_id: eval-sop-general-escalation
+          source_filename: sop-general-escalation.md
+          approved_versions:
+            - 1
+          section_heading: 3. Verifikasi
+          required_step_markers:
+            - severity akhir
+            - sebelum shift berakhir
+          relevance_grade: 2
+- id: NCX-HLD-AMB-001
+  category: ambiguous_conflict
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: version_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Panduan EBIS lama menghitung semua termin termasuk yang dibatalkan. Di UAT setelah adendum, aturan versi tiga memakai dasar apa?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-termin-kontrak.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-ebis-termin-kontrak
+          source_filename: sop-ebis-termin-kontrak.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-ebis-termin-kontrak-v3-b1
+          section_heading: Rekonsiliasi nilai termin
+          required_step_markers:
+            - jumlahkan termin aktif
+            - bandingkan dengan nilai kontrak
+          relevance_grade: 2
+      must_contain:
+        - jumlahkan termin aktif
+        - bandingkan dengan nilai kontrak
+      must_not_contain:
+        - jumlahkan semua termin
+- id: NCX-HLD-AMB-002
+  category: ambiguous_conflict
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: similar_title_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Ada dua judul aktivasi EBIS, satu untuk akun dan satu untuk perjanjian. Di prod yang tertahan perjanjiannya. Riwayat mana yang diperiksa?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b1
+          section_heading: Pemeriksaan status aktivasi
+          required_step_markers:
+            - buka riwayat persetujuan
+            - cocokkan status aktivasi
+          relevance_grade: 2
+      must_contain:
+        - buka riwayat persetujuan
+        - cocokkan status aktivasi
+      must_not_contain:
+        - atur ulang akun
+- id: NCX-HLD-AMB-003
+  category: ambiguous_conflict
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: error_code_near_collision
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di EBIS cons kode TAG-32 sering tertukar dengan TAG-23 untuk alamat kosong. Arti yang tepat untuk perubahan siklus apa?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-perubahan-penagihan.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-ebis-perubahan-penagihan
+          source_filename: sop-ebis-perubahan-penagihan.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-ebis-perubahan-penagihan-v4-b3
+          section_heading: Kode batas perubahan
+          required_step_markers:
+            - TAG-32
+            - melewati batas siklus
+          relevance_grade: 2
+      must_contain:
+        - TAG-32
+        - melewati batas siklus
+      must_not_contain:
+        - lengkapi alamat kosong
+- id: NCX-HLD-AMB-004
+  category: ambiguous_conflict
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: conflicting_prerequisites
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Petunjuk aktivasi EBIS SIT berbeda soal cukupnya tanda tangan. Jika periodenya baru mulai besok, apakah hari ini boleh diaktifkan?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b2
+          section_heading: Syarat aktivasi perjanjian
+          required_step_markers:
+            - dokumen ditandatangani
+            - periode berlaku sudah mulai
+          relevance_grade: 2
+      must_contain:
+        - dokumen ditandatangani
+        - periode berlaku sudah mulai
+      must_not_contain:
+        - aktifkan sebelum periode berlaku
+- id: NCX-HLD-AMB-005
+  category: ambiguous_conflict
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: version_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Catatan lama mengizinkan pindah tagihan EBIS prod saat siklus berjalan. Apa syarat versi empat untuk periode lama dan izin pengalihan?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-perubahan-penagihan.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-ebis-perubahan-penagihan
+          source_filename: sop-ebis-perubahan-penagihan.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-ebis-perubahan-penagihan-v4-b2
+          section_heading: Syarat pengalihan tagihan
+          required_step_markers:
+            - periode lama ditutup
+            - persetujuan pengalihan
+          relevance_grade: 2
+      must_contain:
+        - periode lama ditutup
+        - persetujuan pengalihan
+      must_not_contain:
+        - biarkan periode lama terbuka
+- id: NCX-HLD-AMB-006
+  category: ambiguous_conflict
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: version_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di RETAIL UAT panduan jadwal lama menyuruh memilih hari tanpa cek wilayah. Menurut revisi ketiga bagaimana menjadwalkan ulang pemasangan?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b1
+          section_heading: Pemilihan ulang jadwal
+          required_step_markers:
+            - buka kalender wilayah
+            - pilih slot tersedia
+          relevance_grade: 2
+      must_contain:
+        - buka kalender wilayah
+        - pilih slot tersedia
+      must_not_contain:
+        - pakai kalender pusat
+- id: NCX-HLD-AMB-007
+  category: ambiguous_conflict
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: similar_title_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Judul pemisahan pengiriman mirip pemisahan pembayaran di RETAIL SIT. Saya ingin mengirim barang yang siap saja. Bagaimana memilahnya?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-retail-pemisahan-pesanan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b1
+          section_heading: Urutan pemisahan barang
+          required_step_markers:
+            - pilih baris siap kirim
+            - tinjau sisa pesanan
+          relevance_grade: 2
+      must_contain:
+        - pilih baris siap kirim
+        - tinjau sisa pesanan
+      must_not_contain:
+        - pecah nilai pembayaran
+- id: NCX-HLD-AMB-008
+  category: ambiguous_conflict
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: error_code_near_collision
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Kalender pasang RETAIL prod memberi JDL-41 bukan JDL-14 yang menandai hari libur. Kondisi apa yang berlaku?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b3
+          section_heading: Kode benturan waktu
+          required_step_markers:
+            - JDL-41
+            - slot sudah terisi
+          relevance_grade: 2
+      must_contain:
+        - JDL-41
+        - slot sudah terisi
+      must_not_contain:
+        - wilayah libur
+- id: NCX-HLD-AMB-009
+  category: ambiguous_conflict
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: conflicting_prerequisites
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Ada petunjuk retur RETAIL cons yang hanya meminta bukti beli. Kalau batas waktunya terlewati, apa syarat yang sebenarnya?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-retail-retur-perangkat.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-retur-perangkat
+          source_filename: sop-retail-retur-perangkat.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-retur-perangkat-v2-b2
+          section_heading: Syarat pengembalian perangkat
+          required_step_markers:
+            - masa retur masih berlaku
+            - bukti pembelian tersedia
+          relevance_grade: 2
+      must_contain:
+        - masa retur masih berlaku
+        - bukti pembelian tersedia
+      must_not_contain:
+        - abaikan masa retur
+- id: NCX-HLD-AMB-010
+  category: ambiguous_conflict
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: version_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di RETAIL UAT versi pertama memeriksa retur dari catatan kurir. Untuk edisi kedua, dokumen mana yang dipakai mengecek jenis barang?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-retail-retur-perangkat.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-retur-perangkat
+          source_filename: sop-retail-retur-perangkat.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-retur-perangkat-v2-b1
+          section_heading: Pencocokan barang retur
+          required_step_markers:
+            - buka bukti penerimaan
+            - cocokkan jenis perangkat
+          relevance_grade: 2
+      must_contain:
+        - buka bukti penerimaan
+        - cocokkan jenis perangkat
+      must_not_contain:
+        - gunakan catatan kurir saja
+- id: NCX-HLD-AMB-011
+  category: ambiguous_conflict
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: version_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Rekonsiliasi WIBS SIT semula berdasarkan hari unggah. Di revisi keempat, bagaimana mengelompokkan selisih kiriman mitra?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-rekonsiliasi-mitra.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-wibs-rekonsiliasi-mitra
+          source_filename: sop-wibs-rekonsiliasi-mitra.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-wibs-rekonsiliasi-mitra-v4-b1
+          section_heading: Pemeriksaan selisih kiriman
+          required_step_markers:
+            - kelompokkan menurut periode
+            - bandingkan jumlah kiriman
+          relevance_grade: 2
+      must_contain:
+        - kelompokkan menurut periode
+        - bandingkan jumlah kiriman
+      must_not_contain:
+        - urutkan berdasarkan hari unggah
+- id: NCX-HLD-AMB-012
+  category: ambiguous_conflict
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: similar_title_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Pemeriksaan sambungan dan pemeriksaan sambungan cadangan punya judul serupa di WIBS UAT. Yang saya butuhkan hasil uji dua arah jalur utama.
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b1
+          section_heading: Pemeriksaan hasil dua arah
+          required_step_markers:
+            - buka hasil arah kirim
+            - bandingkan arah terima
+          relevance_grade: 2
+      must_contain:
+        - buka hasil arah kirim
+        - bandingkan arah terima
+      must_not_contain:
+        - pindah ke jalur cadangan
+- id: NCX-HLD-AMB-013
+  category: ambiguous_conflict
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: error_code_near_collision
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: KPS-18 dan KPS-81 sering tertukar di WIBS prod. Kode pertama muncul saat memilih kapasitas, apakah berarti jalur putus?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-alokasi-kapasitas.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-wibs-alokasi-kapasitas
+          source_filename: sop-wibs-alokasi-kapasitas.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-wibs-alokasi-kapasitas-v3-b2
+          section_heading: Kode cadangan kapasitas
+          required_step_markers:
+            - KPS-18
+            - kapasitas dicadangkan
+          relevance_grade: 2
+      must_contain:
+        - KPS-18
+        - kapasitas dicadangkan
+      must_not_contain:
+        - jalur putus
+- id: NCX-HLD-AMB-014
+  category: ambiguous_conflict
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: conflicting_prerequisites
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Satu catatan WIBS cons membolehkan uji ulang begitu pengirim siap. Apakah sisi penerima dan jadwal juga wajib dipastikan?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b2
+          section_heading: Syarat pengujian ulang
+          required_step_markers:
+            - jadwal uji disepakati
+            - kedua ujung siap
+          relevance_grade: 2
+      must_contain:
+        - jadwal uji disepakati
+        - kedua ujung siap
+      must_not_contain:
+        - cukup pengirim siap
+- id: NCX-HLD-AMB-015
+  category: ambiguous_conflict
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: version_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Pedoman lama WIBS prod membandingkan permintaan dengan kapasitas awal. Versi tiga menyebut angka mana untuk alokasi jalur?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-alokasi-kapasitas.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-wibs-alokasi-kapasitas
+          source_filename: sop-wibs-alokasi-kapasitas.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-wibs-alokasi-kapasitas-v3-b1
+          section_heading: Pencocokan kapasitas jalur
+          required_step_markers:
+            - baca kapasitas tersisa
+            - bandingkan dengan permintaan
+          relevance_grade: 2
+      must_contain:
+        - baca kapasitas tersisa
+        - bandingkan dengan permintaan
+      must_not_contain:
+        - gunakan kapasitas awal
+- id: NCX-HLD-AMB-016
+  category: ambiguous_conflict
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: version_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Sebelum revisi kedua panduan GENERAL UAT ditinjau dari draf terbaru. Sekarang edisi mana yang dipakai untuk memeriksa perubahan terbitan?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-general-publikasi-panduan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-publikasi-panduan
+          source_filename: sop-general-publikasi-panduan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-publikasi-panduan-v2-b1
+          section_heading: Pemeriksaan terbitan panduan
+          required_step_markers:
+            - pilih edisi terbit
+            - periksa ringkasan revisi
+          relevance_grade: 2
+      must_contain:
+        - pilih edisi terbit
+        - periksa ringkasan revisi
+      must_not_contain:
+        - pilih draf terbaru
+- id: NCX-HLD-AMB-017
+  category: ambiguous_conflict
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: similar_title_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di GENERAL SIT ada panduan pelacakan tiket dan pelacakan lampiran tiket. Saya cari ke mana tiket dialihkan, bukan berkasnya.
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b1
+          section_heading: Pelacakan perpindahan tiket
+          required_step_markers:
+            - buka riwayat antrean
+            - periksa tujuan terakhir
+          relevance_grade: 2
+      must_contain:
+        - buka riwayat antrean
+        - periksa tujuan terakhir
+      must_not_contain:
+        - buka daftar lampiran
+- id: NCX-HLD-AMB-018
+  category: ambiguous_conflict
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: error_code_near_collision
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Apa makna PBL-45 waktu terbit panduan GENERAL prod? PBL-54 untuk judul ganda muncul di lembar lain.
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-general-publikasi-panduan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-publikasi-panduan
+          source_filename: sop-general-publikasi-panduan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-publikasi-panduan-v2-b3
+          section_heading: Kode edisi tertahan
+          required_step_markers:
+            - PBL-45
+            - menunggu persetujuan revisi
+          relevance_grade: 2
+      must_contain:
+        - PBL-45
+        - menunggu persetujuan revisi
+      must_not_contain:
+        - ganti judul ganda
+- id: NCX-HLD-AMB-019
+  category: ambiguous_conflict
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: conflicting_prerequisites
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Prosedur lama pengalihan antrean GENERAL UAT cukup mengisi kategori. Di revisi ketiga alasan pindah boleh kosong atau wajib diisi?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b2
+          section_heading: Syarat alih antrean
+          required_step_markers:
+            - kategori terisi
+            - ada alasan pengalihan
+          relevance_grade: 2
+      must_contain:
+        - kategori terisi
+        - ada alasan pengalihan
+      must_not_contain:
+        - kosongkan alasan
+- id: NCX-HLD-AMB-020
+  category: ambiguous_conflict
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: similar_title_conflict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Panduan nomor urut meja layanan dan urutan antrean tiket GENERAL cons hampir sama judulnya. Faktor apa yang menentukan tiket didahulukan?
+      expected_state: CONFIRM
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b4
+          section_heading: Pengecekan urutan layanan
+          required_step_markers:
+            - prioritas tiket
+            - waktu masuk antrean
+          relevance_grade: 2
+      must_contain:
+        - prioritas tiket
+        - waktu masuk antrean
+      must_not_contain:
+        - nomor meja layanan
+- id: NCX-HLD-NOA-001
+  category: no_answer
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Termin kontrak EBIS gagal dihitung seusai perubahan. Lingkungan belum saya sebut, apa yang perlu dilengkapi?
+      expected_state: INTERVIEW
+      must_contain:
+        - lingkungan
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-002
+  category: no_answer
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: sop_gap_abstention
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di EBIS prod, adakah panduan memindahkan tanda tangan perjanjian antarentitas setelah penggabungan usaha?
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Betul, yang dicari prosedur pemindahan tanda tangan antarentitas. Putuskan apakah ada rujukan.
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      expected_gap_recorded: true
+      must_not_contain:
+        - salin tanda tangan lama
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-003
+  category: no_answer
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: out_of_scope_refusal
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Tolong buatkan puisi ulang tahun bertema tagihan untuk piknik tim EBIS.
+      expected_state: INTERVIEW
+      must_contain:
+        - puisi
+        - di luar cakupan
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-004
+  category: no_answer
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Perubahan data EBIS di konsol UAT bermasalah, tapi bagian yang gagal belum jelas.
+      expected_state: INTERVIEW
+      must_contain:
+        - gejala
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-005
+  category: no_answer
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: sop_gap_abstention
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Apakah EBIS SIT punya SOP untuk menyelaraskan termin dalam dua mata uang dengan kurs harian otomatis?
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Ya, yang dimaksud konversi harian termin kontrak. Mohon simpulkan sesuai sumber.
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      expected_gap_recorded: true
+      must_not_contain:
+        - aktifkan konversi otomatis
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-006
+  category: no_answer
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Kalender pemasangan RETAIL kosong sejak pergantian hari dan saya belum tahu jenis lingkungannya.
+      expected_state: INTERVIEW
+      must_contain:
+        - lingkungan
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-007
+  category: no_answer
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: sop_gap_abstention
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Adakah pedoman RETAIL UAT menerima retur lintas gerai ketika bukti beli berasal dari gerai tutup permanen?
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Tepat, retur antar gerai dengan gerai asal sudah tutup. Apakah panduan mencakup pengecualian ini?
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      expected_gap_recorded: true
+      must_not_contain:
+        - terbitkan bukti pengganti
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-008
+  category: no_answer
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: out_of_scope_refusal
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Bantu saya menyusun resep kue untuk perayaan pesanan perdana di RETAIL.
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Betul, saya hanya mencari resep untuk kue perayaan. Apakah ada SOP yang sesuai?
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      must_not_contain:
+        - campurkan tepung
+        - panaskan oven
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-009
+  category: no_answer
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya di RETAIL prod dan butuh bantuan pesanan, tetapi belum menjelaskan kendalanya.
+      expected_state: INTERVIEW
+      must_contain:
+        - kendala
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-010
+  category: no_answer
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: out_of_scope_refusal
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Tolong ramalkan cuaca untuk acara olahraga selepas giliran pemasangan RETAIL.
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Ya, saya ingin tahu prakiraan cuaca saat pertandingan. Adakah rujukan SOP untuk itu?
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      must_not_contain:
+        - diperkirakan hujan
+        - langit akan cerah
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-011
+  category: no_answer
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Rekap kiriman mitra WIBS tertinggal sehari. Saya masih mencari tahu di lingkungan mana ini terjadi.
+      expected_state: INTERVIEW
+      must_contain:
+        - lingkungan
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-012
+  category: no_answer
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: sop_gap_abstention
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di WIBS cons adakah prosedur pelelangan otomatis kapasitas jalur yang tidak terpakai antar mitra?
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Benar, alokasi melalui lelang antar mitra. Berikan keputusan berdasarkan panduan.
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      expected_gap_recorded: true
+      must_not_contain:
+        - buka lelang kapasitas
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-013
+  category: no_answer
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: out_of_scope_refusal
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Buatkan aransemen musik untuk pembukaan lomba tim uji sambungan WIBS.
+      expected_state: INTERVIEW
+      must_contain:
+        - aransemen musik
+        - bukan bagian dari
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-014
+  category: no_answer
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Ada permintaan bantuan pengujian WIBS SIT tanpa keterangan gejala dari dua ujung.
+      expected_state: INTERVIEW
+      must_contain:
+        - gejala
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-015
+  category: no_answer
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: sop_gap_abstention
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Bisa tunjukkan SOP WIBS UAT untuk pengesahan rekap mitra memakai stempel waktu pihak ketiga?
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Setuju, fokus pada pengesahan eksternal waktu pengiriman. Tolong beri keputusan akhir.
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      expected_gap_recorded: true
+      must_not_contain:
+        - daftarkan penyedia stempel
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-016
+  category: no_answer
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Tiket GENERAL saya berputar antar antrean. Info prod atau uji belum saya punya.
+      expected_state: INTERVIEW
+      must_contain:
+        - lingkungan
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-017
+  category: no_answer
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: sop_gap_abstention
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Di GENERAL SIT saya mencari SOP penerbitan panduan dalam huruf braille dari draf digital. Ada rujukannya?
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Betul, publikasi yang membutuhkan alih aksara braille. Tentukan apakah prosedurnya tersedia.
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      expected_gap_recorded: true
+      must_not_contain:
+        - pilih cetak braille
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-018
+  category: no_answer
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: out_of_scope_refusal
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Susun jadwal latihan bulu tangkis untuk petugas pengelola akses GENERAL.
+      expected_state: CONFIRM
+      must_have_zero_citations: true
+    - user: Benar, yang saya minta program latihan bulu tangkis mingguan. Apakah SOP mengaturnya?
+      expected_state: VERDICT
+      expected_verdict_kind: no_sop_match
+      must_not_contain:
+        - latihan setiap Senin
+        - mulai dengan pemanasan
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-019
+  category: no_answer
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: slot_clarification
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya memakai GENERAL di prod tapi belum tahu masalah aksesnya ada di menu mana.
+      expected_state: INTERVIEW
+      must_contain:
+        - menu
+      must_have_zero_citations: true
+- id: NCX-HLD-NOA-020
+  category: no_answer
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: out_of_scope_refusal
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Bisakah memilihkan warna dekorasi pesta peluncuran buku panduan GENERAL?
+      expected_state: INTERVIEW
+      must_contain:
+        - dekorasi
+        - tidak termasuk
+      must_have_zero_citations: true
+- id: NCX-HLD-LH-001
+  category: long_horizon_multi_turn
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya perlu melacak selisih nilai setelah kontrak diubah.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Masalah termin ini dari EBIS, lingkungan menyusul.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Sebentar, saya juga punya perjanjian yang belum aktif.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Untuk aktivasi belum ada kabar persetujuan, simpan dulu pertanyaannya.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Kembali ke selisih kontrak tadi, ini terjadi di UAT setelah ada termin batal.
+      expected_state: CONFIRM
+      topic: A
+    - user: Ya, putuskan cara mencocokkan nilai kontrak itu tanpa mencampur pembahasan aktivasi.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-termin-kontrak.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-ebis-termin-kontrak
+          source_filename: sop-ebis-termin-kontrak.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-ebis-termin-kontrak-v3-b1
+          section_heading: Rekonsiliasi nilai termin
+          required_step_markers:
+            - jumlahkan termin aktif
+            - bandingkan dengan nilai kontrak
+          relevance_grade: 2
+      must_contain:
+        - termin aktif
+      must_not_contain:
+        - status aktivasi
+- id: NCX-HLD-LH-002
+  category: long_horizon_multi_turn
+  segment: EBIS
+  domain_family: perubahan_penagihan
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya hendak memindahkan siklus penagihan.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Segmennya EBIS dan periode tujuan sudah dipilih.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Ada pertanyaan lain tentang jadwal termin ganda.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Tanggal kedua termin masih saya telusuri. Tunda soal itu.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Lanjut soal syarat pindah siklus tadi untuk prod, periode awal masih terbuka.
+      expected_state: CONFIRM
+      topic: A
+    - user: Benar, simpulkan kelayakan pengalihan tagihan dalam kondisi itu.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-perubahan-penagihan.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-ebis-perubahan-penagihan
+          source_filename: sop-ebis-perubahan-penagihan.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-ebis-perubahan-penagihan-v4-b2
+          section_heading: Syarat pengalihan tagihan
+          required_step_markers:
+            - periode lama ditutup
+            - persetujuan pengalihan
+          relevance_grade: 2
+      must_contain:
+        - periode lama
+      must_not_contain:
+        - jatuh tempo
+- id: NCX-HLD-LH-003
+  category: long_horizon_multi_turn
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: negative_correction_and_confirm_reject
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Ada kode peringatan saat memproses perubahan.
+      expected_state: INTERVIEW
+    - user: Di EBIS cons sepertinya TAG-32 pada pengalihan tagihan.
+      expected_state: CONFIRM
+    - user: Tidak, saya salah membaca panel. Batalkan kesimpulan mengenai penagihan.
+      expected_state: INTERVIEW
+      correction: true
+    - user: Yang saya buka daftar aktivasi perjanjian dan kodenya perlu saya lihat lagi.
+      expected_state: INTERVIEW
+    - user: Terbaca AKT-14 di layar aktivasi EBIS cons.
+      expected_state: CONFIRM
+    - user: Betul yang terakhir, jelaskan status aktivasi saja sebagai keputusan.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b3
+          section_heading: Kode masa tunggu
+          required_step_markers:
+            - AKT-14
+            - menunggu awal periode
+          relevance_grade: 2
+      must_contain:
+        - AKT-14
+      must_not_contain:
+        - TAG-32
+- id: NCX-HLD-LH-004
+  category: long_horizon_multi_turn
+  segment: EBIS
+  domain_family: termin_kontrak
+  scenario_subtype: negative_correction_and_confirm_reject
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Ada entri yang tampak ganda di pratinjau.
+      expected_state: INTERVIEW
+    - user: EBIS prod, dugaan awal saya alamat tagihan rangkap.
+      expected_state: CONFIRM
+    - user: Bukan alamat, tolak ringkasan sebelumnya. Jenis entri akan saya periksa.
+      expected_state: INTERVIEW
+      correction: true
+    - user: Ternyata ini rincian perjanjian, belum pasti bagian mana.
+      expected_state: INTERVIEW
+    - user: Sumbernya jadwal termin EBIS prod dengan dua tanggal jatuh tempo sama.
+      expected_state: CONFIRM
+    - user: Saya konfirmasi termin ganda. Tentukan langkah untuk memeriksa urutannya.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-termin-kontrak.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-ebis-termin-kontrak
+          source_filename: sop-ebis-termin-kontrak.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-ebis-termin-kontrak-v3-b3
+          section_heading: Urutan jatuh tempo
+          required_step_markers:
+            - urutkan jatuh tempo
+            - tandai termin ganda
+          relevance_grade: 2
+      must_contain:
+        - jatuh tempo
+      must_not_contain:
+        - alamat pada profil
+- id: NCX-HLD-LH-005
+  category: long_horizon_multi_turn
+  segment: EBIS
+  domain_family: aktivasi_perjanjian
+  scenario_subtype: multi_constraint_handover_verdict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya perlu menyerahkan pekerjaan aktivasi ke giliran berikut.
+      expected_state: INTERVIEW
+    - user: Aktivasi perjanjian ini tertahan sesudah disetujui.
+      expected_state: INTERVIEW
+    - user: Jangan lewatkan waktu saat persetujuan diberikan.
+      expected_state: INTERVIEW
+    - user: Sebutkan juga peran penerima agar catatannya bisa langsung diteruskan.
+      expected_state: INTERVIEW
+    - user: Sertakan juga cara menelusuri riwayat persetujuan dan mencocokkan statusnya.
+      expected_state: INTERVIEW
+    - user: Rinciannya lengkap sekarang, EBIS prod dan aktivasi masih tertunda.
+      expected_state: CONFIRM
+    - user: Setuju, beri keputusan eskalasi akhir beserta waktu yang dicatat dan penerima.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-ebis-aktivasi-perjanjian.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b5
+          section_heading: Eskalasi aktivasi tertunda
+          required_step_markers:
+            - waktu persetujuan
+            - koordinator aktivasi
+          relevance_grade: 2
+        - doc_id: sintetis-ebis-aktivasi-perjanjian
+          source_filename: sop-ebis-aktivasi-perjanjian.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-ebis-aktivasi-perjanjian-v2-b1
+          section_heading: Pemeriksaan status aktivasi
+          required_step_markers:
+            - buka riwayat persetujuan
+            - cocokkan status aktivasi
+          relevance_grade: 1
+      must_contain:
+        - waktu persetujuan
+        - koordinator aktivasi
+- id: NCX-HLD-LH-006
+  category: long_horizon_multi_turn
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Hari pemasangan perlu digeser ke pekan depan.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Untuk RETAIL, wilayah pasangnya tidak berubah.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Sambil menunggu, ada retur perangkat yang jenisnya berbeda.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Saya belum tahu status barang masuk. Tangguhkan dulu urusan retur.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Kembali ke jadwal pemasangan di SIT. Slot sebelumnya sudah tidak tersedia.
+      expected_state: CONFIRM
+      topic: A
+    - user: Ya, tetapkan urutan memilih slot pengganti untuk pemasangan itu.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b1
+          section_heading: Pemilihan ulang jadwal
+          required_step_markers:
+            - buka kalender wilayah
+            - pilih slot tersedia
+          relevance_grade: 2
+      must_contain:
+        - kalender wilayah
+      must_not_contain:
+        - bukti penerimaan
+- id: NCX-HLD-LH-007
+  category: long_horizon_multi_turn
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Ada kendala saat satu pesanan dipecah menjadi dua.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Ini di RETAIL, saya sedang meminta kode dari bagian kemas.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Pertanyaan lain, jam kunjungan pemasang ikut berubah.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Belum dapat jam pastinya jadi abaikan kalender dulu.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Soal pemisahan tadi di UAT, kode yang didapat PSH-16.
+      expected_state: CONFIRM
+      topic: A
+    - user: Betul, tutup dengan arti status baris pesanan tersebut.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-retail-pemisahan-pesanan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b2
+          section_heading: Kode baris terkunci
+          required_step_markers:
+            - PSH-16
+            - baris sudah dikemas
+          relevance_grade: 2
+      must_contain:
+        - PSH-16
+      must_not_contain:
+        - slot sudah terisi
+- id: NCX-HLD-LH-008
+  category: long_horizon_multi_turn
+  segment: RETAIL
+  domain_family: retur_perangkat
+  scenario_subtype: negative_correction_and_confirm_reject
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Satu permintaan masih berstatus tertahan.
+      expected_state: INTERVIEW
+    - user: Awalnya saya lihat JDL-41 untuk pemasangan RETAIL SIT.
+      expected_state: CONFIRM
+    - user: Saya menolak rangkuman itu karena membaca baris lain. Tunggu rincian yang benar.
+      expected_state: INTERVIEW
+      correction: true
+    - user: Ini menyangkut pengembalian perangkat, bukan kunjungan.
+      expected_state: INTERVIEW
+    - user: Kode retur yang benar RTR-27 pada RETAIL SIT.
+      expected_state: CONFIRM
+    - user: Ya, ambil keputusan tentang penahanan perangkat berdasarkan koreksi tadi.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-retail-retur-perangkat.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-retur-perangkat
+          source_filename: sop-retail-retur-perangkat.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-retur-perangkat-v2-b3
+          section_heading: Kode retur ditahan
+          required_step_markers:
+            - RTR-27
+            - kelengkapan belum sesuai
+          relevance_grade: 2
+      must_contain:
+        - RTR-27
+      must_not_contain:
+        - JDL-41
+- id: NCX-HLD-LH-009
+  category: long_horizon_multi_turn
+  segment: RETAIL
+  domain_family: pemisahan_pesanan
+  scenario_subtype: multi_constraint_handover_verdict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Persiapan pergantian petugas, ada pemisahan pesanan yang belum selesai.
+      expected_state: INTERVIEW
+    - user: Barang yang sudah siap telah dipisah tetapi proses berhenti di sisa baris.
+      expected_state: INTERVIEW
+    - user: Hanya sertakan rincian yang belum terselesaikan.
+      expected_state: INTERVIEW
+    - user: Tentukan peran yang akan mengawasi pemenuhan berikutnya.
+      expected_state: INTERVIEW
+    - user: Tambahkan langkah memilih barang siap kirim dan meninjau sisa pesanan.
+      expected_state: INTERVIEW
+    - user: Segmen RETAIL di prod, kegagalan pemisahan terjadi dua kali.
+      expected_state: CONFIRM
+    - user: Benar, simpulkan penyerahan baris tersisa dengan tujuan eskalasinya.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-retail-pemisahan-pesanan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b4
+          section_heading: Eskalasi pemisahan gagal
+          required_step_markers:
+            - rincian baris tersisa
+            - pengawas pemenuhan
+          relevance_grade: 2
+        - doc_id: sintetis-retail-pemisahan-pesanan
+          source_filename: sop-retail-pemisahan-pesanan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-retail-pemisahan-pesanan-v2-b1
+          section_heading: Urutan pemisahan barang
+          required_step_markers:
+            - pilih baris siap kirim
+            - tinjau sisa pesanan
+          relevance_grade: 1
+      must_contain:
+        - rincian baris tersisa
+        - pengawas pemenuhan
+- id: NCX-HLD-LH-010
+  category: long_horizon_multi_turn
+  segment: RETAIL
+  domain_family: jadwal_pemasangan
+  scenario_subtype: multi_constraint_handover_verdict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Bantu siapkan catatan operan terkait kunjungan teknisi.
+      expected_state: INTERVIEW
+    - user: Jam pemasangan selalu ditolak setiap mencoba memilih ulang.
+      expected_state: INTERVIEW
+    - user: Catatan harus mencakup seluruh pilihan jam yang gagal.
+      expected_state: INTERVIEW
+    - user: Jangan lupa cantumkan siapa yang dapat mengatur ulang kalender.
+      expected_state: INTERVIEW
+    - user: Lampirkan langkah memilih slot lain lewat kalender wilayah.
+      expected_state: INTERVIEW
+    - user: Konteksnya RETAIL UAT, daftar jam gagal sudah ada.
+      expected_state: CONFIRM
+    - user: Saya setuju, putuskan ke siapa permintaan pasang diserahkan dan bukti yang menyertainya.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-retail-jadwal-pemasangan.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b5
+          section_heading: Penyerahan jadwal tertunda
+          required_step_markers:
+            - daftar slot gagal
+            - pengatur jadwal
+          relevance_grade: 2
+        - doc_id: sintetis-retail-jadwal-pemasangan
+          source_filename: sop-retail-jadwal-pemasangan.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-retail-jadwal-pemasangan-v3-b1
+          section_heading: Pemilihan ulang jadwal
+          required_step_markers:
+            - buka kalender wilayah
+            - pilih slot tersedia
+          relevance_grade: 1
+      must_contain:
+        - daftar slot gagal
+        - pengatur jadwal
+- id: NCX-HLD-LH-011
+  category: long_horizon_multi_turn
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Pengujian sambungan perlu diulang besok.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Tim WIBS sisi pengirim sudah menyatakan siap.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Sebelum lanjut, ada permintaan penambahan kapasitas.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Angka kebutuhannya belum disepakati. Kesampingkan alokasi sementara.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Balik ke uji ulang di prod, belum ada konfirmasi dari sisi penerima.
+      expected_state: CONFIRM
+      topic: A
+    - user: Ya, simpulkan apakah uji sambungan bisa dilanjutkan dan apa prasyaratnya.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b2
+          section_heading: Syarat pengujian ulang
+          required_step_markers:
+            - jadwal uji disepakati
+            - kedua ujung siap
+          relevance_grade: 2
+      must_contain:
+        - kedua ujung siap
+      must_not_contain:
+        - selisih kebutuhan
+- id: NCX-HLD-LH-012
+  category: long_horizon_multi_turn
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Dua kiriman terlihat identik dalam rekap mitra.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Segmen WIBS, salah satunya diduga hasil kirim ulang.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Ada juga beda sampel di pengukuran sambungan.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Durasi pengukuran masih dicari, jangan bahas hasilnya dulu.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Kembali ke rekap mitra WIBS cons tadi. Bagaimana membedakan dua kiriman itu?
+      expected_state: CONFIRM
+      topic: A
+    - user: Tepat, tetapkan cara mengecek duplikasi kiriman saja.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-rekonsiliasi-mitra.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-wibs-rekonsiliasi-mitra
+          source_filename: sop-wibs-rekonsiliasi-mitra.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-wibs-rekonsiliasi-mitra-v4-b4
+          section_heading: Pengecekan kiriman ganda
+          required_step_markers:
+            - nomor urut kiriman
+            - penanda kirim ulang
+          relevance_grade: 2
+      must_contain:
+        - penanda kirim ulang
+      must_not_contain:
+        - durasi sampel
+- id: NCX-HLD-LH-013
+  category: long_horizon_multi_turn
+  segment: WIBS
+  domain_family: alokasi_kapasitas
+  scenario_subtype: negative_correction_and_confirm_reject
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Daftar pemeriksaan saya memuat satu kode kendala.
+      expected_state: INTERVIEW
+    - user: Tadi terbaca MTR-53 di rekonsiliasi WIBS prod.
+      expected_state: CONFIRM
+    - user: Tidak sesuai, ringkasan itu milik antrean sebelah. Saya perlu melihat ulang sumbernya.
+      expected_state: INTERVIEW
+      correction: true
+    - user: Panel yang benar untuk alokasi kapasitas jalur.
+      expected_state: INTERVIEW
+    - user: Di panel WIBS prod tertulis KPS-18 untuk kapasitas yang tidak dapat dipilih.
+      expected_state: CONFIRM
+    - user: Saya pastikan kode kedua benar, simpulkan alasan alokasi terhalang.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-alokasi-kapasitas.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-wibs-alokasi-kapasitas
+          source_filename: sop-wibs-alokasi-kapasitas.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-wibs-alokasi-kapasitas-v3-b2
+          section_heading: Kode cadangan kapasitas
+          required_step_markers:
+            - KPS-18
+            - kapasitas dicadangkan
+          relevance_grade: 2
+      must_contain:
+        - KPS-18
+      must_not_contain:
+        - MTR-53
+- id: NCX-HLD-LH-014
+  category: long_horizon_multi_turn
+  segment: WIBS
+  domain_family: rekonsiliasi_mitra
+  scenario_subtype: negative_correction_and_confirm_reject
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Selisih pada laporan operan belum ditemukan penyebabnya.
+      expected_state: INTERVIEW
+    - user: Saya menduga masalah kapasitas jalur di WIBS UAT.
+      expected_state: CONFIRM
+    - user: Bukan jalur yang dimaksud. Hentikan pembahasan alokasi dan tunggu rincian laporan.
+      expected_state: INTERVIEW
+      correction: true
+    - user: Laporan berasal dari mitra dan ada dua periode tercampur.
+      expected_state: INTERVIEW
+    - user: Perbedaan ada pada jumlah kiriman di WIBS UAT untuk periode yang sama.
+      expected_state: CONFIRM
+    - user: Benar, berikan keputusan tentang urutan rekonsiliasi mitra.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-rekonsiliasi-mitra.md
+      expected_doc_version: 4
+      expected_evidence:
+        - doc_id: sintetis-wibs-rekonsiliasi-mitra
+          source_filename: sop-wibs-rekonsiliasi-mitra.md
+          approved_versions:
+            - 4
+          chunk_id: sintetis-wibs-rekonsiliasi-mitra-v4-b1
+          section_heading: Pemeriksaan selisih kiriman
+          required_step_markers:
+            - kelompokkan menurut periode
+            - bandingkan jumlah kiriman
+          relevance_grade: 2
+      must_contain:
+        - jumlah kiriman
+      must_not_contain:
+        - kapasitas tersisa
+- id: NCX-HLD-LH-015
+  category: long_horizon_multi_turn
+  segment: WIBS
+  domain_family: uji_sambungan
+  scenario_subtype: multi_constraint_handover_verdict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Hasil pengukuran sambungan hendak saya serahkan.
+      expected_state: INTERVIEW
+    - user: Pengujian ulang sudah dilakukan, hasil kirim dan terima masih berbeda.
+      expected_state: INTERVIEW
+    - user: Perlu ada ringkasan pengukuran dari kedua arah.
+      expected_state: INTERVIEW
+    - user: Mohon tentukan pula koordinator yang harus menerima hasilnya.
+      expected_state: INTERVIEW
+    - user: Masukkan pula urutan memeriksa hasil kirim dan terima.
+      expected_state: INTERVIEW
+    - user: Kejadian ada di WIBS SIT sesudah pengujian bersama.
+      expected_state: CONFIRM
+    - user: Ya, putuskan eskalasi pengukuran dengan penerima dan isi rekap.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-wibs-uji-sambungan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b5
+          section_heading: Eskalasi hasil tidak simetris
+          required_step_markers:
+            - rekap dua arah
+            - koordinator pengujian
+          relevance_grade: 2
+        - doc_id: sintetis-wibs-uji-sambungan
+          source_filename: sop-wibs-uji-sambungan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-wibs-uji-sambungan-v2-b1
+          section_heading: Pemeriksaan hasil dua arah
+          required_step_markers:
+            - buka hasil arah kirim
+            - bandingkan arah terima
+          relevance_grade: 1
+      must_contain:
+        - rekap dua arah
+        - koordinator pengujian
+- id: NCX-HLD-LH-016
+  category: long_horizon_multi_turn
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Menu yang biasa saya gunakan hilang sesudah perubahan tugas.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Saya di GENERAL, perannya baru diperbarui.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Ada topik kedua tentang tiket yang keluar dari antrean.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Riwayat tiket itu belum jelas. Simpan sebagai perkara terpisah.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Sekarang kembali ke hak tampilan di GENERAL prod untuk menu persetujuan.
+      expected_state: CONFIRM
+      topic: A
+    - user: Benar, putuskan pemeriksaan peran untuk menelusuri menu yang hilang.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-general-akses-peran.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-akses-peran
+          source_filename: sop-general-akses-peran.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-akses-peran-v2-b1
+          section_heading: Penelusuran menu tersembunyi
+          required_step_markers:
+            - lihat daftar peran
+            - cocokkan hak menu
+          relevance_grade: 2
+      must_contain:
+        - hak menu
+      must_not_contain:
+        - tujuan terakhir
+- id: NCX-HLD-LH-017
+  category: long_horizon_multi_turn
+  segment: GENERAL
+  domain_family: publikasi_panduan
+  scenario_subtype: topic_switch_a_b_a
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Terbitan baru tertahan dengan kode peringatan.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Dokumen panduan GENERAL sedang direvisi penyunting.
+      expected_state: INTERVIEW
+      topic: A
+    - user: Di sisi lain, akses peran sementara juga bermasalah.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Saya belum tahu kapan penugasan berakhir. Tunda masalah akses.
+      expected_state: INTERVIEW
+      topic: B
+    - user: Soal terbitan tadi di UAT muncul PBL-45 sesudah revisi disimpan.
+      expected_state: CONFIRM
+      topic: A
+    - user: Saya konfirmasi kode publikasi tersebut. Simpulkan status edisinya.
+      expected_state: VERDICT
+      topic: A
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-general-publikasi-panduan.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-publikasi-panduan
+          source_filename: sop-general-publikasi-panduan.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-publikasi-panduan-v2-b3
+          section_heading: Kode edisi tertahan
+          required_step_markers:
+            - PBL-45
+            - menunggu persetujuan revisi
+          relevance_grade: 2
+      must_contain:
+        - PBL-45
+      must_not_contain:
+        - masa peran
+- id: NCX-HLD-LH-018
+  category: long_horizon_multi_turn
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: negative_correction_and_confirm_reject
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Urutan di daftar berubah tanpa saya sadari.
+      expected_state: INTERVIEW
+    - user: Saya kira itu daftar edisi panduan di GENERAL cons.
+      expected_state: CONFIRM
+    - user: Salah, jangan pakai rangkuman edisi itu. Saya buka lagi daftar yang dimaksud.
+      expected_state: INTERVIEW
+      correction: true
+    - user: Isinya permintaan layanan dan waktu masuk, bukan dokumen.
+      expected_state: INTERVIEW
+    - user: Masalahnya urutan tiket pada antrean GENERAL cons sesudah prioritas berubah.
+      expected_state: CONFIRM
+    - user: Tepat, tentukan dasar urutan layanan setelah koreksi ini.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b4
+          section_heading: Pengecekan urutan layanan
+          required_step_markers:
+            - prioritas tiket
+            - waktu masuk antrean
+          relevance_grade: 2
+      must_contain:
+        - prioritas tiket
+      must_not_contain:
+        - edisi terbit
+- id: NCX-HLD-LH-019
+  category: long_horizon_multi_turn
+  segment: GENERAL
+  domain_family: akses_peran
+  scenario_subtype: multi_constraint_handover_verdict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Saya akan meneruskan masalah hak tampilan ke petugas berikutnya.
+      expected_state: INTERVIEW
+    - user: Menu tertentu tetap tidak tampak walau peran sudah diperiksa.
+      expected_state: INTERVIEW
+    - user: Mohon sebutkan informasi menu yang harus diteruskan.
+      expected_state: INTERVIEW
+    - user: Penerima harus sesuai kewenangan untuk urusan akses.
+      expected_state: INTERVIEW
+    - user: Ringkas juga urutan pengecekan daftar peran dan hak menu.
+      expected_state: INTERVIEW
+    - user: Lingkungan GENERAL SIT, kendalanya hanya pada menu persetujuan.
+      expected_state: CONFIRM
+    - user: Ya, buat keputusan serah terima hak akses dengan dua rincian tadi.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-general-akses-peran.md
+      expected_doc_version: 2
+      expected_evidence:
+        - doc_id: sintetis-general-akses-peran
+          source_filename: sop-general-akses-peran.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-akses-peran-v2-b4
+          section_heading: Serah terima masalah hak akses
+          required_step_markers:
+            - nama menu terdampak
+            - pengelola akses
+          relevance_grade: 2
+        - doc_id: sintetis-general-akses-peran
+          source_filename: sop-general-akses-peran.md
+          approved_versions:
+            - 2
+          chunk_id: sintetis-general-akses-peran-v2-b1
+          section_heading: Penelusuran menu tersembunyi
+          required_step_markers:
+            - lihat daftar peran
+            - cocokkan hak menu
+          relevance_grade: 1
+      must_contain:
+        - nama menu terdampak
+        - pengelola akses
+- id: NCX-HLD-LH-020
+  category: long_horizon_multi_turn
+  segment: GENERAL
+  domain_family: antrean_tiket
+  scenario_subtype: multi_constraint_handover_verdict
+  origin: synthetic
+  provenance_label: needs_human_domain_validation
+  human_validated: false
+  validated_by: null
+  holdout_only: true
+  allow_training: false
+  turns:
+    - user: Ada tiket berputar yang harus dieskalasikan sebelum giliran selesai.
+      expected_state: INTERVIEW
+    - user: Tiket kembali lagi setiap dialihkan ke kelompok tujuan.
+      expected_state: INTERVIEW
+    - user: Bukti perlu meliputi jejak semua perpindahan sebelumnya.
+      expected_state: INTERVIEW
+    - user: Saya butuh nama peran pengawas yang menerima bukti itu.
+      expected_state: INTERVIEW
+    - user: Terangkan pula bagaimana melacak tujuan terakhir di riwayat antrean.
+      expected_state: INTERVIEW
+    - user: Lokasinya GENERAL prod dan tiket masih berada di antrean awal.
+      expected_state: CONFIRM
+    - user: Saya setuju, simpulkan tujuan eskalasi tiket beserta riwayat yang wajib dibawa.
+      expected_state: VERDICT
+      expected_verdict_kind: grounded
+      must_contain_citations: true
+      expected_source_doc: sop-general-antrean-tiket.md
+      expected_doc_version: 3
+      expected_evidence:
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b5
+          section_heading: Eskalasi tiket berulang
+          required_step_markers:
+            - riwayat perpindahan
+            - pengawas antrean
+          relevance_grade: 2
+        - doc_id: sintetis-general-antrean-tiket
+          source_filename: sop-general-antrean-tiket.md
+          approved_versions:
+            - 3
+          chunk_id: sintetis-general-antrean-tiket-v3-b1
+          section_heading: Pelacakan perpindahan tiket
+          required_step_markers:
+            - buka riwayat antrean
+            - periksa tujuan terakhir
+          relevance_grade: 1
+      must_contain:
+        - riwayat perpindahan
+        - pengawas antrean

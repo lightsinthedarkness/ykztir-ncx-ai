@@ -1,24 +1,27 @@
 # T10 Pre-Curation Screening & Decision Brief (Human Owner Action Guide)
 
-- **Generated From:** Read-only screening of `triage_uat` PostgreSQL (`sop_documents`, `sop_assets`) and Qdrant `sop_chunks_v1` (`1,561` points) on `lightvela-vm`.
+- **Historical snapshot (`2026-12-13`)** from read-only screening of `triage_uat` PostgreSQL (`sop_documents`, `sop_assets`) and Qdrant `sop_chunks_v1` (`1,561` points) on `lightvela-vm`.
 - **Execution Guardrails:** Read-only audit only. **No documents were archived and no assets were approved/rejected** on behalf of the Owner. All final curation decisions must be performed by the Human Owner / Admin SOP Lead in `/app/admin/documents` and `/app/admin/assets`.
 - **Privacy Guarantee:** Zero credentials, IP addresses, emails, or customer PII are printed in this brief.
+- All counts, approval states, overlap findings and priorities below describe the `2026-12-13` snapshot of `45` active documents (`4` Domain Pack + `41` SOPs).
+- **Inferred timing.** [UAT checklist §4](UAT-SIGNOFF-CHECKLIST.md#4-basis-sop--asset-curation-appadmindocuments--appadminassets) records `2,910` pending after restoring `:v1:img9` from a temporary approval. This brief counted `2,909` pending and that same asset approved. The one-row difference is consistent with the gate test, but no independent timing evidence establishes the order of the snapshots.
+- **Before Owner curation**, run [`infra/scripts/reconcile-t10-assets.sh`](../../infra/scripts/reconcile-t10-assets.sh) against the intended database (see `--help`). Use one `REPEATABLE READ READ ONLY` snapshot to recompute the active-pending intersection. Check `active_default_queue` and sum `active_pending` for the decks under consideration. Stop if the report fails.
 
 ---
 
 ## Executive Summary & Fast-Track Curation Strategy
 
-| Dimension | Live UAT Count | Key Finding for Owner |
+| Dimension | UAT Count (`2026-12-13`) | Key Finding for Owner |
 | :--- | :---: | :--- |
 | **Active `sop_documents`** | **45** (`1,528` DB chunks) | `35` `RECOMMEND KEEP` (`4` Domain Pack + `28` segment SOPs + `3` unique `GENERAL` PPTXs) vs **`10` `RECOMMEND REVIEW/ARCHIVE`** (`8` overlapping `SOP USER` PPTXs + `2` overview/draft PPTXs). |
 | **Total `sop_assets`** | **2,910** | **`2,909` `pending_review`** + **`1` `approved`** (`wibs-wibs-sop-suspend-aps-010818-pdf-7c80a5:v1:img9`, reviewed `2026-12-13 01:05:52+08`). |
-| **Unique Asset Binaries (`SHA-256`)** | **2,148** (of `2,909` pending) | **`761` rows are exact binary duplicates** (`561` of them inside `GENERAL` PPTXs — repeated slide-master logos/banners). |
-| **Asset Caption Screening (Postgres)** | **0 / 2,909 flagged** | **Important:** 100% (`2,909 / 2,909`) of `sop_assets.caption` rows are `[NOOP_VISION]` placeholders (vision captioning was skipped during ingestion). Metadata alone **cannot** prove screenshots are PII-free. |
-| **Qdrant Text Cross-Correlation (Section-Level)** | **326 flagged** (`238` high-risk) | Cross-referencing `(doc_id, section_heading)` against `sop_chunks_v1` pinpoints **`238` high-risk priority `REJECT` candidates** (`password`/`login`/`email`/`ip`), **`88` `user`-only** rows, and **`2,583` clean diagram candidates**. |
+| **Unique Asset Binaries (`SHA-256`)** | **2,148** (of `2,909` pending) | **`761` rows were exact binary duplicates** (`561` of them inside `GENERAL` PPTXs — repeated slide-master logos/banners). |
+| **Asset Caption Screening (Postgres)** | **0 / 2,909 flagged** | **Important:** 100% (`2,909 / 2,909`) of pending `sop_assets.caption` rows were `[NOOP_VISION]` placeholders (vision captioning was skipped during ingestion). Metadata alone **cannot** prove screenshots are PII-free. |
+| **Qdrant Text Cross-Correlation (Section-Level)** | **326 flagged** (`238` high-risk) | Cross-referencing `(doc_id, section_heading)` against `sop_chunks_v1` identified **`238` high-risk priority `REJECT` candidates** (`password`/`login`/`email`/`ip`), **`88` `user`-only** rows, and **`2,583` clean diagram candidates**. |
 
 > [!TIP]
 > **Fastest Owner Workflow (20–30 minutes total):**
-> 1. **Step 1 (`/app/admin/documents`):** Review and archive any of the `10` `RECOMMEND REVIEW/ARCHIVE` `GENERAL` PPTXs first — archiving all `10` immediately removes **`613` pending assets** (`21.1%` of the queue) and prevents generic PPTX slides from outranking newer segment-specific SOPs.
+> 1. **Step 1 (`/app/admin/documents`)** Review the `10` `RECOMMEND REVIEW/ARCHIVE` `GENERAL` PPTXs. They accounted for **`613` pending rows** (`21.1%` of the `2026-12-13` queue). Automatic reduction of the default `/app/admin/assets` queue depends on the Phase 4 `P1-12` filter (`exclude_archived=true`, `active_version_only=true`). Archiving hides only the pending rows still in that queue for the selected decks and preserves their review status.
 > 2. **Step 2 (`/app/admin/assets` — Priority `REJECT` Pass):** Inspect the **`238` high-risk section-flagged assets** (especially login/credential pages in `EBIS`/`RETAIL` PDFs and `SOP USER` slides listed in Section 3.3) and `REJECT` any screenshots showing real usernames, passwords, emails, or internal IPs.
 > 3. **Step 3 (`/app/admin/assets` — Bulk `APPROVE` / Noise Pass):** Reject repeated slide-master logos/banners in `GENERAL` PPTXs (`331` rows from just `12` hashes), then spot-check and `APPROVE` clean workflow diagrams from the **`2,583` clean candidates**.
 
@@ -26,12 +29,12 @@
 
 ## 1. `SOP USER (*.pptx)` & `GENERAL` PPTX Overlap Matrix (`13` Docs)
 
-All `11` `SOP USER (*.pptx)` decks plus `2` other `GENERAL` `.pptx` decks live in `segment = GENERAL` (`659` chunks, `928` pending assets, only `367` unique SHA-256 hashes).
+All `11` `SOP USER (*.pptx)` decks plus `2` other `GENERAL` `.pptx` decks were in `segment = GENERAL` (`659` chunks, `928` pending assets, only `367` unique SHA-256 hashes).
 
 | `doc_id` | Source Filename | Chunks | Pending Assets (Unique) | Recommendation | Overlap & Curation Rationale |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | `general-sop-user-1-customer-management-new-crm-siebe-pptx-c666a3` | `SOP USER (1) - Customer Management New CRM - Siebel.pptx` | 99 | 126 (103) | **RECOMMEND REVIEW/ARCHIVE** | Overlaps with `EBIS` `SOP Account & QAO - 21 Jan 2026 (Production) - NCX.pdf` and `WIBS` `WBIS-SOP-Account Management-010818.pdf`. Keep only if `RETAIL` still relies on generic Customer Management slides. |
-| `general-sop-user-2-lead-and-opportunity-management-s-pptx-1e1d79` | `SOP USER (2) - Lead and Opportunity Management - Siebel.pptx` | 56 | 123 (49) | **RECOMMEND KEEP** | Unique coverage — no segment-specific Lead & Opportunity SOP exists in `EBIS`, `RETAIL`, or `WIBS`. |
+| `general-sop-user-2-lead-and-opportunity-management-s-pptx-1e1d79` | `SOP USER (2) - Lead and Opportunity Management - Siebel.pptx` | 56 | 123 (49) | **RECOMMEND KEEP** | Unique coverage — no segment-specific Lead & Opportunity SOP existed in `EBIS`, `RETAIL`, or `WIBS`. |
 | `general-sop-user-3-quote-and-agreement-management-si-pptx-112a8a` | `SOP USER (3) - Quote and Agreement Management - Siebel.pptx` | 51 | 49 (35) | **RECOMMEND REVIEW/ARCHIVE** | Overlaps with `EBIS` `SOP Account & QAO - 21 Jan 2026`, `01 Activation`/`02 Modify Agreement`, and `WIBS` Agreement SOPs. **Caveat:** Cited in UAT alongside `SOP Account & QAO` for Quote New Install — confirm `SOP Account & QAO 2026` covers all Quote steps before archiving. |
 | `general-sop-user-4-order-management-ao-pptx-b970f2` | `SOP USER (4) - Order Management (AO).pptx` | 39 | 47 (34) | **RECOMMEND REVIEW/ARCHIVE** | Direct 3-segment overlap: `EBIS` `01 Activation Agreement v1.pdf`, `RETAIL` `1. Activation Order.pdf`, `WIBS` `WBIS-SOP-Activation Agreement-010818.pdf`. |
 | `general-sop-user-5-order-management-mo-pptx-b19adf` | `SOP USER (5) - Order Management (MO).pptx` | 63 | 87 (61) | **RECOMMEND REVIEW/ARCHIVE** | Direct 3-segment overlap: `EBIS` `02 Modify Agreement 290419_edited1.pdf`, `RETAIL` `2. Modify Order.pdf`, `WIBS` `WIBS-SOP-Modifikasi Agreement-010818.pdf`. |
@@ -39,7 +42,7 @@ All `11` `SOP USER (*.pptx)` decks plus `2` other `GENERAL` `.pptx` decks live i
 | `general-sop-user-7-order-management-so-pptx-b61a15` | `SOP USER (7) - Order Management (SO).pptx` | 39 | 47 (37) | **RECOMMEND REVIEW/ARCHIVE** | Overlaps with `RETAIL` `3. SORO.pdf` and `WIBS` `WIBS-SOP-Suspend APS-010818.pdf`. Confirm `EBIS` Suspend needs before archiving. |
 | `general-sop-user-8-order-management-ro-pptx-f887f3` | `SOP USER (8) - Order Management (RO).pptx` | 51 | 58 (50) | **RECOMMEND REVIEW/ARCHIVE** | Overlaps with `RETAIL` `3. SORO.pdf` and `WIBS` `WBIS-SOP-Resume APS-010818.pdf`. Confirm `EBIS` Resume needs before archiving. |
 | `general-sop-user-9-renewal-agreement-pptx-65193e` | `SOP USER (9) - Renewal Agreement.pptx` | 37 | 42 (35) | **RECOMMEND REVIEW/ARCHIVE** | Overlaps with `WIBS` `WIBS-SOP-Renewal Agreement-010818.pdf`. Confirm whether `EBIS` Renewal requires this deck before archiving. |
-| `general-sop-user-10-supplier-management-pptx-6792e6` | `SOP USER (10) - Supplier Management.pptx` | 26 | 34 (23) | **RECOMMEND KEEP** | Unique coverage — no segment-specific Supplier Management SOP exists in `EBIS`, `RETAIL`, or `WIBS`. |
+| `general-sop-user-10-supplier-management-pptx-6792e6` | `SOP USER (10) - Supplier Management.pptx` | 26 | 34 (23) | **RECOMMEND KEEP** | Unique coverage — no segment-specific Supplier Management SOP existed in `EBIS`, `RETAIL`, or `WIBS`. |
 | `general-sop-user-high-level-bispro-new-crm-pptx-1b2ed5` | `SOP USER - HIGH LEVEL BISPRO New CRM.pptx` | 67 | 158 (56) | **RECOMMEND KEEP** | Primary end-to-end New CRM business process reference (keep this over the draft `v0.3` and overview decks below). |
 | `general-overview1-new-crm-2-pptx-e5205a` | `OVERVIEW1 NEW CRM (2).pptx` *(other GENERAL pptx)* | 27 | 21 (14) | **RECOMMEND REVIEW/ARCHIVE** | Introductory overview deck superseded by `dp-ncx-glossary`, `dp-siebel16-components`, and `SOP USER - HIGH LEVEL BISPRO New CRM.pptx`. |
 | `general-telkom-crm-bispro-new-crm-v0-3-pptx-acf90f` | `Telkom CRM - BISPRO New CRM v0.3.pptx` *(other GENERAL pptx)* | 49 | 59 (44) | **RECOMMEND REVIEW/ARCHIVE** | Earlier draft (`v0.3`) overlapping with `SOP USER - HIGH LEVEL BISPRO New CRM.pptx`. |
@@ -98,7 +101,7 @@ All `11` `SOP USER (*.pptx)` decks plus `2` other `GENERAL` `.pptx` decks live i
 | `wibs-wibs-sop-modifikasi-agreement-010818-pdf-cb6a38` | `WIBS-SOP-Modifikasi Agreement-010818.pdf` | 75 | 76 (76) | **RECOMMEND KEEP** | Segment-specific WIBS MO |
 | `wibs-wibs-sop-product-management-010818-pdf-66fce0` | `WIBS-SOP-Product Management-010818.pdf` | 52 | 42 (42) | **RECOMMEND KEEP** | Segment-specific WIBS Product Mgmt |
 | `wibs-wibs-sop-renewal-agreement-010818-pdf-aaa91d` | `WIBS-SOP-Renewal Agreement-010818.pdf` | 5 | 8 (8) | **RECOMMEND KEEP** | Segment-specific WIBS Renewal |
-| `wibs-wibs-sop-suspend-aps-010818-pdf-7c80a5` | `WIBS-SOP-Suspend APS-010818.pdf` | 12 | 16 (16) | **RECOMMEND KEEP** | `1` asset (`:v1:img9`) is already `approved` |
+| `wibs-wibs-sop-suspend-aps-010818-pdf-7c80a5` | `WIBS-SOP-Suspend APS-010818.pdf` | 12 | 16 (16) | **RECOMMEND KEEP** | `1` asset (`:v1:img9`) was `approved` on `2026-12-13` |
 
 ---
 
@@ -114,14 +117,14 @@ All `11` `SOP USER (*.pptx)` decks plus `2` other `GENERAL` `.pptx` decks live i
 | `WIBS` | 345 | 327 | 18 (`5.2%`) | 146 | 199 | 345 (`100%`) | 0 |
 | **Total `pending_review`** | **2,909** | **2,148** | **761** (`26.2%`) | **1,902** | **1,007** | **2,909 (`100%`)** | **14** |
 
-- **Caption Structure (`2,909` rows):** `1,839` PDF `Page #`, `928` PPTX `Slide #`, `104` `Proses Bisnis Skema DP`, `22` `Late Input` DOCX, `14` headingless, `2` `Troubleshooting`. All `2,909` use `[NOOP_VISION] ... (caption skipped in noop mode)`.
-- **Duplicate Distribution (`content_sha256`):** `1,847` singleton images (`1` copy), `272` hashes with `2–5` copies (`611` rows), `23` hashes with `6–20` copies (`206` rows), and `6` hashes with `>20` copies (`245` rows). The top `12` repeated hashes (`>10` copies each) account for **`331` rows — 100% inside `GENERAL` PPTXs** (slide-master logos/banners).
+- **Caption Structure (`2,909` rows):** `1,839` PDF `Page #`, `928` PPTX `Slide #`, `104` `Proses Bisnis Skema DP`, `22` `Late Input` DOCX, `14` headingless, `2` `Troubleshooting`. All `2,909` used `[NOOP_VISION] ... (caption skipped in noop mode)`.
+- **Duplicate Distribution (`content_sha256`):** `1,847` singleton images (`1` copy), `272` hashes with `2–5` copies (`611` rows), `23` hashes with `6–20` copies (`206` rows), and `6` hashes with `>20` copies (`245` rows). The top `12` repeated hashes (`>10` copies each) accounted for **`331` rows — 100% inside `GENERAL` PPTXs** (slide-master logos/banners).
 
 ### 3.2 Sensitive Keyword Screening Summary (`password`, `login`, `user`, `ip`, `credential`, `email`, `secret`)
 
 | Screening Layer | Flagged (Any Keyword) | High-Risk (`password`/`login`/`email`/`ip`/`credential`/`secret`) | `user`-Only (Excl. `"SOP USER"` Title) | Clean Candidates | Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Postgres `sop_assets` metadata** (`caption`, `section_heading`, `section_path`) | **0** | **0** | **0** | 2,909 | `0` hits strictly because 100% of captions are `[NOOP_VISION]` placeholders. |
+| **Postgres `sop_assets` metadata** (`caption`, `section_heading`, `section_path`) | **0** | **0** | **0** | 2,909 | `0` hits strictly because 100% of captions were `[NOOP_VISION]` placeholders. |
 | **Qdrant `sop_chunks_v1` section correlation** (exact `(doc_id, section_heading)` match) | **326** | **238** | **88** | **2,583** | **Recommended Priority `REJECT` Queue.** Per-keyword asset counts: `user: 271`, `login: 223`, `password: 174`, `email: 23`, `ip: 7`, `credential: 0`, `secret: 0`. |
 | **Qdrant `asset_ids` chunk-array correlation** (broader multi-page chunk link) | 1,190 | 787 | 403 | 1,719 | Broader safety net (includes multi-page PDF chunks that link all pages in a section). |
 
@@ -160,4 +163,4 @@ Inspect these **`26` documents** first in `/app/admin/assets` — especially the
 
 > [!NOTE]
 > **`WIBS` PDFs (`345` pending assets):** `0` section-level hits in Qdrant, but chunk-array linking flagged `wibs-wbis-sop-activation-agreement-010818-pdf-585c03` (`login`/`pwd`), `wibs-wbis-sop-account-management-010818-pdf-27afb6` (`login`/`pwd`), and `wibs-wibs-sop-renewal-agreement-010818-pdf-aaa91d` (`login`/`email`). Spot-check the opening login pages of those `3` WIBS PDFs during review.
-> **Already-Approved Asset:** `wibs-wibs-sop-suspend-aps-010818-pdf-7c80a5:v1:img9` is currently `approved` (`2026-12-13 01:05:52+08`). Confirm it is a clean diagram or revert if needed.
+> **Approval at the `2026-12-13` snapshot.** `wibs-wibs-sop-suspend-aps-010818-pdf-7c80a5:v1:img9` was `approved` (`2026-12-13 01:05:52+08`). Check the report for its actual status and inspect the diagram before deciding whether to revert.

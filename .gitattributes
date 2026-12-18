@@ -39,3 +39,5 @@ verify/*.tsv text eol=lf
 *.ttf binary
 *.gguf binary
 *.onnx binary
+evals/holdout_dataset/** text eol=lf
+training/tests/** text eol=lf

@@ -1,5 +1,11 @@
 //! PostgreSQL (`sqlx 0.9.1`) repository for Unified Operations Kanban cards (`F15`).
 
+use super::{
+    lease_conflict, AutoTriageClaim, AutoTriageFinish, AUTO_TRIAGE_LABEL, AUTO_TRIAGE_LEASE_SECS,
+    CLAIM_NOTE, EXHAUSTED, MAX_AUTO_TRIAGE_ATTEMPTS,
+};
+use crate::audit::AuditEvent;
+use crate::audit::AuditSink;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
@@ -158,6 +164,200 @@ const SQL_INSERT_PLAIN: &str = concat!(
      RETURNING ",
     kanban_cols!()
 );
+
+type Tx<'a> = sqlx::Transaction<'a, Postgres>;
+
+// Always acquire the card lock first. PostgreSQL time, not the caller's
+// bookkeeping timestamp, decides eligibility even after a lock wait.
+macro_rules! identity {
+    () => {
+        "card_id=$1 AND archived_at IS NULL AND column_status='in_progress'
+         AND assignee_user_id IS NULL AND auto_triage_lease_owner=$2
+         AND auto_triage_attempt_id=$3 AND auto_triage_cycle_id=$4"
+    };
+}
+macro_rules! active {
+    () => {
+        concat!(
+            identity!(),
+            " AND auto_triage_lease_until > clock_timestamp()"
+        )
+    };
+}
+macro_rules! expired {
+    () => {
+        concat!(
+            identity!(),
+            " AND auto_triage_lease_until <= clock_timestamp()"
+        )
+    };
+}
+
+fn claimed(row: &sqlx::postgres::PgRow) -> Result<AutoTriageClaim, TriageError> {
+    Ok(AutoTriageClaim {
+        card: row_to_card(row)?,
+        owner: row.try_get("auto_triage_lease_owner").map_err(db_err)?,
+        attempt_id: row.try_get("auto_triage_attempt_id").map_err(db_err)?,
+        cycle_id: row.try_get("auto_triage_cycle_id").map_err(db_err)?,
+        attempts: row.try_get("auto_triage_attempts").map_err(db_err)?,
+    })
+}
+
+async fn lock_active(
+    tx: &mut Tx<'_>,
+    claim: &AutoTriageClaim,
+) -> Result<AutoTriageClaim, TriageError> {
+    let row = sqlx::query(concat!(
+        "SELECT * FROM kanban_cards WHERE ",
+        active!(),
+        " FOR UPDATE"
+    ))
+    .bind(claim.card.card_id)
+    .bind(&claim.owner)
+    .bind(claim.attempt_id)
+    .bind(claim.cycle_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(lease_conflict)?;
+    claimed(&row)
+}
+
+// Same chain head, lock namespace and hash construction as PostgresAuditStore.
+// A standalone AuditSink::append would commit separately from the card.
+async fn lock_chain(tx: &mut Tx<'_>) -> Result<(), TriageError> {
+    use crate::audit::chain::{AUDIT_LOCK_NS, CHAIN_LOCK_NAME};
+    sqlx::query("SELECT pg_advisory_xact_lock($1::int4,hashtext($2))")
+        .bind(AUDIT_LOCK_NS)
+        .bind(CHAIN_LOCK_NAME)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+// Caller holds the audit lock. Insert last so a failed lease fence does not
+// allocate a sequence number in the append-only log.
+async fn append_in_tx(
+    tx: &mut Tx<'_>,
+    event: AuditEvent,
+    now: DateTime<Utc>,
+) -> Result<(), TriageError> {
+    use crate::audit::chain::{build_record, genesis_hash, AuditAppend};
+    let append = AuditAppend::new(event.kind.as_str(), "engine").with_payload(event.detail);
+    let prev = sqlx::query_scalar("SELECT record_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?
+        .unwrap_or_else(genesis_hash);
+    let record = build_record(&prev, &append, now)?;
+    sqlx::query(
+        "INSERT INTO audit_log(recorded_at,event_type,request_id,payload,prev_hash,record_hash)
+        VALUES($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(record.recorded_at)
+    .bind(record.event_type)
+    .bind(record.request_id)
+    .bind(record.payload)
+    .bind(record.prev_hash)
+    .bind(record.record_hash)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| map_db_error("auto-triage audit", err))?;
+    Ok(())
+}
+
+// Only the sweeper can construct Expired, from the locked candidate, never
+// from an active worker whose lease just ran out.
+enum Fence {
+    Active,
+    Expired,
+}
+
+async fn finish_locked(
+    tx: &mut Tx<'_>,
+    claim: &AutoTriageClaim,
+    finish: AutoTriageFinish<'_>,
+    fence: Fence,
+    now: DateTime<Utc>,
+) -> Result<(KanbanCardRecord, KanbanCommentRecord), TriageError> {
+    let plan = finish.prepare(claim, &claim.card.description);
+    lock_chain(tx).await?;
+    macro_rules! insert {
+        ($predicate:expr) => {
+            concat!("INSERT INTO kanban_card_comments(card_id,comment_id,author_kind,body,created_at,dedupe_key)
+                SELECT card_id,$5,$6,$7,$8,$9 FROM kanban_cards WHERE ",$predicate,
+                " ON CONFLICT (card_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING RETURNING ",comment_cols!())
+        };
+    }
+    let insert_sql = match fence {
+        Fence::Active => insert!(active!()),
+        Fence::Expired => insert!(expired!()),
+    };
+    let inserted = sqlx::query(insert_sql)
+        .bind(claim.card.card_id)
+        .bind(&claim.owner)
+        .bind(claim.attempt_id)
+        .bind(claim.cycle_id)
+        .bind(Uuid::new_v4())
+        .bind(plan.author.as_str())
+        .bind(plan.body)
+        .bind(now)
+        .bind(&plan.key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(comment_db_err)?;
+    let comment = match inserted {
+        Some(row) => row,
+        None => sqlx::query(concat!(
+            "SELECT ",
+            comment_cols!(),
+            " FROM kanban_card_comments WHERE card_id=$1 AND dedupe_key=$2 AND author_kind=$3"
+        ))
+        .bind(claim.card.card_id)
+        .bind(&plan.key)
+        .bind(plan.author.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(comment_db_err)?
+        .ok_or_else(lease_conflict)?,
+    };
+    // Recheck after both the chain lock and any unique-index wait. A zero-row
+    // update rolls back the comment and never reaches the audit insert.
+    macro_rules! transition {
+        ($predicate:expr) => {
+            concat!(
+                "UPDATE kanban_cards SET column_status=$5, description=$6, review_note=$7,
+                auto_triage_last_error=$8, updated_at=$9, auto_triage_lease_owner=NULL,
+                auto_triage_attempt_id=NULL, auto_triage_lease_until=NULL WHERE ",
+                $predicate,
+                " RETURNING ",
+                kanban_cols!()
+            )
+        };
+    }
+    let update_sql = match fence {
+        Fence::Active => transition!(active!()),
+        Fence::Expired => transition!(expired!()),
+    };
+    let row = sqlx::query(update_sql)
+        .bind(claim.card.card_id)
+        .bind(&claim.owner)
+        .bind(claim.attempt_id)
+        .bind(claim.cycle_id)
+        .bind(plan.column.as_str())
+        .bind(plan.description)
+        .bind(plan.note)
+        .bind(plan.error)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(lease_conflict)?;
+    let result = (row_to_card(&row)?, row_to_comment(&comment)?);
+    append_in_tx(tx, plan.event, now).await?;
+    Ok(result)
+}
 
 #[async_trait]
 impl KanbanRepository for SqlxKanbanRepository {
@@ -342,9 +542,14 @@ impl KanbanRepository for SqlxKanbanRepository {
         if let Some(chat_session_id) = patch.chat_session_id {
             qb.push(", chat_session_id = ").push_bind(chat_session_id);
         }
-        qb.push(" WHERE card_id = ")
-            .push_bind(card_id)
-            .push(concat!(" RETURNING ", kanban_cols!()));
+        if patch.actor_user_id.is_some() {
+            qb.push(", auto_triage_lease_owner=NULL, auto_triage_lease_until=NULL, auto_triage_attempt_id=NULL");
+        }
+        qb.push(" WHERE card_id = ").push_bind(card_id);
+        if patch.actor_user_id.is_none() {
+            qb.push(" AND auto_triage_lease_owner IS NULL");
+        }
+        qb.push(concat!(" RETURNING ", kanban_cols!()));
         let row = qb
             .build()
             .fetch_optional(&self.pool)
@@ -353,21 +558,26 @@ impl KanbanRepository for SqlxKanbanRepository {
         row.as_ref().map(row_to_card).transpose()
     }
 
-    async fn move_column(
+    async fn move_column_as(
         &self,
         card_id: Uuid,
         target_column: KanbanColumn,
         position: Option<i32>,
         review_note: Option<String>,
         now: DateTime<Utc>,
+        actor_user_id: Option<Uuid>,
     ) -> Result<Option<KanbanCardRecord>, TriageError> {
         let row = sqlx::query(concat!(
             "UPDATE kanban_cards \
              SET column_status = $2, \
                  position = COALESCE($3, position), \
                  review_note = COALESCE($4, review_note), \
-                 updated_at = $5 \
-             WHERE card_id = $1 \
+                 updated_at = $5,
+                 auto_triage_lease_owner=NULL,auto_triage_lease_until=NULL,auto_triage_attempt_id=NULL,
+                 auto_triage_cycle_id=CASE WHEN $6 AND $2='backlog' THEN NULL ELSE auto_triage_cycle_id END,
+                 auto_triage_attempts=CASE WHEN $6 AND $2='backlog' THEN 0 ELSE auto_triage_attempts END,
+                 auto_triage_last_error=CASE WHEN $6 AND $2='backlog' THEN NULL ELSE auto_triage_last_error END
+             WHERE card_id = $1 AND ($6 OR auto_triage_lease_owner IS NULL) \
              RETURNING ",
             kanban_cols!()
         ))
@@ -376,6 +586,7 @@ impl KanbanRepository for SqlxKanbanRepository {
         .bind(position)
         .bind(review_note)
         .bind(now)
+        .bind(actor_user_id.is_some())
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
@@ -425,7 +636,9 @@ impl KanbanRepository for SqlxKanbanRepository {
         let row = sqlx::query(concat!(
             "INSERT INTO kanban_card_comments \
              (comment_id, card_id, author_user_id, author_kind, body, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+             SELECT $1, $2, $3, $4, $5, $6 FROM kanban_cards
+             WHERE card_id=$2 AND archived_at IS NULL AND ($4 <> 'ai' OR auto_triage_lease_owner IS NULL)
+             FOR UPDATE \
              RETURNING ",
             comment_cols!()
         ))
@@ -435,9 +648,10 @@ impl KanbanRepository for SqlxKanbanRepository {
         .bind(comment.author_kind.as_str())
         .bind(&comment.body)
         .bind(comment.now)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map_err(comment_db_err)?;
+        .map_err(comment_db_err)?
+        .ok_or_else(lease_conflict)?;
         row_to_comment(&row)
     }
 
@@ -579,44 +793,159 @@ impl KanbanRepository for SqlxKanbanRepository {
         Ok(res.rows_affected() > 0)
     }
 
-    async fn claim_backlog_card_by_label(
+    async fn claim_auto_triage_card(
         &self,
-        label: &str,
-        review_note: &str,
+        worker: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<KanbanCardRecord>, TriageError> {
-        let row = sqlx::query(concat!(
-            "UPDATE kanban_cards \
-             SET column_status = 'in_progress', \
-                 review_note = $2, \
-                 updated_at = $3 \
-             WHERE card_id = ( \
-                 SELECT card_id \
-                 FROM kanban_cards \
-                 WHERE archived_at IS NULL \
-                   AND column_status = 'backlog' \
-                   AND $1 = ANY(labels) \
-                 ORDER BY \
-                     CASE priority \
-                         WHEN 'urgent' THEN 0 \
-                         WHEN 'high' THEN 1 \
-                         WHEN 'medium' THEN 2 \
-                         ELSE 3 \
-                     END ASC, \
-                     created_at ASC, \
-                     card_id ASC \
-                 LIMIT 1 \
-                 FOR UPDATE SKIP LOCKED \
-             ) \
-             RETURNING ",
-            kanban_cols!()
-        ))
-        .bind(label)
-        .bind(review_note)
+        _audit: &dyn AuditSink,
+    ) -> Result<Option<AutoTriageClaim>, TriageError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row = sqlx::query(
+            "UPDATE kanban_cards SET column_status='in_progress',
+             auto_triage_lease_owner=$2, auto_triage_lease_until=clock_timestamp()+make_interval(secs => $3::int),
+             auto_triage_attempt_id=$4,auto_triage_cycle_id=COALESCE(auto_triage_cycle_id,$5),
+             auto_triage_attempts=auto_triage_attempts+1,auto_triage_last_error=NULL,review_note=$6,updated_at=$7
+             WHERE card_id=(SELECT card_id FROM kanban_cards
+                WHERE archived_at IS NULL AND column_status='backlog' AND assignee_user_id IS NULL
+                  AND auto_triage_lease_owner IS NULL AND $1=ANY(labels)
+                ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+                    created_at,card_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+             RETURNING *",
+        )
+        .bind(AUTO_TRIAGE_LABEL)
+        .bind(worker)
+        .bind(AUTO_TRIAGE_LEASE_SECS)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(CLAIM_NOTE)
         .bind(now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        row.as_ref().map(row_to_card).transpose()
+        let claim = row.as_ref().map(claimed).transpose()?;
+        if let Some(ref claim) = claim {
+            lock_chain(&mut tx).await?;
+            append_in_tx(&mut tx, claim.event("auto_triage_claimed"), now).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(claim)
+    }
+
+    async fn sweep_expired_auto_triage(
+        &self,
+        worker: &str,
+        now: DateTime<Utc>,
+        _audit: &dyn AuditSink,
+    ) -> Result<Option<AutoTriageClaim>, TriageError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let Some(row) = sqlx::query(
+            "SELECT * FROM kanban_cards
+            WHERE archived_at IS NULL AND column_status='in_progress' AND assignee_user_id IS NULL
+                AND auto_triage_lease_owner IS NOT NULL AND auto_triage_lease_until <= clock_timestamp()
+            ORDER BY auto_triage_lease_until ASC,card_id LIMIT 1 FOR UPDATE SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        else {
+            tx.commit().await.map_err(db_err)?;
+            return Ok(None);
+        };
+        let prior = claimed(&row)?;
+        let next = if prior.attempts >= MAX_AUTO_TRIAGE_ATTEMPTS {
+            finish_locked(
+                &mut tx,
+                &prior,
+                AutoTriageFinish::Escalate(EXHAUSTED),
+                Fence::Expired,
+                now,
+            )
+            .await?;
+            None
+        } else {
+            let row = sqlx::query(concat!(
+                "UPDATE kanban_cards SET auto_triage_lease_owner=$5,
+                auto_triage_attempt_id=$6,auto_triage_lease_until=clock_timestamp()+make_interval(secs => $7::int),
+                auto_triage_attempts=auto_triage_attempts+1,updated_at=$8 WHERE ",
+                expired!(), " RETURNING *"
+            ))
+            .bind(prior.card.card_id)
+            .bind(&prior.owner)
+            .bind(prior.attempt_id)
+            .bind(prior.cycle_id)
+            .bind(worker)
+            .bind(Uuid::new_v4())
+            .bind(AUTO_TRIAGE_LEASE_SECS)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(lease_conflict)?;
+            let next = claimed(&row)?;
+            lock_chain(&mut tx).await?;
+            append_in_tx(&mut tx, next.event("auto_triage_recovered"), now).await?;
+            Some(next)
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok(next)
+    }
+
+    async fn finish_auto_triage(
+        &self,
+        claim: &AutoTriageClaim,
+        finish: AutoTriageFinish<'_>,
+        now: DateTime<Utc>,
+        _audit: &dyn AuditSink,
+    ) -> Result<(KanbanCardRecord, KanbanCommentRecord), TriageError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current = lock_active(&mut tx, claim).await?;
+        let result = finish_locked(&mut tx, &current, finish, Fence::Active, now).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(result)
+    }
+
+    async fn release_lease(
+        &self,
+        claim: &AutoTriageClaim,
+        now: DateTime<Utc>,
+        _audit: &dyn AuditSink,
+    ) -> Result<(), TriageError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current = lock_active(&mut tx, claim).await?;
+        lock_chain(&mut tx).await?;
+        let changed = sqlx::query(concat!(
+            "UPDATE kanban_cards SET auto_triage_lease_until=clock_timestamp(),updated_at=$5 WHERE ",
+            active!()
+        ))
+        .bind(current.card.card_id)
+        .bind(&current.owner)
+        .bind(current.attempt_id)
+        .bind(current.cycle_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if changed.rows_affected() == 0 {
+            return Err(lease_conflict());
+        }
+        append_in_tx(&mut tx, current.event("auto_triage_released"), now).await?;
+        tx.commit().await.map_err(db_err)
+    }
+
+    async fn oldest_unfinished_auto_triage_card_age_secs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>, TriageError> {
+        sqlx::query_scalar(
+            "SELECT CASE WHEN MIN(created_at) IS NOT NULL THEN
+            GREATEST(0,FLOOR(EXTRACT(EPOCH FROM ($1::timestamptz - MIN(created_at)))))::bigint END
+            FROM kanban_cards WHERE archived_at IS NULL AND 'auto-triage'=ANY(labels)
+              AND assignee_user_id IS NULL AND (column_status='backlog' OR
+              (column_status='in_progress' AND auto_triage_lease_owner IS NOT NULL))",
+        )
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
     }
 }

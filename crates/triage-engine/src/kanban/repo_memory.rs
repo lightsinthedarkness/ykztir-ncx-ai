@@ -1,7 +1,13 @@
 //! In-memory Kanban repository for offline unit & API tests (`F15`).
 
+use super::{
+    lease_conflict, AutoTriageClaim, AutoTriageFinish, AUTO_TRIAGE_LABEL, AUTO_TRIAGE_LEASE_SECS,
+    CLAIM_NOTE, EXHAUSTED, MAX_AUTO_TRIAGE_ATTEMPTS,
+};
+use crate::audit::AuditSink;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -16,7 +22,9 @@ use crate::kanban::{
 
 #[derive(Debug, Default)]
 pub struct InMemoryKanbanRepository {
+    // Lock order: cards, cycles, comments. No mutations before a successful audit.
     cards: Mutex<Vec<KanbanCardRecord>>,
+    cycles: Mutex<HashMap<Uuid, Cycle>>,
     comments: Mutex<Vec<KanbanCommentRecord>>,
     checklist_items: Mutex<Vec<KanbanChecklistItemRecord>>,
 }
@@ -34,6 +42,169 @@ fn priority_rank(priority: KanbanPriority) -> u8 {
         KanbanPriority::Medium => 2,
         KanbanPriority::Low => 3,
     }
+}
+
+#[derive(Debug)]
+struct Lease {
+    owner: String,
+    attempt_id: Uuid,
+    until: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+struct Cycle {
+    id: Uuid,
+    attempts: i32,
+    lease: Option<Lease>,
+    last_error: Option<String>,
+    comments: HashMap<String, KanbanCommentRecord>,
+}
+
+impl Cycle {
+    fn new() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            attempts: 0,
+            lease: None,
+            last_error: None,
+            comments: HashMap::new(),
+        }
+    }
+
+    fn claim(&self, card: &KanbanCardRecord) -> Result<AutoTriageClaim, TriageError> {
+        let lease = self.lease.as_ref().ok_or_else(lease_conflict)?;
+        Ok(AutoTriageClaim {
+            card: card.clone(),
+            owner: lease.owner.clone(),
+            attempt_id: lease.attempt_id,
+            cycle_id: self.id,
+            attempts: self.attempts,
+        })
+    }
+
+    async fn acquire(
+        &mut self,
+        card: &mut KanbanCardRecord,
+        worker: &str,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+    ) -> Result<AutoTriageClaim, TriageError> {
+        let initial = card.column_status == KanbanColumn::Backlog;
+        let mut next = card.clone();
+        if initial {
+            next.column_status = KanbanColumn::InProgress;
+            next.review_note = Some(CLAIM_NOTE.to_owned());
+        }
+        next.updated_at = now;
+        let claim = AutoTriageClaim {
+            card: next,
+            owner: worker.to_owned(),
+            attempt_id: Uuid::new_v4(),
+            cycle_id: self.id,
+            attempts: self.attempts + 1,
+        };
+        audit
+            .append(claim.event(if initial {
+                "auto_triage_claimed"
+            } else {
+                "auto_triage_recovered"
+            }))
+            .await?;
+        self.attempts = claim.attempts;
+        self.lease = Some(Lease {
+            owner: worker.to_owned(),
+            attempt_id: claim.attempt_id,
+            until: now + chrono::Duration::seconds(i64::from(AUTO_TRIAGE_LEASE_SECS)),
+        });
+        *card = claim.card.clone();
+        Ok(claim)
+    }
+
+    async fn finish(
+        &mut self,
+        card: &mut KanbanCardRecord,
+        finish: AutoTriageFinish<'_>,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+        comments: &mut Vec<KanbanCommentRecord>,
+    ) -> Result<(KanbanCardRecord, KanbanCommentRecord), TriageError> {
+        let plan = finish.prepare(&self.claim(card)?, &card.description);
+        if plan.body.is_empty() {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "empty auto-triage comment",
+            ));
+        }
+        audit.append(plan.event).await?;
+        let comment = self.comments.entry(plan.key).or_insert_with(|| {
+            let item = KanbanCommentRecord {
+                comment_id: Uuid::new_v4(),
+                card_id: card.card_id,
+                author_user_id: None,
+                author_kind: plan.author,
+                body: plan.body,
+                created_at: now,
+            };
+            comments.push(item.clone());
+            item
+        });
+        card.column_status = plan.column;
+        card.review_note = Some(plan.note);
+        card.description = plan.description;
+        card.updated_at = now;
+        self.lease = None;
+        self.last_error = plan.error;
+        Ok((card.clone(), comment.clone()))
+    }
+}
+
+fn active_cycle<'a>(
+    cycles: &'a mut HashMap<Uuid, Cycle>,
+    cards: &'a mut [KanbanCardRecord],
+    claim: &AutoTriageClaim,
+    now: DateTime<Utc>,
+) -> Result<(&'a mut Cycle, &'a mut KanbanCardRecord), TriageError> {
+    let card = cards
+        .iter_mut()
+        .find(|c| {
+            c.card_id == claim.card.card_id
+                && c.archived_at.is_none()
+                && c.assignee_user_id.is_none()
+                && c.column_status == KanbanColumn::InProgress
+        })
+        .ok_or_else(lease_conflict)?;
+    let cycle = cycles
+        .get_mut(&card.card_id)
+        .filter(|cycle| {
+            cycle.id == claim.cycle_id
+                && cycle.lease.as_ref().is_some_and(|lease| {
+                    lease.owner == claim.owner
+                        && lease.attempt_id == claim.attempt_id
+                        && lease.until > now
+                })
+        })
+        .ok_or_else(lease_conflict)?;
+    Ok((cycle, card))
+}
+
+fn takeover(
+    cycles: &mut HashMap<Uuid, Cycle>,
+    id: Uuid,
+    actor: Option<Uuid>,
+    backlog: bool,
+) -> Result<(), TriageError> {
+    if let Some(cycle) = cycles.get_mut(&id) {
+        if actor.is_some() {
+            if backlog {
+                cycles.remove(&id);
+            } else {
+                cycle.lease = None;
+            }
+        } else if cycle.lease.is_some() {
+            return Err(lease_conflict());
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -167,6 +338,12 @@ impl KanbanRepository for InMemoryKanbanRepository {
         let Some(card) = guard.iter_mut().find(|c| c.card_id == card_id) else {
             return Ok(None);
         };
+        takeover(
+            &mut *self.cycles.lock().await,
+            card_id,
+            patch.actor_user_id,
+            false,
+        )?;
         if let Some(title) = patch.title {
             card.title = title;
         }
@@ -192,18 +369,25 @@ impl KanbanRepository for InMemoryKanbanRepository {
         Ok(Some(card.clone()))
     }
 
-    async fn move_column(
+    async fn move_column_as(
         &self,
         card_id: Uuid,
         target_column: KanbanColumn,
         position: Option<i32>,
         review_note: Option<String>,
         now: DateTime<Utc>,
+        actor_user_id: Option<Uuid>,
     ) -> Result<Option<KanbanCardRecord>, TriageError> {
         let mut guard = self.cards.lock().await;
         let Some(card) = guard.iter_mut().find(|c| c.card_id == card_id) else {
             return Ok(None);
         };
+        takeover(
+            &mut *self.cycles.lock().await,
+            card_id,
+            actor_user_id,
+            target_column == KanbanColumn::Backlog,
+        )?;
         card.column_status = target_column;
         if let Some(pos) = position {
             card.position = pos;
@@ -248,14 +432,23 @@ impl KanbanRepository for InMemoryKanbanRepository {
         &self,
         comment: NewKanbanComment,
     ) -> Result<KanbanCommentRecord, TriageError> {
+        let cards = self.cards.lock().await;
+        let Some(card) = cards.iter().find(|c| c.card_id == comment.card_id) else {
+            return Err(TriageError::new(
+                TriageErrorCode::KanbanCardNotFound,
+                "kanban card not found",
+            ));
+        };
+        if card.archived_at.is_some()
+            || (comment.author_kind == super::KanbanCommentAuthorKind::Ai
+                && self
+                    .cycles
+                    .lock()
+                    .await
+                    .get(&comment.card_id)
+                    .is_some_and(|c| c.lease.is_some()))
         {
-            let cards = self.cards.lock().await;
-            if !cards.iter().any(|c| c.card_id == comment.card_id) {
-                return Err(TriageError::new(
-                    TriageErrorCode::KanbanCardNotFound,
-                    "kanban card not found",
-                ));
-            }
+            return Err(lease_conflict());
         }
         let record = KanbanCommentRecord {
             comment_id: comment.comment_id,
@@ -377,36 +570,123 @@ impl KanbanRepository for InMemoryKanbanRepository {
         Ok(guard.len() < before)
     }
 
-    async fn claim_backlog_card_by_label(
+    async fn claim_auto_triage_card(
         &self,
-        label: &str,
-        review_note: &str,
+        worker: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<KanbanCardRecord>, TriageError> {
-        let mut guard = self.cards.lock().await;
-        let target_idx = guard
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
+        audit: &dyn AuditSink,
+    ) -> Result<Option<AutoTriageClaim>, TriageError> {
+        let mut cards = self.cards.lock().await;
+        let mut cycles = self.cycles.lock().await;
+        let Some(card) = cards
+            .iter_mut()
+            .filter(|c| {
                 c.archived_at.is_none()
+                    && c.assignee_user_id.is_none()
                     && c.column_status == KanbanColumn::Backlog
-                    && c.labels.iter().any(|l| l == label)
+                    && c.labels.iter().any(|label| label == AUTO_TRIAGE_LABEL)
+                    && cycles
+                        .get(&c.card_id)
+                        .is_none_or(|cycle| cycle.lease.is_none())
             })
-            .min_by(|(_, a), (_, b)| {
-                priority_rank(a.priority)
-                    .cmp(&priority_rank(b.priority))
-                    .then_with(|| a.created_at.cmp(&b.created_at))
-                    .then_with(|| a.card_id.cmp(&b.card_id))
-            })
-            .map(|(idx, _)| idx);
-
-        let Some(idx) = target_idx else {
+            .min_by_key(|c| (priority_rank(c.priority), c.created_at, c.card_id))
+        else {
             return Ok(None);
         };
-        let card = &mut guard[idx];
-        card.column_status = KanbanColumn::InProgress;
-        card.review_note = Some(review_note.to_string());
+        let cycle = cycles.entry(card.card_id).or_insert_with(Cycle::new);
+        cycle.acquire(card, worker, now, audit).await.map(Some)
+    }
+
+    async fn sweep_expired_auto_triage(
+        &self,
+        worker: &str,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+    ) -> Result<Option<AutoTriageClaim>, TriageError> {
+        let mut cards = self.cards.lock().await;
+        let mut cycles = self.cycles.lock().await;
+        let Some((card, _)) = cards
+            .iter_mut()
+            .filter(|c| {
+                c.archived_at.is_none()
+                    && c.assignee_user_id.is_none()
+                    && c.column_status == KanbanColumn::InProgress
+            })
+            .filter_map(|c| {
+                let lease = cycles.get(&c.card_id)?.lease.as_ref()?;
+                (lease.until <= now).then_some((c, lease.until))
+            })
+            .min_by_key(|(c, until)| (*until, c.card_id))
+        else {
+            return Ok(None);
+        };
+        let cycle = cycles.get_mut(&card.card_id).ok_or_else(lease_conflict)?;
+        if cycle.attempts >= MAX_AUTO_TRIAGE_ATTEMPTS {
+            let mut comments = self.comments.lock().await;
+            cycle
+                .finish(
+                    card,
+                    AutoTriageFinish::Escalate(EXHAUSTED),
+                    now,
+                    audit,
+                    &mut comments,
+                )
+                .await?;
+            return Ok(None);
+        }
+        cycle.acquire(card, worker, now, audit).await.map(Some)
+    }
+
+    async fn finish_auto_triage(
+        &self,
+        claim: &AutoTriageClaim,
+        finish: AutoTriageFinish<'_>,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+    ) -> Result<(KanbanCardRecord, KanbanCommentRecord), TriageError> {
+        let mut cards = self.cards.lock().await;
+        let mut cycles = self.cycles.lock().await;
+        let (cycle, card) = active_cycle(&mut cycles, &mut cards, claim, now)?;
+        let mut comments = self.comments.lock().await;
+        cycle.finish(card, finish, now, audit, &mut comments).await
+    }
+
+    async fn release_lease(
+        &self,
+        claim: &AutoTriageClaim,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+    ) -> Result<(), TriageError> {
+        let mut cards = self.cards.lock().await;
+        let mut cycles = self.cycles.lock().await;
+        let (cycle, card) = active_cycle(&mut cycles, &mut cards, claim, now)?;
+        audit
+            .append(cycle.claim(card)?.event("auto_triage_released"))
+            .await?;
+        cycle.lease.as_mut().ok_or_else(lease_conflict)?.until = now;
         card.updated_at = now;
-        Ok(Some(card.clone()))
+        Ok(())
+    }
+
+    async fn oldest_unfinished_auto_triage_card_age_secs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>, TriageError> {
+        let cards = self.cards.lock().await;
+        let cycles = self.cycles.lock().await;
+        Ok(cards
+            .iter()
+            .filter(|c| {
+                c.archived_at.is_none()
+                    && c.assignee_user_id.is_none()
+                    && c.labels.iter().any(|l| l == AUTO_TRIAGE_LABEL)
+                    && (c.column_status == KanbanColumn::Backlog
+                        || (c.column_status == KanbanColumn::InProgress
+                            && cycles
+                                .get(&c.card_id)
+                                .is_some_and(|cycle| cycle.lease.is_some())))
+            })
+            .map(|c| (now - c.created_at).num_seconds().max(0))
+            .max())
     }
 }

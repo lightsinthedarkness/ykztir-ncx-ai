@@ -596,11 +596,17 @@ export const api = {
   resumeWorkflowRun(
     runId: string,
     decision: WorkflowResumeDecision,
+    expectedNodeId: string,
     reviewNote?: string,
+    approvalIdempotencyKey?: string,
   ): Promise<WorkflowRunDetailDto> {
     const trimmed = reviewNote?.trim() ?? "";
-    const payload =
-      trimmed.length === 0 ? { decision } : { decision, review_note: trimmed };
+    const payload = {
+      decision,
+      expected_node_id: expectedNodeId,
+      review_note: trimmed || undefined,
+      approval_idempotency_key: approvalIdempotencyKey,
+    };
     return requestJson<WorkflowRunDetailDto>(
       "/api/v1/admin/workflow-runs/" + encodeURIComponent(runId) + "/resume",
       jsonInit("POST", payload),

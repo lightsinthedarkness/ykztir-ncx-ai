@@ -52,6 +52,22 @@ impl SqlxTemporalMemoryRepository {
 
 #[async_trait]
 impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
+    async fn sop_edges_match(&self, id: &str, version: Option<i32>) -> Result<bool, TriageError> {
+        sqlx::query_scalar("SELECT CASE WHEN $2::int IS NULL THEN count(*)=0 ELSE
+            count(*) FILTER (WHERE ep.episode_kind='sop_revision' AND e.relation='applies_to_segment')>0
+            AND bool_and(e.doc_version IS NOT DISTINCT FROM $2 AND src.canonical_key='sop:'||$1||':v'||$2::text) END
+            FROM temporal_edges e JOIN temporal_entities src ON src.entity_id=e.source_entity_id
+            JOIN temporal_entities dst ON dst.entity_id=e.target_entity_id
+            JOIN temporal_episodes ep ON ep.episode_id=e.episode_id
+            WHERE e.doc_id=$1 AND src.entity_kind='sop_document' AND e.invalid_at IS NULL AND e.expired_at IS NULL")
+            .bind(id).bind(version).fetch_one(&self.pool).await.map_err(|e|map_db_error("inspect active SOP edges",e))
+    }
+
+    async fn active_incident_exists(&self, source_ref: &str) -> Result<bool, TriageError> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM temporal_edges e JOIN temporal_episodes ep USING(episode_id)
+            WHERE ep.episode_kind='incident_summary' AND ep.source_ref=$1 AND e.invalid_at IS NULL AND e.expired_at IS NULL)")
+            .bind(source_ref).fetch_one(&self.pool).await.map_err(|e|map_db_error("inspect incident edges",e))
+    }
     async fn active_doc_version(&self, doc_id: &str) -> Result<Option<i32>, TriageError> {
         let row = sqlx::query(
             "SELECT active_version
@@ -83,8 +99,8 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
             .await
             .map_err(|e| map_db_error("begin temporal episode tx", e))?;
 
-        // Step 1 (Idempotency Gate — Gate G1 C1): insert episode FIRST so identical replays
-        // never invalidate active edges.
+        // Lock an identical episode on replay. Keep its active edges and
+        // rebuild missing SOP relationships without duplicating history.
         let inserted_row = sqlx::query(
             "INSERT INTO temporal_episodes (
                  episode_id, episode_kind, segment, role_acl, source_ref, summary,
@@ -105,34 +121,38 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
         .await
         .map_err(|e| map_db_error("insert temporal_episode", e))?;
 
-        let Some(ep_row) = inserted_row else {
-            let existing = sqlx::query(
+        let inserted = inserted_row.is_some();
+        let episode_id: Uuid = if let Some(row) = inserted_row {
+            row.try_get("episode_id")
+                .map_err(|e| map_db_error("decode episode", e))?
+        } else {
+            let existing = sqlx::query_scalar(
                 "SELECT episode_id FROM temporal_episodes
-                 WHERE episode_kind = $1 AND source_ref = $2 AND content_sha256 = $3",
+                WHERE episode_kind=$1 AND source_ref=$2 AND content_sha256=$3 FOR UPDATE",
             )
             .bind(input.episode_kind.as_str())
             .bind(&input.source_ref)
             .bind(&input.content_sha256)
             .fetch_one(&mut *tx)
             .await
-            .map_err(|e| map_db_error("fetch existing temporal_episode", e))?;
-            let existing_id: Uuid = existing
-                .try_get("episode_id")
-                .map_err(|e| map_db_error("decode existing episode_id", e))?;
-            tx.commit()
-                .await
-                .map_err(|e| map_db_error("commit idempotent temporal_episode", e))?;
-            return Ok(RecordEpisodeOutcome {
-                inserted: false,
-                episode_id: existing_id,
-                invalidated_edges: 0,
-                created_edges: 0,
-            });
+            .map_err(|e| map_db_error("lock replayed episode", e))?;
+            // Never resurrect an invalidated incident on replay.
+            if !matches!(
+                input.episode_kind,
+                EpisodeKind::SopRevision | EpisodeKind::SopArchive | EpisodeKind::EvalProvenance
+            ) {
+                tx.commit()
+                    .await
+                    .map_err(|e| map_db_error("commit replay", e))?;
+                return Ok(RecordEpisodeOutcome {
+                    inserted: false,
+                    episode_id: existing,
+                    invalidated_edges: 0,
+                    created_edges: 0,
+                });
+            }
+            existing
         };
-
-        let episode_id: Uuid = ep_row
-            .try_get("episode_id")
-            .map_err(|e| map_db_error("decode inserted episode_id", e))?;
 
         // Step 2: invalidate ALL active edges for doc_id (handles both v1->v2 and rollback v2->v1).
         let invalidated_edges = if let Some(ref doc_id) = input.invalidate_active_doc_id {
@@ -142,11 +162,14 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
                  WHERE doc_id = $1
                    AND invalid_at IS NULL
                    AND expired_at IS NULL
-                   AND episode_id <> $3",
+                   AND episode_id <> $3
+                   AND ($4 OR doc_version IS DISTINCT FROM $5 OR episode_id IN (SELECT episode_id FROM temporal_episodes WHERE episode_kind='sop_revision'))",
             )
             .bind(doc_id)
             .bind(input.valid_at)
             .bind(episode_id)
+            .bind(inserted || input.episode_kind == EpisodeKind::SopArchive)
+            .bind(input.edges.first().and_then(|edge|edge.doc_version))
             .execute(&mut *tx)
             .await
             .map_err(|e| map_db_error("invalidate prior temporal_edges", e))?;
@@ -155,11 +178,51 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
             0
         };
 
+        if input.episode_kind == EpisodeKind::EvalProvenance {
+            // Error-only runs have no edges on which to piggyback the entity upsert.
+            let entity = NewTemporalEntity {
+                entity_kind: EntityKind::EvalRun,
+                canonical_key: input.source_ref.clone(),
+                display_name: format!(
+                    "Eval run {}",
+                    input.source_ref.trim_start_matches("eval_run:")
+                ),
+                segment: input.segment,
+            };
+            let src = Self::upsert_entity(&mut tx, &entity).await?;
+            if !inserted {
+                sqlx::query("UPDATE temporal_episodes SET summary=$2,segment=$3,role_acl=$4 WHERE episode_id=$1")
+                    .bind(episode_id).bind(&input.summary).bind(segment_as_str(input.segment)).bind(input.role_acl.as_str()).execute(&mut *tx).await.map_err(|e|map_db_error("repair eval episode",e))?;
+                let expected: Vec<_> = input
+                    .edges
+                    .iter()
+                    .map(|edge| {
+                        serde_json::json!([
+                            edge.relation.as_str(),
+                            edge.target.canonical_key,
+                            edge.fact,
+                            edge.target.entity_kind.as_str()
+                        ])
+                    })
+                    .collect();
+                sqlx::query("UPDATE temporal_edges e SET invalid_at=greatest(e.valid_at,now()),expired_at=now()
+                    FROM temporal_entities dst WHERE e.target_entity_id=dst.entity_id AND e.episode_id=$1 AND e.invalid_at IS NULL AND e.expired_at IS NULL
+                    AND (e.source_entity_id<>$2 OR NOT EXISTS(SELECT FROM jsonb_array_elements($3::jsonb) x WHERE x.value=jsonb_build_array(e.relation,dst.canonical_key,e.fact,dst.entity_kind)))")
+                    .bind(episode_id).bind(src).bind(serde_json::json!(expected)).execute(&mut *tx).await.map_err(|e|map_db_error("repair eval edges",e))?;
+            }
+        }
         // Step 3: upsert entities and insert new bi-temporal edges.
         let mut created_edges = 0u64;
         for edge in &input.edges {
             let src_id = Self::upsert_entity(&mut tx, &edge.source).await?;
             let dst_id = Self::upsert_entity(&mut tx, &edge.target).await?;
+            if !inserted {
+                let exists:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM temporal_edges WHERE episode_id=$1 AND source_entity_id=$2 AND target_entity_id=$3 AND relation=$4 AND invalid_at IS NULL AND expired_at IS NULL AND ($5::text IS NULL OR fact=$5))")
+                    .bind(episode_id).bind(src_id).bind(dst_id).bind(edge.relation.as_str()).bind((input.episode_kind==EpisodeKind::EvalProvenance).then_some(edge.fact.as_str())).fetch_one(&mut *tx).await.map_err(|e|map_db_error("check replay edge",e))?;
+                if exists {
+                    continue;
+                }
+            }
             let edge_id = Uuid::new_v4();
             sqlx::query(
                 "INSERT INTO temporal_edges (
@@ -189,7 +252,7 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
             .map_err(|e| map_db_error("commit temporal episode tx", e))?;
 
         Ok(RecordEpisodeOutcome {
-            inserted: true,
+            inserted,
             episode_id,
             invalidated_edges,
             created_edges,

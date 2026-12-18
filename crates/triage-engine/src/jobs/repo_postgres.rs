@@ -21,9 +21,167 @@ pub struct SqlxDurableJobRepository {
 }
 
 impl SqlxDurableJobRepository {
+    pub async fn enqueue_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        input: EnqueueJobInput,
+    ) -> Result<EnqueueJobOutcome, TriageError> {
+        let (key, payload) = validate_enqueue_input(&input)?;
+        let kind_str = input.job_kind.as_str();
+
+        for _ in 0..MAX_ENQUEUE_CONFLICT_RETRIES {
+            let job_id = Uuid::new_v4();
+            let inserted_row = sqlx::query(
+                "INSERT INTO durable_jobs \
+                 (job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, 'queued', $5, 0, $6, $7, $8, $8) \
+                 ON CONFLICT (job_kind, idempotency_key) WHERE status IN ('queued', 'running') DO NOTHING \
+                 RETURNING job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, leased_by, lease_expires_at, last_error_code, created_at, updated_at, finished_at",
+            )
+            .bind(job_id)
+            .bind(kind_str)
+            .bind(&key)
+            .bind(&payload)
+            .bind(input.priority)
+            .bind(input.max_attempts)
+            .bind(input.run_after)
+            .bind(input.now)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+
+            if let Some(row) = inserted_row {
+                return Ok(EnqueueJobOutcome {
+                    inserted: true,
+                    job: row_to_record(&row)?,
+                });
+            }
+
+            let existing_row = sqlx::query(
+                "SELECT job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, leased_by, lease_expires_at, last_error_code, created_at, updated_at, finished_at \
+                 FROM durable_jobs \
+                 WHERE job_kind = $1 AND idempotency_key = $2 AND status IN ('queued', 'running') \
+                 LIMIT 1",
+            )
+            .bind(kind_str)
+            .bind(&key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(row) = existing_row {
+                return Ok(EnqueueJobOutcome {
+                    inserted: false,
+                    job: row_to_record(&row)?,
+                });
+            }
+        }
+
+        Err(TriageError::new(
+            TriageErrorCode::ReviewConflict,
+            "concurrent job enqueue state changed repeatedly; retry enqueue",
+        ))
+    }
+
+    async fn lock_job(
+        &self,
+        job_id: Uuid,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, TriageError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT job_id FROM durable_jobs WHERE job_id=$1 FOR NO KEY UPDATE")
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        Ok(tx)
+    }
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+}
+
+// A final lost lease or service-level error can bypass the executor's terminal
+// checkpoint. Close only the run still owned by this dead letter.
+async fn finish_abandoned_runs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ids: &[Uuid],
+) -> Result<(), TriageError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE workflow_runs w SET status='failed',error_code=j.last_error_code,
+            active_continuation_id=NULL,active_continuation_gate_id=NULL,
+            updated_at=j.updated_at,finished_at=j.finished_at
+        FROM durable_jobs j WHERE j.job_id=ANY($1) AND j.job_kind='workflow_run'
+            AND j.status='dead_letter' AND w.status='running' AND (
+                (w.durable_job_id=j.job_id AND w.active_continuation_id IS NULL AND
+                    NOT EXISTS (SELECT 1 FROM workflow_approval_decisions d WHERE d.run_id=w.run_id))
+                OR (j.payload->>'mode'='resume' AND w.run_id::text=j.payload->>'run_id'
+                    AND w.active_continuation_id::text=j.payload->>'continuation_id'
+                    AND w.active_continuation_gate_id=j.payload->>'gate_node_id'))")
+        .bind(ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+// The job is locked and requeued in this transaction. A stale trigger or
+// superseded gate stays inert even if a later continuation has since failed.
+async fn reopen_failed_run(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &DurableJobRecord,
+) -> Result<(), TriageError> {
+    let payload = &job.payload;
+    let uuid = |key: &str| payload[key].as_str().and_then(|s| Uuid::parse_str(s).ok());
+    let Some(workflow_id) = uuid("workflow_id") else {
+        return Ok(());
+    };
+    match payload.get("mode").map(serde_json::Value::as_str) {
+        None | Some(Some("trigger")) => {
+            sqlx::query(
+                "UPDATE workflow_runs w SET status='running', finished_at=NULL, error_code=NULL, updated_at=$3
+                 WHERE durable_job_id=$1 AND workflow_id=$2 AND status='failed'
+                   AND NOT EXISTS (SELECT 1 FROM workflow_approval_decisions d WHERE d.run_id=w.run_id)",
+            )
+            .bind(job.job_id)
+            .bind(workflow_id)
+            .bind(job.updated_at)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+        Some(Some("resume")) => {
+            let (Some(run_id), Some(continuation), Some(gate), Some(key)) = (
+                uuid("run_id"),
+                uuid("continuation_id"),
+                payload["gate_node_id"].as_str(),
+                payload["approval_idempotency_key"].as_str(),
+            ) else {
+                return Ok(());
+            };
+            sqlx::query(
+                "UPDATE workflow_runs w SET status='running', finished_at=NULL, error_code=NULL,
+                    active_continuation_id=$3, active_continuation_gate_id=$4, updated_at=$6
+                 FROM workflow_approval_decisions d
+                 WHERE w.run_id=$1 AND w.workflow_id=$2 AND w.status='failed'
+                   AND d.run_id=w.run_id AND d.node_id=$4 AND d.decision='approve'
+                   AND d.approval_idempotency_key=$5
+                   AND NOT EXISTS (SELECT 1 FROM workflow_approval_decisions newer
+                       WHERE newer.run_id=d.run_id AND newer.node_id<>d.node_id
+                         AND newer.decided_at>=d.decided_at)",
+            )
+            .bind(run_id)
+            .bind(workflow_id)
+            .bind(continuation)
+            .bind(gate)
+            .bind(key)
+            .bind(job.updated_at)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn db_err(err: sqlx::Error) -> TriageError {
@@ -55,62 +213,11 @@ fn row_to_record(row: &sqlx::postgres::PgRow) -> Result<DurableJobRecord, Triage
 #[async_trait::async_trait]
 impl DurableJobRepository for SqlxDurableJobRepository {
     async fn enqueue(&self, input: EnqueueJobInput) -> Result<EnqueueJobOutcome, TriageError> {
-        let (key, payload) = validate_enqueue_input(&input)?;
-        let kind_str = input.job_kind.as_str();
-
-        for _ in 0..MAX_ENQUEUE_CONFLICT_RETRIES {
-            let job_id = Uuid::new_v4();
-            let inserted_row = sqlx::query(
-                "INSERT INTO durable_jobs \
-                 (job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, 'queued', $5, 0, $6, $7, $8, $8) \
-                 ON CONFLICT (job_kind, idempotency_key) WHERE status IN ('queued', 'running') DO NOTHING \
-                 RETURNING job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, leased_by, lease_expires_at, last_error_code, created_at, updated_at, finished_at",
-            )
-            .bind(job_id)
-            .bind(kind_str)
-            .bind(&key)
-            .bind(&payload)
-            .bind(input.priority)
-            .bind(input.max_attempts)
-            .bind(input.run_after)
-            .bind(input.now)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
-
-            if let Some(row) = inserted_row {
-                return Ok(EnqueueJobOutcome {
-                    inserted: true,
-                    job: row_to_record(&row)?,
-                });
-            }
-
-            let existing_row = sqlx::query(
-                "SELECT job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, leased_by, lease_expires_at, last_error_code, created_at, updated_at, finished_at \
-                 FROM durable_jobs \
-                 WHERE job_kind = $1 AND idempotency_key = $2 AND status IN ('queued', 'running') \
-                 LIMIT 1",
-            )
-            .bind(kind_str)
-            .bind(&key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
-            if let Some(row) = existing_row {
-                return Ok(EnqueueJobOutcome {
-                    inserted: false,
-                    job: row_to_record(&row)?,
-                });
-            }
-        }
-
-        Err(TriageError::new(
-            TriageErrorCode::ReviewConflict,
-            "concurrent job enqueue state changed repeatedly; retry enqueue",
-        ))
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let result = Self::enqueue_in_tx(&mut tx, input).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(result)
     }
-
     async fn claim_next(
         &self,
         worker_id: &str,
@@ -123,16 +230,16 @@ impl DurableJobRepository for SqlxDurableJobRepository {
             .iter()
             .map(|k| k.as_str().to_string())
             .collect();
-        let lease_expires_at = now + ChronoDuration::seconds(lease_secs);
-
+        // Caller time controls scheduling (run_after) and bookkeeping only.
+        // Lease expiry and duration use the same PG clock as renew and write fences.
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
         // Step 1: dead-letter expired running leases that reached max_attempts without blocking peers.
-        sqlx::query(
+        let expired = sqlx::query_scalar::<_, Uuid>(
             "WITH expired AS ( \
                  SELECT job_id FROM durable_jobs \
                  WHERE status = 'running' \
-                   AND lease_expires_at <= $1 \
+                   AND lease_expires_at <= clock_timestamp() \
                    AND attempts >= max_attempts \
                    AND job_kind = ANY($2) \
                  FOR UPDATE SKIP LOCKED \
@@ -145,13 +252,14 @@ impl DurableJobRepository for SqlxDurableJobRepository {
                  lease_expires_at = NULL, \
                  updated_at = $1 \
              FROM expired \
-             WHERE durable_jobs.job_id = expired.job_id",
+             WHERE durable_jobs.job_id = expired.job_id RETURNING durable_jobs.job_id",
         )
         .bind(now)
         .bind(&kinds)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+        finish_abandoned_runs(&mut tx, &expired).await?;
 
         // Step 2: select 1 claimable row via FOR UPDATE SKIP LOCKED.
         let picked = sqlx::query(
@@ -159,7 +267,7 @@ impl DurableJobRepository for SqlxDurableJobRepository {
              WHERE job_kind = ANY($2) \
                AND ( \
                    (status = 'queued' AND run_after <= $1) \
-                   OR (status = 'running' AND lease_expires_at <= $1 AND attempts < max_attempts) \
+                   OR (status = 'running' AND lease_expires_at <= clock_timestamp() AND attempts < max_attempts) \
                ) \
              ORDER BY priority DESC, run_after ASC, created_at ASC \
              FOR UPDATE SKIP LOCKED \
@@ -183,14 +291,14 @@ impl DurableJobRepository for SqlxDurableJobRepository {
              SET status = 'running', \
                  attempts = attempts + 1, \
                  leased_by = $2, \
-                 lease_expires_at = $3, \
+                 lease_expires_at = clock_timestamp() + $3 * interval '1 second', \
                  updated_at = $1 \
              WHERE job_id = $4 \
              RETURNING job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, leased_by, lease_expires_at, last_error_code, created_at, updated_at, finished_at",
         )
         .bind(now)
         .bind(&worker)
-        .bind(lease_expires_at)
+        .bind(lease_secs as f64)
         .bind(job_id)
         .fetch_one(&mut *tx)
         .await
@@ -200,6 +308,45 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         Ok(Some(row_to_record(&claimed)?))
     }
 
+    async fn renew_lease(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        expected_attempt: i32,
+        extend_secs: i64,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, TriageError> {
+        let worker = validate_claim_args(worker_id, &[DurableJobKind::WorkflowRun], extend_secs)?;
+        let mut tx = self.lock_job(job_id).await?;
+        let res = sqlx::query("UPDATE durable_jobs SET lease_expires_at=clock_timestamp()+$4*interval '1 second', updated_at=clock_timestamp()
+            WHERE job_id=$1 AND status='running' AND leased_by=$2 AND attempts=$3 AND lease_expires_at>clock_timestamp()")
+            .bind(job_id)
+        .bind(worker)
+        .bind(expected_attempt)
+        .bind(extend_secs as f64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(res.rows_affected() == 1)
+    }
+    async fn pending_escalations(&self) -> Result<Vec<DurableJobRecord>, TriageError> {
+        let rows = sqlx::query("SELECT * FROM durable_jobs WHERE status='dead_letter' AND dead_letter_escalated_at IS NULL ORDER BY updated_at,job_id LIMIT $1")
+            .bind(super::MAX_JOBS_PER_CYCLE as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(row_to_record).collect()
+    }
+    async fn mark_escalated(&self, job_id: Uuid, now: DateTime<Utc>) -> Result<(), TriageError> {
+        sqlx::query("UPDATE durable_jobs SET dead_letter_escalated_at=$2 WHERE job_id=$1 AND status='dead_letter' AND dead_letter_escalated_at IS NULL")
+            .bind(job_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
     async fn complete(
         &self,
         job_id: Uuid,
@@ -207,6 +354,7 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         expected_attempt: i32,
         now: DateTime<Utc>,
     ) -> Result<bool, TriageError> {
+        let mut tx = self.lock_job(job_id).await?;
         let worker = worker_id.trim();
         let res = sqlx::query(
             "UPDATE durable_jobs \
@@ -217,15 +365,16 @@ impl DurableJobRepository for SqlxDurableJobRepository {
              WHERE job_id = $1 \
                AND status = 'running' \
                AND leased_by = $2 \
-               AND attempts = $3",
+               AND attempts = $3 AND lease_expires_at > clock_timestamp()",
         )
         .bind(job_id)
         .bind(worker)
         .bind(expected_attempt)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -235,8 +384,10 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         worker_id: &str,
         expected_attempt: i32,
         error_code: &str,
+        retryable: bool,
         now: DateTime<Utc>,
     ) -> Result<Option<DurableJobRecord>, TriageError> {
+        let mut tx = self.lock_job(job_id).await?;
         let worker = worker_id.trim();
         let clean_err = sanitize_error_code(error_code);
         let backoff_secs = retry_backoff_secs(expected_attempt);
@@ -244,17 +395,17 @@ impl DurableJobRepository for SqlxDurableJobRepository {
 
         let row = sqlx::query(
             "UPDATE durable_jobs \
-             SET status = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'dead_letter' END, \
-                 run_after = CASE WHEN attempts < max_attempts THEN $5 ELSE run_after END, \
-                 leased_by = CASE WHEN attempts < max_attempts THEN NULL ELSE leased_by END, \
+             SET status = CASE WHEN $7 AND attempts < max_attempts THEN 'queued' ELSE 'dead_letter' END, \
+                 run_after = CASE WHEN $7 AND attempts < max_attempts THEN $5 ELSE run_after END, \
+                 leased_by = CASE WHEN $7 AND attempts < max_attempts THEN NULL ELSE leased_by END, \
                  lease_expires_at = NULL, \
-                 finished_at = CASE WHEN attempts < max_attempts THEN NULL ELSE $4 END, \
+                 finished_at = CASE WHEN $7 AND attempts < max_attempts THEN NULL ELSE $4 END, \
                  last_error_code = $6, \
                  updated_at = $4 \
              WHERE job_id = $1 \
                AND status = 'running' \
                AND leased_by = $2 \
-               AND attempts = $3 \
+               AND attempts = $3 AND lease_expires_at > clock_timestamp() \
              RETURNING job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, leased_by, lease_expires_at, last_error_code, created_at, updated_at, finished_at",
         )
         .bind(job_id)
@@ -263,10 +414,18 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         .bind(now)
         .bind(next_run_after)
         .bind(&clean_err)
-        .fetch_optional(&self.pool)
+        .bind(retryable)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        row.as_ref().map(row_to_record).transpose()
+        let failed = row.as_ref().map(row_to_record).transpose()?;
+        if failed.as_ref().is_some_and(|j| {
+            j.status == DurableJobStatus::DeadLetter && j.job_kind == DurableJobKind::WorkflowRun
+        }) {
+            finish_abandoned_runs(&mut tx, &[job_id]).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(failed)
     }
 
     async fn list_admin(&self, filter: DurableJobFilter) -> Result<DurableJobPage, TriageError> {
@@ -354,14 +513,14 @@ impl DurableJobRepository for SqlxDurableJobRepository {
         let updated = match sqlx::query(
             "UPDATE durable_jobs \
              SET status = 'queued', \
-                 attempts = 0, \
+                 attempts = 0, dead_letter_escalated_at = NULL, \
                  run_after = $2, \
                  leased_by = NULL, \
                  lease_expires_at = NULL, \
                  last_error_code = NULL, \
                  finished_at = NULL, \
                  updated_at = $2 \
-             WHERE job_id = $1 \
+             WHERE job_id = $1 AND status = 'dead_letter' \
              RETURNING job_id, job_kind, idempotency_key, payload, status, priority, attempts, max_attempts, run_after, leased_by, lease_expires_at, last_error_code, created_at, updated_at, finished_at",
         )
         .bind(job_id)
@@ -379,8 +538,12 @@ impl DurableJobRepository for SqlxDurableJobRepository {
             Err(err) => return Err(db_err(err)),
         };
 
+        let job = row_to_record(&updated)?;
+        if job.job_kind == DurableJobKind::WorkflowRun {
+            reopen_failed_run(&mut tx, &job).await?;
+        }
         tx.commit().await.map_err(db_err)?;
-        row_to_record(&updated)
+        Ok(job)
     }
 
     async fn has_terminal_key(

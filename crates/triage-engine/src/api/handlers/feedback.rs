@@ -18,11 +18,15 @@ use crate::db::repositories::feedback::{
     UpsertFeedback, DEFAULT_FEEDBACK_PAGE_LIMIT, MAX_FEEDBACK_NOTE_CHARS,
 };
 use crate::db::repositories::sessions::StoredMessage;
+use crate::db::repositories::{
+    documents::{append_in_tx, sync_db},
+    feedback::enqueue_feedback,
+};
 use crate::db::{PageCursor, MAX_PAGE_LIMIT};
 use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::{
-    scrub_and_bound_text, KanbanCardFilter, KanbanCardKind, KanbanColumn, KanbanPriority,
-    NewKanbanCard, MAX_KANBAN_DESC_CHARS, MAX_KANBAN_TITLE_CHARS,
+    scrub_and_bound_text, KanbanCardKind, KanbanColumn, KanbanPriority, NewKanbanCard,
+    MAX_KANBAN_DESC_CHARS, MAX_KANBAN_TITLE_CHARS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -135,20 +139,42 @@ pub async fn submit_session_feedback(
     }
 
     let has_note = note.is_some();
-    let record = state
-        .feedback
-        .upsert(UpsertFeedback {
-            session_id,
-            turn_index: body.turn_index,
-            user_id: principal.user_id,
-            rating,
-            reason_code,
-            note,
-            now: Utc::now(),
-        })
-        .await?;
 
+    let input = UpsertFeedback {
+        session_id,
+        turn_index: body.turn_index,
+        user_id: principal.user_id,
+        rating,
+        reason_code,
+        note,
+        now: Utc::now(),
+    };
     let request_id = request_id_from(&headers);
+    let detail = json!({"session_id":session_id,"turn_index":body.turn_index,"rating":rating.as_str(),"reason_code":reason_code.map(FeedbackReasonCode::as_str),"has_note":has_note});
+    if let Some(pool) = state.feedback.postgres_pool() {
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        let record = crate::SqlxFeedbackRepository::upsert_on(&mut *tx, input).await?;
+        if rating == FeedbackRating::Unhelpful {
+            for kind in [
+                crate::DurableJobKind::OutboxFeedbackInvalidate,
+                crate::DurableJobKind::OutboxFeedbackKanbanEscalate,
+            ] {
+                enqueue_feedback(&mut tx, kind, record.feedback_id, session_id).await?;
+            }
+        }
+        append_in_tx(
+            &mut tx,
+            crate::AuditAppend::new(AuditEventKind::FeedbackSubmitted.as_str(), request_id)
+                .with_actor(Some(principal.user_id))
+                .with_session(Some(session_id))
+                .with_payload(detail),
+        )
+        .await?;
+        tx.commit().await.map_err(sync_db)?;
+        return Ok(Json(record));
+    }
+
+    let record = state.feedback.upsert(input).await?;
     state
         .auth
         .audit
@@ -156,18 +182,11 @@ pub async fn submit_session_feedback(
             AuditEvent::new(
                 AuditEventKind::FeedbackSubmitted,
                 Some(principal.user_id),
-                json!({
-                    "session_id": session_id,
-                    "turn_index": body.turn_index,
-                    "rating": rating.as_str(),
-                    "reason_code": reason_code.map(FeedbackReasonCode::as_str),
-                    "has_note": has_note,
-                }),
+                detail,
             )
             .with_request_id(request_id.clone()),
         )
         .await?;
-
     if rating == FeedbackRating::Unhelpful {
         if let Err(err) = state
             .temporal_memory
@@ -227,74 +246,15 @@ async fn escalate_unhelpful_feedback_to_kanban(
     messages: &[StoredMessage],
     request_id: String,
 ) {
-    let marker = format!("[feedback:{}]", record.feedback_id);
-    if let Ok(existing) = state
-        .kanban
-        .list(KanbanCardFilter {
-            column_status: None,
-            card_kind: Some(KanbanCardKind::SopGap),
-            priority: None,
-            include_archived: false,
-            limit: 100,
-            cursor: None,
-        })
-        .await
-    {
-        if existing
-            .items
-            .iter()
-            .any(|card| card.description.contains(&marker))
-        {
-            return;
-        }
+    // The in-memory board has UUID lookup but no linked_feedback_id index.
+    if matches!(
+        state.kanban.find_by_id(record.feedback_id).await,
+        Ok(Some(_))
+    ) {
+        return;
     }
-
-    let user_msg = messages
-        .iter()
-        .find(|m| m.role == "user" && m.turn_index == record.turn_index)
-        .map(|m| scrub_and_bound_text(&m.content, 240))
-        .unwrap_or_else(|| "(tidak tersedia)".to_string());
-    let assistant_msg = messages
-        .iter()
-        .find(|m| m.role == "assistant" && m.turn_index == record.turn_index)
-        .map(|m| scrub_and_bound_text(&m.content, 300))
-        .unwrap_or_else(|| "(tidak tersedia)".to_string());
-    let reason_label = record
-        .reason_code
-        .map(FeedbackReasonCode::as_str)
-        .unwrap_or("unspecified");
-    let note_label = record.note.as_deref().unwrap_or("(tanpa catatan)");
-    let recommendation = hermes_draft_recommendation(record.reason_code);
-
-    let title = scrub_and_bound_text(
-        &format!("Feedback Perlu Perbaikan ({reason_label}): {user_msg}"),
-        MAX_KANBAN_TITLE_CHARS,
-    );
-    let description = scrub_and_bound_text(
-        &format!(
-            "{marker}\nAlasan: {reason_label}\nSaran User: {note_label}\nPertanyaan User: {user_msg}\nJawaban Asisten: {assistant_msg}\nDraft Tindak Lanjut (Hermes): {recommendation}"
-        ),
-        MAX_KANBAN_DESC_CHARS,
-    );
-
-    let new_card = NewKanbanCard {
-        card_id: Uuid::new_v4(),
-        title,
-        description,
-        column_status: KanbanColumn::AwaitingApproval,
-        position: 0,
-        priority: KanbanPriority::High,
-        card_kind: KanbanCardKind::SopGap,
-        workflow_id: None,
-        workflow_run_id: None,
-        workflow_node_id: None,
-        linked_gap_id: None,
-        linked_job_id: None,
-        assignee_user_id: None,
-        created_by: Some(actor_user_id),
-        now: Utc::now(),
-    };
-
+    let mut new_card = feedback_card(record, messages);
+    new_card.card_id = record.feedback_id;
     match state.kanban.create_or_get_idempotent(new_card).await {
         Ok((card, true)) => {
             let _ = state
@@ -325,6 +285,55 @@ async fn escalate_unhelpful_feedback_to_kanban(
                 "failed to escalate unhelpful feedback to kanban"
             );
         }
+    }
+}
+
+pub(crate) fn feedback_card(record: &FeedbackRecord, messages: &[StoredMessage]) -> NewKanbanCard {
+    let marker = format!("[feedback:{}]", record.feedback_id);
+    let user_msg = messages
+        .iter()
+        .find(|m| m.role == "user" && m.turn_index == record.turn_index)
+        .map(|m| scrub_and_bound_text(&m.content, 240))
+        .unwrap_or_else(|| "(tidak tersedia)".to_string());
+    let assistant_msg = messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.turn_index == record.turn_index)
+        .map(|m| scrub_and_bound_text(&m.content, 300))
+        .unwrap_or_else(|| "(tidak tersedia)".to_string());
+    let reason_label = record
+        .reason_code
+        .map(FeedbackReasonCode::as_str)
+        .unwrap_or("unspecified");
+    let note_label = record.note.as_deref().unwrap_or("(tanpa catatan)");
+    let recommendation = hermes_draft_recommendation(record.reason_code);
+
+    let title = scrub_and_bound_text(
+        &format!("Feedback Perlu Perbaikan ({reason_label}): {user_msg}"),
+        MAX_KANBAN_TITLE_CHARS,
+    );
+    let description = scrub_and_bound_text(
+        &format!(
+            "{marker}\nAlasan: {reason_label}\nSaran User: {note_label}\nPertanyaan User: {user_msg}\nJawaban Asisten: {assistant_msg}\nDraft Tindak Lanjut (Hermes): {recommendation}"
+        ),
+        MAX_KANBAN_DESC_CHARS,
+    );
+
+    NewKanbanCard {
+        card_id: Uuid::new_v4(),
+        title,
+        description,
+        column_status: KanbanColumn::AwaitingApproval,
+        position: 0,
+        priority: KanbanPriority::High,
+        card_kind: KanbanCardKind::SopGap,
+        workflow_id: None,
+        workflow_run_id: None,
+        workflow_node_id: None,
+        linked_gap_id: None,
+        linked_job_id: None,
+        assignee_user_id: None,
+        created_by: Some(record.user_id),
+        now: Utc::now(),
     }
 }
 

@@ -21,6 +21,10 @@ use crate::proposal::{
 };
 use crate::sampler::TraceSampler;
 use crate::source::TraceSource;
+use triage_engine::db::repositories::hermes::{
+    ProposalArtifact, ProposalClaim, RunLease, SubmissionOutcome,
+};
+use triage_engine::{SqlxHermesRepository, HERMES_JOB_LEASE_SECS};
 
 pub struct HermesPipeline {
     pub source: Arc<dyn TraceSource>,
@@ -44,7 +48,29 @@ impl HermesPipeline {
         since: DateTime<Utc>,
         until: DateTime<Utc>,
     ) -> Result<EvalRunRecord, TriageError> {
+        self.run_job(since, until, None).await
+    }
+
+    pub async fn run_job(
+        &self,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        job: Option<(Uuid, &str)>,
+    ) -> Result<EvalRunRecord, TriageError> {
         let run_id = Uuid::new_v4();
+        let mut lease = RunLease::standalone(run_id);
+        if let Some((_, worker)) = job {
+            lease.owner = worker.to_owned();
+        }
+        let pg = self.repo.postgres();
+        let memory_repo = || {
+            self.repo.in_memory().ok_or_else(|| {
+                TriageError::new(
+                    TriageErrorCode::ConfigInvalid,
+                    "unsupported embedded repository",
+                )
+            })
+        };
         let started_at = Utc::now();
         let mut run = EvalRunRecord {
             run_id,
@@ -59,22 +85,47 @@ impl HermesPipeline {
             started_at,
             finished_at: None,
         };
-        self.repo.create_run(run.clone()).await?;
+        if let Some(db) = pg {
+            if let Some(previous) = db.start_run(&run, &lease, job.map(|(id, _)| id)).await? {
+                return Ok(previous);
+            }
+        } else {
+            self.repo.create_run(run.clone()).await?;
+        }
 
-        let cycle: Result<(Vec<EvalFindingRecord>, Vec<EvalProposalProvenance>), TriageError> = async {
+        let work = async {
             let candidates = self
                 .source
                 .fetch_candidates(since, until, self.batch_limit)
                 .await?;
 
-            let sampled = self.sampler.select(candidates, self.repo.as_ref()).await?;
+            let mut sampled = if let Some(db) = pg {
+                self.sampler
+                    .due_retries(db, self.source.as_ref(), &lease.owner, self.batch_limit)
+                    .await?
+            } else {
+                Vec::new()
+            };
+            sampled.extend(
+                self.sampler
+                    .select(candidates, self.repo.as_ref())
+                    .await?
+                    .into_iter()
+                    .map(|item| (item, 0)),
+            );
             let mut findings = Vec::with_capacity(sampled.len());
 
-            for item in sampled {
+            for (item, _) in &sampled {
                 match item.bucket {
                     SampleBucket::Fail => run.sampled_fail_count += 1,
                     SampleBucket::Pass => run.sampled_pass_count += 1,
                 }
+            }
+            if let Some(db) = pg {
+                db.checkpoint_run_progress(&run, &lease, "evaluating", Utc::now())
+                    .await?;
+            }
+            for (item, prior) in sampled {
                 match self.evaluator.evaluate(&item.candidate).await {
                     Ok(verdict) => {
                         let is_unmeasured = verdict.faithfulness_score.is_none();
@@ -94,7 +145,13 @@ impl HermesPipeline {
                             reason: verdict.reason,
                             created_at: Utc::now(),
                         };
-                        if self.repo.insert_finding(record.clone()).await? {
+                        let accepted = if let Some(db) = pg {
+                            db.upsert_finding(&record, &lease, prior, Utc::now())
+                                .await?
+                        } else {
+                            self.repo.insert_finding(record.clone()).await?
+                        };
+                        if accepted {
                             if is_unmeasured {
                                 run.unmeasured_count += 1;
                             } else {
@@ -109,11 +166,24 @@ impl HermesPipeline {
                             error = %err,
                             "per-trace evaluation failed; counting as unmeasured"
                         );
+                        if let Some(db) = pg {
+                            db.record_eval_error(
+                                &lease,
+                                item.candidate.session_id,
+                                err.code.as_str(),
+                                Utc::now(),
+                            )
+                            .await?;
+                        }
                         run.unmeasured_count += 1;
                     }
                 }
             }
 
+            if let Some(db) = pg {
+                db.checkpoint_run_progress(&run, &lease, "proposing", Utc::now())
+                    .await?;
+            }
             let mut recorded_proposals: Vec<EvalProposalProvenance> = Vec::new();
             let cluster_source_findings = self
                 .repo
@@ -194,23 +264,50 @@ impl HermesPipeline {
                     reviewed_at: None,
                     created_at: Utc::now(),
                 };
-                match self.repo.create_proposal(proposal).await {
-                    Ok(()) => {}
-                    Err(err) if err.code == TriageErrorCode::ProposalReviewConflict => {
-                        tracing::warn!(
-                            branch = %change.branch_name,
-                            "proposal branch_name already reserved by concurrent worker; skipping sink submission"
-                        );
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
-
                 let regression_yaml = (!change.regression_case_yaml.trim().is_empty())
                     .then_some(change.regression_case_yaml.as_str());
-                match self
+                let embedded = if let Some(db) = pg {
+                    if let Some(base) = self.pr_sink.reservation_base().await? {
+                        let regression = match regression_yaml {
+                            Some(yaml) => Some((
+                                crate::proposal::regression_proposal_path_for_branch(
+                                    &change.branch_name,
+                                )?,
+                                crate::proposal::validate_regression_case_yaml(yaml.trim())?,
+                            )),
+                            None => None,
+                        };
+                        let artifact = ProposalArtifact::new(
+                            change.proposed_content,
+                            change.title,
+                            base,
+                            regression,
+                        )?;
+                        match db.create_proposal(proposal, artifact, &lease).await {
+                            Ok(()) => continue,
+                            Err(err) if err.code == TriageErrorCode::ProposalReviewConflict => {
+                                continue
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    match db.begin_embedded(&proposal, &lease).await {
+                        Ok(tx) => Some(tx),
+                        Err(err) if err.code == TriageErrorCode::ProposalReviewConflict => continue,
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    match memory_repo()?.create_proposal(proposal).await {
+                        Ok(()) => None,
+                        Err(err) if err.code == TriageErrorCode::ProposalReviewConflict => continue,
+                        Err(err) => return Err(err),
+                    }
+                };
+                let sub = self
                     .pr_sink
                     .submit_proposal(&ProposalSubmission {
+                        proposal_id,
+                        artifact_sha256: &change.proposed_content_sha256,
                         segment: change.segment,
                         target_path: &change.target_path,
                         branch_name: &change.branch_name,
@@ -219,71 +316,90 @@ impl HermesPipeline {
                         proposed_content: &change.proposed_content,
                         regression_case_yaml: regression_yaml,
                     })
-                    .await
-                {
-                    Ok(sub) => {
-                        if sub.branch_name != change.branch_name {
-                            tracing::warn!(
-                                expected_branch = %change.branch_name,
-                                sink_branch = %sub.branch_name,
-                                "GitPrSink returned a branch_name different from the reserved branch"
-                            );
-                        }
-                        if let Some(ref url) = sub.pr_url {
-                            if let Err(err) =
-                                self.repo.update_proposal_pr_url(proposal_id, url).await
-                            {
-                                tracing::warn!(
-                                    proposal_id = %proposal_id,
-                                    error = %err,
-                                    "failed to persist pr_url after committed sink submission; keeping reservation"
-                                );
-                            }
-                        }
-                        recorded_proposals.push(EvalProposalProvenance {
-                            proposal_id,
-                            segment: change.segment,
-                            target_path: change.target_path,
-                            branch_name: change.branch_name,
-                            finding_count,
-                        });
-                        run.proposals_created += 1;
+                    .await;
+                let Ok(sub) = sub else {
+                    if embedded.is_none() {
+                        memory_repo()?.delete_pending_proposal(proposal_id).await?;
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            branch = %change.branch_name,
-                            error = %err,
-                            "GitPrSink submission failed for cluster; releasing pending reservation"
-                        );
-                        if let Err(rollback_err) =
-                            self.repo.delete_pending_proposal(proposal_id).await
-                        {
-                            tracing::warn!(
-                                proposal_id = %proposal_id,
-                                error = %rollback_err,
-                                "failed to release pending proposal reservation after sink error"
-                            );
+                    continue;
+                };
+                if sub.branch_name != change.branch_name {
+                    return Err(TriageError::new(
+                        TriageErrorCode::ProposalReviewConflict,
+                        "sink branch mismatch",
+                    ));
+                }
+                if let Some(tx) = embedded {
+                    tx.confirm(sub.pr_url.as_deref(), sub.commit_sha.as_deref())
+                        .await?;
+                } else if let Some(url) = sub.pr_url {
+                    memory_repo()?
+                        .update_proposal_pr_url(proposal_id, &url)
+                        .await?;
+                }
+                recorded_proposals.push(EvalProposalProvenance {
+                    proposal_id,
+                    segment: change.segment,
+                    target_path: change.target_path,
+                    branch_name: change.branch_name,
+                    finding_count,
+                });
+                run.proposals_created += 1;
+            }
+            if let Some(db) = pg {
+                db.checkpoint_run_progress(&run, &lease, "finalizing", Utc::now())
+                    .await?;
+            }
+            Ok((findings, recorded_proposals))
+        };
+        let cycle = {
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    result=&mut work=>break result,
+                    _=tokio::time::sleep(std::time::Duration::from_secs((HERMES_JOB_LEASE_SECS/3) as u64))=>{
+                        if let Some(db)=pg{
+                            if !db.renew_run_lease(run_id,&lease.owner,lease.attempt,HERMES_JOB_LEASE_SECS,Utc::now()).await?{
+                                return Err(TriageError::new(TriageErrorCode::ReviewConflict,"eval run lease lost"))
+                            }
                         }
                     }
                 }
             }
-
-            Ok((findings, recorded_proposals))
-        }
-        .await;
+        };
 
         let (findings, recorded_proposals) = match cycle {
             Ok(pair) => pair,
             Err(err) => {
                 run.status = EvalRunStatus::Failed;
                 run.finished_at = Some(Utc::now());
-                let _ = self.repo.finish_run(run).await;
+                if let Some(db) = pg {
+                    db.finish_leased_run(&run, &lease, Utc::now()).await?;
+                } else {
+                    self.repo.finish_run(run).await?;
+                }
                 return Err(err);
             }
         };
 
         run.status = EvalRunStatus::Completed;
         run.finished_at = Some(Utc::now());
+        if let Some(db) = pg {
+            db.finish_leased_run(&run, &lease, Utc::now()).await?;
+            // The daemon always delegates delivery to the automation worker.
+            if job.is_none()
+                && (!findings.is_empty()
+                    || !recorded_proposals.is_empty()
+                    || run.unmeasured_count > 0)
+            {
+                if let Some(memory) = &self.temporal_memory {
+                    if let Err(err) = db.sync_provenance(run_id, memory).await {
+                        tracing::warn!(%run_id,code=?err.code,"provenance pending in durable queue");
+                    }
+                }
+            }
+            return Ok(run);
+        }
         self.repo.finish_run(run.clone()).await?;
 
         if let Some(ref memory) = self.temporal_memory {
@@ -316,5 +432,114 @@ impl HermesPipeline {
             }
         }
         Ok(run)
+    }
+}
+
+impl HermesPipeline {
+    async fn drive_claim(
+        &self,
+        db: &SqlxHermesRepository,
+        c: ProposalClaim,
+    ) -> Result<(), TriageError> {
+        if c.artifact
+            .as_ref()
+            .is_some_and(|a| a.validate(&c.proposal).is_err())
+        {
+            if !db
+                .settle(
+                    &c,
+                    SubmissionOutcome::Failed("ARTIFACT_IDENTITY_MISMATCH"),
+                    Utc::now(),
+                )
+                .await?
+            {
+                return Err(TriageError::new(
+                    TriageErrorCode::ReviewConflict,
+                    "stale artifact claim",
+                ));
+            }
+            return Ok(());
+        }
+        let work = self.pr_sink.deliver(db, &c);
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                outcome=&mut work=>break outcome,
+                _=tokio::time::sleep(std::time::Duration::from_secs((HERMES_JOB_LEASE_SECS/3) as u64))=>{
+                    if !db.renew_proposal_lease(&c,HERMES_JOB_LEASE_SECS,Utc::now()).await?{
+                        return Err(TriageError::new(TriageErrorCode::ReviewConflict,"submission lease lost"))
+                    }
+                }
+            }
+        };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) if err.code == TriageErrorCode::InvalidArgument => {
+                SubmissionOutcome::Failed("INVALID_SUBMISSION_ARTIFACT")
+            }
+            Err(_) => c.lookup_error("INSPECT_ERROR"),
+        };
+        if !db.settle(&c, outcome, Utc::now()).await? {
+            return Err(TriageError::new(
+                TriageErrorCode::ReviewConflict,
+                "stale submission acknowledgement",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn submit_job(
+        &self,
+        db: &SqlxHermesRepository,
+        job: &triage_engine::DurableJobRecord,
+        worker: &str,
+    ) -> Result<(), TriageError> {
+        let id = job.payload["proposal_id"]
+            .as_str()
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .ok_or_else(|| {
+                TriageError::new(TriageErrorCode::InvalidArgument, "invalid proposal job")
+            })?;
+        if let Some(c) = db
+            .claim_submission(id, worker, HERMES_JOB_LEASE_SECS, Utc::now())
+            .await?
+        {
+            if job.payload["branch_name"] != c.proposal.branch_name
+                || c.artifact
+                    .as_ref()
+                    .is_none_or(|a| job.payload["artifact_sha256"] != a.artifact_sha256)
+            {
+                db.settle(
+                    &c,
+                    SubmissionOutcome::Failed("ARTIFACT_IDENTITY_MISMATCH"),
+                    Utc::now(),
+                )
+                .await?;
+                return Err(TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "invalid proposal job identity",
+                ));
+            }
+            self.drive_claim(db, c).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn reconcile(
+        &self,
+        db: &SqlxHermesRepository,
+        worker: &str,
+    ) -> Result<(), TriageError> {
+        db.reconcile_runs(worker, Utc::now()).await?;
+        for _ in 0..triage_engine::MAX_JOBS_PER_CYCLE {
+            let Some(c) = db
+                .claim_expired_proposal(worker, HERMES_JOB_LEASE_SECS, Utc::now())
+                .await?
+            else {
+                break;
+            };
+            self.drive_claim(db, c).await?;
+        }
+        Ok(())
     }
 }

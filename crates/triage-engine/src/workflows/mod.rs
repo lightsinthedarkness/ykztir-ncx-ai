@@ -258,8 +258,92 @@ pub fn clamp_workflow_limit(limit: u32) -> u32 {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WorkflowWriteFence {
+    pub job_id: Uuid,
+    pub worker_id: String,
+    pub expected_attempt: i32,
+    pub max_attempts: i32,
+    pub expected_continuation_id: Option<Uuid>,
+    pub gate_node_id: Option<String>,
+}
+impl WorkflowWriteFence {
+    pub fn from_job(
+        job: &crate::jobs::DurableJobRecord,
+        worker: &str,
+    ) -> Result<Self, TriageError> {
+        let invalid = || {
+            TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "invalid workflow job binding",
+            )
+        };
+        let (expected_continuation_id, gate_node_id) = match job.payload.get("mode") {
+            None => (None, None),
+            Some(v) if v == "trigger" => (None, None),
+            Some(v) if v == "resume" => (
+                Some(
+                    job.payload["continuation_id"]
+                        .as_str()
+                        .and_then(|v| Uuid::parse_str(v).ok())
+                        .ok_or_else(invalid)?,
+                ),
+                Some(
+                    job.payload["gate_node_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                ),
+            ),
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            job_id: job.job_id,
+            worker_id: worker.into(),
+            expected_attempt: job.attempts,
+            max_attempts: job.max_attempts,
+            expected_continuation_id,
+            gate_node_id,
+        })
+    }
+}
+
+pub(super) fn conflict() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::ReviewConflict,
+        "workflow lease, gate or ownership changed",
+    )
+}
+
+pub struct Approval {
+    pub(super) input: ResumeWorkflowRunInput,
+    pub(super) node: String,
+    pub(super) key: String,
+    pub(super) continuation: Option<Uuid>,
+    pub(super) job: Option<crate::jobs::EnqueueJobInput>,
+    pub(super) event: crate::audit::AuditEvent,
+    pub(super) checkpoints: Vec<WorkflowNodeRunRecord>,
+    pub(super) target: crate::kanban::KanbanColumn,
+    pub(super) replay_only: bool,
+}
+
 #[async_trait]
 pub trait WorkflowRepository: Send + Sync {
+    fn jobs(&self) -> std::sync::Arc<dyn crate::jobs::DurableJobRepository>;
+    async fn find_trigger_run(
+        &self,
+        job_id: Uuid,
+    ) -> Result<Option<WorkflowRunRecord>, TriageError>;
+    async fn owns_run(&self, run_id: Uuid, fence: &WorkflowWriteFence)
+        -> Result<bool, TriageError>;
+    async fn commit_approval(
+        &self,
+        approval: Approval,
+        board: &crate::kanban::KanbanService,
+        audit: &dyn crate::audit::AuditSink,
+    ) -> Result<(), TriageError>;
+
     async fn create_workflow(&self, record: WorkflowRecord) -> Result<WorkflowRecord, TriageError>;
 
     async fn find_workflow(&self, workflow_id: Uuid)
@@ -281,14 +365,27 @@ pub trait WorkflowRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Option<WorkflowRecord>, TriageError>;
 
-    async fn create_run(&self, record: WorkflowRunRecord)
-        -> Result<WorkflowRunRecord, TriageError>;
+    async fn create_run(
+        &self,
+        record: WorkflowRunRecord,
+    ) -> Result<WorkflowRunRecord, TriageError> {
+        self.create_run_fenced(record, None).await
+    }
+    async fn create_run_fenced(
+        &self,
+        record: WorkflowRunRecord,
+        fence: Option<&WorkflowWriteFence>,
+    ) -> Result<WorkflowRunRecord, TriageError>;
 
     async fn find_run(&self, run_id: Uuid) -> Result<Option<WorkflowRunRecord>, TriageError>;
 
     async fn list_runs(&self, filter: WorkflowRunFilter) -> Result<WorkflowRunPage, TriageError>;
 
-    async fn update_run(&self, patch: UpdateRunState) -> Result<WorkflowRunRecord, TriageError>;
+    async fn update_run(
+        &self,
+        patch: UpdateRunState,
+        fence: Option<&WorkflowWriteFence>,
+    ) -> Result<WorkflowRunRecord, TriageError>;
 
     /// Atomically locks a `waiting_approval` run (`SELECT ... FOR UPDATE`) and transitions it
     /// to `running` (on Approve) or `rejected` (on Reject), returning `409 REVIEW_CONFLICT`
@@ -304,6 +401,7 @@ pub trait WorkflowRepository: Send + Sync {
     async fn upsert_node_run(
         &self,
         record: WorkflowNodeRunRecord,
+        fence: Option<&WorkflowWriteFence>,
     ) -> Result<WorkflowNodeRunRecord, TriageError>;
 
     async fn list_node_runs(&self, run_id: Uuid)

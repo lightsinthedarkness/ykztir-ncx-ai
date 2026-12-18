@@ -131,7 +131,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         proposal_engine,
         synthesizer,
         pr_sink,
-        repo,
+        repo: repo.clone(),
         temporal_memory,
         repo_root: cfg.repo_root,
         evaluator_version: cfg.evaluator_version,
@@ -144,10 +144,14 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         std::process::id(),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
-    let allowed_kinds = [DurableJobKind::HermesEvalCycle];
+    let allowed_kinds = [
+        DurableJobKind::HermesEvalCycle,
+        DurableJobKind::HermesProposalSubmit,
+    ];
     let bucket_secs = i64::try_from(cli.interval_secs.max(1)).unwrap_or(300);
 
     loop {
+        pipeline.reconcile(&repo, &worker_id).await?;
         let cycle_now = Utc::now();
         let bucket = cycle_now.timestamp() / bucket_secs;
         let idempotency_key = format!("hermes_eval_cycle:{bucket}");
@@ -188,38 +192,48 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                 .unwrap_or(default_lookback_hours);
             let until = Utc::now();
             let since = until - ChronoDuration::hours(lookback_hours);
-            match pipeline.run_once(since, until).await {
-                Ok(run) => {
-                    let completed = job_repo
+            let work = async {
+                if claimed.job_kind == DurableJobKind::HermesProposalSubmit {
+                    return pipeline.submit_job(&repo, &claimed, &worker_id).await;
+                }
+                let run = pipeline
+                    .run_job(since, until, Some((claimed.job_id, &worker_id)))
+                    .await?;
+                tracing::info!(job_id=%claimed.job_id,run_id=%run.run_id,evaluated=run.evaluated_count,unmeasured=run.unmeasured_count,proposals=run.proposals_created,"hermes run finalized");
+                Ok(())
+            };
+            tokio::pin!(work);
+            let result = loop {
+                tokio::select! {
+                    result=&mut work=>break result,
+                    _=tokio::time::sleep(Duration::from_secs((HERMES_JOB_LEASE_SECS/3) as u64))=>{
+                        if !job_repo.renew_lease(claimed.job_id,&worker_id,claimed.attempts,HERMES_JOB_LEASE_SECS,Utc::now()).await?{
+                            break Err(TriageError::new(TriageErrorCode::ReviewConflict,"Hermes job lease lost"))
+                        }
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {
+                    if !job_repo
                         .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
-                        .await?;
-                    if completed {
-                        tracing::info!(
-                            job_id = %claimed.job_id,
-                            run_id = %run.run_id,
-                            evaluated = run.evaluated_count,
-                            unmeasured = run.unmeasured_count,
-                            proposals = run.proposals_created,
-                            "hermes-eval durable job completed"
-                        );
-                    } else {
-                        tracing::warn!(
-                            job_id = %claimed.job_id,
-                            attempt = claimed.attempts,
-                            "hermes-eval lease lost before complete fence"
-                        );
+                        .await?
+                    {
+                        tracing::warn!(job_id=%claimed.job_id,"lease lost before completion");
                     }
                 }
                 Err(err) => {
-                    let _ = job_repo
+                    job_repo
                         .fail(
                             claimed.job_id,
                             &worker_id,
                             claimed.attempts,
                             err.code.as_str(),
+                            triage_engine::jobs::is_retryable_error_code(err.code),
                             Utc::now(),
                         )
-                        .await;
+                        .await?;
+                    // triage-automation redrives all unacknowledged dead letters.
                     if cli.once {
                         return Err(err);
                     }

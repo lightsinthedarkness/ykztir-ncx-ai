@@ -209,6 +209,19 @@ impl TemporalMemoryService {
         }
     }
 
+    pub async fn sop_edges_match(
+        &self,
+        doc_id: &str,
+        version: Option<i32>,
+    ) -> Result<bool, TriageError> {
+        self.repo.sop_edges_match(doc_id, version).await
+    }
+    pub async fn active_incident_exists(&self, session_id: Uuid) -> Result<bool, TriageError> {
+        self.repo
+            .active_incident_exists(&format!("session:{session_id}"))
+            .await
+    }
+
     pub fn backend_label(&self) -> &'static str {
         if self.sidecar.is_some() {
             "postgres+graphiti_sidecar"
@@ -519,10 +532,7 @@ impl TemporalMemoryService {
         Ok(outcome)
     }
 
-    pub async fn record_eval_provenance(
-        &self,
-        input: EvalProvenanceSyncInput,
-    ) -> Result<RecordEpisodeOutcome, TriageError> {
+    pub(crate) fn eval_episode(input: &EvalProvenanceSyncInput) -> RecordEpisodeInput {
         let unique_segments: Vec<SopSegment> = {
             let mut set = Vec::new();
             for s in &input.segments {
@@ -629,23 +639,30 @@ impl TemporalMemoryService {
             });
         }
 
-        let episode_id = Uuid::new_v4();
-        let outcome = self
-            .repo
-            .record_episode(RecordEpisodeInput {
-                episode_id,
-                episode_kind: EpisodeKind::EvalProvenance,
-                segment: ep_segment,
-                role_acl: MemoryRoleAcl::AdminOnly,
-                source_ref: source_ref.clone(),
-                summary: summary.clone(),
-                valid_at: input.valid_at,
-                content_sha256: content_sha256.clone(),
-                invalidate_active_doc_id: None,
-                edges,
-            })
-            .await?;
+        RecordEpisodeInput {
+            episode_id: Uuid::new_v4(),
+            episode_kind: EpisodeKind::EvalProvenance,
+            segment: ep_segment,
+            role_acl: MemoryRoleAcl::AdminOnly,
+            source_ref,
+            summary,
+            valid_at: input.valid_at,
+            content_sha256,
+            invalidate_active_doc_id: None,
+            edges,
+        }
+    }
 
+    pub async fn record_eval_provenance(
+        &self,
+        input: EvalProvenanceSyncInput,
+    ) -> Result<RecordEpisodeOutcome, TriageError> {
+        let request = Self::eval_episode(&input);
+        let ep_segment = request.segment;
+        let source_ref = request.source_ref.clone();
+        let summary = request.summary.clone();
+        let content_sha256 = request.content_sha256.clone();
+        let outcome = self.repo.record_episode(request).await?;
         if outcome.inserted {
             let _ = self
                 .audit

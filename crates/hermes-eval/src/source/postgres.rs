@@ -149,7 +149,28 @@ impl TraceSource for PostgresTraceSource {
         limit: usize,
     ) -> Result<Vec<TraceCandidate>, TriageError> {
         let clamped_limit = i64::try_from(limit.clamp(1, 1_000)).unwrap_or(100);
-        let idle_cutoff = until - chrono::Duration::seconds(self.idle_cutoff_secs);
+        self.load_candidates(Some((since, until)), None, clamped_limit)
+            .await
+    }
+
+    async fn fetch_candidates_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<TraceCandidate>, TriageError> {
+        self.load_candidates(None, Some(ids), ids.len() as i64)
+            .await
+    }
+}
+
+impl PostgresTraceSource {
+    async fn load_candidates(
+        &self,
+        window: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        ids: Option<&[Uuid]>,
+        limit: i64,
+    ) -> Result<Vec<TraceCandidate>, TriageError> {
+        let (since, until) = window.unzip();
+        let idle_cutoff = until.map(|end| end - chrono::Duration::seconds(self.idle_cutoff_secs));
         // Uses live triage-engine schema:
         // - Refusals are recorded as AUTHZ_DENIED (with session_id in JSONB payload) or STAGE_TRANSITION.
         // - Only completed (`closed_at IS NOT NULL`) or idle (`updated_at <= idle_cutoff`) sessions are
@@ -308,16 +329,18 @@ impl TraceSource for PostgresTraceSource {
                         LIMIT 1
                     ), '[]'::jsonb) AS latest_citations
              FROM triage_sessions s
-             WHERE s.created_at >= $1
+             WHERE s.session_id = ANY($5::uuid[])
+               OR ($5 IS NULL AND s.created_at >= $1
                AND s.created_at <= $2
-               AND (s.closed_at IS NOT NULL OR s.updated_at <= $4)
+               AND (s.closed_at IS NOT NULL OR s.updated_at <= $4))
              ORDER BY s.created_at DESC, s.session_id DESC
              LIMIT $3",
         )
         .bind(since)
         .bind(until)
-        .bind(clamped_limit)
+        .bind(limit)
         .bind(idle_cutoff)
+        .bind(ids)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_db_error("fetch postgres trace candidates", e))?;

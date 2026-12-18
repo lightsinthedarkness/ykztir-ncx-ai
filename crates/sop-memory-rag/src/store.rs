@@ -65,6 +65,170 @@ pub const REQUIRED_PAYLOAD_INDEXES: &[PayloadIndexSpec] = &[
     },
 ];
 
+pub fn validate_ingest_input(
+    result: &IngestResult,
+    opts: UpsertOptions,
+) -> Result<(), SopMemoryError> {
+    if opts.batch_size == 0 {
+        return Err(SopMemoryError::new(
+            SopMemoryErrorCode::InvalidArgument,
+            "UpsertOptions.batch_size must be > 0",
+        ));
+    }
+    let meta = &result.metadata;
+    if meta.doc_id.is_empty() || meta.doc_id != meta.doc_id.trim() {
+        return Err(SopMemoryError::new(
+            SopMemoryErrorCode::InvalidChunk,
+            "metadata.doc_id must be non-empty and trimmed",
+        ));
+    }
+    if !meta.is_active || meta.valid_until.is_some() {
+        return Err(SopMemoryError::new(
+            SopMemoryErrorCode::InvalidChunk,
+            "active ingest requires metadata.is_active == true and metadata.valid_until == None",
+        ));
+    }
+    if result.chunks.is_empty() {
+        return Err(SopMemoryError::new(
+            SopMemoryErrorCode::InvalidChunk,
+            "IngestResult.chunks must not be empty",
+        ));
+    }
+
+    let mut seen_ids = HashSet::with_capacity(result.chunks.len());
+    for chunk in &result.chunks {
+        if chunk.chunk_id.is_empty() || chunk.chunk_id != chunk.chunk_id.trim() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "chunk.chunk_id must be non-empty and trimmed",
+            ));
+        }
+        if !seen_ids.insert(chunk.chunk_id.as_str()) {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "duplicate chunk_id within IngestResult",
+            ));
+        }
+        if chunk.content.trim().is_empty() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "chunk.content must not be empty",
+            ));
+        }
+        if !chunk.is_active || chunk.valid_until.is_some() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "active ingest requires chunk.is_active == true and chunk.valid_until == None",
+            ));
+        }
+        if chunk.doc_id != meta.doc_id
+            || chunk.doc_version != meta.doc_version
+            || chunk.segment != meta.segment
+            || chunk.source_type != meta.source_type
+        {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "chunk metadata does not match IngestResult.metadata",
+            ));
+        }
+        if chunk.asset_ids.len() != chunk.asset_captions.len() {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidChunk,
+                "chunk asset_ids and asset_captions length mismatch",
+            ));
+        }
+        if chunk.role_acl.is_empty() || chunk.role_acl.iter().any(|r| r.is_empty() || r != r.trim())
+        {
+            return Err(SopMemoryError::new(
+                SopMemoryErrorCode::InvalidRoleAcl,
+                "chunk.role_acl must be non-empty and contain only trimmed non-empty roles",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentVersionInspection {
+    pub version: u32,
+    pub active_chunk_count: usize,
+    pub canonical_chunks_sha256: String,
+    pub stored_vs_recomputed_mismatch_count: usize,
+    pub max_revision_seq: i64,
+    pub min_revision_seq: i64,
+}
+
+/// JSON tuples give the sorted pairs an unambiguous encoding even for IDs
+/// containing punctuation or newlines. Never trust a caller-provided digest.
+pub fn canonical_chunks_sha256<'a>(
+    chunks: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<String, SopMemoryError> {
+    let pairs = chunks
+        .into_iter()
+        .map(|(id, text)| (id, sha256_text(&scrub_secrets(text))))
+        .collect();
+    hash_pairs(pairs)
+}
+
+fn hash_pairs(mut pairs: Vec<(&str, String)>) -> Result<String, SopMemoryError> {
+    pairs.sort_unstable_by_key(|pair| pair.0);
+    if pairs.windows(2).any(|p| p[0].0 == p[1].0) {
+        return Err(SopMemoryError::new(
+            SopMemoryErrorCode::InvalidChunk,
+            "duplicate chunk_id",
+        ));
+    }
+    let bytes = serde_json::to_vec(&pairs).map_err(|_| {
+        SopMemoryError::new(
+            SopMemoryErrorCode::InvalidChunk,
+            "cannot encode canonical pairs",
+        )
+    })?;
+    Ok(sop_core::sha256_bytes(&bytes))
+}
+
+pub fn inspect_payloads(
+    points: Vec<ChunkPayload>,
+) -> Result<Vec<DocumentVersionInspection>, SopMemoryError> {
+    let mut groups = std::collections::BTreeMap::new();
+    for point in points.into_iter().filter(|p| p.is_active) {
+        groups
+            .entry(point.doc_version.get())
+            .or_insert_with(Vec::new)
+            .push(point);
+    }
+    groups
+        .into_iter()
+        .map(|(version, points)| {
+            let mut mismatches = 0;
+            let pairs = points
+                .iter()
+                .map(|p| {
+                    let digest = sha256_text(&scrub_secrets(&p.content));
+                    mismatches += usize::from(p.content_sha256 != digest);
+                    (p.chunk_id.as_str(), digest)
+                })
+                .collect();
+            Ok(DocumentVersionInspection {
+                version,
+                active_chunk_count: points.len(),
+                canonical_chunks_sha256: hash_pairs(pairs)?,
+                stored_vs_recomputed_mismatch_count: mismatches,
+                max_revision_seq: points
+                    .iter()
+                    .map(|p| p.revision_seq)
+                    .max()
+                    .unwrap_or_default(),
+                min_revision_seq: points
+                    .iter()
+                    .map(|p| p.revision_seq)
+                    .min()
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 #[async_trait::async_trait]
 pub trait SopVectorStore: Send + Sync {
     async fn ensure_collection(&self) -> Result<(), SopMemoryError>;
@@ -74,6 +238,26 @@ pub trait SopVectorStore: Send + Sync {
         result: &IngestResult,
         opts: UpsertOptions,
     ) -> Result<UpsertReport, SopMemoryError>;
+    async fn upsert_revision(
+        &self,
+        _result: &IngestResult,
+        _opts: UpsertOptions,
+        _revision_seq: i64,
+    ) -> Result<UpsertReport, SopMemoryError> {
+        Err(SopMemoryError::new(
+            SopMemoryErrorCode::QdrantUnavailable,
+            "revision writes unavailable",
+        ))
+    }
+    async fn inspect_document_versions(
+        &self,
+        _doc_id: &str,
+    ) -> Result<Vec<DocumentVersionInspection>, SopMemoryError> {
+        Err(SopMemoryError::new(
+            SopMemoryErrorCode::QdrantUnavailable,
+            "version inspection unavailable",
+        ))
+    }
     async fn archive_document(
         &self,
         doc_id: &str,
@@ -142,90 +326,6 @@ impl<T: QdrantTransport, E: DenseEmbedder> QdrantSopStore<T, E> {
                 SopMemoryErrorCode::InvalidArgument,
                 "doc_id must be non-empty and trimmed",
             ));
-        }
-        Ok(())
-    }
-
-    fn validate_ingest_input(
-        result: &IngestResult,
-        opts: UpsertOptions,
-    ) -> Result<(), SopMemoryError> {
-        if opts.batch_size == 0 {
-            return Err(SopMemoryError::new(
-                SopMemoryErrorCode::InvalidArgument,
-                "UpsertOptions.batch_size must be > 0",
-            ));
-        }
-        let meta = &result.metadata;
-        if meta.doc_id.is_empty() || meta.doc_id != meta.doc_id.trim() {
-            return Err(SopMemoryError::new(
-                SopMemoryErrorCode::InvalidChunk,
-                "metadata.doc_id must be non-empty and trimmed",
-            ));
-        }
-        if !meta.is_active || meta.valid_until.is_some() {
-            return Err(SopMemoryError::new(
-                SopMemoryErrorCode::InvalidChunk,
-                "active ingest requires metadata.is_active == true and metadata.valid_until == None",
-            ));
-        }
-        if result.chunks.is_empty() {
-            return Err(SopMemoryError::new(
-                SopMemoryErrorCode::InvalidChunk,
-                "IngestResult.chunks must not be empty",
-            ));
-        }
-
-        let mut seen_ids = HashSet::with_capacity(result.chunks.len());
-        for chunk in &result.chunks {
-            if chunk.chunk_id.is_empty() || chunk.chunk_id != chunk.chunk_id.trim() {
-                return Err(SopMemoryError::new(
-                    SopMemoryErrorCode::InvalidChunk,
-                    "chunk.chunk_id must be non-empty and trimmed",
-                ));
-            }
-            if !seen_ids.insert(chunk.chunk_id.as_str()) {
-                return Err(SopMemoryError::new(
-                    SopMemoryErrorCode::InvalidChunk,
-                    "duplicate chunk_id within IngestResult",
-                ));
-            }
-            if chunk.content.trim().is_empty() {
-                return Err(SopMemoryError::new(
-                    SopMemoryErrorCode::InvalidChunk,
-                    "chunk.content must not be empty",
-                ));
-            }
-            if !chunk.is_active || chunk.valid_until.is_some() {
-                return Err(SopMemoryError::new(
-                    SopMemoryErrorCode::InvalidChunk,
-                    "active ingest requires chunk.is_active == true and chunk.valid_until == None",
-                ));
-            }
-            if chunk.doc_id != meta.doc_id
-                || chunk.doc_version != meta.doc_version
-                || chunk.segment != meta.segment
-                || chunk.source_type != meta.source_type
-            {
-                return Err(SopMemoryError::new(
-                    SopMemoryErrorCode::InvalidChunk,
-                    "chunk metadata does not match IngestResult.metadata",
-                ));
-            }
-            if chunk.asset_ids.len() != chunk.asset_captions.len() {
-                return Err(SopMemoryError::new(
-                    SopMemoryErrorCode::InvalidChunk,
-                    "chunk asset_ids and asset_captions length mismatch",
-                ));
-            }
-            if chunk.role_acl.is_empty()
-                || chunk.role_acl.iter().any(|r| r.is_empty() || r != r.trim())
-            {
-                return Err(SopMemoryError::new(
-                    SopMemoryErrorCode::InvalidRoleAcl,
-                    "chunk.role_acl must be non-empty and contain only trimmed non-empty roles",
-                ));
-            }
         }
         Ok(())
     }
@@ -317,8 +417,35 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
         result: &IngestResult,
         opts: UpsertOptions,
     ) -> Result<UpsertReport, SopMemoryError> {
+        self.upsert_revision(result, opts, 0).await
+    }
+
+    async fn inspect_document_versions(
+        &self,
+        doc_id: &str,
+    ) -> Result<Vec<DocumentVersionInspection>, SopMemoryError> {
+        Self::validate_doc_id(doc_id)?;
+        let filter = PointFilter {
+            doc_id: Some(doc_id.to_owned()),
+            is_active: Some(true),
+            ..Default::default()
+        };
+        // scroll_chunks follows Qdrant's opaque offsets in bounded pages.
+        let points = self
+            .transport
+            .scroll_chunks(&self.config.collection, &filter, u32::MAX)
+            .await?;
+        inspect_payloads(points)
+    }
+
+    async fn upsert_revision(
+        &self,
+        result: &IngestResult,
+        opts: UpsertOptions,
+        revision_seq: i64,
+    ) -> Result<UpsertReport, SopMemoryError> {
         // Step 1: fail-closed validation before lock / Qdrant
-        Self::validate_ingest_input(result, opts)?;
+        validate_ingest_input(result, opts)?;
 
         let meta = &result.metadata;
         let doc_id = meta.doc_id.as_str();
@@ -415,6 +542,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
             let strict_tokens = extract_strict_tokens(&lexical_text).all_tokens();
             char_lens.push(char_len);
             prepared_payloads.push(ChunkPayload {
+                revision_seq,
                 chunk_id: chunk.chunk_id.clone(),
                 chunk_index: chunk.chunk_index,
                 doc_id: chunk.doc_id.clone(),

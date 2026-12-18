@@ -62,6 +62,8 @@ pub struct UpdateWorkflowRequest {
 #[serde(deny_unknown_fields)]
 pub struct ResumeWorkflowRunRequest {
     pub decision: WorkflowResumeDecision,
+    pub expected_node_id: Option<String>,
+    pub approval_idempotency_key: Option<String>,
     pub review_note: Option<String>,
 }
 
@@ -284,7 +286,8 @@ pub async fn resume_workflow_run(
     let detail = wf
         .resume_run(ResumeWorkflowRunInput {
             run_id,
-            expected_node_id: None,
+            expected_node_id: body.expected_node_id,
+            approval_idempotency_key: body.approval_idempotency_key,
             decision: body.decision,
             review_note: body.review_note,
             actor_user_id: admin.user_id,

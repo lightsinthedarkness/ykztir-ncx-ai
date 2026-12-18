@@ -17,8 +17,8 @@ use crate::agent::think_filter::strip_think_blocks;
 use crate::agent::verifier::claims_direct_execution;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::{
-    scrub_and_bound_text, AddCommentInput, KanbanCardRecord, KanbanColumn, KanbanCommentAuthorKind,
-    KanbanCommentRecord, KanbanService, MoveCardInput, UpdateCardInput, AUTO_TRIAGE_LABEL,
+    scrub_and_bound_text, AddCommentInput, AutoTriageClaim, KanbanCardRecord, KanbanColumn,
+    KanbanCommentAuthorKind, KanbanCommentRecord, KanbanService, MoveCardInput, UpdateCardInput,
     MAX_KANBAN_COMMENT_CHARS, MAX_KANBAN_DESC_CHARS,
 };
 use crate::memory::TemporalMemoryService;
@@ -123,41 +123,57 @@ where
     investigate_claimed_card(
         deps,
         card,
-        req.actor_user_id,
-        req.request_id,
+        Investigator::Manual(req.actor_user_id, req.request_id),
         req.now,
         on_event,
     )
     .await
 }
 
-/// Claims at most one non-archived `backlog` card labelled `auto-triage` and runs
-/// the shared investigation pipeline on it.
+/// Keep a bounded tick for callers without a persistent daemon identity.
 pub async fn run_auto_triage_tick(
     deps: &CardInvestigationDeps,
     now: DateTime<Utc>,
 ) -> Result<Option<CardInvestigationOutcome>, TriageError> {
-    let Some(claimed) = deps
-        .kanban
-        .claim_auto_triage_card(
-            AUTO_TRIAGE_LABEL,
-            "Auto-triage AI investigation started",
-            now,
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
+    run_auto_triage_tick_for_worker(deps, &Uuid::new_v4().to_string(), now).await
+}
 
-    let outcome = investigate_claimed_card(deps, claimed, None, None, now, |_, _, _| {}).await?;
-    Ok(Some(outcome))
+pub async fn run_auto_triage_tick_for_worker(
+    deps: &CardInvestigationDeps,
+    worker: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<CardInvestigationOutcome>, TriageError> {
+    let claim = match deps.kanban.sweep_expired_auto_triage(worker, now).await? {
+        Some(recovered) => recovered,
+        None => {
+            let Some(new) = deps.kanban.claim_auto_triage_card(worker, now).await? else {
+                return Ok(None);
+            };
+            new
+        }
+    };
+    // Never turn a stale write or a failed audit into a second write.
+    // A committed claim remains recoverable after any such failure.
+    investigate_claimed_card(
+        deps,
+        claim.card.clone(),
+        Investigator::Auto(&claim),
+        now,
+        |_, _, _| {},
+    )
+    .await
+    .map(Some)
+}
+
+enum Investigator<'a> {
+    Manual(Option<Uuid>, Option<String>),
+    Auto(&'a AutoTriageClaim),
 }
 
 async fn investigate_claimed_card<F>(
     deps: &CardInvestigationDeps,
     mut card: KanbanCardRecord,
-    actor_user_id: Option<Uuid>,
-    request_id: Option<String>,
+    investigator: Investigator<'_>,
     now: DateTime<Utc>,
     on_event: F,
 ) -> Result<CardInvestigationOutcome, TriageError>
@@ -282,17 +298,35 @@ where
         refs_display,
         summary
     ));
-    let appendix = format!("\n\n---\n{block_text}");
-    let appendix_chars = appendix.chars().count();
-    let max_prefix = MAX_KANBAN_DESC_CHARS.saturating_sub(appendix_chars);
-    let prefix: String = scrub_secrets(card.description.trim_end())
-        .chars()
-        .take(max_prefix)
-        .collect();
-    let bounded_desc: String = format!("{prefix}{appendix}")
-        .chars()
-        .take(MAX_KANBAN_DESC_CHARS)
-        .collect();
+    let (actor_user_id, request_id) = match investigator {
+        Investigator::Auto(claim) => {
+            // PostgreSQL text cannot represent a NUL. This is a permanent output
+            // error, unlike a failure to persist an otherwise valid result.
+            if block_text.contains('\0') {
+                deps.kanban
+                    .escalate_auto_triage(claim, "invalid investigation text", now)
+                    .await?;
+                return Err(TriageError::new(
+                    TriageErrorCode::InvalidArgument,
+                    "invalid investigation text",
+                ));
+            }
+            let (card, ai_comment) = deps
+                .kanban
+                .complete_auto_triage(claim, &block_text, now)
+                .await?;
+            return Ok(CardInvestigationOutcome {
+                card,
+                citation_count,
+                summary,
+                used_llm,
+                ai_comment,
+                retrieval_unavailable,
+            });
+        }
+        Investigator::Manual(actor, request) => (actor, request),
+    };
+    let bounded_desc = append_investigation(&card.description, &block_text);
 
     let _ = deps
         .kanban
@@ -358,6 +392,26 @@ where
         ai_comment,
         retrieval_unavailable,
     })
+}
+
+pub(super) fn cycle_description(description: &str, cycle: Uuid, block: &str) -> String {
+    let marker = format!("<!-- auto_triage_cycle:{cycle} -->");
+    if description.contains(&marker) {
+        return description.to_owned();
+    }
+    // Keep the marker ahead of potentially oversized model output.
+    append_investigation(description, &format!("{marker}\n{}", scrub_secrets(block)))
+}
+
+fn append_investigation(description: &str, block: &str) -> String {
+    let appendix = format!("\n\n---\n{block}");
+    let room = MAX_KANBAN_DESC_CHARS.saturating_sub(appendix.chars().count());
+    scrub_secrets(description.trim_end())
+        .chars()
+        .take(room)
+        .chain(appendix.chars())
+        .take(MAX_KANBAN_DESC_CHARS)
+        .collect()
 }
 
 fn build_deterministic_card_investigation(

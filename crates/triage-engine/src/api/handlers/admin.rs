@@ -1,10 +1,10 @@
 //! Admin SOP endpoints: document registry, ingest-results pipeline, similar search and
 //! consistency reporting (spec §3.1, §8.4).
 //!
-//! The ingest pipeline is ordered exactly as agreed with AGY:
-//! TX A version guard -> local asset validation + content_sha256 -> vector upsert (retry 2x on
-//! PartialUpsert) -> TX B registry promotion + asset rows + DOCUMENT_REGISTERED audit.
+//! PostgreSQL owns revisions. Only the durable worker writes production mirrors.
 
+use crate::db::repositories::documents::{append_in_tx, enqueue_document, sync_db};
+use crate::{AuditAppend, SqlxAssetRepository, SqlxDocumentRepository};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -12,7 +12,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sop_core::ExtractedAsset;
-use sop_memory_rag::{SopMemoryErrorCode, UpsertOptions};
+use sop_memory_rag::{
+    store::{canonical_chunks_sha256, validate_ingest_input},
+    SopMemoryErrorCode, UpsertOptions, UpsertReport,
+};
 
 use crate::api::handlers::request_id_from;
 
@@ -31,7 +34,7 @@ use crate::db::repositories::documents::DocumentPromotion;
 use crate::error::{TriageError, TriageErrorCode};
 use crate::models::IngestRegisterRequest;
 
-/// Retries after `PartialUpsert` before the request fails without touching the registry.
+/// Retry budget for the synchronous offline adapter.
 pub const VECTOR_UPSERT_RETRIES: u8 = 2;
 pub const DEFAULT_UPSERT_BATCH: usize = 8;
 
@@ -111,9 +114,27 @@ pub async fn register_ingest(
     RequireAdmin(principal): RequireAdmin,
     headers: HeaderMap,
     Json(request): Json<IngestRegisterRequest>,
-) -> Result<(StatusCode, Json<RegisterIngestResponse>), TriageError> {
+) -> Result<(StatusCode, Json<SyncResponse<RegisterIngestResponse>>), TriageError> {
     validate_ingest(&request)?;
-    let ingest = request.ingest;
+    let raw = serde_json::to_value(&request.ingest).map_err(|_| invalid("invalid ingest"))?;
+    let mut ingest: sop_core::IngestResult = serde_json::from_value(crate::scrub_json_value(&raw))
+        .map_err(|_| invalid("invalid scrubbed ingest"))?;
+    if ingest.metadata.doc_id != request.ingest.metadata.doc_id
+        || ingest.metadata.doc_id.chars().count() > crate::memory::MAX_DOC_ID_CHARS
+    {
+        return Err(invalid("invalid document identifier"));
+    }
+    for chunk in &mut ingest.chunks {
+        chunk.content_sha256 = sop_core::sha256_text(&chunk.content);
+    }
+    validate_ingest_input(
+        &ingest,
+        UpsertOptions {
+            batch_size: DEFAULT_UPSERT_BATCH,
+            allow_version_rollback: request.allow_version_rollback,
+        },
+    )
+    .map_err(|_| invalid("invalid ingest chunks"))?;
     let metadata = &ingest.metadata;
     let version = version_as_i32(metadata.doc_version.get())?;
     let now = Utc::now();
@@ -127,12 +148,160 @@ pub async fn register_ingest(
         return Err(stale_version_error(decision.registry_version, version));
     }
 
-    // Local asset validation + content_sha256 BEFORE the vector upsert.
+    // Validate and hash each local asset before opening the mutation transaction.
     let mut upserts = Vec::with_capacity(ingest.assets.len());
     for asset in &ingest.assets {
         upserts.push(local_asset_upsert(&state.assets_root, asset).await?);
     }
 
+    let promotion = DocumentPromotion {
+        doc_id: metadata.doc_id.clone(),
+        source_filename: metadata.source_filename.clone(),
+        segment: metadata.segment,
+        source_type: metadata.source_type,
+        role_acl: metadata.role_acl.clone(),
+        new_version: version,
+        allow_rollback: request.allow_version_rollback,
+        valid_from: metadata.valid_from,
+        chunk_count: i32::try_from(ingest.chunks.len()).map_err(|_| invalid("too many chunks"))?,
+        updated_at: now,
+    };
+
+    let request_id = request_id_from(&headers);
+    let id = &metadata.doc_id;
+    let (report, assets_registered, queued) = if let Some(pool) = state.documents.postgres_pool() {
+        let digest = canonical_chunks_sha256(
+            ingest
+                .chunks
+                .iter()
+                .map(|c| (c.chunk_id.as_str(), c.content.as_str())),
+        )
+        .map_err(|_| invalid("invalid chunk ids"))?;
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        let seq = SqlxDocumentRepository::promote_in_tx(&mut tx, &promotion, Some(&digest)).await?;
+        let count = SqlxAssetRepository::upsert_many_in_tx(&mut tx, &upserts).await?;
+        sqlx::query("INSERT INTO sop_revision_outbox_payloads(doc_id,revision_seq,doc_version,content_sha256,chunk_count,allow_rollback,scrubbed_chunks_json) VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(id).bind(seq).bind(version).bind(&digest).bind(promotion.chunk_count).bind(promotion.allow_rollback).bind(sqlx::types::Json(&ingest))
+            .execute(&mut *tx).await.map_err(sync_db)?;
+        let job_id = enqueue_document(&mut tx, id, seq, Some(version))
+            .await?
+            .job
+            .job_id;
+        let event = AuditAppend::new(AuditEventKind::DocumentRegistered.as_str(), request_id)
+            .with_actor(Some(principal.user_id))
+            .with_payload(json!({
+                "doc_id": id, "doc_version": version, "chunks": promotion.chunk_count,
+                "assets": count, "points_upserted": 0, "revision_seq": seq, "outbox_job_id": job_id
+            }));
+        append_in_tx(&mut tx, event).await?;
+        tx.commit().await.map_err(sync_db)?;
+        (
+            UpsertReport {
+                points_upserted: 0,
+                points_deactivated: 0,
+                points_pruned: 0,
+            },
+            count,
+            Some(QueuedSync::new(seq, job_id)),
+        )
+    } else {
+        // Only the explicit in-memory adapter has no durable queue. Promote
+        // first and restore the offline snapshot if the simulated write fails.
+        let offline = state
+            .documents
+            .offline_registry()
+            .ok_or_else(missing_registry)?;
+        let prior = state.documents.get(id).await?;
+        state.documents.promote_version(&promotion).await?;
+        let report = match sync_offline(&state, &ingest, promotion.allow_rollback).await {
+            Ok(r) => r,
+            Err(e) => {
+                offline.restore(id, prior).await;
+                return Err(e);
+            }
+        };
+        let count = state.assets.upsert_many(&upserts).await?;
+        let event = AuditEvent::new(
+            AuditEventKind::DocumentRegistered,
+            Some(principal.user_id),
+            json!({
+                "doc_id": id, "doc_version": version, "chunks": promotion.chunk_count,
+                "assets": count, "points_upserted": report.points_upserted
+            }),
+        );
+        state
+            .auth
+            .audit
+            .append(event.with_request_id(request_id.clone()))
+            .await?;
+        state
+            .temporal_memory
+            .record_sop_revision(crate::memory::SopRevisionSyncInput {
+                doc_id: id.clone(),
+                doc_version: version,
+                source_filename: metadata.source_filename.clone(),
+                segment: metadata.segment,
+                valid_from: metadata.valid_from,
+                allow_rollback: promotion.allow_rollback,
+                chunk_texts: ingest.chunks.iter().map(|c| c.content.clone()).collect(),
+                actor_user_id: Some(principal.user_id),
+                request_id: Some(request_id),
+            })
+            .await?;
+        (report, count, None)
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(SyncResponse {
+            response: RegisterIngestResponse {
+                doc_id: id.clone(),
+                doc_version: metadata.doc_version.get(),
+                active_version: version,
+                points_upserted: report.points_upserted,
+                points_deactivated: report.points_deactivated,
+                points_pruned: report.points_pruned,
+                assets_registered,
+            },
+            queued,
+        }),
+    ))
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncResponse<T> {
+    #[serde(flatten)]
+    pub response: T,
+    #[serde(flatten)]
+    pub queued: Option<QueuedSync>,
+}
+#[derive(Debug, Serialize)]
+pub struct QueuedSync {
+    pub sync_status: &'static str,
+    pub revision_seq: i64,
+    pub outbox_job_id: uuid::Uuid,
+}
+impl QueuedSync {
+    fn new(revision_seq: i64, outbox_job_id: uuid::Uuid) -> Self {
+        Self {
+            sync_status: "queued",
+            revision_seq,
+            outbox_job_id,
+        }
+    }
+}
+
+fn missing_registry() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::ConfigInvalid,
+        "transactional SOP registry unavailable",
+    )
+}
+
+async fn sync_offline(
+    state: &ApiState,
+    ingest: &sop_core::IngestResult,
+    allow_version_rollback: bool,
+) -> Result<UpsertReport, TriageError> {
     // Ensure the Qdrant collection exists before upserting so recovery after a storage
     // wipe/restore never fails with 503 on the first ingest.
     state
@@ -144,16 +313,16 @@ pub async fn register_ingest(
     // Vector upsert with a bounded retry on PartialUpsert.
     let options = UpsertOptions {
         batch_size: DEFAULT_UPSERT_BATCH,
-        allow_version_rollback: request.allow_version_rollback,
+        allow_version_rollback,
     };
     let mut attempts = 0u8;
-    let report = loop {
+    loop {
         match state
             .vector_store
-            .upsert_ingest_result(&ingest, options)
+            .upsert_ingest_result(ingest, options)
             .await
         {
-            Ok(report) => break report,
+            Ok(report) => return Ok(report),
             Err(error) if error.code == SopMemoryErrorCode::PartialUpsert => {
                 if attempts >= VECTOR_UPSERT_RETRIES {
                     return Err(TriageError::new(
@@ -164,7 +333,10 @@ pub async fn register_ingest(
                 attempts += 1;
             }
             Err(error) if error.code == SopMemoryErrorCode::StaleVersionRejected => {
-                return Err(stale_version_error(None, version));
+                return Err(stale_version_error(
+                    None,
+                    version_as_i32(ingest.metadata.doc_version.get())?,
+                ));
             }
             Err(_) => {
                 return Err(TriageError::new(
@@ -173,78 +345,7 @@ pub async fn register_ingest(
                 ));
             }
         }
-    };
-
-    // TX B: registry promotion, asset rows and the audit record.
-    let promotion = DocumentPromotion {
-        doc_id: metadata.doc_id.clone(),
-        source_filename: metadata.source_filename.clone(),
-        segment: metadata.segment,
-        source_type: metadata.source_type,
-        role_acl: metadata.role_acl.clone(),
-        new_version: version,
-        allow_rollback: request.allow_version_rollback,
-        valid_from: metadata.valid_from,
-        chunk_count: i32::try_from(ingest.chunks.len()).unwrap_or(i32::MAX),
-        updated_at: now,
-    };
-    state.documents.promote_version(&promotion).await?;
-    let assets_registered = state.assets.upsert_many(&upserts).await?;
-    state
-        .auth
-        .audit
-        .append(
-            AuditEvent::new(
-                AuditEventKind::DocumentRegistered,
-                Some(principal.user_id),
-                json!({
-                    "doc_id": metadata.doc_id,
-                    "doc_version": version,
-                    "chunks": ingest.chunks.len(),
-                    "assets": assets_registered,
-                    "points_upserted": report.points_upserted,
-                }),
-            )
-            .with_request_id(request_id_from(&headers)),
-        )
-        .await?;
-
-    // Post-commit bi-temporal memory sync (non-fatal: TX B already committed).
-    let chunk_texts: Vec<String> = ingest.chunks.iter().map(|c| c.content.clone()).collect();
-    if let Err(err) = state
-        .temporal_memory
-        .record_sop_revision(crate::memory::SopRevisionSyncInput {
-            doc_id: metadata.doc_id.clone(),
-            doc_version: version,
-            source_filename: metadata.source_filename.clone(),
-            segment: metadata.segment,
-            valid_from: metadata.valid_from,
-            allow_rollback: request.allow_version_rollback,
-            chunk_texts,
-            actor_user_id: Some(principal.user_id),
-            request_id: Some(request_id_from(&headers)),
-        })
-        .await
-    {
-        tracing::warn!(
-            doc_id = %metadata.doc_id,
-            code = ?err.code,
-            "post-commit temporal memory revision sync failed"
-        );
     }
-
-    Ok((
-        StatusCode::CREATED,
-        Json(RegisterIngestResponse {
-            doc_id: metadata.doc_id.clone(),
-            doc_version: metadata.doc_version.get(),
-            active_version: version,
-            points_upserted: report.points_upserted,
-            points_deactivated: report.points_deactivated,
-            points_pruned: report.points_pruned,
-            assets_registered,
-        }),
-    ))
 }
 
 pub async fn list_documents(
@@ -330,69 +431,77 @@ pub async fn archive_document(
     RequireAdmin(principal): RequireAdmin,
     headers: HeaderMap,
     UrlPath(doc_id): UrlPath<String>,
-) -> Result<Json<ArchiveDocumentResponse>, TriageError> {
-    // Registry first: an unknown or already archived document never reaches Qdrant.
-    let document = state.documents.get(&doc_id).await?.ok_or_else(|| {
-        TriageError::new(TriageErrorCode::DocumentNotFound, "document does not exist")
-    })?;
-    if document.is_archived {
-        return Err(TriageError::new(
-            TriageErrorCode::DocumentNotFound,
-            "document is already archived",
-        ));
-    }
+) -> Result<Json<SyncResponse<ArchiveDocumentResponse>>, TriageError> {
     let now = Utc::now();
-    let points_deactivated = state
-        .vector_store
-        .archive_document(&doc_id, now)
-        .await
-        .map_err(|_| {
-            TriageError::new(
-                TriageErrorCode::DependencyUnavailable,
-                "the vector index is unavailable",
-            )
+    let req = request_id_from(&headers);
+    let (points_deactivated, queued) = if let Some(pool) = state.documents.postgres_pool() {
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        let seq = SqlxDocumentRepository::archive_in_tx(&mut tx, &doc_id, now).await?;
+        let job = enqueue_document(&mut tx, &doc_id, seq, None)
+            .await?
+            .job
+            .job_id;
+        let event = AuditAppend::new(AuditEventKind::DocumentArchived.as_str(), req)
+            .with_actor(Some(principal.user_id))
+            .with_payload(json!({
+                "doc_id": doc_id, "points_deactivated": 0, "revision_seq": seq, "outbox_job_id": job
+            }));
+        append_in_tx(&mut tx, event).await?;
+        tx.commit().await.map_err(sync_db)?;
+        (0, Some(QueuedSync::new(seq, job)))
+    } else {
+        let offline = state
+            .documents
+            .offline_registry()
+            .ok_or_else(missing_registry)?;
+        let doc = state.documents.get(&doc_id).await?.ok_or_else(|| {
+            TriageError::new(TriageErrorCode::DocumentNotFound, "document missing")
         })?;
-    let archived = state.documents.archive(&doc_id, now).await?;
-    if !archived {
-        return Err(TriageError::new(
-            TriageErrorCode::DocumentNotFound,
-            "document does not exist or was already archived",
-        ));
-    }
-    state
-        .auth
-        .audit
-        .append(
-            AuditEvent::new(
-                AuditEventKind::DocumentArchived,
-                Some(principal.user_id),
-                json!({ "doc_id": doc_id, "points_deactivated": points_deactivated }),
+        if !state.documents.archive(&doc_id, now).await? {
+            return Err(TriageError::new(
+                TriageErrorCode::DocumentNotFound,
+                "already archived",
+            ));
+        }
+        let count = match state.vector_store.archive_document(&doc_id, now).await {
+            Ok(n) => n,
+            Err(e) => {
+                offline.restore(&doc_id, Some(doc)).await;
+                return Err(crate::retrieval::map_memory_error(&e));
+            }
+        };
+        state
+            .auth
+            .audit
+            .append(
+                AuditEvent::new(
+                    AuditEventKind::DocumentArchived,
+                    Some(principal.user_id),
+                    json!({"doc_id":doc_id,"points_deactivated":count}),
+                )
+                .with_request_id(req.clone()),
             )
-            .with_request_id(request_id_from(&headers)),
-        )
-        .await?;
-    if let Err(err) = state
-        .temporal_memory
-        .record_sop_archive(crate::memory::SopArchiveSyncInput {
-            doc_id: doc_id.clone(),
-            doc_version: Some(document.active_version),
-            segment: document.segment,
-            archived_at: now,
-            actor_user_id: Some(principal.user_id),
-            request_id: Some(request_id_from(&headers)),
-        })
-        .await
-    {
-        tracing::warn!(
-            doc_id = %doc_id,
-            code = ?err.code,
-            "post-commit temporal memory archive sync failed"
-        );
-    }
-    Ok(Json(ArchiveDocumentResponse {
-        doc_id,
-        archived,
-        points_deactivated,
+            .await?;
+        state
+            .temporal_memory
+            .record_sop_archive(crate::memory::SopArchiveSyncInput {
+                doc_id: doc_id.clone(),
+                doc_version: Some(doc.active_version),
+                segment: doc.segment,
+                archived_at: now,
+                actor_user_id: Some(principal.user_id),
+                request_id: Some(req),
+            })
+            .await?;
+        (count, None)
+    };
+    Ok(Json(SyncResponse {
+        response: ArchiveDocumentResponse {
+            doc_id,
+            archived: true,
+            points_deactivated,
+        },
+        queued,
     }))
 }
 

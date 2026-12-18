@@ -51,6 +51,8 @@ pub struct CollectionSchemaInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkPayload {
+    #[serde(default)]
+    pub revision_seq: i64,
     pub chunk_id: String,
     pub chunk_index: usize,
     pub doc_id: String,
@@ -937,6 +939,7 @@ mod tests {
 
     fn sample_payload() -> ChunkPayload {
         ChunkPayload {
+            revision_seq: 0,
             chunk_id: "doc:v1:0".to_string(),
             chunk_index: 0,
             doc_id: "ebis_sop_a1b2c3".to_string(),

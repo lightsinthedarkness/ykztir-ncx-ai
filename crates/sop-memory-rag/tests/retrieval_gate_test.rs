@@ -376,6 +376,7 @@ fn make_stored_point(
         point_id: Uuid::new_v4(),
         dense_vector: vec,
         payload: ChunkPayload {
+            revision_seq: 0,
             chunk_id: chunk_id.to_string(),
             chunk_index: 0,
             doc_id: doc_id.to_string(),
@@ -1071,6 +1072,7 @@ fn controlled_point(
     let sin = (1.0 - target_cosine * target_cosine).max(0.0).sqrt();
     ScoredChunkHit {
         payload: ChunkPayload {
+            revision_seq: 0,
             chunk_id: chunk_id.to_string(),
             chunk_index: 0,
             doc_id: doc_id.to_string(),
@@ -1845,6 +1847,7 @@ async fn h9_lexical_gate_rejects_near_miss_codes_and_versions_and_normalizes_ora
                 vec: vec![1.0, 0.0],
             });
             let payload = ChunkPayload {
+                revision_seq: 0,
                 chunk_id: "doc:v1:0".to_string(),
                 chunk_index: 0,
                 doc_id: "doc".to_string(),

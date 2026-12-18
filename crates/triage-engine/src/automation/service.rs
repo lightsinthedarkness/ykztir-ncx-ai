@@ -1,8 +1,24 @@
 //! Self-hosted non-DB knowledge automation service (F8 spec §3).
 //!
 //! Strictly advisory / non-DB per ADR-002: reads internal repositories only, paginates
-//! safely across `MAX_PAGE_LIMIT = 100` up to 200 items, scrubs & truncates before SHA-256
+//! by immutable document ID for consistency scans, scrubs & truncates before SHA-256
 //! hashing, and queues drafts in `automation_approvals` without ever auto-executing.
+
+use crate::db::repositories::{
+    documents::{append_in_tx, enqueue_document, sync_db, Tx},
+    feedback::enqueue_feedback,
+    parse_segment,
+};
+use crate::{
+    AuditAppend, DurableJobKind as Kind, DurableJobRecord, DurableJobRepository, SessionRepository,
+    SqlxDurableJobRepository, SqlxFeedbackRepository, SqlxSessionRepository,
+    DEFAULT_JOB_LEASE_SECS,
+};
+use sop_memory_rag::{store::canonical_chunks_sha256, UpsertOptions, UpsertReport};
+use sqlx::{
+    postgres::{PgAdvisoryLock, PgAdvisoryLockKey},
+    PgPool,
+};
 
 use std::sync::Arc;
 
@@ -96,16 +112,19 @@ impl AutomationService {
         }
     }
 
-    /// Paginates active documents across `MAX_PAGE_LIMIT = 100` up to `MAX_AUTOMATION_SCAN_ITEMS` (200).
-    async fn collect_active_documents(&self) -> Result<Vec<DocumentSummary>, TriageError> {
+    async fn collect_documents(
+        &self,
+        include_archived: bool,
+        limit: usize,
+    ) -> Result<Vec<DocumentSummary>, TriageError> {
         let mut all = Vec::new();
         let mut cursor: Option<PageCursor> = None;
         let filter = DocumentFilter {
-            include_archived: false,
+            include_archived,
             ..DocumentFilter::default()
         };
-        while all.len() < MAX_AUTOMATION_SCAN_ITEMS {
-            let remaining = MAX_AUTOMATION_SCAN_ITEMS.saturating_sub(all.len());
+        while all.len() < limit {
+            let remaining = limit.saturating_sub(all.len());
             let page_limit = i64::try_from(remaining.min(100)).unwrap_or(100);
             let page = self.documents.list(&filter, page_limit, cursor).await?;
             if page.items.is_empty() {
@@ -117,7 +136,7 @@ impl AutomationService {
                 None => break,
             }
         }
-        all.truncate(MAX_AUTOMATION_SCAN_ITEMS);
+        all.truncate(limit);
         Ok(all)
     }
 
@@ -233,7 +252,9 @@ impl AutomationService {
         stale_days: u32,
         now: DateTime<Utc>,
     ) -> Result<(usize, usize, String, Option<(String, String)>), TriageError> {
-        let docs = self.collect_active_documents().await?;
+        let docs = self
+            .collect_documents(false, MAX_AUTOMATION_SCAN_ITEMS)
+            .await?;
         let scanned = docs.len();
         let cutoff = now - chrono::Duration::days(i64::from(stale_days));
         let mut stale_lines = Vec::new();
@@ -276,7 +297,15 @@ impl AutomationService {
         &self,
         _now: DateTime<Utc>,
     ) -> Result<(usize, usize, String, Option<(String, String)>), TriageError> {
-        let docs = self.collect_active_documents().await?;
+        if self.documents.postgres_pool().is_some() {
+            let outcome = self
+                .consistency_tick(ConsistencySyncConfig::default())
+                .await?;
+            let summary = serde_json::to_string(&outcome).map_err(|_| invalid_cursor())?;
+            return Ok((outcome.scanned_count, outcome.drift_count, summary, None));
+        }
+        // Offline adapters have no PostgreSQL cursor or durable repair queue.
+        let docs = self.collect_documents(true, usize::MAX).await?;
         let scanned = docs.len();
         let mut drift_lines = Vec::new();
         for doc in &docs {
@@ -291,7 +320,11 @@ impl AutomationService {
                     )
                 })?
                 .map(|v| v.get());
-            let expected = u32::try_from(doc.active_version).ok();
+            let expected = if doc.is_archived {
+                None
+            } else {
+                u32::try_from(doc.active_version).ok()
+            };
             if vector_ver != expected {
                 drift_lines.push(format!(
                     "- `{}` (segmen {}): PostgreSQL `v{}` vs Qdrant `{}`",
@@ -489,5 +522,696 @@ impl AutomationService {
         }
         self.audit.append(event).await?;
         Ok(record)
+    }
+}
+
+pub fn outbox_kinds(full_embedding: bool, transport: bool) -> Vec<Kind> {
+    let mut kinds = vec![
+        Kind::OutboxHermesEvalProvenance,
+        Kind::OutboxFeedbackInvalidate,
+        Kind::OutboxFeedbackKanbanEscalate,
+    ];
+    if transport {
+        kinds.push(Kind::OutboxSopArchiveSync);
+        if full_embedding {
+            kinds.push(Kind::OutboxSopRevisionSync);
+        }
+    }
+    kinds
+}
+
+fn bad_job() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::InvalidArgument,
+        "invalid knowledge outbox payload",
+    )
+}
+
+fn vector_failure(_: sop_memory_rag::SopMemoryError) -> TriageError {
+    TriageError::new(
+        TriageErrorCode::DependencyUnavailable,
+        "knowledge vector operation failed",
+    )
+}
+
+impl AutomationService {
+    fn pool(&self) -> Result<&PgPool, TriageError> {
+        self.documents.postgres_pool().ok_or_else(|| {
+            TriageError::new(
+                TriageErrorCode::ConfigInvalid,
+                "knowledge sync requires PostgreSQL",
+            )
+        })
+    }
+
+    /// True permits fenced completion. False means contention or lost ownership.
+    pub async fn execute_outbox(
+        &self,
+        job: &DurableJobRecord,
+        worker: &str,
+    ) -> Result<bool, TriageError> {
+        let pool = self.pool()?;
+        let repo = SqlxDurableJobRepository::new(pool.clone());
+        let renew = || {
+            repo.renew_lease(
+                job.job_id,
+                worker,
+                job.attempts,
+                DEFAULT_JOB_LEASE_SECS,
+                Utc::now(),
+            )
+        };
+        if !renew().await? {
+            return Ok(false);
+        }
+        let work = async {
+            match job.job_kind {
+                Kind::OutboxHermesEvalProvenance => {
+                    let id = job
+                        .payload
+                        .get("run_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                        .ok_or_else(bad_job)?;
+                    crate::SqlxHermesRepository::new(pool.clone())
+                        .sync_provenance(id, &self.temporal_memory)
+                        .await?;
+                    Ok(true)
+                }
+                Kind::OutboxFeedbackInvalidate | Kind::OutboxFeedbackKanbanEscalate => {
+                    self.sync_feedback(pool, job).await
+                }
+                Kind::OutboxSopRevisionSync | Kind::OutboxSopArchiveSync => {
+                    self.sync_document(pool, job, worker).await
+                }
+                _ => Err(bad_job()),
+            }
+        };
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result=&mut work=>return result,
+                _=tokio::time::sleep(std::time::Duration::from_secs((DEFAULT_JOB_LEASE_SECS/3) as u64))=>{
+                    if !renew().await?{
+                        // Do not abandon an in-flight vector write and release
+                        // the document lock before its post-write recheck.
+                        work.await?;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn sync_feedback(
+        &self,
+        pool: &PgPool,
+        job: &DurableJobRecord,
+    ) -> Result<bool, TriageError> {
+        let id = job.payload["feedback_id"]
+            .as_str()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(bad_job)?;
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        let Some(record) = SqlxFeedbackRepository::lock_unhelpful(&mut tx, id).await? else {
+            return Ok(true);
+        };
+        if job.job_kind == Kind::OutboxFeedbackInvalidate {
+            self.temporal_memory
+                .invalidate_incident_for_session(
+                    record.session_id,
+                    record.reason_code.map(|r| r.as_str()),
+                    record.updated_at,
+                    Some(record.user_id),
+                    Some(job.job_id.to_string()),
+                )
+                .await?;
+        } else {
+            let messages = SqlxSessionRepository::new(pool.clone())
+                .list_messages(record.session_id, None)
+                .await?;
+            let card = crate::api::handlers::feedback::feedback_card(&record, &messages);
+            let added=sqlx::query("INSERT INTO kanban_cards(card_id,title,description,column_status,priority,card_kind,linked_feedback_id,created_by)
+                VALUES($1,$2,$3,'awaiting_approval','high','sop_gap',$4,$5)
+                ON CONFLICT(linked_feedback_id) WHERE linked_feedback_id IS NOT NULL DO NOTHING")
+                .bind(card.card_id).bind(card.title).bind(card.description).bind(id).bind(record.user_id)
+                .execute(&mut *tx).await.map_err(sync_db)?.rows_affected();
+            if added == 1 {
+                append_in_tx(&mut tx,AuditAppend::new(AuditEventKind::KanbanCardCreated.as_str(),job.job_id.to_string())
+                    .with_actor(Some(record.user_id)).with_payload(json!({"source":"user_feedback_unhelpful","card_id":card.card_id,"feedback_id":id,"card_kind":"sop_gap","column_status":"awaiting_approval"}))).await?;
+            }
+        }
+        tx.commit().await.map_err(sync_db)?;
+        Ok(true)
+    }
+
+    async fn sync_document(
+        &self,
+        pool: &PgPool,
+        job: &DurableJobRecord,
+        worker: &str,
+    ) -> Result<bool, TriageError> {
+        let id = job.payload["doc_id"].as_str().ok_or_else(bad_job)?;
+        let seq = job.payload["expected_revision_seq"]
+            .as_i64()
+            .ok_or_else(bad_job)?;
+        let archive = job.job_kind == Kind::OutboxSopArchiveSync;
+        let expected_version = if archive {
+            None
+        } else {
+            let version = job.payload["doc_version"]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(bad_job)?;
+            Some(version)
+        };
+        let mut conn = pool.acquire().await.map_err(sync_db)?;
+        let key = sqlx::query_scalar("SELECT hashtextextended('sop_outbox:' || $1::text,0)")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(sync_db)?;
+        // SQLx uses pg_try_advisory_lock(bigint) and queues unlock on Drop,
+        // including cancellation during embedding or a failed lease renewal.
+        let lock = PgAdvisoryLock::with_key(PgAdvisoryLockKey::BigInt(key));
+        let mut guard = match lock.try_acquire(conn).await.map_err(sync_db)? {
+            sqlx::Either::Left(g) => g,
+            sqlx::Either::Right(mut conn) => {
+                sqlx::query("UPDATE durable_jobs SET status='queued',attempts=attempts-1,leased_by=NULL,lease_expires_at=NULL,
+                    run_after=clock_timestamp()+interval '1 second',updated_at=clock_timestamp()
+                    WHERE job_id=$1 AND status='running' AND leased_by=$2 AND attempts=$3 AND lease_expires_at>clock_timestamp()")
+                    .bind(job.job_id).bind(worker).bind(job.attempts).execute(&mut *conn).await.map_err(sync_db)?;
+                return Ok(false);
+            }
+        };
+        type CurrentRevision = (i64, i32, bool, String, DateTime<Utc>);
+        let current: Option<CurrentRevision> = sqlx::query_as("SELECT revision_seq,active_version,is_archived,segment,updated_at FROM sop_documents WHERE doc_id=$1")
+            .bind(id).fetch_optional(guard.as_mut()).await.map_err(sync_db)?;
+        let Some((actual, version, archived, segment, updated)) = current else {
+            return Ok(true);
+        };
+        if actual != seq
+            || archive != archived
+            || expected_version.is_some_and(|expected| expected != version)
+        {
+            return Ok(true);
+        }
+        self.vector_store
+            .ensure_collection()
+            .await
+            .map_err(vector_failure)?;
+        let (counts, revision) = if archive {
+            let n = self
+                .vector_store
+                .archive_document(id, updated)
+                .await
+                .map_err(vector_failure)?;
+            (
+                UpsertReport {
+                    points_upserted: 0,
+                    points_deactivated: n,
+                    points_pruned: 0,
+                },
+                None,
+            )
+        } else {
+            let (sqlx::types::Json(mut ingest),rollback,digest,count):(sqlx::types::Json<sop_core::IngestResult>,bool,String,i32)=
+                sqlx::query_as("SELECT scrubbed_chunks_json,allow_rollback,content_sha256,chunk_count FROM sop_revision_outbox_payloads WHERE doc_id=$1 AND revision_seq=$2 AND doc_version=$3")
+                .bind(id).bind(seq).bind(version).fetch_one(guard.as_mut()).await.map_err(sync_db)?;
+            if ingest.metadata.doc_id != id
+                || i64::from(ingest.metadata.doc_version.get()) != i64::from(version)
+                || usize::try_from(count).ok() != Some(ingest.chunks.len())
+                || canonical_chunks_sha256(
+                    ingest
+                        .chunks
+                        .iter()
+                        .map(|c| (c.chunk_id.as_str(), c.content.as_str())),
+                )
+                .map_err(|_| bad_job())?
+                    != digest
+            {
+                return Err(bad_job());
+            }
+            // Review status may have changed since enqueue. Trust only PostgreSQL.
+            let approved:Vec<String>=sqlx::query_scalar("SELECT asset_id FROM sop_assets WHERE doc_id=$1 AND doc_version=$2 AND review_status='approved'")
+                .bind(id).bind(version).fetch_all(guard.as_mut()).await.map_err(sync_db)?;
+            for asset in &mut ingest.assets {
+                asset.review_status = if approved.contains(&asset.asset_id) {
+                    sop_core::AssetReviewStatus::Approved
+                } else {
+                    sop_core::AssetReviewStatus::PendingReview
+                };
+            }
+            for c in &mut ingest.chunks {
+                for (asset, caption) in c.asset_ids.iter().zip(&mut c.asset_captions) {
+                    if !approved.contains(asset) {
+                        caption.clear();
+                    }
+                }
+            }
+            // PG already fenced rollback and re-ingest. Deactivate every other
+            // version, including an unexpected higher one in a drifted mirror.
+            let report = self
+                .vector_store
+                .upsert_revision(
+                    &ingest,
+                    UpsertOptions {
+                        batch_size: crate::api::handlers::admin::DEFAULT_UPSERT_BATCH,
+                        allow_version_rollback: true,
+                    },
+                    seq,
+                )
+                .await
+                .map_err(vector_failure)?;
+            let input = crate::memory::SopRevisionSyncInput {
+                doc_id: id.to_owned(),
+                doc_version: version,
+                source_filename: ingest.metadata.source_filename,
+                segment: ingest.metadata.segment,
+                valid_from: ingest.metadata.valid_from,
+                allow_rollback: rollback,
+                chunk_texts: ingest.chunks.into_iter().map(|c| c.content).collect(),
+                actor_user_id: None,
+                request_id: Some(job.job_id.to_string()),
+            };
+            (report, Some(input))
+        };
+        // Re-read on a fresh pool connection so a lost lock session cannot
+        // suppress repair. Repeat after Temporal to cover a concurrent commit.
+        if !repair_if_superseded(pool, id, seq).await? {
+            if let Some(input) = revision {
+                self.temporal_memory.record_sop_revision(input).await?;
+            } else {
+                self.temporal_memory
+                    .record_sop_archive(crate::memory::SopArchiveSyncInput {
+                        doc_id: id.into(),
+                        doc_version: Some(version),
+                        segment: parse_segment(&segment)?,
+                        archived_at: updated,
+                        actor_user_id: None,
+                        request_id: Some(job.job_id.to_string()),
+                    })
+                    .await?;
+            }
+            repair_if_superseded(pool, id, seq).await?;
+        }
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        append_in_tx(&mut tx,AuditAppend::new("DOCUMENT_VECTOR_SYNCED",job.job_id.to_string()).with_payload(json!({
+            "doc_id":id,"revision_seq":seq,"archived":archive,"points_upserted":counts.points_upserted,
+            "points_deactivated":counts.points_deactivated,"points_pruned":counts.points_pruned
+        }))).await?;
+        tx.commit().await.map_err(sync_db)?;
+        guard.release_now().await.map_err(sync_db)?;
+        Ok(true)
+    }
+}
+
+async fn repair_if_superseded(pool: &PgPool, id: &str, seq: i64) -> Result<bool, TriageError> {
+    let mut tx = pool.begin().await.map_err(sync_db)?;
+    let (latest,version,archived):(i64,i32,bool)=sqlx::query_as("SELECT revision_seq,active_version,is_archived FROM sop_documents WHERE doc_id=$1 FOR SHARE")
+        .bind(id).fetch_one(&mut *tx).await.map_err(sync_db)?;
+    if latest != seq {
+        let mut queued =
+            enqueue_document(&mut tx, id, latest, (!archived).then_some(version)).await?;
+        // A newer worker may already have written and still be waiting for
+        // its acknowledgement. That job cannot fence this late write.
+        if queued.job.status == crate::DurableJobStatus::Running {
+            queued = crate::db::repositories::documents::enqueue_sync(
+                &mut tx,
+                queued.job.job_kind,
+                format!("repair:{}", queued.job.idempotency_key),
+                queued.job.payload,
+            )
+            .await?;
+        }
+        audit_repair(&mut tx, &queued).await?;
+    }
+    tx.commit().await.map_err(sync_db)?;
+    Ok(latest != seq)
+}
+
+pub(crate) async fn audit_repair(
+    tx: &mut Tx<'_>,
+    outcome: &crate::EnqueueJobOutcome,
+) -> Result<(), TriageError> {
+    if outcome.inserted {
+        append_in_tx(
+            tx,
+            AuditAppend::new(
+                "CONSISTENCY_REPAIR_ENQUEUED",
+                outcome.job.job_id.to_string(),
+            )
+            .with_payload(
+                json!({"job_kind":outcome.job.job_kind.as_str(),"job_id":outcome.job.job_id}),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+const REPAIR_TICKS: usize = 3;
+const MAX_SYNC_TICKS: usize = 200;
+const LEGACY_MANUAL: &str = "LEGACY_PAYLOAD_MISSING_MANUAL_REINGEST";
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConsistencySyncConfig {
+    pub page_size: usize,
+    pub max_pages_per_tick: usize,
+}
+
+impl Default for ConsistencySyncConfig {
+    fn default() -> Self {
+        Self {
+            page_size: 100,
+            max_pages_per_tick: 100,
+        }
+    }
+}
+impl ConsistencySyncConfig {
+    pub fn tick_budget(self, total_docs: usize) -> usize {
+        let capacity = self
+            .page_size
+            .saturating_mul(self.max_pages_per_tick)
+            .max(1);
+        let clean = total_docs.div_ceil(capacity).max(1);
+        let dirty = clean.saturating_add(1);
+        dirty
+            .saturating_add(REPAIR_TICKS)
+            .saturating_add(clean)
+            .min(MAX_SYNC_TICKS)
+    }
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConsistencyOutcome {
+    pub scanned_count: usize,
+    pub drift_count: usize,
+    pub unrepairable_drift_count: usize,
+    pub pending_repairs: i64,
+    pub converged: bool,
+    pub truncated: bool,
+    pub cap_exceeded: bool,
+}
+
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+enum ScanPhase {
+    #[default]
+    Dirty,
+    Drain,
+    Clean,
+}
+
+/// Store pass boundaries and cumulative counts together with the keyset.
+/// A partial clean pass can never be mistaken for an entire clean pass.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SyncCursor {
+    after: Option<String>,
+    phase: ScanPhase,
+    ticks: usize,
+    budget: usize,
+    #[serde(default)]
+    last_pass: Option<ConsistencyOutcome>,
+    #[serde(default)]
+    interrupted: bool,
+    outcome: ConsistencyOutcome,
+}
+
+#[derive(sqlx::FromRow)]
+struct RegistryRow {
+    doc_id: String,
+    revision_seq: i64,
+    active_version: i32,
+    is_archived: bool,
+    chunk_count: i32,
+    content_sha256: Option<String>,
+    has_payload: bool,
+}
+
+async fn pending_repairs(tx: &mut Tx<'_>) -> Result<i64, TriageError> {
+    sqlx::query_scalar("SELECT count(*) FROM durable_jobs WHERE status IN ('queued','running')
+        AND job_kind IN ('outbox_sop_revision_sync','outbox_sop_archive_sync','outbox_feedback_invalidate','outbox_feedback_kanban_escalate','outbox_hermes_eval_provenance')")
+        .fetch_one(&mut **tx).await.map_err(sync_db)
+}
+
+fn invalid_cursor() -> TriageError {
+    TriageError::new(TriageErrorCode::Internal, "invalid knowledge sync cursor")
+}
+
+impl AutomationService {
+    pub async fn consistency_tick(
+        &self,
+        cfg: ConsistencySyncConfig,
+    ) -> Result<ConsistencyOutcome, TriageError> {
+        if cfg.page_size == 0 || cfg.max_pages_per_tick == 0 || cfg.page_size >= i64::MAX as usize {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "invalid scan budget",
+            ));
+        }
+        let pool = self.pool()?;
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        sqlx::query("INSERT INTO automation_sync_cursors(sync_kind,cycle_id,scanned_count,drift_count,updated_at)
+            VALUES('knowledge_consistency_sync',$1,0,0,now()) ON CONFLICT DO NOTHING")
+            .bind(Uuid::new_v4()).execute(&mut *tx).await.map_err(sync_db)?;
+        let (mut cycle,raw):(Uuid,Option<String>)=sqlx::query_as("SELECT cycle_id,cursor_value FROM automation_sync_cursors WHERE sync_kind='knowledge_consistency_sync' FOR UPDATE")
+            .fetch_one(&mut *tx).await.map_err(sync_db)?;
+        let mut cursor: SyncCursor = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| invalid_cursor())?
+            .unwrap_or_default();
+        let pending = pending_repairs(&mut tx).await?;
+        if cursor.budget == 0 || cursor.outcome.cap_exceeded {
+            cycle = Uuid::new_v4();
+            let total: i64 = sqlx::query_scalar("SELECT count(*) FROM sop_documents")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(sync_db)?;
+            // Resume a capped partial pass at its last key. Require a fresh
+            // whole clean pass afterwards, even if the remaining suffix is clean.
+            let partial = cursor.after.is_some();
+            cursor = SyncCursor {
+                budget: cfg.tick_budget(total as usize),
+                phase: if partial || pending > 0 {
+                    ScanPhase::Dirty
+                } else {
+                    ScanPhase::Clean
+                },
+                after: cursor.after,
+                outcome: if partial {
+                    cursor.outcome
+                } else {
+                    ConsistencyOutcome::default()
+                },
+                ..Default::default()
+            };
+        }
+        cursor.ticks += 1;
+        cursor.outcome.cap_exceeded = false;
+        // A repair appearing during a clean pass disqualifies that pass.
+        // Finish its suffix before draining, without discarding the last key.
+        if cursor.phase == ScanPhase::Clean && pending > 0 {
+            cursor.interrupted = true;
+        }
+        if cursor.phase == ScanPhase::Drain && pending == 0 {
+            cursor.phase = ScanPhase::Clean;
+            cursor.after = None;
+            cursor.last_pass = Some(std::mem::take(&mut cursor.outcome));
+            cursor.interrupted = false;
+        }
+        if cursor.phase != ScanPhase::Drain {
+            self.scan_pages(&mut tx, cfg, &mut cursor).await?;
+            if cursor.after.is_none() {
+                self.scan_feedback(&mut cursor.outcome).await?;
+                cursor.outcome.drift_count += crate::SqlxHermesRepository::new(pool.clone())
+                    .inspect_consistency()
+                    .await?;
+            }
+        }
+        let result = &mut cursor.outcome;
+        result.pending_repairs = pending_repairs(&mut tx).await?;
+        let finished = cursor.after.is_none() && cursor.phase != ScanPhase::Drain;
+        result.converged = finished
+            && cursor.phase == ScanPhase::Clean
+            && !cursor.interrupted
+            && result.drift_count == 0
+            && result.unrepairable_drift_count == 0
+            && result.pending_repairs == 0;
+        if finished && !result.converged {
+            cursor.phase = ScanPhase::Drain;
+        }
+        result.truncated = !result.converged;
+        result.cap_exceeded = !result.converged && cursor.ticks >= cursor.budget;
+        // Report the last observed unresolved counts if the cap fell before
+        // this pass reached the drifting page. Keep the partial counters
+        // independently so resumption never double counts those rows.
+        let mut report = result.clone();
+        if let Some(previous) = cursor
+            .last_pass
+            .as_ref()
+            .filter(|_| result.cap_exceeded && !finished && result.drift_count == 0)
+        {
+            report.drift_count = previous.drift_count;
+            report.unrepairable_drift_count = previous.unrepairable_drift_count;
+        }
+        if result.cap_exceeded {
+            tracing::warn!(%cycle,ticks=cursor.ticks,drift=report.drift_count,pending=report.pending_repairs,"ConsistencySyncCapExceeded");
+            append_in_tx(
+                &mut tx,
+                AuditAppend::new("CONSISTENCY_SYNC_CAP_EXCEEDED", cycle.to_string()).with_payload(
+                    json!({"ticks":cursor.ticks,"budget":cursor.budget,"result":report}),
+                ),
+            )
+            .await?;
+        }
+        let result = report;
+        let value = if result.converged {
+            None
+        } else {
+            Some(serde_json::to_string(&cursor).map_err(|_| invalid_cursor())?)
+        };
+        sqlx::query("UPDATE automation_sync_cursors SET cycle_id=$1,cursor_value=$2,scanned_count=$3,drift_count=$4,updated_at=clock_timestamp() WHERE sync_kind='knowledge_consistency_sync'")
+            .bind(cycle).bind(value).bind(result.scanned_count as i64).bind(result.drift_count as i64).execute(&mut *tx).await.map_err(sync_db)?;
+        tx.commit().await.map_err(sync_db)?;
+        Ok(result)
+    }
+
+    async fn scan_pages(
+        &self,
+        tx: &mut Tx<'_>,
+        cfg: ConsistencySyncConfig,
+        cursor: &mut SyncCursor,
+    ) -> Result<(), TriageError> {
+        // Include archived rows. Unlike updated_at, doc_id is immutable and
+        // repairs or promotions never move a row behind the paging boundary.
+        for _ in 0..cfg.max_pages_per_tick {
+            let rows=sqlx::query_as::<_,RegistryRow>("SELECT d.doc_id,d.revision_seq,d.active_version,d.is_archived,d.chunk_count,d.content_sha256,
+                EXISTS(SELECT 1 FROM sop_revision_outbox_payloads p WHERE p.doc_id=d.doc_id AND p.revision_seq=d.revision_seq) AS has_payload
+                FROM sop_documents d WHERE ($1::text IS NULL OR d.doc_id>$1) ORDER BY d.doc_id LIMIT $2")
+                .bind(&cursor.after).bind(cfg.page_size as i64+1).fetch_all(&mut **tx).await.map_err(sync_db)?;
+            let more = rows.len() > cfg.page_size;
+            for doc in rows.into_iter().take(cfg.page_size) {
+                self.inspect_registry_row(&doc, &mut cursor.outcome).await?;
+                cursor.outcome.scanned_count += 1;
+                cursor.after = Some(doc.doc_id);
+            }
+            if !more {
+                cursor.after = None;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn inspect_registry_row(
+        &self,
+        doc: &RegistryRow,
+        out: &mut ConsistencyOutcome,
+    ) -> Result<(), TriageError> {
+        let id = &doc.doc_id;
+        let versions = match self.vector_store.inspect_document_versions(id).await {
+            Ok(v) => Some(v),
+            Err(e) if e.code == sop_memory_rag::SopMemoryErrorCode::InvalidChunk => None,
+            Err(e) => return Err(vector_failure(e)),
+        };
+        let version = (!doc.is_archived).then_some(doc.active_version);
+        let edges_ok = self.temporal_memory.sop_edges_match(id, version).await?;
+        let mut backfill = None;
+        let vector_ok = match versions.as_deref() {
+            Some([]) => doc.is_archived,
+            Some([v]) if !doc.is_archived => {
+                let integrity = i64::from(v.version) == i64::from(doc.active_version)
+                    && Some(v.active_chunk_count) == usize::try_from(doc.chunk_count).ok()
+                    && v.stored_vs_recomputed_mismatch_count == 0
+                    && (!doc.has_payload
+                        || (v.min_revision_seq == doc.revision_seq
+                            && v.max_revision_seq == doc.revision_seq));
+                if integrity && doc.content_sha256.is_none() && !doc.has_payload {
+                    backfill = Some(&v.canonical_chunks_sha256);
+                }
+                integrity
+                    && (backfill.is_some()
+                        || doc.content_sha256.as_ref() == Some(&v.canonical_chunks_sha256))
+            }
+            _ => false,
+        };
+        if vector_ok && edges_ok && backfill.is_none() {
+            return Ok(());
+        }
+        let mut tx = self.pool()?.begin().await.map_err(sync_db)?;
+        if let Some(hash) = backfill {
+            let updated=sqlx::query("UPDATE sop_documents SET content_sha256=$3 WHERE doc_id=$1 AND revision_seq=$2 AND content_sha256 IS NULL")
+                .bind(id).bind(doc.revision_seq).bind(hash).execute(&mut *tx).await.map_err(sync_db)?.rows_affected();
+            if updated > 0 {
+                append_in_tx(
+                    &mut tx,
+                    AuditAppend::new("LEGACY_HASH_BACKFILLED", "consistency")
+                        .with_payload(json!({"doc_id":id,"revision_seq":doc.revision_seq})),
+                )
+                .await?;
+            }
+        }
+        if !vector_ok || !edges_ok {
+            out.drift_count += 1;
+            if !doc.is_archived && !doc.has_payload {
+                out.unrepairable_drift_count += 1;
+                let description = truncate_chars(
+                    &format!("{LEGACY_MANUAL} {}", scrub_secrets(id)),
+                    crate::kanban::MAX_KANBAN_DESC_CHARS,
+                );
+                // Stable primary key, even across retries or concurrent scans.
+                let key = sha256_hex(format!("legacy-reingest:{id}").as_bytes());
+                sqlx::query("INSERT INTO kanban_cards(card_id,title,description,column_status,priority,card_kind)
+                    VALUES($1::text::uuid,'Re-ingest SOP',$2,'awaiting_approval','high','sop_gap') ON CONFLICT(card_id) DO NOTHING")
+                    .bind(&key[..32]).bind(description).execute(&mut *tx).await.map_err(sync_db)?;
+                append_in_tx(
+                    &mut tx,
+                    AuditAppend::new(LEGACY_MANUAL, "consistency")
+                        .with_payload(json!({"doc_id":id,"revision_seq":doc.revision_seq})),
+                )
+                .await?;
+            } else {
+                let queued = enqueue_document(&mut tx, id, doc.revision_seq, version).await?;
+                audit_repair(&mut tx, &queued).await?;
+            }
+        }
+        tx.commit().await.map_err(sync_db)?;
+        Ok(())
+    }
+
+    async fn scan_feedback(&self, out: &mut ConsistencyOutcome) -> Result<(), TriageError> {
+        let mut after: Option<Uuid> = None;
+        let pool = self.pool()?;
+        loop {
+            let rows:Vec<(Uuid,Uuid,bool)>=sqlx::query_as("SELECT f.feedback_id,f.session_id,c.card_id IS NOT NULL
+                FROM triage_feedback f LEFT JOIN kanban_cards c ON c.linked_feedback_id=f.feedback_id
+                WHERE f.rating='unhelpful' AND ($1::uuid IS NULL OR f.feedback_id>$1) ORDER BY f.feedback_id LIMIT 100")
+                .bind(after).fetch_all(pool).await.map_err(sync_db)?;
+            if rows.is_empty() {
+                break;
+            }
+            for (id, session, linked) in rows {
+                after = Some(id);
+                let active = self.temporal_memory.active_incident_exists(session).await?;
+                if linked && !active {
+                    continue;
+                }
+                out.drift_count += 1;
+                let mut tx = pool.begin().await.map_err(sync_db)?;
+                for (kind, needed) in [
+                    (Kind::OutboxFeedbackInvalidate, active),
+                    (Kind::OutboxFeedbackKanbanEscalate, !linked),
+                ] {
+                    if needed {
+                        let queued = enqueue_feedback(&mut tx, kind, id, session).await?;
+                        audit_repair(&mut tx, &queued).await?;
+                    }
+                }
+                tx.commit().await.map_err(sync_db)?;
+            }
+        }
+        Ok(())
     }
 }

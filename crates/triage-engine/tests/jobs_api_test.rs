@@ -154,7 +154,7 @@ async fn durable_job_idempotency_fencing_same_worker_backoff_and_lease_reclaim()
         .await
         .expect("stale complete"));
     assert!(repo
-        .fail(c1.job_id, "worker-a", c1.attempts, "STALE_ERR", t1)
+        .fail(c1.job_id, "worker-a", c1.attempts, "STALE_ERR", true, t1)
         .await
         .expect("stale fail")
         .is_none());
@@ -166,6 +166,7 @@ async fn durable_job_idempotency_fencing_same_worker_backoff_and_lease_reclaim()
             "worker-a",
             c2.attempts,
             "DEPENDENCY_UNAVAILABLE",
+            true,
             t1,
         )
         .await
@@ -207,7 +208,14 @@ async fn durable_job_idempotency_fencing_same_worker_backoff_and_lease_reclaim()
 
     // Fail attempt 1 of 2 -> queued with run_after = t1 + 30s
     let requeued_retry = repo
-        .fail(b1.job_id, "worker-b", b1.attempts, "MODEL_UNAVAILABLE", t1)
+        .fail(
+            b1.job_id,
+            "worker-b",
+            b1.attempts,
+            "MODEL_UNAVAILABLE",
+            true,
+            t1,
+        )
         .await
         .expect("fail b1")
         .expect("retry");
@@ -297,7 +305,7 @@ async fn admin_jobs_api_enforces_rbac_pagination_conflict_and_audited_requeue() 
         .expect("claim")
         .expect("c1");
     let _ = jobs
-        .fail(c1.job_id, "w1", c1.attempts, "MODEL_UNAVAILABLE", t0)
+        .fail(c1.job_id, "w1", c1.attempts, "MODEL_UNAVAILABLE", true, t0)
         .await
         .expect("fail");
 
@@ -556,6 +564,7 @@ async fn f13_has_terminal_key_automation_config_and_16mib_ingest_body_limit() {
             "w1",
             dead_claimed.attempts,
             "MODEL_UNAVAILABLE",
+            true,
             now,
         )
         .await

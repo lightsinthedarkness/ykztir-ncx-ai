@@ -455,6 +455,39 @@ async fn postgres_trace_source_filters_active_sessions_and_detects_refusals() {
     );
     assert!(!idle.had_refusal);
     assert_eq!(idle.message_count, 1);
+
+    // Rehydrate this unclosed session by ID. At its creation instant it was not yet idle.
+    let version = format!("retry-{idle_sid}");
+    seed_due_finding(db.pool(), &version, idle_sid, "postgres").await;
+    let repo = triage_engine::SqlxHermesRepository::new(db.pool().clone());
+    let sampler = TraceSampler::new(&version, "retry", 1500).unwrap();
+    let retries = sampler
+        .due_retries(&repo, &source, "idle", 1)
+        .await
+        .unwrap();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(&retries[0].0.candidate, idle);
+    assert_eq!(retries[0].0.bucket, triage_engine::SampleBucket::Fail);
+    assert_eq!(retries[0].1, 1);
+    assert!(sampler
+        .due_retries(&repo, &source, "other", 1)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+async fn seed_due_finding(pool: &sqlx::PgPool, version: &str, sid: Uuid, kind: &str) {
+    sqlx::query(
+        "WITH original AS (
+            INSERT INTO eval_runs(run_id,evaluator_version,source_kind,status,eval_stage,finished_at)
+            VALUES($1,$2,$3,'completed','finished',now()) RETURNING run_id
+        )
+        INSERT INTO eval_findings(finding_id,run_id,session_id,evaluator_version,segment,
+            sample_bucket,judge_provider,discipline_ok,advisory_only_ok,reason,next_retry_at)
+        SELECT $4,run_id,$5,$2,'RETAIL','fail','offline',true,true,'null',now()-interval '1 minute'
+        FROM original"
+    ).bind(Uuid::new_v4()).bind(version).bind(kind).bind(Uuid::new_v4()).bind(sid)
+        .execute(pool).await.unwrap();
 }
 
 #[tokio::test]
@@ -725,6 +758,23 @@ async fn postgres_trace_source_citation_payload_contract_and_deterministic_selec
     );
 }
 
+// A sequence in the test DB allocates non-overlapping hours across workers and
+// repeated runs. Start well before the historical random sampling windows.
+async fn isolated_window(pool: &sqlx::PgPool) -> chrono::DateTime<Utc> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('hermes_test_window'))")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SEQUENCE IF NOT EXISTS hermes_test_window")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let ts=sqlx::query_scalar("SELECT timestamptz '1900-01-01 00:00:00+00' - nextval('hermes_test_window') * interval '1 hour'").fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    ts
+}
+
 #[tokio::test]
 async fn postgres_hermes_full_cycle_idempotency_and_concurrency() {
     use hermes_eval::evaluator::{EvalVerdict, TraceEvaluator};
@@ -802,8 +852,7 @@ async fn postgres_hermes_full_cycle_idempotency_and_concurrency() {
     )
     .expect("write ebis skill");
 
-    let random_offset_days = 400 + (Uuid::new_v4().as_u128() % 3_000) as i64;
-    let base_ts = Utc::now() - chrono::Duration::days(random_offset_days);
+    let base_ts = isolated_window(db.pool()).await;
     let since = base_ts - chrono::Duration::minutes(5);
     let until = base_ts + chrono::Duration::minutes(30);
 
@@ -1031,6 +1080,87 @@ async fn postgres_hermes_full_cycle_idempotency_and_concurrency() {
         1,
         "concurrent workers must persist exactly 1 proposal for the new eligible cluster without duplicates"
     );
+
+    // A source outage fails the run itself. Retry the same durable job, including
+    // a due Langfuse session with no corresponding triage_sessions row.
+    let server = MockServer::start().await;
+    let endpoint = "/api/public/traces";
+    Mock::given(method("GET"))
+        .and(path(endpoint))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sid = Uuid::new_v4();
+    let version = format!("retry-{sid}");
+    let mut pipeline = mk_pipeline(&version);
+    pipeline.source = Arc::new(
+        hermes_eval::LangfuseTraceSource::new(hermes_eval::LangfuseSourceConfig {
+            base_url: server.uri(),
+            public_key: "fixture".into(),
+            secret_key: "fixture".into(),
+            http: OutboundClientConfig::default(),
+        })
+        .unwrap(),
+    );
+    let job = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO durable_jobs(job_id,job_kind,idempotency_key,status)
+        VALUES($1,'hermes_eval_cycle',$2,'running')",
+    )
+    .bind(job)
+    .bind(format!("hermes_eval_cycle:{job}"))
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let failure = pipeline
+        .run_job(since, until, Some((job, "first")))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code, TriageErrorCode::DependencyUnavailable);
+    let failed: Uuid = sqlx::query_scalar("SELECT run_id FROM eval_runs
+        WHERE evaluator_version=$1 AND status='failed' AND eval_stage='finished' AND durable_job_id IS NULL")
+        .bind(&version).fetch_one(db.pool()).await.unwrap();
+    server.verify().await;
+    server.reset().await;
+    seed_due_finding(db.pool(), &version, sid, "langfuse").await;
+    Mock::given(method("GET"))
+        .and(path(endpoint))
+        .and(wiremock::matchers::query_param(
+            "sessionId",
+            sid.to_string(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{
+            "sessionId":sid, "output":"retry only", "metadata":{"segment":"RETAIL"}
+        }]})))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(endpoint))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[]})))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let retry = pipeline
+        .run_job(since, until, Some((job, "second")))
+        .await
+        .unwrap();
+    assert_ne!(retry.run_id, failed);
+    assert_eq!(retry.status, EvalRunStatus::Completed);
+    assert_eq!((retry.sampled_fail_count, retry.evaluated_count), (1, 1));
+    let attempts: i32 = sqlx::query_scalar("SELECT eval_attempts FROM eval_findings
+        WHERE session_id=$1 AND run_id=$2 AND faithfulness_score IS NOT NULL AND retry_lease_owner IS NULL")
+        .bind(sid).bind(retry.run_id).fetch_one(db.pool()).await.unwrap();
+    assert_eq!(attempts, 2);
+    let replay = pipeline
+        .run_job(since, until, Some((job, "third")))
+        .await
+        .unwrap();
+    assert_eq!(replay.run_id, retry.run_id);
+    server.verify().await;
 }
 
 #[tokio::test]
@@ -1097,6 +1227,17 @@ async fn postgres_hermes_concurrent_partitions_and_proposal_side_effects() {
     }
     #[async_trait::async_trait]
     impl TraceSource for PartitionedPostgresSource {
+        async fn fetch_candidates_by_ids(
+            &self,
+            ids: &[Uuid],
+        ) -> Result<Vec<TraceCandidate>, TriageError> {
+            let allowed: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.allowed_sessions.contains(id))
+                .collect();
+            self.inner.fetch_candidates_by_ids(&allowed).await
+        }
         fn kind(&self) -> &'static str {
             "postgres"
         }
@@ -1172,8 +1313,7 @@ async fn postgres_hermes_concurrent_partitions_and_proposal_side_effects() {
             )
             .expect("write ebis");
 
-            let random_days = 400 + (Uuid::new_v4().as_u128() % 3_000) as i64;
-            let base_ts = Utc::now() - chrono::Duration::days(random_days);
+            let base_ts = isolated_window(&pool).await;
             let since = base_ts - chrono::Duration::minutes(5);
             let until = base_ts + chrono::Duration::minutes(30);
 
@@ -1502,6 +1642,12 @@ async fn postgres_hermes_concurrent_partitions_and_proposal_side_effects() {
     }
     #[async_trait::async_trait]
     impl TraceSource for BarrierTraceSource {
+        async fn fetch_candidates_by_ids(
+            &self,
+            ids: &[Uuid],
+        ) -> Result<Vec<TraceCandidate>, TriageError> {
+            self.inner.fetch_candidates_by_ids(ids).await
+        }
         fn kind(&self) -> &'static str {
             self.inner.kind()
         }
@@ -1818,6 +1964,12 @@ async fn postgres_hermes_synthesizer_evidence_identity_and_midnight_window() {
     }
     #[async_trait::async_trait]
     impl TraceSource for BarrierSource {
+        async fn fetch_candidates_by_ids(
+            &self,
+            ids: &[Uuid],
+        ) -> Result<Vec<TraceCandidate>, TriageError> {
+            self.inner.fetch_candidates_by_ids(ids).await
+        }
         fn kind(&self) -> &'static str {
             self.inner.kind()
         }

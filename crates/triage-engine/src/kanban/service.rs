@@ -10,12 +10,13 @@ use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::{
     scrub_and_bound_text, scrub_and_validate_checklist_text, scrub_and_validate_comment_body,
-    validate_labels, validate_position, KanbanCardExtendedPatch, KanbanCardFilter, KanbanCardKind,
-    KanbanCardPage, KanbanCardRecord, KanbanChecklistItemPatch, KanbanChecklistItemRecord,
-    KanbanColumn, KanbanCommentAuthorKind, KanbanCommentRecord, KanbanPriority, KanbanRepository,
-    KanbanResumeRequest, NewKanbanCard, NewKanbanChecklistItem, NewKanbanComment,
-    WorkflowResumeDecision, WorkflowResumer, MAX_KANBAN_COMMENT_CHARS, MAX_KANBAN_DESC_CHARS,
-    MAX_KANBAN_NODE_ID_CHARS, MAX_KANBAN_REVIEW_NOTE_CHARS, MAX_KANBAN_TITLE_CHARS,
+    validate_labels, validate_position, AutoTriageClaim, AutoTriageFinish, KanbanCardExtendedPatch,
+    KanbanCardFilter, KanbanCardKind, KanbanCardPage, KanbanCardRecord, KanbanChecklistItemPatch,
+    KanbanChecklistItemRecord, KanbanColumn, KanbanCommentAuthorKind, KanbanCommentRecord,
+    KanbanPriority, KanbanRepository, KanbanResumeRequest, NewKanbanCard, NewKanbanChecklistItem,
+    NewKanbanComment, WorkflowResumeDecision, WorkflowResumer, MAX_KANBAN_COMMENT_CHARS,
+    MAX_KANBAN_DESC_CHARS, MAX_KANBAN_NODE_ID_CHARS, MAX_KANBAN_REVIEW_NOTE_CHARS,
+    MAX_KANBAN_TITLE_CHARS,
 };
 
 #[derive(Debug, Clone)]
@@ -244,6 +245,7 @@ impl KanbanService {
             .update_fields_extended(
                 input.card_id,
                 KanbanCardExtendedPatch {
+                    actor_user_id: input.actor_user_id,
                     title,
                     description,
                     priority: input.priority,
@@ -255,9 +257,7 @@ impl KanbanService {
                 },
             )
             .await?
-            .ok_or_else(|| {
-                TriageError::new(TriageErrorCode::KanbanCardNotFound, "kanban card not found")
-            })?;
+            .ok_or_else(super::lease_conflict)?;
 
         let mut ev = AuditEvent::new(
             AuditEventKind::KanbanCardMoved,
@@ -300,97 +300,71 @@ impl KanbanService {
         // Strict approval-gate coupling & deadlock-free lock order (SPEC §3.2 / §4):
         // Workflow approval cards in `awaiting_approval` delegate straight to
         // `WorkflowService::resume_run` (which locks `workflow_runs` FIRST).
-        if existing.card_kind == KanbanCardKind::Approval
-            && existing.column_status == KanbanColumn::AwaitingApproval
+        if let (KanbanCardKind::Approval, Some(run_id)) =
+            (existing.card_kind, existing.workflow_run_id)
         {
-            if let Some(run_id) = existing.workflow_run_id {
-                let actor_user_id = input.actor_user_id.ok_or_else(|| {
-                    TriageError::new(
-                        TriageErrorCode::Forbidden,
-                        "approval-gated card requires an authenticated admin actor",
-                    )
-                })?;
-                let decision = match input.target_column {
-                    KanbanColumn::Done => WorkflowResumeDecision::Approve,
-                    KanbanColumn::BlockedFailed => WorkflowResumeDecision::Reject,
-                    KanbanColumn::AwaitingApproval => {
-                        return Ok(existing);
-                    }
-                    KanbanColumn::Backlog | KanbanColumn::InProgress => {
-                        return Err(TriageError::new(
-                            TriageErrorCode::ReviewConflict,
-                            "approval-gated card must be approved (done) or rejected (blocked_failed)",
-                        ));
-                    }
-                };
-                let resumer = self.resumer.get().and_then(Weak::upgrade).ok_or_else(|| {
-                    TriageError::new(
-                        TriageErrorCode::DependencyUnavailable,
-                        "workflow resumer is not configured",
-                    )
-                })?;
-                resumer
-                    .resume_from_kanban(KanbanResumeRequest {
-                        run_id,
-                        expected_node_id: existing.workflow_node_id.clone(),
-                        decision,
-                        actor_user_id,
-                        review_note: scrubbed_note.clone(),
-                        request_id: input.request_id.clone(),
-                        now: input.now,
-                    })
-                    .await?;
-                let mut refreshed = self.get_card(input.card_id).await?;
-                if let Some(pos_val) = pos {
-                    if refreshed.position != pos_val {
-                        if let Some(repositioned) = self
-                            .repo
-                            .move_column(
-                                input.card_id,
-                                refreshed.column_status,
-                                Some(pos_val),
-                                None,
-                                input.now,
-                            )
-                            .await?
-                        {
-                            refreshed = repositioned;
-                        }
-                    }
-                }
-                let mut ev = AuditEvent::new(
-                    AuditEventKind::KanbanCardMoved,
-                    Some(actor_user_id),
-                    json!({
-                        "card_id": refreshed.card_id,
-                        "from_column": existing.column_status.as_str(),
-                        "to_column": refreshed.column_status.as_str(),
-                        "position": refreshed.position,
-                        "workflow_run_id": run_id,
-                        "decision": decision.as_str(),
-                    }),
-                );
-                if let Some(req_id) = input.request_id {
-                    ev = ev.with_request_id(req_id);
-                }
-                self.audit.append(ev).await?;
-                return Ok(refreshed);
+            if existing
+                .workflow_node_id
+                .as_deref()
+                .is_none_or(|n| n.trim().is_empty())
+                || (existing.column_status != KanbanColumn::AwaitingApproval
+                    && input.target_column != existing.column_status)
+            {
+                return Err(TriageError::new(
+                    TriageErrorCode::ReviewConflict,
+                    "stale approval card",
+                ));
             }
+            let actor_user_id = input.actor_user_id.ok_or_else(|| {
+                TriageError::new(
+                    TriageErrorCode::Forbidden,
+                    "approval-gated card requires an authenticated admin actor",
+                )
+            })?;
+            let decision = match input.target_column {
+                KanbanColumn::Done => WorkflowResumeDecision::Approve,
+                KanbanColumn::BlockedFailed => WorkflowResumeDecision::Reject,
+                KanbanColumn::AwaitingApproval
+                | KanbanColumn::Backlog
+                | KanbanColumn::InProgress => {
+                    return Err(TriageError::new(
+                        TriageErrorCode::ReviewConflict,
+                        "approval-gated card must be approved (done) or rejected (blocked_failed)",
+                    ));
+                }
+            };
+            let resumer = self.resumer.get().and_then(Weak::upgrade).ok_or_else(|| {
+                TriageError::new(
+                    TriageErrorCode::DependencyUnavailable,
+                    "workflow resumer is not configured",
+                )
+            })?;
+            resumer
+                .resume_from_kanban(KanbanResumeRequest {
+                    run_id,
+                    expected_node_id: existing.workflow_node_id.clone(),
+                    decision,
+                    actor_user_id,
+                    review_note: scrubbed_note.clone(),
+                    request_id: input.request_id.clone(),
+                    now: input.now,
+                })
+                .await?;
+            return self.get_card(input.card_id).await;
         }
 
         let moved = self
             .repo
-            .move_column(
+            .move_column_as(
                 input.card_id,
                 input.target_column,
                 pos,
                 scrubbed_note,
                 input.now,
+                input.actor_user_id,
             )
             .await?
-            .ok_or_else(|| {
-                TriageError::new(TriageErrorCode::KanbanCardNotFound, "kanban card not found")
-            })?;
+            .ok_or_else(super::lease_conflict)?;
 
         let mut ev = AuditEvent::new(
             AuditEventKind::KanbanCardMoved,
@@ -639,30 +613,88 @@ impl KanbanService {
 
     pub async fn claim_auto_triage_card(
         &self,
-        label: &str,
-        review_note: &str,
+        worker: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<KanbanCardRecord>, TriageError> {
-        let cleaned_note = scrub_and_bound_text(review_note, MAX_KANBAN_REVIEW_NOTE_CHARS);
-        let Some(card) = self
-            .repo
-            .claim_backlog_card_by_label(label, &cleaned_note, now)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let ev = AuditEvent::new(
-            AuditEventKind::KanbanCardMoved,
-            None,
-            json!({
-                "card_id": card.card_id,
-                "action": "auto_triage_claimed",
-                "from_column": KanbanColumn::Backlog.as_str(),
-                "to_column": card.column_status.as_str(),
-                "label": label,
-            }),
-        );
-        self.audit.append(ev).await?;
-        Ok(Some(card))
+    ) -> Result<Option<AutoTriageClaim>, TriageError> {
+        validate_worker(worker)?;
+        self.repo
+            .claim_auto_triage_card(worker, now, self.audit.as_ref())
+            .await
     }
+
+    /// Sweep one card per tick so a recovered lease is never queued behind another investigation.
+    pub async fn sweep_expired_auto_triage(
+        &self,
+        worker: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AutoTriageClaim>, TriageError> {
+        validate_worker(worker)?;
+        self.repo
+            .sweep_expired_auto_triage(worker, now, self.audit.as_ref())
+            .await
+    }
+
+    pub async fn complete_auto_triage(
+        &self,
+        claim: &AutoTriageClaim,
+        block: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(KanbanCardRecord, KanbanCommentRecord), TriageError> {
+        self.repo
+            .finish_auto_triage(
+                claim,
+                AutoTriageFinish::Complete(block),
+                now,
+                self.audit.as_ref(),
+            )
+            .await
+    }
+
+    pub async fn escalate_auto_triage(
+        &self,
+        claim: &AutoTriageClaim,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), TriageError> {
+        self.repo
+            .finish_auto_triage(
+                claim,
+                AutoTriageFinish::Escalate(reason),
+                now,
+                self.audit.as_ref(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Yield to the sweeper immediately. Retain the expired identity so recovery
+    /// can compare it, count the attempt and distinguish the card from human work.
+    pub async fn release_lease(
+        &self,
+        claim: &AutoTriageClaim,
+        now: DateTime<Utc>,
+    ) -> Result<(), TriageError> {
+        self.repo
+            .release_lease(claim, now, self.audit.as_ref())
+            .await
+    }
+
+    pub async fn oldest_unfinished_auto_triage_card_age_secs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>, TriageError> {
+        self.repo
+            .oldest_unfinished_auto_triage_card_age_secs(now)
+            .await
+    }
+}
+
+fn validate_worker(worker: &str) -> Result<(), TriageError> {
+    if worker.trim().is_empty() || worker.chars().count() > 128 {
+        return Err(TriageError::new(
+            TriageErrorCode::InvalidArgument,
+            "invalid auto-triage worker",
+        ));
+    }
+    Ok(())
 }

@@ -97,6 +97,12 @@ fn validate_acl(role_acl: &[String]) -> Result<(), TriageError> {
 
 #[async_trait]
 pub trait DocumentRepository: Send + Sync {
+    fn postgres_pool(&self) -> Option<&PgPool> {
+        None
+    }
+    fn offline_registry(&self) -> Option<&InMemoryDocumentRepository> {
+        None
+    }
     async fn get(&self, doc_id: &str) -> Result<Option<DocumentRecord>, TriageError>;
     async fn list(
         &self,
@@ -124,6 +130,89 @@ pub struct SqlxDocumentRepository {
 }
 
 impl SqlxDocumentRepository {
+    pub(crate) async fn promote_in_tx(
+        tx: &mut Tx<'_>,
+        promotion: &DocumentPromotion,
+        digest: Option<&str>,
+    ) -> Result<i64, TriageError> {
+        validate_doc_id(&promotion.doc_id)?;
+        validate_acl(&promotion.role_acl)?;
+        if promotion.new_version <= 0 {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "new_version must be > 0",
+            ));
+        }
+        sqlx::query("SELECT pg_advisory_xact_lock($1::int4, hashtext($2))")
+            .bind(DOC_LOCK_NS)
+            .bind(&promotion.doc_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|err| map_db_error("lock document for promotion", err))?;
+
+        // Re-check inside the lock: verify_version_locked may have run in an earlier transaction.
+        let current = sqlx::query("SELECT active_version FROM sop_documents WHERE doc_id = $1")
+            .bind(&promotion.doc_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|err| map_db_error("read active version for promotion", err))?;
+        if let Some(row) = current {
+            let active: i32 = row.get("active_version");
+            if !promotion.allow_rollback && promotion.new_version < active {
+                return Err(TriageError::new(
+                    TriageErrorCode::StaleVersionRejected,
+                    "incoming doc_version is older than the active version",
+                )
+                .with_details(serde_json::json!({
+                    "registry_version": active,
+                    "incoming_version": promotion.new_version,
+                })));
+            }
+        }
+        sqlx::query_scalar(
+            "INSERT INTO sop_documents \
+             (doc_id, source_filename, segment, source_type, role_acl, active_version, \
+              latest_ingested_version, valid_from, chunk_count, updated_at,content_sha256) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, $10) \
+             ON CONFLICT (doc_id) DO UPDATE SET \
+               source_filename = EXCLUDED.source_filename, \
+               segment = EXCLUDED.segment, \
+               source_type = EXCLUDED.source_type, \
+               role_acl = EXCLUDED.role_acl, \
+               active_version = EXCLUDED.active_version, \
+               latest_ingested_version = GREATEST(sop_documents.latest_ingested_version, EXCLUDED.latest_ingested_version), \
+               valid_from = EXCLUDED.valid_from, \
+               chunk_count = EXCLUDED.chunk_count, \
+               is_archived = FALSE, \
+               revision_seq=sop_documents.revision_seq+1, content_sha256=EXCLUDED.content_sha256, \
+               updated_at = EXCLUDED.updated_at RETURNING revision_seq",
+        )
+        .bind(&promotion.doc_id)
+        .bind(&promotion.source_filename)
+        .bind(segment_to_str(promotion.segment))
+        .bind(source_type_to_str(promotion.source_type))
+        .bind(Json(&promotion.role_acl))
+        .bind(promotion.new_version)
+        .bind(promotion.valid_from)
+        .bind(promotion.chunk_count)
+        .bind(promotion.updated_at)
+        .bind(digest)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|err| map_db_error("promote document version", err))
+    }
+
+    pub(crate) async fn archive_in_tx(
+        tx: &mut Tx<'_>,
+        id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<i64, TriageError> {
+        validate_doc_id(id)?;
+        sqlx::query_scalar("UPDATE sop_documents SET revision_seq=revision_seq+1,is_archived=true,updated_at=$2 WHERE doc_id=$1 AND NOT is_archived RETURNING revision_seq")
+            .bind(id).bind(now).fetch_optional(&mut **tx).await.map_err(sync_db)?
+            .ok_or_else(||TriageError::new(TriageErrorCode::DocumentNotFound,"document missing or already archived"))
+    }
+
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -178,6 +267,9 @@ impl SqlxDocumentRepository {
 
 #[async_trait]
 impl DocumentRepository for SqlxDocumentRepository {
+    fn postgres_pool(&self) -> Option<&PgPool> {
+        Some(&self.pool)
+    }
     async fn get(&self, doc_id: &str) -> Result<Option<DocumentRecord>, TriageError> {
         validate_doc_id(doc_id)?;
         let row = sqlx::query("SELECT doc_id, source_filename, segment, source_type, role_acl, active_version, latest_ingested_version, valid_from, is_archived, chunk_count, updated_at FROM sop_documents WHERE doc_id = $1")
@@ -270,77 +362,12 @@ impl DocumentRepository for SqlxDocumentRepository {
     }
 
     async fn promote_version(&self, promotion: &DocumentPromotion) -> Result<(), TriageError> {
-        validate_doc_id(&promotion.doc_id)?;
-        validate_acl(&promotion.role_acl)?;
-        if promotion.new_version <= 0 {
-            return Err(TriageError::new(
-                TriageErrorCode::InvalidArgument,
-                "new_version must be > 0",
-            ));
-        }
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|err| map_db_error("begin promotion", err))?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1::int4, hashtext($2))")
-            .bind(DOC_LOCK_NS)
-            .bind(&promotion.doc_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| map_db_error("lock document for promotion", err))?;
-
-        // Re-check inside the lock: verify_version_locked may have run in an earlier transaction.
-        let current = sqlx::query("SELECT active_version FROM sop_documents WHERE doc_id = $1")
-            .bind(&promotion.doc_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| map_db_error("read active version for promotion", err))?;
-        if let Some(row) = current {
-            let active: i32 = row.get("active_version");
-            if !promotion.allow_rollback && promotion.new_version < active {
-                tx.rollback()
-                    .await
-                    .map_err(|err| map_db_error("rollback stale promotion", err))?;
-                return Err(TriageError::new(
-                    TriageErrorCode::StaleVersionRejected,
-                    "incoming doc_version is older than the active version",
-                )
-                .with_details(serde_json::json!({
-                    "registry_version": active,
-                    "incoming_version": promotion.new_version,
-                })));
-            }
-        }
-        sqlx::query(
-            "INSERT INTO sop_documents \
-             (doc_id, source_filename, segment, source_type, role_acl, active_version, \
-              latest_ingested_version, valid_from, chunk_count, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9) \
-             ON CONFLICT (doc_id) DO UPDATE SET \
-               source_filename = EXCLUDED.source_filename, \
-               segment = EXCLUDED.segment, \
-               source_type = EXCLUDED.source_type, \
-               role_acl = EXCLUDED.role_acl, \
-               active_version = EXCLUDED.active_version, \
-               latest_ingested_version = GREATEST(sop_documents.latest_ingested_version, EXCLUDED.latest_ingested_version), \
-               valid_from = EXCLUDED.valid_from, \
-               chunk_count = EXCLUDED.chunk_count, \
-               is_archived = FALSE, \
-               updated_at = EXCLUDED.updated_at",
-        )
-        .bind(&promotion.doc_id)
-        .bind(&promotion.source_filename)
-        .bind(segment_to_str(promotion.segment))
-        .bind(source_type_to_str(promotion.source_type))
-        .bind(Json(&promotion.role_acl))
-        .bind(promotion.new_version)
-        .bind(promotion.valid_from)
-        .bind(promotion.chunk_count)
-        .bind(promotion.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| map_db_error("promote document version", err))?;
+        Self::promote_in_tx(&mut tx, promotion, None).await?;
         tx.commit()
             .await
             .map_err(|err| map_db_error("commit promotion", err))?;
@@ -350,7 +377,7 @@ impl DocumentRepository for SqlxDocumentRepository {
     async fn archive(&self, doc_id: &str, archived_at: DateTime<Utc>) -> Result<bool, TriageError> {
         validate_doc_id(doc_id)?;
         let affected = sqlx::query(
-            "UPDATE sop_documents SET is_archived = TRUE, updated_at = $2 \
+            "UPDATE sop_documents SET revision_seq=revision_seq+1, is_archived = TRUE, updated_at = $2 \
              WHERE doc_id = $1 AND is_archived = FALSE",
         )
         .bind(doc_id)
@@ -372,6 +399,13 @@ pub struct InMemoryDocumentRepository {
 }
 
 impl InMemoryDocumentRepository {
+    pub(crate) async fn restore(&self, id: &str, prior: Option<DocumentRecord>) {
+        let mut docs = self.documents.lock().await;
+        docs.retain(|r| r.doc_id != id);
+        if let Some(doc) = prior {
+            docs.push(doc);
+        }
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -383,6 +417,9 @@ impl InMemoryDocumentRepository {
 
 #[async_trait]
 impl DocumentRepository for InMemoryDocumentRepository {
+    fn offline_registry(&self) -> Option<&InMemoryDocumentRepository> {
+        Some(self)
+    }
     async fn get(&self, doc_id: &str) -> Result<Option<DocumentRecord>, TriageError> {
         validate_doc_id(doc_id)?;
         Ok(self
@@ -591,4 +628,80 @@ pub fn parse_role_acl(value: &Value) -> Result<Vec<String>, TriageError> {
             "role_acl must be a JSON array of strings",
         )
     })
+}
+
+pub(crate) type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
+
+pub(crate) fn sync_db(err: sqlx::Error) -> TriageError {
+    map_db_error("knowledge outbox", err)
+}
+
+/// Use the same chain lock, scrubber and hash format as PostgresAuditStore.
+/// Append last in a mutation so failed enqueues never allocate a log sequence.
+pub(crate) async fn append_in_tx(
+    tx: &mut Tx<'_>,
+    append: crate::audit::chain::AuditAppend,
+) -> Result<(), TriageError> {
+    use crate::audit::chain::{build_record, genesis_hash, AUDIT_LOCK_NS, CHAIN_LOCK_NAME};
+    sqlx::query("SELECT pg_advisory_xact_lock($1::int4,hashtext($2))")
+        .bind(AUDIT_LOCK_NS)
+        .bind(CHAIN_LOCK_NAME)
+        .execute(&mut **tx)
+        .await
+        .map_err(sync_db)?;
+    let prev = sqlx::query_scalar("SELECT record_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(sync_db)?
+        .unwrap_or_else(genesis_hash);
+    let r = build_record(&prev, &append, Utc::now())?;
+    sqlx::query("INSERT INTO audit_log(recorded_at,event_type,actor_user_id,session_id,request_id,payload,prev_hash,record_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(r.recorded_at).bind(r.event_type).bind(r.actor_user_id).bind(r.session_id).bind(r.request_id).bind(r.payload).bind(r.prev_hash).bind(r.record_hash)
+        .execute(&mut **tx).await.map_err(sync_db)?;
+    Ok(())
+}
+
+pub(crate) async fn enqueue_sync(
+    tx: &mut Tx<'_>,
+    job_kind: crate::DurableJobKind,
+    idempotency_key: String,
+    payload: Value,
+) -> Result<crate::EnqueueJobOutcome, TriageError> {
+    let now = Utc::now();
+    crate::SqlxDurableJobRepository::enqueue_in_tx(
+        tx,
+        crate::EnqueueJobInput {
+            job_kind,
+            idempotency_key,
+            payload,
+            priority: 10,
+            max_attempts: crate::DEFAULT_JOB_MAX_ATTEMPTS,
+            run_after: now,
+            now,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn enqueue_document(
+    tx: &mut Tx<'_>,
+    doc_id: &str,
+    seq: i64,
+    version: Option<i32>,
+) -> Result<crate::EnqueueJobOutcome, TriageError> {
+    use crate::DurableJobKind::*;
+    let mut payload = serde_json::json!({"doc_id":doc_id,"expected_revision_seq":seq});
+    let kind = if let Some(v) = version {
+        payload["doc_version"] = v.into();
+        OutboxSopRevisionSync
+    } else {
+        OutboxSopArchiveSync
+    };
+    enqueue_sync(
+        tx,
+        kind,
+        format!("sop:{}:{seq}", sop_core::sha256_text(doc_id)),
+        payload,
+    )
+    .await
 }

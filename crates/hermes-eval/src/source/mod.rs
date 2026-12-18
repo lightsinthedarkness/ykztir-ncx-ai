@@ -6,6 +6,7 @@ pub mod postgres;
 
 use chrono::{DateTime, Utc};
 use triage_engine::TriageError;
+use uuid::Uuid;
 
 use crate::sampler::TraceCandidate;
 
@@ -21,6 +22,12 @@ pub trait TraceSource: Send + Sync {
         since: DateTime<Utc>,
         until: DateTime<Utc>,
         limit: usize,
+    ) -> Result<Vec<TraceCandidate>, TriageError>;
+
+    /// Rehydrate already sampled sessions independently of the current window.
+    async fn fetch_candidates_by_ids(
+        &self,
+        ids: &[Uuid],
     ) -> Result<Vec<TraceCandidate>, TriageError>;
 }
 
@@ -43,5 +50,17 @@ impl TraceSource for StaticTraceSource {
         limit: usize,
     ) -> Result<Vec<TraceCandidate>, TriageError> {
         Ok(self.candidates.iter().take(limit).cloned().collect())
+    }
+
+    async fn fetch_candidates_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<TraceCandidate>, TriageError> {
+        Ok(self
+            .candidates
+            .iter()
+            .filter(|c| ids.contains(&c.session_id))
+            .cloned()
+            .collect())
     }
 }

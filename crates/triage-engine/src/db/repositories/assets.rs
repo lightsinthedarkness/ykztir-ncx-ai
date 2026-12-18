@@ -176,38 +176,13 @@ pub struct SqlxAssetRepository {
 }
 
 impl SqlxAssetRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
-    }
-
-    fn row_to_record(row: &sqlx::postgres::PgRow) -> Result<AssetRecord, TriageError> {
-        Ok(AssetRecord {
-            asset_id: row.get("asset_id"),
-            doc_id: row.get("doc_id"),
-            doc_version: row.get("doc_version"),
-            storage_uri: row.get("storage_uri"),
-            mime_type: row.get("mime_type"),
-            content_sha256: row.get("content_sha256"),
-            caption: row.get("caption"),
-            section_heading: row.get("section_heading"),
-            review_status: parse_review_status(&row.get::<String, _>("review_status"))?,
-            reviewed_by: row.get("reviewed_by"),
-            reviewed_at: row.get("reviewed_at"),
-        })
-    }
-}
-
-#[async_trait]
-impl AssetRepository for SqlxAssetRepository {
-    async fn upsert_many(&self, assets: &[AssetUpsert]) -> Result<usize, TriageError> {
+    pub(crate) async fn upsert_many_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        assets: &[AssetUpsert],
+    ) -> Result<usize, TriageError> {
         for asset in assets {
             asset.validate()?;
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|err| map_db_error("begin asset upsert", err))?;
         for asset in assets {
             sqlx::query(
                 "INSERT INTO sop_assets \
@@ -244,14 +219,48 @@ impl AssetRepository for SqlxAssetRepository {
             .bind(&asset.caption)
             .bind(&asset.section_heading)
             .bind(Json(&asset.section_path))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(|err| map_db_error("upsert asset", err))?;
         }
+
+        Ok(assets.len())
+    }
+
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    fn row_to_record(row: &sqlx::postgres::PgRow) -> Result<AssetRecord, TriageError> {
+        Ok(AssetRecord {
+            asset_id: row.get("asset_id"),
+            doc_id: row.get("doc_id"),
+            doc_version: row.get("doc_version"),
+            storage_uri: row.get("storage_uri"),
+            mime_type: row.get("mime_type"),
+            content_sha256: row.get("content_sha256"),
+            caption: row.get("caption"),
+            section_heading: row.get("section_heading"),
+            review_status: parse_review_status(&row.get::<String, _>("review_status"))?,
+            reviewed_by: row.get("reviewed_by"),
+            reviewed_at: row.get("reviewed_at"),
+        })
+    }
+}
+
+#[async_trait]
+impl AssetRepository for SqlxAssetRepository {
+    async fn upsert_many(&self, assets: &[AssetUpsert]) -> Result<usize, TriageError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| map_db_error("begin asset upsert", err))?;
+        let count = Self::upsert_many_in_tx(&mut tx, assets).await?;
         tx.commit()
             .await
             .map_err(|err| map_db_error("commit asset upsert", err))?;
-        Ok(assets.len())
+        Ok(count)
     }
 
     async fn get(&self, asset_id: &str) -> Result<Option<AssetRecord>, TriageError> {

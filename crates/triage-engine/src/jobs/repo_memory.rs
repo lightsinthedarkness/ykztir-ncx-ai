@@ -17,6 +17,7 @@ use crate::jobs::{
 #[derive(Debug, Default)]
 pub struct InMemoryDurableJobRepository {
     jobs: Mutex<Vec<DurableJobRecord>>,
+    escalated: Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl InMemoryDurableJobRepository {
@@ -130,6 +131,47 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
         Ok(Some(job.clone()))
     }
 
+    async fn renew_lease(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        expected_attempt: i32,
+        extend_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, TriageError> {
+        let worker = validate_claim_args(worker_id, &[DurableJobKind::WorkflowRun], extend_secs)?;
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(job) = jobs.iter_mut().find(|j| {
+            j.job_id == job_id
+                && j.status == DurableJobStatus::Running
+                && j.leased_by.as_deref() == Some(&worker)
+                && j.attempts == expected_attempt
+                && j.lease_expires_at.is_some_and(|until| until > now)
+        }) else {
+            return Ok(false);
+        };
+        job.lease_expires_at = Some(now + ChronoDuration::seconds(extend_secs));
+        job.updated_at = now;
+        Ok(true)
+    }
+    async fn pending_escalations(&self) -> Result<Vec<DurableJobRecord>, TriageError> {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let done = self.escalated.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(jobs
+            .iter()
+            .filter(|j| j.status == DurableJobStatus::DeadLetter && !done.contains(&j.job_id))
+            .take(super::MAX_JOBS_PER_CYCLE)
+            .cloned()
+            .collect())
+    }
+    async fn mark_escalated(&self, job_id: Uuid, _now: DateTime<Utc>) -> Result<(), TriageError> {
+        self.escalated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(job_id);
+        Ok(())
+    }
+
     async fn complete(
         &self,
         job_id: Uuid,
@@ -147,6 +189,7 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
                 && j.status == DurableJobStatus::Running
                 && j.leased_by.as_deref() == Some(worker)
                 && j.attempts == expected_attempt
+                && j.lease_expires_at.is_some_and(|until| until > now)
         }) else {
             return Ok(false);
         };
@@ -163,6 +206,7 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
         worker_id: &str,
         expected_attempt: i32,
         error_code: &str,
+        retryable: bool,
         now: DateTime<Utc>,
     ) -> Result<Option<DurableJobRecord>, TriageError> {
         let worker = worker_id.trim();
@@ -176,13 +220,14 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
                 && j.status == DurableJobStatus::Running
                 && j.leased_by.as_deref() == Some(worker)
                 && j.attempts == expected_attempt
+                && j.lease_expires_at.is_some_and(|until| until > now)
         }) else {
             return Ok(None);
         };
         job.last_error_code = Some(clean_err);
         job.lease_expires_at = None;
         job.updated_at = now;
-        if job.attempts < job.max_attempts {
+        if retryable && job.attempts < job.max_attempts {
             job.status = DurableJobStatus::Queued;
             job.leased_by = None;
             job.run_after = now + ChronoDuration::seconds(retry_backoff_secs(job.attempts));
@@ -291,6 +336,10 @@ impl DurableJobRepository for InMemoryDurableJobRepository {
                 "an active queued or running job already exists for this job_kind and idempotency_key",
             ));
         }
+        self.escalated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job_id);
         let job = &mut guard[idx];
         job.status = DurableJobStatus::Queued;
         job.attempts = 0;

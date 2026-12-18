@@ -405,7 +405,8 @@ export function WorkflowsPage() {
   };
 
   const resumeRun = async (runId: string, decision: WorkflowResumeDecision) => {
-    if (busyRef.current) {
+    const gate = runs.find((run) => run.run_id === runId)?.paused_node_id;
+    if (!gate || busyRef.current) {
       return;
     }
     busyRef.current = true;
@@ -413,7 +414,7 @@ export function WorkflowsPage() {
     setFailure(null);
     setNotice(null);
     try {
-      const detail = await api.resumeWorkflowRun(runId, decision);
+      const detail = await api.resumeWorkflowRun(runId, decision, gate);
       setActiveRunDetail(detail);
       setNotice(
         decision === "approve"

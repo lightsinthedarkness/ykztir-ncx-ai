@@ -741,28 +741,53 @@ async fn hermes_repository_enforces_db_constraints_and_review_locks() {
 
     // Valid proposal -> benchmark required before approval -> benchmark -> approve -> conflict
     let proposal_id = Uuid::new_v4();
-    repo.create_proposal(SkillProposalRecord {
-        proposal_id,
-        run_id,
-        segment: SopSegment::Ebis,
-        target_path: "skills/ebis.md".to_string(),
-        branch_name: format!(
-            "hermes/skill-ebis-20261204-{}",
-            &proposal_id.simple().to_string()[..8]
-        ),
-        pr_url: None,
-        diff_summary: "tighten EBIS checklist".to_string(),
-        proposed_content_sha256: "c".repeat(64),
-        benchmark_passed: false,
-        benchmark_report_sha256: None,
-        status: SkillProposalStatus::PendingBenchmark,
-        reviewed_by: None,
-        review_note: None,
-        reviewed_at: None,
-        created_at: now,
-    })
+    use triage_engine::db::repositories::hermes::{ProposalArtifact, RunLease, SubmissionOutcome};
+    let artifact = ProposalArtifact::new(
+        "---\nsegment: EBIS\nversion: 2\nupdated_at: 2026-12-04\n---\n# EBIS\nReview.\n".into(),
+        "chore(skills): update".into(),
+        "a".repeat(40),
+        None,
+    )
+    .unwrap();
+    repo.create_proposal(
+        SkillProposalRecord {
+            proposal_id,
+            run_id,
+            segment: SopSegment::Ebis,
+            target_path: "skills/ebis.md".to_string(),
+            branch_name: format!(
+                "hermes/skill-ebis-20261204-{}",
+                &proposal_id.simple().to_string()[..8]
+            ),
+            pr_url: None,
+            diff_summary: "tighten EBIS checklist".to_string(),
+            proposed_content_sha256: artifact.target_content_sha256.clone(),
+            benchmark_passed: false,
+            benchmark_report_sha256: None,
+            status: SkillProposalStatus::PendingBenchmark,
+            reviewed_by: None,
+            review_note: None,
+            reviewed_at: None,
+            created_at: now,
+        },
+        artifact,
+        &RunLease::standalone(run_id),
+    )
     .await
     .expect("create proposal");
+    let claim = repo
+        .claim_submission(proposal_id, "fixture", 60, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(repo
+        .settle(
+            &claim,
+            SubmissionOutcome::Submitted(None, Some("c".repeat(40))),
+            Utc::now()
+        )
+        .await
+        .unwrap());
 
     let err = repo
         .review_proposal(proposal_id, ProposalDecision::Approved, admin_id, None, now)
@@ -1572,6 +1597,21 @@ async fn durable_jobs_skip_locked_fencing_backoff_requeue_conflict_and_cursor_wo
 
     // 3. Lease expiry reclaim by same worker -> attempt 2; stale attempt 1 fenced!
     let t1 = t0 + chrono::Duration::seconds(35);
+    // The synthetic scheduler clock only controls run_after. Expire the two
+    // leases in database time, just as advancing by 35s used to do.
+    assert_eq!(
+        sqlx::query(
+            "UPDATE durable_jobs SET lease_expires_at=clock_timestamp()-interval '1 second'
+        WHERE job_id IN ($1,$2) AND status='running'"
+        )
+        .bind(c1.job_id)
+        .bind(c2.job_id)
+        .execute(database.pool())
+        .await
+        .unwrap()
+        .rows_affected(),
+        2
+    );
     let reclaimed = repo
         .claim_next("pg-worker-a", &[DurableJobKind::HermesEvalCycle], 30, t1)
         .await
@@ -1592,6 +1632,7 @@ async fn durable_jobs_skip_locked_fencing_backoff_requeue_conflict_and_cursor_wo
             "pg-worker-a",
             reclaimed.attempts,
             "MODEL_UNAVAILABLE",
+            true,
             t1,
         )
         .await
@@ -1745,6 +1786,7 @@ async fn durable_jobs_skip_locked_fencing_backoff_requeue_conflict_and_cursor_wo
             "pg-worker-backoff",
             b1.attempts,
             "TURN_TIMEOUT",
+            true,
             t3,
         )
         .await
@@ -1784,6 +1826,18 @@ async fn durable_jobs_skip_locked_fencing_backoff_requeue_conflict_and_cursor_wo
     assert_eq!(b2.attempts, 2);
 
     // Let attempt 2/2 lease expire -> claim_next Step 1 CTE transitions to dead_letter (LEASE_EXPIRED)
+    assert_eq!(
+        sqlx::query(
+            "UPDATE durable_jobs SET lease_expires_at=clock_timestamp()-interval '1 second'
+        WHERE job_id=$1 AND status='running'"
+        )
+        .bind(b2.job_id)
+        .execute(database.pool())
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
     assert!(repo
         .claim_next(
             "pg-worker-backoff",
@@ -1944,17 +1998,20 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
         .await
         .expect("create run");
     let _nr = wf_repo
-        .upsert_node_run(WorkflowNodeRunRecord {
-            node_run_id: Uuid::new_v4(),
-            run_id,
-            node_id: "g1".into(),
-            node_kind: WorkflowNodeKind::HumanApprovalGate,
-            status: WorkflowNodeStatus::WaitingApproval,
-            output_json: serde_json::json!({ "waiting": true }),
-            error_code: None,
-            started_at: Some(now),
-            finished_at: None,
-        })
+        .upsert_node_run(
+            WorkflowNodeRunRecord {
+                node_run_id: Uuid::new_v4(),
+                run_id,
+                node_id: "g1".into(),
+                node_kind: WorkflowNodeKind::HumanApprovalGate,
+                status: WorkflowNodeStatus::WaitingApproval,
+                output_json: serde_json::json!({ "waiting": true }),
+                error_code: None,
+                started_at: Some(now),
+                finished_at: None,
+            },
+            None,
+        )
         .await
         .expect("upsert node run");
 
@@ -1994,15 +2051,18 @@ async fn f15_workflows_and_kanban_postgres_migration_locks_and_idempotency() {
 
     // Update run state & list_node_runs + list_runs with status filter & cursor
     let updated_run = wf_repo
-        .update_run(triage_engine::workflows::UpdateRunState {
-            run_id,
-            status: WorkflowRunStatus::Completed,
-            paused_node_id: None,
-            summary: "selesai pg".into(),
-            error_code: None,
-            finished_at: Some(Utc::now()),
-            now: Utc::now(),
-        })
+        .update_run(
+            triage_engine::workflows::UpdateRunState {
+                run_id,
+                status: WorkflowRunStatus::Completed,
+                paused_node_id: None,
+                summary: "selesai pg".into(),
+                error_code: None,
+                finished_at: Some(Utc::now()),
+                now: Utc::now(),
+            },
+            None,
+        )
         .await
         .expect("update run");
     assert_eq!(updated_run.status, WorkflowRunStatus::Completed);

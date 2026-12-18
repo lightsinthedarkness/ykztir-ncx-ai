@@ -1,5 +1,21 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
+- **Last Updated** `2026-12-18` (Asia/Jakarta)
+- **[Phase 3B — Autonomous Agent Reliability](docs/audit/PHASE-3B-AUTONOMOUS-RELIABILITY-REPORT.md)** · `F3.1`–`F3.4` implemented and audited on `main` at `5030023`. **Uncommitted, awaiting Owner commit approval.**
+  - **Gate 0** — Owner gave Phase 3A conditional approval and authorized F3.1. Audit B approved each slice. Audit C gave conditional approval.
+  - **Verifier receipts** — Workspace counts are cumulative snapshots. Each slice passed fmt and clippy (exit `0`), `zero_db_policy` `3/3`, guards `7/4/3/7`, Gitleaks (no leaks) and `100x` `2/2`. Migration `0017_autonomous_reliability.sql` is untracked. The Verifier reported `_sqlx_migrations` max `17`.
+    - **F3.1** — Durable workflows, approval replay and lease fencing · `10` PostgreSQL tests · workspace `658 passed / 0 failed` · lines `83.62%`.
+    - **F3.2** — Kanban recovery and human takeover · `5` PostgreSQL tests · workspace `663 passed / 0 failed` · lines `83.67%`.
+    - **F3.3** — Knowledge consistency and transactional outbox · `5` PostgreSQL tests · workspace `668 passed / 0 failed` · lines `83.90%`.
+    - **F3.4** — Hermes recovery, provenance and sync · `8` PostgreSQL tests · `cargo test --workspace --no-fail-fast -- --test-threads=1` → **679 passed / 0 failed / 0 ignored**.
+    - `cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1` → exit `0` · **84.23% lines** · regions `81.05%` · functions `76.71%` · `679` passed without resetting the gate database.
+    - `CI=1 node --test tests/*.test.mjs` → `313/313` passed, exit `0`. All validators exited `0`. `seed_fixtures --check` OK (`files=6 bytes=6719`).
+    - Web F3.1–F3.3 · `tsc` exit `0`, Vitest `19/19`. Final Node 24 · `pnpm exec vitest run` passed `28 files / 330 tests`, `pnpm run typecheck` exit `0`. Linux VM · `pnpm build` exit `0`, bundle OK (largest `389724 B`, `13` files), offline OK (`19` files).
+  - **Follow-up** — F3.3 NEW-2 (long transaction across `scan_pages`) deferred. F3.4 Audit C F1–F3 fixed in round 3, F4 accepted as INFO. `init.ps1` and optional `triage_live_test.rs` were not run. The stale `points_upserted >= 1` assertion carries over.
+  - **Next** — Owner review and commit approval (one commit or per slice), then Phase 3B close-out. No commit or push. Phase 3C has not started.
+
+### Phase 2 history
+
 - **Last Updated** `2026-12-16T21:30:00+07:00` (Asia/Jakarta)
 - **Phase 2 (`2B.1`–`2E`) — CONDITIONAL APPROVAL (Owner Decision; Round 10 `N6` Documentation Close-Out, No Cycle 4) on uncommitted working tree (`e92a307`, 0 commits):**
   - **Coordinator-Verified Current Gate Evidence (exact, not rounded):**

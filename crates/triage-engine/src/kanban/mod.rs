@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use sop_core::scrub_secrets;
 use uuid::Uuid;
 
+use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::db::PageCursor;
 use crate::error::{TriageError, TriageErrorCode};
 
 pub use investigate::{
-    investigate_card_with_deps, run_auto_triage_tick, CardInvestigationDeps,
-    CardInvestigationOutcome, CardInvestigationRequest,
+    investigate_card_with_deps, run_auto_triage_tick, run_auto_triage_tick_for_worker,
+    CardInvestigationDeps, CardInvestigationOutcome, CardInvestigationRequest,
 };
 pub use repo_memory::InMemoryKanbanRepository;
 pub use repo_postgres::SqlxKanbanRepository;
@@ -45,6 +46,91 @@ pub const MAX_KANBAN_COMMENT_CHARS: usize = 2_000;
 pub const MAX_KANBAN_CHECKLIST_TEXT_CHARS: usize = 300;
 pub const MAX_KANBAN_CHECKLIST_ITEMS: usize = 50;
 pub const AUTO_TRIAGE_LABEL: &str = "auto-triage";
+pub const MAX_AUTO_TRIAGE_ATTEMPTS: i32 = 3;
+const AUTO_TRIAGE_LEASE_SECS: i32 = 300;
+const CLAIM_NOTE: &str = "Auto-triage AI investigation started";
+const EXHAUSTED: &str = "Auto-triage attempts exhausted after lease expiry";
+
+/// Worker credentials never become part of the public card DTO.
+#[derive(Debug, Clone)]
+pub struct AutoTriageClaim {
+    pub card: KanbanCardRecord,
+    pub owner: String,
+    pub attempt_id: Uuid,
+    pub cycle_id: Uuid,
+    pub attempts: i32,
+}
+
+impl AutoTriageClaim {
+    fn event(&self, action: &str) -> AuditEvent {
+        AuditEvent::new(
+            AuditEventKind::KanbanCardMoved,
+            None,
+            serde_json::json!({
+                "card_id": self.card.card_id, "action": action, "label": AUTO_TRIAGE_LABEL,
+                "cycle_id": self.cycle_id, "attempt_id": self.attempt_id, "attempts": self.attempts,
+            }),
+        )
+    }
+}
+
+fn lease_conflict() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::ReviewConflict,
+        "auto-triage lease no longer active",
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum AutoTriageFinish<'a> {
+    Complete(&'a str),
+    Escalate(&'a str),
+}
+
+/// Both repositories derive the same bounded text and cycle keys from the locked card.
+struct Finish {
+    column: KanbanColumn,
+    note: String,
+    description: String,
+    author: KanbanCommentAuthorKind,
+    body: String,
+    key: String,
+    error: Option<String>,
+    event: AuditEvent,
+}
+
+impl AutoTriageFinish<'_> {
+    fn prepare(self, claim: &AutoTriageClaim, description: &str) -> Finish {
+        let id = claim.card.card_id;
+        let cycle = claim.cycle_id;
+        match self {
+            Self::Complete(block) => Finish {
+                column: KanbanColumn::AwaitingApproval,
+                note: "AI investigation completed; awaiting human review".into(),
+                description: investigate::cycle_description(description, cycle, block),
+                author: KanbanCommentAuthorKind::Ai,
+                body: scrub_and_bound_text(block, MAX_KANBAN_COMMENT_CHARS),
+                key: format!("auto_triage:{id}:{cycle}"),
+                error: None,
+                event: claim.event("auto_triage_completed"),
+            },
+            Self::Escalate(reason) => {
+                let error = scrub_and_bound_text(reason, 128);
+                let note = format!("Auto-triage needs human review: {error}");
+                Finish {
+                    column: KanbanColumn::BlockedFailed,
+                    description: description.to_owned(),
+                    author: KanbanCommentAuthorKind::System,
+                    body: note.clone(),
+                    note,
+                    key: format!("auto_triage_escalated:{id}:{cycle}"),
+                    error: Some(error),
+                    event: claim.event("auto_triage_escalated"),
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -271,6 +357,7 @@ pub struct KanbanCardPatch {
 
 #[derive(Debug, Clone)]
 pub struct KanbanCardExtendedPatch {
+    pub actor_user_id: Option<Uuid>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub priority: Option<KanbanPriority>,
@@ -284,6 +371,7 @@ pub struct KanbanCardExtendedPatch {
 impl From<KanbanCardPatch> for KanbanCardExtendedPatch {
     fn from(patch: KanbanCardPatch) -> Self {
         Self {
+            actor_user_id: None,
             title: patch.title,
             description: patch.description,
             priority: patch.priority,
@@ -488,6 +576,19 @@ pub trait KanbanRepository: Send + Sync {
         position: Option<i32>,
         review_note: Option<String>,
         now: DateTime<Utc>,
+    ) -> Result<Option<KanbanCardRecord>, TriageError> {
+        self.move_column_as(card_id, target_column, position, review_note, now, None)
+            .await
+    }
+
+    async fn move_column_as(
+        &self,
+        card_id: Uuid,
+        target_column: KanbanColumn,
+        position: Option<i32>,
+        review_note: Option<String>,
+        now: DateTime<Utc>,
+        actor_user_id: Option<Uuid>,
     ) -> Result<Option<KanbanCardRecord>, TriageError>;
 
     async fn archive(
@@ -526,12 +627,41 @@ pub trait KanbanRepository: Send + Sync {
         item_id: Uuid,
     ) -> Result<bool, TriageError>;
 
-    async fn claim_backlog_card_by_label(
+    // PostgreSQL appends to its chain in the card transaction. The memory adapter
+    // uses the provided sink before publishing changes under its mutex.
+    async fn claim_auto_triage_card(
         &self,
-        label: &str,
-        review_note: &str,
+        worker: &str,
         now: DateTime<Utc>,
-    ) -> Result<Option<KanbanCardRecord>, TriageError>;
+        audit: &dyn AuditSink,
+    ) -> Result<Option<AutoTriageClaim>, TriageError>;
+
+    async fn sweep_expired_auto_triage(
+        &self,
+        worker: &str,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+    ) -> Result<Option<AutoTriageClaim>, TriageError>;
+
+    async fn finish_auto_triage(
+        &self,
+        claim: &AutoTriageClaim,
+        finish: AutoTriageFinish<'_>,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+    ) -> Result<(KanbanCardRecord, KanbanCommentRecord), TriageError>;
+
+    async fn release_lease(
+        &self,
+        claim: &AutoTriageClaim,
+        now: DateTime<Utc>,
+        audit: &dyn AuditSink,
+    ) -> Result<(), TriageError>;
+
+    async fn oldest_unfinished_auto_triage_card_age_secs(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>, TriageError>;
 }
 
 /// Request payload passed from `KanbanService` to `WorkflowResumer`.

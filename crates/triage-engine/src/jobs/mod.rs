@@ -41,7 +41,13 @@ pub enum DurableJobKind {
     KnowledgeConsistencySync,
     PeriodicTriageReportDraft,
     HermesEvalCycle,
+    HermesProposalSubmit,
+    OutboxHermesEvalProvenance,
     WorkflowRun,
+    OutboxSopRevisionSync,
+    OutboxSopArchiveSync,
+    OutboxFeedbackInvalidate,
+    OutboxFeedbackKanbanEscalate,
 }
 
 impl DurableJobKind {
@@ -50,8 +56,14 @@ impl DurableJobKind {
             DurableJobKind::SopFreshnessAudit => "sop_freshness_audit",
             DurableJobKind::KnowledgeConsistencySync => "knowledge_consistency_sync",
             DurableJobKind::PeriodicTriageReportDraft => "periodic_triage_report_draft",
+            DurableJobKind::HermesProposalSubmit => "hermes_proposal_submit",
+            DurableJobKind::OutboxHermesEvalProvenance => "outbox_hermes_eval_provenance",
             DurableJobKind::HermesEvalCycle => "hermes_eval_cycle",
             DurableJobKind::WorkflowRun => "workflow_run",
+            DurableJobKind::OutboxSopRevisionSync => "outbox_sop_revision_sync",
+            DurableJobKind::OutboxSopArchiveSync => "outbox_sop_archive_sync",
+            DurableJobKind::OutboxFeedbackInvalidate => "outbox_feedback_invalidate",
+            DurableJobKind::OutboxFeedbackKanbanEscalate => "outbox_feedback_kanban_escalate",
         }
     }
 
@@ -60,11 +72,21 @@ impl DurableJobKind {
             "sop_freshness_audit" => Ok(DurableJobKind::SopFreshnessAudit),
             "knowledge_consistency_sync" => Ok(DurableJobKind::KnowledgeConsistencySync),
             "periodic_triage_report_draft" => Ok(DurableJobKind::PeriodicTriageReportDraft),
+            "hermes_proposal_submit" => Ok(Self::HermesProposalSubmit),
+            "outbox_hermes_eval_provenance" => Ok(Self::OutboxHermesEvalProvenance),
             "hermes_eval_cycle" => Ok(DurableJobKind::HermesEvalCycle),
             "workflow_run" => Ok(DurableJobKind::WorkflowRun),
+            "outbox_sop_revision_sync" => Ok(DurableJobKind::OutboxSopRevisionSync),
+            "outbox_sop_archive_sync" => Ok(DurableJobKind::OutboxSopArchiveSync),
+            "outbox_feedback_invalidate" => Ok(DurableJobKind::OutboxFeedbackInvalidate),
+            "outbox_feedback_kanban_escalate" => Ok(DurableJobKind::OutboxFeedbackKanbanEscalate),
             _ => Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
-                "job_kind must be sop_freshness_audit, knowledge_consistency_sync, periodic_triage_report_draft, hermes_eval_cycle, or workflow_run",
+                "job_kind must be sop_freshness_audit, knowledge_consistency_sync, \
+                 periodic_triage_report_draft, hermes_proposal_submit, \
+                 outbox_hermes_eval_provenance, hermes_eval_cycle, workflow_run, \
+                 outbox_sop_revision_sync, outbox_sop_archive_sync, outbox_feedback_invalidate, \
+                 or outbox_feedback_kanban_escalate",
             )),
         }
     }
@@ -297,6 +319,15 @@ pub(crate) fn validate_claim_args(
     Ok(worker)
 }
 
+pub fn is_retryable_error_code(code: TriageErrorCode) -> bool {
+    matches!(
+        code,
+        TriageErrorCode::DependencyUnavailable
+            | TriageErrorCode::TurnTimeout
+            | TriageErrorCode::ModelUnavailable
+    )
+}
+
 #[async_trait::async_trait]
 pub trait DurableJobRepository: Send + Sync {
     async fn enqueue(&self, input: EnqueueJobInput) -> Result<EnqueueJobOutcome, TriageError>;
@@ -308,6 +339,18 @@ pub trait DurableJobRepository: Send + Sync {
         lease_secs: i64,
         now: DateTime<Utc>,
     ) -> Result<Option<DurableJobRecord>, TriageError>;
+
+    async fn renew_lease(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        expected_attempt: i32,
+        extend_secs: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, TriageError>;
+
+    async fn pending_escalations(&self) -> Result<Vec<DurableJobRecord>, TriageError>;
+    async fn mark_escalated(&self, job_id: Uuid, now: DateTime<Utc>) -> Result<(), TriageError>;
 
     async fn complete(
         &self,
@@ -323,6 +366,7 @@ pub trait DurableJobRepository: Send + Sync {
         worker_id: &str,
         expected_attempt: i32,
         error_code: &str,
+        retryable: bool,
         now: DateTime<Utc>,
     ) -> Result<Option<DurableJobRecord>, TriageError>;
 
@@ -372,22 +416,27 @@ mod tests {
 
     #[test]
     fn durable_job_enums_sanitization_and_input_validation_cover_all_bounds() {
+        let invalid = DurableJobKind::parse_str("invalid").unwrap_err();
         for kind in [
             DurableJobKind::SopFreshnessAudit,
             DurableJobKind::KnowledgeConsistencySync,
             DurableJobKind::PeriodicTriageReportDraft,
             DurableJobKind::HermesEvalCycle,
+            DurableJobKind::HermesProposalSubmit,
+            DurableJobKind::OutboxHermesEvalProvenance,
             DurableJobKind::WorkflowRun,
+            DurableJobKind::OutboxSopRevisionSync,
+            DurableJobKind::OutboxSopArchiveSync,
+            DurableJobKind::OutboxFeedbackInvalidate,
+            DurableJobKind::OutboxFeedbackKanbanEscalate,
         ] {
+            assert!(invalid.message.contains(kind.as_str()));
             assert_eq!(
                 DurableJobKind::parse_str(kind.as_str()).expect("kind"),
                 kind
             );
         }
-        assert_eq!(
-            DurableJobKind::parse_str("invalid").unwrap_err().code,
-            TriageErrorCode::InvalidArgument
-        );
+        assert_eq!(invalid.code, TriageErrorCode::InvalidArgument);
 
         for status in [
             DurableJobStatus::Queued,

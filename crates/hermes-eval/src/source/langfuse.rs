@@ -104,9 +104,38 @@ impl TraceSource for LangfuseTraceSource {
             since.to_rfc3339(),
             until.to_rfc3339()
         );
+        self.fetch_traces(&url, until).await
+    }
+
+    async fn fetch_candidates_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<TraceCandidate>, TriageError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let url = format!("{}/api/public/traces?sessionId={id}&limit=1", self.base_url);
+            if let Some(trace) = self
+                .fetch_traces(&url, Utc::now())
+                .await?
+                .into_iter()
+                .find(|c| c.session_id == *id)
+            {
+                out.push(trace);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl LangfuseTraceSource {
+    async fn fetch_traces(
+        &self,
+        url: &str,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<TraceCandidate>, TriageError> {
         let mut resp = self
             .client
-            .get(&url)
+            .get(url)
             .header(reqwest::header::AUTHORIZATION, &self.auth_header)
             .send()
             .await

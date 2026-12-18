@@ -131,6 +131,21 @@ pub struct FeedbackPage {
     pub next_cursor: Option<String>,
 }
 
+pub(crate) async fn enqueue_feedback(
+    tx: &mut super::documents::Tx<'_>,
+    kind: crate::DurableJobKind,
+    feedback_id: Uuid,
+    session_id: Uuid,
+) -> Result<crate::EnqueueJobOutcome, TriageError> {
+    super::documents::enqueue_sync(
+        tx,
+        kind,
+        format!("feedback:{feedback_id}"),
+        serde_json::json!({"feedback_id":feedback_id,"session_id":session_id}),
+    )
+    .await
+}
+
 fn validate_upsert(input: &UpsertFeedback) -> Result<(), TriageError> {
     if input.turn_index < 0 {
         return Err(TriageError::new(
@@ -167,6 +182,9 @@ fn validate_limit(limit: i64) -> Result<i64, TriageError> {
 
 #[async_trait]
 pub trait FeedbackRepository: Send + Sync {
+    fn postgres_pool(&self) -> Option<&PgPool> {
+        None
+    }
     async fn upsert(&self, input: UpsertFeedback) -> Result<FeedbackRecord, TriageError>;
     async fn list_for_session(
         &self,
@@ -286,6 +304,46 @@ pub struct SqlxFeedbackRepository {
 }
 
 impl SqlxFeedbackRepository {
+    pub(crate) async fn upsert_on<'a>(
+        executor: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+        input: UpsertFeedback,
+    ) -> Result<FeedbackRecord, TriageError> {
+        validate_upsert(&input)?;
+        let new_id = Uuid::new_v4();
+        let row = sqlx::query(
+            "INSERT INTO triage_feedback \
+             (feedback_id, session_id, turn_index, user_id, rating, reason_code, note, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
+             ON CONFLICT (session_id, turn_index, user_id) DO UPDATE SET \
+               rating = EXCLUDED.rating, \
+               reason_code = EXCLUDED.reason_code, \
+               note = EXCLUDED.note, \
+               updated_at = EXCLUDED.updated_at \
+             RETURNING feedback_id, session_id, turn_index, user_id, rating, reason_code, note, created_at, updated_at",
+        )
+        .bind(new_id)
+        .bind(input.session_id)
+        .bind(input.turn_index)
+        .bind(input.user_id)
+        .bind(input.rating.as_str())
+        .bind(input.reason_code.map(FeedbackReasonCode::as_str))
+        .bind(input.note)
+        .bind(input.now)
+        .fetch_one(executor)
+        .await
+        .map_err(map_sqlx_error)?;
+        map_feedback_row(&row)
+    }
+
+    pub(crate) async fn lock_unhelpful(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<Option<FeedbackRecord>, TriageError> {
+        let row=sqlx::query("SELECT feedback_id,session_id,turn_index,user_id,rating,reason_code,note,created_at,updated_at FROM triage_feedback WHERE feedback_id=$1 AND rating='unhelpful' FOR UPDATE")
+            .bind(id).fetch_optional(&mut **tx).await.map_err(map_sqlx_error)?;
+        row.as_ref().map(map_feedback_row).transpose()
+    }
+
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
@@ -344,32 +402,11 @@ fn map_sqlx_error(err: sqlx::Error) -> TriageError {
 
 #[async_trait]
 impl FeedbackRepository for SqlxFeedbackRepository {
+    fn postgres_pool(&self) -> Option<&PgPool> {
+        Some(&self.pool)
+    }
     async fn upsert(&self, input: UpsertFeedback) -> Result<FeedbackRecord, TriageError> {
-        validate_upsert(&input)?;
-        let new_id = Uuid::new_v4();
-        let row = sqlx::query(
-            "INSERT INTO triage_feedback \
-             (feedback_id, session_id, turn_index, user_id, rating, reason_code, note, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
-             ON CONFLICT (session_id, turn_index, user_id) DO UPDATE SET \
-               rating = EXCLUDED.rating, \
-               reason_code = EXCLUDED.reason_code, \
-               note = EXCLUDED.note, \
-               updated_at = EXCLUDED.updated_at \
-             RETURNING feedback_id, session_id, turn_index, user_id, rating, reason_code, note, created_at, updated_at",
-        )
-        .bind(new_id)
-        .bind(input.session_id)
-        .bind(input.turn_index)
-        .bind(input.user_id)
-        .bind(input.rating.as_str())
-        .bind(input.reason_code.map(FeedbackReasonCode::as_str))
-        .bind(input.note)
-        .bind(input.now)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        map_feedback_row(&row)
+        Self::upsert_on(&self.pool, input).await
     }
 
     async fn list_for_session(

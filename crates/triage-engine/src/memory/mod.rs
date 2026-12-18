@@ -333,6 +333,23 @@ pub struct MemoryHealthCounts {
 /// Append-only bi-temporal memory repository port (intentionally exposes no delete method).
 #[async_trait]
 pub trait TemporalMemoryRepository: Send + Sync {
+    /// Verify live graph rows, independently of the episode delivery marker.
+    async fn sop_edges_match(
+        &self,
+        _doc_id: &str,
+        _version: Option<i32>,
+    ) -> Result<bool, TriageError> {
+        Err(TriageError::new(
+            TriageErrorCode::DependencyUnavailable,
+            "graph verification requires PostgreSQL",
+        ))
+    }
+    async fn active_incident_exists(&self, _source_ref: &str) -> Result<bool, TriageError> {
+        Err(TriageError::new(
+            TriageErrorCode::DependencyUnavailable,
+            "incident verification requires PostgreSQL",
+        ))
+    }
     async fn active_doc_version(&self, doc_id: &str) -> Result<Option<i32>, TriageError>;
 
     async fn record_episode(

@@ -3,7 +3,13 @@
 //! Enforces atomic `SELECT ... FOR UPDATE` on `workflow_runs` during approval resume so
 //! concurrent calls cannot double-resume or AB-BA deadlock against `kanban_cards`.
 
+use super::{conflict, Approval, WorkflowWriteFence};
+use crate::audit::chain::{
+    build_record, genesis_hash, AuditAppend, AUDIT_LOCK_NS, CHAIN_LOCK_NAME,
+};
+use crate::jobs::SqlxDurableJobRepository;
 use async_trait::async_trait;
+type Tx<'a> = sqlx::Transaction<'a, Postgres>;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -216,6 +222,124 @@ fn row_to_node_run(row: &sqlx::postgres::PgRow) -> Result<WorkflowNodeRunRecord,
 
 #[async_trait]
 impl WorkflowRepository for SqlxWorkflowRepository {
+    fn jobs(&self) -> std::sync::Arc<dyn crate::jobs::DurableJobRepository> {
+        std::sync::Arc::new(SqlxDurableJobRepository::new(self.pool.clone()))
+    }
+    async fn find_trigger_run(
+        &self,
+        job_id: Uuid,
+    ) -> Result<Option<WorkflowRunRecord>, TriageError> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            run_cols!(),
+            " FROM workflow_runs WHERE durable_job_id=$1"
+        ))
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(write_err)?;
+        row.as_ref().map(row_to_run).transpose()
+    }
+    async fn owns_run(
+        &self,
+        run_id: Uuid,
+        fence: &WorkflowWriteFence,
+    ) -> Result<bool, TriageError> {
+        let mut conn = self.pool.acquire().await.map_err(write_err)?;
+        owns(&mut conn, run_id, fence).await
+    }
+    async fn commit_approval(
+        &self,
+        a: Approval,
+        _board: &crate::kanban::KanbanService,
+        _audit: &dyn crate::audit::AuditSink,
+    ) -> Result<(), TriageError> {
+        let mut tx = self.pool.begin().await.map_err(write_err)?;
+        let input = &a.input;
+        let id = input.run_id;
+        let run = sqlx::query(
+            "SELECT status,paused_node_id FROM workflow_runs WHERE run_id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(write_err)?;
+        // Read after acquiring the run lock so concurrent approvers see the winning decision.
+        let recorded = sqlx::query("SELECT approval_idempotency_key,decision FROM workflow_approval_decisions WHERE run_id=$1 AND node_id=$2")
+            .bind(id)
+        .bind(&a.node)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(write_err)?;
+        if let Some(row) = recorded {
+            return if row.get::<String, _>("approval_idempotency_key") == a.key
+                && row.get::<String, _>("decision") == input.decision.as_str()
+            {
+                tx.commit().await.map_err(write_err)
+            } else {
+                Err(conflict())
+            };
+        }
+        if a.replay_only
+            || run.get::<String, _>("status") != "waiting_approval"
+            || run.get::<Option<String>, _>("paused_node_id").as_ref() != Some(&a.node)
+        {
+            return Err(conflict());
+        }
+        // The run lock serializes decisions. Preserve that order for dead-letter
+        // requeue even when request clocks tie or arrive out of order.
+        sqlx::query("INSERT INTO workflow_approval_decisions(run_id,node_id,approval_idempotency_key,decision,actor_user_id,review_note,decided_at)
+            SELECT $1,$2,$3,$4,$5,$6,GREATEST($7, MAX(decided_at) + interval '1 microsecond')
+            FROM workflow_approval_decisions WHERE run_id=$1")
+        .bind(id)
+        .bind(&a.node)
+        .bind(&a.key)
+        .bind(input.decision.as_str())
+            .bind(input.actor_user_id)
+        .bind(&input.review_note)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_err)?;
+        sqlx::query("UPDATE workflow_runs SET paused_node_id=NULL,active_continuation_id=$2,
+            active_continuation_gate_id=CASE WHEN $2 IS NOT NULL THEN $3 END,
+            status=CASE WHEN $2 IS NULL THEN 'rejected' ELSE 'running' END,
+            error_code=CASE WHEN $2 IS NULL THEN 'REJECTED_BY_ADMIN' END,
+            finished_at=CASE WHEN $2 IS NULL THEN $4 END,updated_at=$4,
+            summary=CASE WHEN $2 IS NULL THEN 'Ditolak pada node ' || $3 ELSE summary END WHERE run_id=$1")
+            .bind(id)
+        .bind(a.continuation)
+        .bind(&a.node)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_err)?;
+        for node in a.checkpoints {
+            let pending_only = node.status == WorkflowNodeStatus::Skipped;
+            write_node(&mut tx, node, pending_only).await?;
+        }
+        sqlx::query(
+            "UPDATE kanban_cards SET column_status=$3,review_note=COALESCE($4, review_note),updated_at=$5
+            WHERE workflow_run_id=$1 AND workflow_node_id=$2 AND card_kind='approval'",
+        )
+        .bind(id)
+        .bind(&a.node)
+        .bind(a.target.as_str())
+        .bind(&input.review_note)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_err)?;
+        append_in_tx(&mut tx, a.event, input.now).await?;
+        if let Some(job) = a.job {
+            let enqueued = SqlxDurableJobRepository::enqueue_in_tx(&mut tx, job).await?;
+            if !enqueued.inserted {
+                return Err(conflict());
+            }
+        }
+        tx.commit().await.map_err(write_err)
+    }
+
     async fn create_workflow(&self, record: WorkflowRecord) -> Result<WorkflowRecord, TriageError> {
         let graph_val = serde_json::to_value(&record.graph)
             .map_err(|_| TriageError::new(TriageErrorCode::Internal, "failed to encode graph"))?;
@@ -406,10 +530,18 @@ impl WorkflowRepository for SqlxWorkflowRepository {
         row.as_ref().map(row_to_workflow).transpose()
     }
 
-    async fn create_run(
+    async fn create_run_fenced(
         &self,
         record: WorkflowRunRecord,
+        fence: Option<&WorkflowWriteFence>,
     ) -> Result<WorkflowRunRecord, TriageError> {
+        let mut tx = self.pool.begin().await.map_err(write_err)?;
+        if let Some(f) = fence {
+            if f.expected_continuation_id.is_some() || record.durable_job_id != Some(f.job_id) {
+                return Err(conflict());
+            }
+            lock_lease(&mut tx, f).await?;
+        }
         let snap_val = serde_json::to_value(&record.graph_snapshot).map_err(|_| {
             TriageError::new(TriageErrorCode::Internal, "failed to encode snapshot")
         })?;
@@ -419,6 +551,7 @@ impl WorkflowRepository for SqlxWorkflowRepository {
               triggered_by, durable_job_id, paused_node_id, summary, error_code, \
               started_at, finished_at, created_at, updated_at) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
+             ON CONFLICT (durable_job_id) WHERE durable_job_id IS NOT NULL DO NOTHING \
              RETURNING ",
             run_cols!()
         ))
@@ -437,10 +570,16 @@ impl WorkflowRepository for SqlxWorkflowRepository {
         .bind(record.finished_at)
         .bind(record.created_at)
         .bind(record.updated_at)
-        .fetch_one(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| db_err("workflow_runs", e))?;
-        row_to_run(&row)
+        .map_err(write_err)?;
+        finish_write(tx, fence).await?;
+        if let Some(row) = row {
+            return row_to_run(&row);
+        }
+        self.find_trigger_run(record.durable_job_id.ok_or_else(conflict)?)
+            .await?
+            .ok_or_else(conflict)
     }
 
     async fn find_run(&self, run_id: Uuid) -> Result<Option<WorkflowRunRecord>, TriageError> {
@@ -499,11 +638,18 @@ impl WorkflowRepository for SqlxWorkflowRepository {
         Ok(WorkflowRunPage { items, next_cursor })
     }
 
-    async fn update_run(&self, patch: UpdateRunState) -> Result<WorkflowRunRecord, TriageError> {
+    async fn update_run(
+        &self,
+        patch: UpdateRunState,
+        fence: Option<&WorkflowWriteFence>,
+    ) -> Result<WorkflowRunRecord, TriageError> {
+        let mut tx = self.begin_write(patch.run_id, fence).await?;
         let row = sqlx::query(concat!(
             "UPDATE workflow_runs \
              SET status = $2, paused_node_id = $3, summary = $4, error_code = $5, \
-                 finished_at = $6, updated_at = $7 \
+                 finished_at = $6, updated_at = $7,
+                 active_continuation_id=CASE WHEN $2='running' THEN active_continuation_id END,
+                 active_continuation_gate_id=CASE WHEN $2='running' THEN active_continuation_gate_id END \
              WHERE run_id = $1 \
              RETURNING ",
             run_cols!()
@@ -515,7 +661,7 @@ impl WorkflowRepository for SqlxWorkflowRepository {
         .bind(&patch.error_code)
         .bind(patch.finished_at)
         .bind(patch.now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| db_err("workflow_runs", e))?;
         let Some(r) = row else {
@@ -524,6 +670,7 @@ impl WorkflowRepository for SqlxWorkflowRepository {
                 "workflow run not found",
             ));
         };
+        finish_write(tx, fence).await?;
         row_to_run(&r)
     }
 
@@ -611,35 +758,15 @@ impl WorkflowRepository for SqlxWorkflowRepository {
     async fn upsert_node_run(
         &self,
         record: WorkflowNodeRunRecord,
+        fence: Option<&WorkflowWriteFence>,
     ) -> Result<WorkflowNodeRunRecord, TriageError> {
-        let row = sqlx::query(concat!(
-            "INSERT INTO workflow_node_runs \
-             (node_run_id, run_id, node_id, node_kind, status, output_json, error_code, started_at, finished_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
-             ON CONFLICT (run_id, node_id) DO UPDATE SET \
-               status = EXCLUDED.status, \
-               output_json = EXCLUDED.output_json, \
-               error_code = EXCLUDED.error_code, \
-               started_at = COALESCE(workflow_node_runs.started_at, EXCLUDED.started_at), \
-               finished_at = EXCLUDED.finished_at \
-             RETURNING ",
-            node_run_cols!()
-        ))
-        .bind(record.node_run_id)
-        .bind(record.run_id)
-        .bind(&record.node_id)
-        .bind(record.node_kind.as_str())
-        .bind(record.status.as_str())
-        .bind(&record.output_json)
-        .bind(&record.error_code)
-        .bind(record.started_at)
-        .bind(record.finished_at)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| db_err("workflow_node_runs", e))?;
-        row_to_node_run(&row)
+        let mut tx = self.begin_write(record.run_id, fence).await?;
+        let result = write_node(&mut tx, record, false)
+            .await?
+            .ok_or_else(conflict)?;
+        finish_write(tx, fence).await?;
+        Ok(result)
     }
-
     async fn list_node_runs(
         &self,
         run_id: Uuid,
@@ -655,4 +782,163 @@ impl WorkflowRepository for SqlxWorkflowRepository {
         .map_err(|e| db_err("workflow_node_runs", e))?;
         rows.iter().map(row_to_node_run).collect()
     }
+}
+
+fn write_err(e: sqlx::Error) -> TriageError {
+    db_err("workflow transaction", e)
+}
+
+async fn owns(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    f: &WorkflowWriteFence,
+) -> Result<bool, TriageError> {
+    // A decision is a permanent handoff even after a later gate clears the binding.
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM workflow_runs w WHERE run_id=$1 AND status='running'
+        AND (($2::uuid IS NULL AND durable_job_id=$3 AND active_continuation_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM workflow_approval_decisions d WHERE d.run_id=w.run_id))
+        OR (active_continuation_id=$2 AND active_continuation_gate_id=$4)))",
+    )
+    .bind(id)
+    .bind(f.expected_continuation_id)
+    .bind(f.job_id)
+    .bind(&f.gate_node_id)
+    .fetch_one(conn)
+    .await
+    .map_err(write_err)
+}
+
+async fn lock_lease(tx: &mut Tx<'_>, f: &WorkflowWriteFence) -> Result<(), TriageError> {
+    sqlx::query("SELECT job_id FROM durable_jobs WHERE job_id=$1 FOR NO KEY UPDATE")
+        .bind(f.job_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(write_err)?;
+    check_lease(tx, f).await
+}
+
+async fn check_lease(tx: &mut Tx<'_>, f: &WorkflowWriteFence) -> Result<(), TriageError> {
+    let valid : bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM durable_jobs WHERE job_id=$1
+        AND status='running' AND leased_by=$2 AND attempts=$3 AND lease_expires_at>clock_timestamp())")
+        .bind(f.job_id)
+        .bind(&f.worker_id)
+        .bind(f.expected_attempt)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(write_err)?;
+    if !valid {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+impl SqlxWorkflowRepository {
+    async fn begin_write(
+        &self,
+        id: Uuid,
+        fence: Option<&WorkflowWriteFence>,
+    ) -> Result<Tx<'_>, TriageError> {
+        let mut tx = self.pool.begin().await.map_err(write_err)?;
+        if let Some(f) = fence {
+            lock_lease(&mut tx, f).await?;
+            sqlx::query("SELECT run_id FROM workflow_runs WHERE run_id=$1 FOR NO KEY UPDATE")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(write_err)?;
+            check_lease(&mut tx, f).await?;
+            if !owns(&mut tx, id, f).await? {
+                return Err(conflict().with_details(serde_json::json!({"superseded":true})));
+            }
+        }
+        Ok(tx)
+    }
+}
+
+async fn finish_write(
+    mut tx: Tx<'_>,
+    fence: Option<&WorkflowWriteFence>,
+) -> Result<(), TriageError> {
+    // Include time spent waiting in a checkpoint write (e.g. an upsert conflict).
+    if let Some(f) = fence {
+        check_lease(&mut tx, f).await?;
+    }
+    tx.commit().await.map_err(write_err)
+}
+
+async fn write_node(
+    tx: &mut Tx<'_>,
+    record: WorkflowNodeRunRecord,
+    pending_only: bool,
+) -> Result<Option<WorkflowNodeRunRecord>, TriageError> {
+    let row = sqlx::query(concat!(
+            "INSERT INTO workflow_node_runs \
+             (node_run_id, run_id, node_id, node_kind, status, output_json, error_code, started_at, finished_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+             ON CONFLICT (run_id, node_id) DO UPDATE SET \
+               status = EXCLUDED.status, \
+               output_json = EXCLUDED.output_json, \
+               error_code = EXCLUDED.error_code, \
+               started_at = COALESCE(workflow_node_runs.started_at, EXCLUDED.started_at), \
+               finished_at = EXCLUDED.finished_at \
+             WHERE NOT $10 OR workflow_node_runs.status = 'pending' \
+             RETURNING ",
+            node_run_cols!()
+        ))
+        .bind(record.node_run_id)
+        .bind(record.run_id)
+        .bind(&record.node_id)
+        .bind(record.node_kind.as_str())
+        .bind(record.status.as_str())
+        .bind(&record.output_json)
+        .bind(&record.error_code)
+        .bind(record.started_at)
+        .bind(record.finished_at)
+        .bind(pending_only)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| db_err("workflow_node_runs", e))?;
+    row.as_ref().map(row_to_node_run).transpose()
+}
+
+// Use the same chain namespace, hash builder and head order as PostgresAuditStore.
+async fn append_in_tx(
+    tx: &mut Tx<'_>,
+    ev: crate::audit::AuditEvent,
+    now: DateTime<Utc>,
+) -> Result<(), TriageError> {
+    let append = AuditAppend::new(
+        ev.kind.as_str(),
+        ev.request_id.unwrap_or_else(|| "engine".into()),
+    )
+    .with_actor(ev.actor_user_id)
+    .with_payload(crate::jobs::scrub_json_value(&ev.detail));
+    append.validate()?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1::int4,hashtext($2))")
+        .bind(AUDIT_LOCK_NS)
+        .bind(CHAIN_LOCK_NAME)
+        .execute(&mut **tx)
+        .await
+        .map_err(write_err)?;
+    let prev = sqlx::query_scalar("SELECT record_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(write_err)?
+        .unwrap_or_else(genesis_hash);
+    let r = build_record(&prev, &append, now)?;
+    sqlx::query("INSERT INTO audit_log(recorded_at,event_type,actor_user_id,session_id,request_id,payload,prev_hash,record_hash)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(r.recorded_at)
+        .bind(r.event_type)
+        .bind(r.actor_user_id)
+        .bind(r.session_id)
+        .bind(r.request_id)
+        .bind(r.payload)
+        .bind(r.prev_hash)
+        .bind(r.record_hash)
+        .execute(&mut **tx)
+        .await
+        .map_err(write_err)?;
+    Ok(())
 }

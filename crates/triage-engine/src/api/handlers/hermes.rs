@@ -184,6 +184,8 @@ pub async fn record_proposal_benchmark(
         .with_request_id(request_id));
     }
 
+    // The repository checks submission under the same row lock as the write.
+    // Propagate ProposalReviewConflict before emitting a success audit event.
     let updated = state
         .hermes
         .record_benchmark(proposal_id, body.passed, &body.report_sha256)
@@ -232,6 +234,8 @@ pub async fn review_skill_proposal(
         }
     }
     let note_present = body.note.as_deref().is_some_and(|n| !n.trim().is_empty());
+    // Keep rejection available for unverified legacy submissions. Approval
+    // requires both confirmation and a passing benchmark under the row lock.
     let updated = state
         .hermes
         .review_proposal(

@@ -16,7 +16,7 @@ use triage_engine::automation::{
     TriggerWorkflowInput, DEFAULT_STALE_DAYS, MAX_STALE_DAYS, MIN_STALE_DAYS,
 };
 use triage_engine::db::pool::{DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS};
-use triage_engine::kanban::{run_auto_triage_tick, CardInvestigationDeps};
+use triage_engine::kanban::{run_auto_triage_tick_for_worker, CardInvestigationDeps};
 use triage_engine::memory::{
     GraphitiSidecarClient, SqlxTemporalMemoryRepository, TemporalMemoryService,
 };
@@ -25,8 +25,7 @@ use triage_engine::{
     DurableJobStatus, EnqueueJobInput, KanbanService, OutboundClientConfig, PostgresAuditStore,
     SqlxDocumentRepository, SqlxDurableJobRepository, SqlxGapRepository, SqlxHermesRepository,
     SqlxKanbanRepository, SqlxWorkflowRepository, StaticRetriever, TriageError, TriageErrorCode,
-    TriggerWorkflowRunInput, WorkflowRunStatus, WorkflowService, WorkflowTriggerSource,
-    DEFAULT_JOB_LEASE_SECS, DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
+    WorkflowService, DEFAULT_JOB_LEASE_SECS, DEFAULT_JOB_MAX_ATTEMPTS, MAX_JOBS_PER_CYCLE,
 };
 
 #[derive(Debug, Parser)]
@@ -88,7 +87,7 @@ fn job_kind_to_workflow(kind: DurableJobKind) -> Option<AutomationWorkflowKind> 
         DurableJobKind::PeriodicTriageReportDraft => {
             Some(AutomationWorkflowKind::PeriodicTriageReportDraft)
         }
-        DurableJobKind::HermesEvalCycle | DurableJobKind::WorkflowRun => None,
+        _ => None,
     }
 }
 
@@ -111,16 +110,26 @@ fn has_full_retrieval_env(
         .all(|v| v.is_some_and(|s| !s.trim().is_empty()))
 }
 
-fn build_daemon_retrieval_and_store() -> Result<RetrievalStack, TriageError> {
+fn build_daemon_retrieval_and_store() -> Result<(RetrievalStack, Vec<DurableJobKind>), TriageError>
+{
     let qdrant = std::env::var(triage_engine::api::QDRANT_URL_ENV).ok();
     let bge_model = std::env::var(triage_engine::api::BGE_MODEL_PATH_ENV).ok();
     let bge_tok = std::env::var(triage_engine::api::BGE_TOKENIZER_DIR_ENV).ok();
-    if has_full_retrieval_env(qdrant.as_deref(), bge_model.as_deref(), bge_tok.as_deref()) {
-        triage_engine::api::build_retrieval_stack()
+    let full = has_full_retrieval_env(qdrant.as_deref(), bge_model.as_deref(), bge_tok.as_deref());
+    let transport = qdrant.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let stack = if full {
+        triage_engine::api::build_retrieval_stack()?
     } else {
         let store = triage_engine::api::build_qdrant_version_store()?;
-        Ok((Arc::new(StaticRetriever::default()), store))
-    }
+        (
+            Arc::new(StaticRetriever::default()) as Arc<dyn sop_memory_rag::SopRetriever>,
+            store,
+        )
+    };
+    Ok((
+        stack,
+        triage_engine::automation::service::outbox_kinds(full, transport),
+    ))
 }
 
 async fn run(cli: Cli) -> Result<(), TriageError> {
@@ -174,7 +183,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
         audit.clone(),
         sidecar,
     ));
-    let (retriever, vector_store) = build_daemon_retrieval_and_store()?;
+    let ((retriever, vector_store), outbox) = build_daemon_retrieval_and_store()?;
 
     let service = Arc::new(AutomationService::new(
         automation_repo,
@@ -239,6 +248,9 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
     if include_visual_workflows {
         allowed_kinds.push(DurableJobKind::WorkflowRun);
     }
+    // Includes Hermes provenance even without Qdrant. Git delivery is owned
+    // exclusively by hermes-eval-daemon.
+    allowed_kinds.extend_from_slice(&outbox);
     let bucket_secs = i64::try_from(cli.interval_secs.max(1)).unwrap_or(3600);
 
     loop {
@@ -290,6 +302,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             }
         }
 
+        workflow_service.redrive_dead_letters().await?;
         for _ in 0..MAX_JOBS_PER_CYCLE {
             let Some(claimed) = job_repo
                 .claim_next(
@@ -300,107 +313,70 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                 )
                 .await?
             else {
+                workflow_service.redrive_dead_letters().await?;
                 break;
             };
-            if claimed.job_kind == DurableJobKind::WorkflowRun {
-                let wf_id_res = claimed
-                    .payload
-                    .get("workflow_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        TriageError::new(
-                            TriageErrorCode::InvalidArgument,
-                            "missing workflow_id in workflow_run payload",
-                        )
-                    })
-                    .and_then(|raw| {
-                        uuid::Uuid::parse_str(raw).map_err(|_| {
-                            TriageError::new(
-                                TriageErrorCode::InvalidArgument,
-                                "invalid workflow_id UUID in workflow_run payload",
-                            )
-                        })
-                    });
-                let run_res = match wf_id_res {
-                    Ok(workflow_id) => {
-                        workflow_service
-                            .trigger_run(TriggerWorkflowRunInput {
-                                workflow_id,
-                                trigger_source: WorkflowTriggerSource::ScheduledDaemon,
-                                triggered_by: None,
-                                durable_job_id: Some(claimed.job_id),
-                                request_id: None,
-                                now: Utc::now(),
-                            })
-                            .await
-                    }
-                    Err(err) => Err(err),
-                };
-                match run_res {
-                    Ok(detail) if detail.run.status == WorkflowRunStatus::Failed => {
-                        let code = detail
-                            .run
-                            .error_code
-                            .as_deref()
-                            .unwrap_or("WORKFLOW_FAILED");
-                        let failed_row = job_repo
-                            .fail(
-                                claimed.job_id,
-                                &worker_id,
-                                claimed.attempts,
-                                code,
-                                Utc::now(),
-                            )
-                            .await;
-                        if matches!(failed_row, Ok(Some(ref r)) if r.status == DurableJobStatus::DeadLetter)
-                        {
-                            let _ = workflow_service
-                                .escalate_dead_letter_job(
-                                    claimed.job_id,
-                                    claimed.job_kind.as_str(),
-                                    code,
-                                    Utc::now(),
-                                )
-                                .await;
-                        }
-                        if cli.once {
-                            return Err(TriageError::new(
-                                TriageErrorCode::DependencyUnavailable,
-                                format!("visual workflow run failed ({code})"),
-                            ));
-                        }
-                    }
-                    Ok(detail) => {
-                        let _ = job_repo
+            if outbox.contains(&claimed.job_kind) {
+                match service.execute_outbox(&claimed, &worker_id).await {
+                    Ok(true) => {
+                        if !job_repo
                             .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
-                            .await?;
-                        tracing::info!(
-                            job_id = %claimed.job_id,
-                            run_id = %detail.run.run_id,
-                            status = detail.run.status.as_str(),
-                            "triage-automation visual workflow job completed"
-                        );
+                            .await?
+                        {
+                            tracing::warn!(job_id=%claimed.job_id,"lease_lost_before_outbox_complete");
+                        }
                     }
+                    Ok(false) => {}
                     Err(err) => {
-                        let failed_row = job_repo
+                        let retry = triage_engine::jobs::is_retryable_error_code(err.code)
+                            || err.code == TriageErrorCode::Internal;
+                        let row = job_repo
                             .fail(
                                 claimed.job_id,
                                 &worker_id,
                                 claimed.attempts,
                                 err.code.as_str(),
+                                retry,
                                 Utc::now(),
                             )
-                            .await;
-                        if matches!(failed_row, Ok(Some(ref r)) if r.status == DurableJobStatus::DeadLetter)
+                            .await?;
+                        tracing::warn!(job_id=%claimed.job_id,code=err.code.as_str(),"outbox job failed");
+                        if row.is_some_and(|r| r.status == DurableJobStatus::DeadLetter) {
+                            workflow_service.redrive_dead_letters().await?;
+                        }
+                        if cli.once {
+                            return Err(err);
+                        }
+                    }
+                }
+                continue;
+            }
+            if claimed.job_kind == DurableJobKind::WorkflowRun {
+                match workflow_service.execute_job(&claimed, &worker_id).await {
+                    Ok(detail) => {
+                        if !job_repo
+                            .complete(claimed.job_id, &worker_id, claimed.attempts, Utc::now())
+                            .await?
                         {
-                            let _ = workflow_service
-                                .escalate_dead_letter_job(
-                                    claimed.job_id,
-                                    claimed.job_kind.as_str(),
-                                    err.code.as_str(),
-                                    Utc::now(),
-                                )
-                                .await;
+                            tracing::warn!(job_id=%claimed.job_id,"lease_lost_before_complete_fence");
+                        } else {
+                            tracing::info!(job_id=%claimed.job_id,run_id=%detail.run.run_id,status=detail.run.status.as_str(),"workflow_job_acknowledged");
+                        }
+                    }
+                    Err(err) => {
+                        let row = job_repo
+                            .fail(
+                                claimed.job_id,
+                                &worker_id,
+                                claimed.attempts,
+                                err.code.as_str(),
+                                triage_engine::jobs::is_retryable_error_code(err.code),
+                                Utc::now(),
+                            )
+                            .await?;
+                        tracing::warn!(job_id=%claimed.job_id,attempt=claimed.attempts,code=err.code.as_str(),"workflow_job_failed");
+                        if row.is_some_and(|r| r.status == DurableJobStatus::DeadLetter) {
+                            workflow_service.redrive_dead_letters().await?;
                         }
                         if cli.once {
                             return Err(err);
@@ -416,6 +392,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                         &worker_id,
                         claimed.attempts,
                         "INVALID_JOB_KIND",
+                        false,
                         Utc::now(),
                     )
                     .await;
@@ -452,7 +429,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                             job_id = %claimed.job_id,
                             workflow = wf_kind.as_str(),
                             attempt = claimed.attempts,
-                            "triage-automation lease lost before complete fence"
+                            "lease_lost_before_complete_fence"
                         );
                     }
                 }
@@ -463,19 +440,12 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
                             &worker_id,
                             claimed.attempts,
                             err.code.as_str(),
+                            triage_engine::jobs::is_retryable_error_code(err.code),
                             Utc::now(),
                         )
-                        .await;
-                    if matches!(failed_row, Ok(Some(ref r)) if r.status == DurableJobStatus::DeadLetter)
-                    {
-                        let _ = workflow_service
-                            .escalate_dead_letter_job(
-                                claimed.job_id,
-                                claimed.job_kind.as_str(),
-                                err.code.as_str(),
-                                Utc::now(),
-                            )
-                            .await;
+                        .await?;
+                    if failed_row.is_some_and(|r| r.status == DurableJobStatus::DeadLetter) {
+                        workflow_service.redrive_dead_letters().await?;
                     }
                     if cli.once {
                         return Err(err);
@@ -490,7 +460,22 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             }
         }
         if include_visual_workflows {
-            match run_auto_triage_tick(&auto_triage_deps, Utc::now()).await {
+            let now = Utc::now();
+            match kanban_service
+                .oldest_unfinished_auto_triage_card_age_secs(now)
+                .await
+            {
+                Ok(Some(age)) => tracing::info!(
+                    oldest_unfinished_auto_triage_card_age_secs = age,
+                    "auto-triage backlog age"
+                ),
+                Ok(None) => tracing::info!(
+                    oldest_unfinished_auto_triage_card_age_secs = "null",
+                    "auto-triage backlog empty"
+                ),
+                Err(err) => tracing::warn!(code = err.code.as_str(), "auto-triage age unavailable"),
+            }
+            match run_auto_triage_tick_for_worker(&auto_triage_deps, &worker_id, now).await {
                 Ok(Some(outcome)) => {
                     tracing::info!(
                         card_id = %outcome.card.card_id,

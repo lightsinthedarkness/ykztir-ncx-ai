@@ -73,6 +73,49 @@ impl TraceSampler {
         scaled < self.pass_sample_rate_bps
     }
 
+    pub async fn due_retries(
+        &self,
+        repo: &triage_engine::SqlxHermesRepository,
+        source: &dyn crate::source::TraceSource,
+        worker: &str,
+        limit: usize,
+    ) -> Result<Vec<(SampledTrace, i32)>, TriageError> {
+        let due = repo
+            .claim_due_null_retry_sessions(
+                &self.evaluator_version,
+                worker,
+                triage_engine::HERMES_JOB_LEASE_SECS,
+                Utc::now(),
+                limit as i64,
+            )
+            .await?;
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = due.iter().map(|item| item.session_id).collect();
+        let mut candidates: std::collections::HashMap<_, _> = source
+            .fetch_candidates_by_ids(&ids)
+            .await?
+            .into_iter()
+            .map(|c| (c.session_id, c))
+            .collect();
+        let mut retries = Vec::with_capacity(due.len());
+        for item in due {
+            if let Some(candidate) = candidates.remove(&item.session_id) {
+                retries.push((
+                    SampledTrace {
+                        candidate,
+                        bucket: item.bucket,
+                    },
+                    item.prior_attempts,
+                ));
+            } else {
+                tracing::warn!(session_id = %item.session_id, source = source.kind(), "due retry trace unavailable");
+            }
+        }
+        Ok(retries)
+    }
+
     pub async fn select<R: HermesRepository + ?Sized>(
         &self,
         candidates: Vec<TraceCandidate>,

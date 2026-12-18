@@ -1,7 +1,10 @@
 //! In-memory Workflow repository for offline unit & API tests (`F15`).
 
+use super::{conflict, Approval, WorkflowWriteFence};
+use crate::jobs::{DurableJobRepository, InMemoryDurableJobRepository};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -10,12 +13,14 @@ use crate::error::{TriageError, TriageErrorCode};
 use crate::kanban::WorkflowResumeDecision;
 use crate::workflows::{
     clamp_workflow_limit, UpdateRunState, UpdateWorkflowRow, WorkflowFilter, WorkflowNodeKind,
-    WorkflowNodeRunRecord, WorkflowPage, WorkflowRecord, WorkflowRepository, WorkflowRunFilter,
-    WorkflowRunPage, WorkflowRunRecord, WorkflowRunStatus,
+    WorkflowNodeRunRecord, WorkflowNodeStatus, WorkflowPage, WorkflowRecord, WorkflowRepository,
+    WorkflowRunFilter, WorkflowRunPage, WorkflowRunRecord, WorkflowRunStatus,
 };
 
 #[derive(Debug, Default)]
 struct Store {
+    decisions: std::collections::HashMap<(Uuid, String), (String, WorkflowResumeDecision)>,
+    bindings: std::collections::HashMap<Uuid, (Uuid, String)>,
     workflows: Vec<WorkflowRecord>,
     runs: Vec<WorkflowRunRecord>,
     node_runs: Vec<WorkflowNodeRunRecord>,
@@ -24,6 +29,7 @@ struct Store {
 #[derive(Debug, Default)]
 pub struct InMemoryWorkflowRepository {
     store: Mutex<Store>,
+    jobs: Arc<InMemoryDurableJobRepository>,
 }
 
 impl InMemoryWorkflowRepository {
@@ -32,8 +38,117 @@ impl InMemoryWorkflowRepository {
     }
 }
 
+impl Store {
+    fn owns(&self, id: Uuid, f: &WorkflowWriteFence) -> bool {
+        self.runs.iter().any(|r| {
+            r.run_id == id
+                && r.status == WorkflowRunStatus::Running
+                && match f.expected_continuation_id {
+                    None => {
+                        r.durable_job_id == Some(f.job_id)
+                            && !self.decisions.keys().any(|(rid, _)| *rid == id)
+                    }
+                    Some(c) => self.bindings.get(&id).is_some_and(|(active, node)| {
+                        *active == c && Some(node) == f.gate_node_id.as_ref()
+                    }),
+                }
+        })
+    }
+}
 #[async_trait]
 impl WorkflowRepository for InMemoryWorkflowRepository {
+    fn jobs(&self) -> Arc<dyn DurableJobRepository> {
+        self.jobs.clone()
+    }
+    async fn find_trigger_run(&self, id: Uuid) -> Result<Option<WorkflowRunRecord>, TriageError> {
+        Ok(self
+            .store
+            .lock()
+            .await
+            .runs
+            .iter()
+            .find(|r| r.durable_job_id == Some(id))
+            .cloned())
+    }
+    async fn owns_run(&self, id: Uuid, f: &WorkflowWriteFence) -> Result<bool, TriageError> {
+        Ok(self.store.lock().await.owns(id, f))
+    }
+    async fn commit_approval(
+        &self,
+        a: Approval,
+        board: &crate::kanban::KanbanService,
+        audit: &dyn crate::audit::AuditSink,
+    ) -> Result<(), TriageError> {
+        let mut store = self.store.lock().await;
+        let id = a.input.run_id;
+        let key = (id, a.node.clone());
+        if let Some((k, d)) = store.decisions.get(&key) {
+            return if k == &a.key && *d == a.input.decision {
+                Ok(())
+            } else {
+                Err(conflict())
+            };
+        }
+        let run = store
+            .runs
+            .iter_mut()
+            .find(|r| r.run_id == id)
+            .ok_or_else(conflict)?;
+        if a.replay_only
+            || run.status != WorkflowRunStatus::WaitingApproval
+            || run.paused_node_id.as_ref() != Some(&a.node)
+        {
+            return Err(conflict());
+        }
+        if let Some(card) = board
+            .repository()
+            .find_by_workflow_node(id, &a.node)
+            .await?
+        {
+            board
+                .repository()
+                .move_column(
+                    card.card_id,
+                    a.target,
+                    None,
+                    a.input.review_note,
+                    a.input.now,
+                )
+                .await?;
+        }
+        audit.append(a.event).await?;
+        if let Some(job) = a.job {
+            self.jobs.enqueue(job).await?;
+        }
+        run.paused_node_id = None;
+        run.updated_at = a.input.now;
+        if let Some(c) = a.continuation {
+            run.status = WorkflowRunStatus::Running;
+            store.bindings.insert(id, (c, a.node));
+        } else {
+            run.status = WorkflowRunStatus::Rejected;
+            run.error_code = Some("REJECTED_BY_ADMIN".into());
+            run.finished_at = Some(a.input.now);
+            run.summary = format!("Ditolak pada node '{}'", a.node);
+        }
+        store.decisions.insert(key, (a.key, a.input.decision));
+        for n in a.checkpoints {
+            if n.status == WorkflowNodeStatus::Skipped
+                && store.node_runs.iter().any(|old| {
+                    old.run_id == id
+                        && old.node_id == n.node_id
+                        && old.status != WorkflowNodeStatus::Pending
+                })
+            {
+                continue;
+            }
+            store
+                .node_runs
+                .retain(|old| old.run_id != id || old.node_id != n.node_id);
+            store.node_runs.push(n);
+        }
+        Ok(())
+    }
     async fn create_workflow(&self, record: WorkflowRecord) -> Result<WorkflowRecord, TriageError> {
         let mut guard = self.store.lock().await;
         guard.workflows.push(record.clone());
@@ -163,11 +278,17 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
         Ok(Some(wf.clone()))
     }
 
-    async fn create_run(
+    async fn create_run_fenced(
         &self,
         record: WorkflowRunRecord,
+        _fence: Option<&WorkflowWriteFence>,
     ) -> Result<WorkflowRunRecord, TriageError> {
         let mut guard = self.store.lock().await;
+        if let Some(id) = record.durable_job_id {
+            if let Some(run) = guard.runs.iter().find(|r| r.durable_job_id == Some(id)) {
+                return Ok(run.clone());
+            }
+        }
         guard.runs.push(record.clone());
         Ok(record)
     }
@@ -212,8 +333,18 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
         })
     }
 
-    async fn update_run(&self, patch: UpdateRunState) -> Result<WorkflowRunRecord, TriageError> {
+    async fn update_run(
+        &self,
+        patch: UpdateRunState,
+        fence: Option<&WorkflowWriteFence>,
+    ) -> Result<WorkflowRunRecord, TriageError> {
         let mut guard = self.store.lock().await;
+        if fence.is_some_and(|f| !guard.owns(patch.run_id, f)) {
+            return Err(conflict().with_details(serde_json::json!({"superseded":true})));
+        }
+        if patch.status != WorkflowRunStatus::Running {
+            guard.bindings.remove(&patch.run_id);
+        }
         let Some(run) = guard.runs.iter_mut().find(|r| r.run_id == patch.run_id) else {
             return Err(TriageError::new(
                 TriageErrorCode::WorkflowRunNotFound,
@@ -288,8 +419,12 @@ impl WorkflowRepository for InMemoryWorkflowRepository {
     async fn upsert_node_run(
         &self,
         record: WorkflowNodeRunRecord,
+        fence: Option<&WorkflowWriteFence>,
     ) -> Result<WorkflowNodeRunRecord, TriageError> {
         let mut guard = self.store.lock().await;
+        if fence.is_some_and(|f| !guard.owns(record.run_id, f)) {
+            return Err(conflict().with_details(serde_json::json!({"superseded":true})));
+        }
         if let Some(existing) = guard
             .node_runs
             .iter_mut()

@@ -64,7 +64,7 @@ fn build_app(
     axum::Router,
     Arc<InMemoryAuditStore>,
     Arc<InMemoryKanbanRepository>,
-    Arc<InMemoryWorkflowRepository>,
+    Arc<triage_engine::WorkflowService>,
     String,
     String,
 ) {
@@ -123,11 +123,12 @@ fn build_app(
     let (admin_tok, _) = jwt
         .issue_access_token(&admin, Uuid::new_v4(), Utc::now())
         .expect("admin jwt");
+    let (worker, _) = state.workflow_and_kanban_services();
     (
         router(state),
         audit_store,
         kanban,
-        workflows,
+        worker,
         office_tok,
         admin_tok,
     )
@@ -286,7 +287,7 @@ async fn full_workflow_pause_kanban_move_resume_and_audit_chain_e2e() {
     let model: Arc<dyn TriageModelClient> = Arc::new(StubModel {
         reply: "Ringkasan AI bersih tanpa password=secret123".to_string(),
     });
-    let (app, audit_store, _kanban, _wf, office_tok, admin_tok) = build_app(Some(model), vec![]);
+    let (app, audit_store, _kanban, worker, office_tok, admin_tok) = build_app(Some(model), vec![]);
 
     // 1. user_kantor receives 403 on both workflows and kanban endpoints
     for uri in ["/api/v1/admin/workflows", "/api/v1/admin/kanban/cards"] {
@@ -471,6 +472,25 @@ async fn full_workflow_pause_kanban_move_resume_and_audit_chain_e2e() {
         Some("Approved via Kanban board")
     );
 
+    let queued = worker
+        .jobs()
+        .claim_next(
+            "drain",
+            &[triage_engine::DurableJobKind::WorkflowRun],
+            60,
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.payload["mode"], "resume");
+    worker.execute_job(&queued, "drain").await.unwrap();
+    assert!(worker
+        .jobs()
+        .complete(queued.job_id, "drain", queued.attempts, Utc::now())
+        .await
+        .unwrap());
+
     // 8. Verify run is now Completed and downstream n_card created a `workflow_task` card
     let final_run_resp = app
         .clone()
@@ -518,7 +538,7 @@ async fn full_workflow_pause_kanban_move_resume_and_audit_chain_e2e() {
     );
 
     // 9. Double-resume returns 409 REVIEW_CONFLICT
-    let dup_resume = app
+    let missing = app
         .clone()
         .oneshot(
             Request::builder()
@@ -530,6 +550,28 @@ async fn full_workflow_pause_kanban_move_resume_and_audit_chain_e2e() {
                 .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(json!({ "decision": "approve" }).to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let invalid: ErrorEnvelope = json_body(missing).await;
+    assert_eq!(invalid.error.code, TriageErrorCode::InvalidArgument);
+    let dup_resume = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/v1/admin/workflow-runs/{}/resume",
+                    detail.run.run_id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "decision": "approve","expected_node_id":detail.run.paused_node_id })
+                        .to_string(),
+                ))
                 .expect("req"),
         )
         .await
@@ -810,7 +852,7 @@ async fn kanban_manual_crud_archive_and_reject_workflow_flow() {
                     .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({ "decision": "reject", "review_note": "Belum sesuai SOP" })
+                        json!({ "decision": "reject", "expected_node_id":detail.run.paused_node_id,"review_note": "Belum sesuai SOP" })
                             .to_string(),
                     ))
                     .expect("req"),

@@ -384,9 +384,14 @@ describe("api client hardening", () => {
     expect(getRunCalls[0]?.url).toBe("/api/v1/admin/workflow-runs/r1");
 
     const resumeCalls = stubFetch(jsonOk({ run: { run_id: "r1" }, node_runs: [] }));
-    await api.resumeWorkflowRun("r1", "approve", "ok");
+    await api.resumeWorkflowRun("r1", "approve", "g1", "ok", "key");
     expect(resumeCalls[0]?.url).toBe("/api/v1/admin/workflow-runs/r1/resume");
-    expect(resumeCalls[0]?.init.body).toContain("review_note");
+    expect(JSON.parse(String(resumeCalls[0]?.init.body))).toEqual({
+      decision: "approve",
+      expected_node_id: "g1",
+      review_note: "ok",
+      approval_idempotency_key: "key",
+    });
 
     const listCardsCalls = stubFetch(jsonOk({ items: [], next_cursor: null }));
     await api.listKanbanCards({

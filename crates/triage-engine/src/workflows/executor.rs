@@ -44,6 +44,7 @@ pub const MAX_WAVE_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
 pub struct DagExecutorDeps {
+    pub jobs: Arc<dyn crate::jobs::DurableJobRepository>,
     pub workflows: Arc<dyn WorkflowRepository>,
     pub automation: Arc<AutomationService>,
     pub kanban: Arc<KanbanService>,
@@ -54,6 +55,7 @@ pub struct DagExecutorDeps {
 
 #[derive(Clone)]
 pub struct RunExecutionContext {
+    pub fence: Option<super::WorkflowWriteFence>,
     pub actor_user_id: Option<Uuid>,
     pub request_id: Option<String>,
     pub now: DateTime<Utc>,
@@ -190,16 +192,9 @@ async fn execute_node_with_retries(
     let mut attempt = 0usize;
     loop {
         let res = execute_single_node(deps, run, node, active_incoming, outputs, ctx).await;
-        let retryable = matches!(
-            &res,
-            Err(err)
-                if matches!(
-                    err.code,
-                    TriageErrorCode::DependencyUnavailable
-                        | TriageErrorCode::ModelUnavailable
-                        | TriageErrorCode::TurnTimeout
-                )
-        );
+        let retryable = res
+            .as_ref()
+            .is_err_and(|e| crate::jobs::is_retryable_error_code(e.code));
         if !retryable || attempt >= max_retries {
             break res;
         }
@@ -250,6 +245,31 @@ pub async fn execute_run(
         outputs.insert(nr.node_id.clone(), nr.output_json.clone());
     }
 
+    // A crash may separate the gate checkpoint from the run status write.
+    if let Some(waiting) = existing_node_runs
+        .iter()
+        .find(|n| n.status == WorkflowNodeStatus::WaitingApproval)
+    {
+        let paused = deps
+            .workflows
+            .update_run(
+                UpdateRunState {
+                    run_id: run.run_id,
+                    status: WorkflowRunStatus::WaitingApproval,
+                    paused_node_id: Some(waiting.node_id.clone()),
+                    summary: "Menunggu persetujuan".into(),
+                    error_code: None,
+                    finished_at: None,
+                    now: Utc::now(),
+                },
+                ctx.fence.as_ref(),
+            )
+            .await?;
+        return Ok(WorkflowRunDetail {
+            run: paused,
+            node_runs: existing_node_runs,
+        });
+    }
     let run_arc = Arc::new(run);
     let ctx_arc = Arc::new(ctx);
 
@@ -281,10 +301,14 @@ pub async fn execute_run(
                         continue;
                     }
                     WorkflowNodeStatus::Failed => {
-                        if nodes_with_on_error.contains(node_id.as_str()) {
+                        if validated.graph.edges.iter().any(|e| {
+                            e.source == *node_id
+                                && e.condition_branch == EdgeBranch::OnError
+                                && statuses.get(&e.target) == Some(&WorkflowNodeStatus::Completed)
+                        }) {
                             handled_error_count += 1;
+                            continue;
                         }
-                        continue;
                     }
                     WorkflowNodeStatus::WaitingApproval => {
                         continue;
@@ -318,7 +342,9 @@ pub async fn execute_run(
                     started_at: Some(ctx_arc.now),
                     finished_at: Some(ctx_arc.now),
                 };
-                deps.workflows.upsert_node_run(skipped).await?;
+                deps.workflows
+                    .upsert_node_run(skipped, ctx_arc.fence.as_ref())
+                    .await?;
                 statuses.insert(node.id.clone(), WorkflowNodeStatus::Skipped);
                 skipped_count += 1;
                 continue;
@@ -341,17 +367,20 @@ pub async fn execute_run(
                 if let Some((idx, node, active_incoming)) = parallel_batch.into_iter().next() {
                     let step_started = Utc::now();
                     deps.workflows
-                        .upsert_node_run(WorkflowNodeRunRecord {
-                            node_run_id: Uuid::new_v4(),
-                            run_id: run_arc.run_id,
-                            node_id: node.id.clone(),
-                            node_kind: node.kind,
-                            status: WorkflowNodeStatus::Running,
-                            output_json: json!({}),
-                            error_code: None,
-                            started_at: Some(step_started),
-                            finished_at: None,
-                        })
+                        .upsert_node_run(
+                            WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::Running,
+                                output_json: json!({}),
+                                error_code: None,
+                                started_at: Some(step_started),
+                                finished_at: None,
+                            },
+                            ctx_arc.fence.as_ref(),
+                        )
                         .await?;
                     let res = execute_node_with_retries(
                         deps,
@@ -379,17 +408,20 @@ pub async fn execute_run(
                     };
                     let step_started = Utc::now();
                     deps.workflows
-                        .upsert_node_run(WorkflowNodeRunRecord {
-                            node_run_id: Uuid::new_v4(),
-                            run_id: run_arc.run_id,
-                            node_id: node.id.clone(),
-                            node_kind: node.kind,
-                            status: WorkflowNodeStatus::Running,
-                            output_json: json!({}),
-                            error_code: None,
-                            started_at: Some(step_started),
-                            finished_at: None,
-                        })
+                        .upsert_node_run(
+                            WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::Running,
+                                output_json: json!({}),
+                                error_code: None,
+                                started_at: Some(step_started),
+                                finished_at: None,
+                            },
+                            ctx_arc.fence.as_ref(),
+                        )
                         .await?;
                     let deps_cl = deps.clone();
                     let run_cl = Arc::clone(&run_arc);
@@ -427,17 +459,20 @@ pub async fn execute_run(
                     if let Some((idx, node, active_incoming)) = pending.next() {
                         let step_started = Utc::now();
                         deps.workflows
-                            .upsert_node_run(WorkflowNodeRunRecord {
-                                node_run_id: Uuid::new_v4(),
-                                run_id: run_arc.run_id,
-                                node_id: node.id.clone(),
-                                node_kind: node.kind,
-                                status: WorkflowNodeStatus::Running,
-                                output_json: json!({}),
-                                error_code: None,
-                                started_at: Some(step_started),
-                                finished_at: None,
-                            })
+                            .upsert_node_run(
+                                WorkflowNodeRunRecord {
+                                    node_run_id: Uuid::new_v4(),
+                                    run_id: run_arc.run_id,
+                                    node_id: node.id.clone(),
+                                    node_kind: node.kind,
+                                    status: WorkflowNodeStatus::Running,
+                                    output_json: json!({}),
+                                    error_code: None,
+                                    started_at: Some(step_started),
+                                    finished_at: None,
+                                },
+                                ctx_arc.fence.as_ref(),
+                            )
                             .await?;
                         let deps_cl = deps.clone();
                         let run_cl = Arc::clone(&run_arc);
@@ -465,7 +500,7 @@ pub async fn execute_run(
                 results.sort_by_key(|outcome| outcome.idx);
             }
 
-            let mut first_unhandled_error: Option<(String, String, String)> = None;
+            let mut first_unhandled_error: Option<(String, TriageErrorCode, String)> = None;
             for WaveNodeOutcome {
                 idx: _,
                 node,
@@ -480,17 +515,20 @@ pub async fn execute_run(
                             last_summary = s.to_string();
                         }
                         deps.workflows
-                            .upsert_node_run(WorkflowNodeRunRecord {
-                                node_run_id: Uuid::new_v4(),
-                                run_id: run_arc.run_id,
-                                node_id: node.id.clone(),
-                                node_kind: node.kind,
-                                status: WorkflowNodeStatus::Completed,
-                                output_json: output.clone(),
-                                error_code: None,
-                                started_at: Some(step_started),
-                                finished_at: Some(Utc::now()),
-                            })
+                            .upsert_node_run(
+                                WorkflowNodeRunRecord {
+                                    node_run_id: Uuid::new_v4(),
+                                    run_id: run_arc.run_id,
+                                    node_id: node.id.clone(),
+                                    node_kind: node.kind,
+                                    status: WorkflowNodeStatus::Completed,
+                                    output_json: output.clone(),
+                                    error_code: None,
+                                    started_at: Some(step_started),
+                                    finished_at: Some(Utc::now()),
+                                },
+                                ctx_arc.fence.as_ref(),
+                            )
                             .await?;
                         statuses.insert(node.id.clone(), WorkflowNodeStatus::Completed);
                         outputs.insert(node.id.clone(), output);
@@ -510,53 +548,45 @@ pub async fn execute_run(
                             "summary": err_summary,
                         }));
                         deps.workflows
-                            .upsert_node_run(WorkflowNodeRunRecord {
-                                node_run_id: Uuid::new_v4(),
-                                run_id: run_arc.run_id,
-                                node_id: node.id.clone(),
-                                node_kind: node.kind,
-                                status: WorkflowNodeStatus::Failed,
-                                output_json: err_output.clone(),
-                                error_code: Some(code_str.clone()),
-                                started_at: Some(step_started),
-                                finished_at: Some(Utc::now()),
-                            })
+                            .upsert_node_run(
+                                WorkflowNodeRunRecord {
+                                    node_run_id: Uuid::new_v4(),
+                                    run_id: run_arc.run_id,
+                                    node_id: node.id.clone(),
+                                    node_kind: node.kind,
+                                    status: WorkflowNodeStatus::Failed,
+                                    output_json: err_output.clone(),
+                                    error_code: Some(code_str.clone()),
+                                    started_at: Some(step_started),
+                                    finished_at: Some(Utc::now()),
+                                },
+                                ctx_arc.fence.as_ref(),
+                            )
                             .await?;
                         statuses.insert(node.id.clone(), WorkflowNodeStatus::Failed);
                         outputs.insert(node.id.clone(), err_output);
                         if nodes_with_on_error.contains(node.id.as_str()) {
                             handled_error_count += 1;
                             last_summary = err_summary;
-                        } else if first_unhandled_error.is_none() {
-                            first_unhandled_error = Some((node.id.clone(), code_str, safe_msg));
+                        } else if first_unhandled_error.is_none()
+                            || !crate::jobs::is_retryable_error_code(err.code)
+                        {
+                            first_unhandled_error = Some((node.id.clone(), err.code, safe_msg));
                         }
                     }
                 }
             }
 
-            if let Some((err_node_id, code_str, safe_msg)) = first_unhandled_error {
-                let summary: String =
-                    format!("Node '{err_node_id}' gagal ({code_str}): {safe_msg}")
-                        .chars()
-                        .take(MAX_RUN_SUMMARY_CHARS)
-                        .collect();
-                let updated_run = deps
-                    .workflows
-                    .update_run(UpdateRunState {
-                        run_id: run_arc.run_id,
-                        status: WorkflowRunStatus::Failed,
-                        paused_node_id: None,
-                        summary,
-                        error_code: Some(code_str),
-                        finished_at: Some(Utc::now()),
-                        now: Utc::now(),
-                    })
-                    .await?;
-                let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
-                return Ok(WorkflowRunDetail {
-                    run: updated_run,
-                    node_runs,
-                });
+            if let Some((err_node_id, code, safe_msg)) = first_unhandled_error {
+                return unhandled_failure(
+                    deps,
+                    run_arc.run_id,
+                    &ctx_arc,
+                    &err_node_id,
+                    code,
+                    safe_msg,
+                )
+                .await;
             }
         }
 
@@ -564,17 +594,20 @@ pub async fn execute_run(
         for (node, active_incoming) in approval_batch {
             let step_started = Utc::now();
             deps.workflows
-                .upsert_node_run(WorkflowNodeRunRecord {
-                    node_run_id: Uuid::new_v4(),
-                    run_id: run_arc.run_id,
-                    node_id: node.id.clone(),
-                    node_kind: node.kind,
-                    status: WorkflowNodeStatus::Running,
-                    output_json: json!({}),
-                    error_code: None,
-                    started_at: Some(step_started),
-                    finished_at: None,
-                })
+                .upsert_node_run(
+                    WorkflowNodeRunRecord {
+                        node_run_id: Uuid::new_v4(),
+                        run_id: run_arc.run_id,
+                        node_id: node.id.clone(),
+                        node_kind: node.kind,
+                        status: WorkflowNodeStatus::Running,
+                        output_json: json!({}),
+                        error_code: None,
+                        started_at: Some(step_started),
+                        finished_at: None,
+                    },
+                    ctx_arc.fence.as_ref(),
+                )
                 .await?;
             match execute_single_node(
                 deps,
@@ -593,17 +626,20 @@ pub async fn execute_run(
                         "summary": format!("Menunggu persetujuan admin: {title}"),
                     }));
                     deps.workflows
-                        .upsert_node_run(WorkflowNodeRunRecord {
-                            node_run_id: Uuid::new_v4(),
-                            run_id: run_arc.run_id,
-                            node_id: node.id.clone(),
-                            node_kind: node.kind,
-                            status: WorkflowNodeStatus::WaitingApproval,
-                            output_json: output,
-                            error_code: None,
-                            started_at: Some(step_started),
-                            finished_at: None,
-                        })
+                        .upsert_node_run(
+                            WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::WaitingApproval,
+                                output_json: output,
+                                error_code: None,
+                                started_at: Some(step_started),
+                                finished_at: None,
+                            },
+                            ctx_arc.fence.as_ref(),
+                        )
                         .await?;
                     let summary: String =
                         format!("Menunggu persetujuan pada node '{}': {title}", node.id)
@@ -612,15 +648,18 @@ pub async fn execute_run(
                             .collect();
                     let updated_run = deps
                         .workflows
-                        .update_run(UpdateRunState {
-                            run_id: run_arc.run_id,
-                            status: WorkflowRunStatus::WaitingApproval,
-                            paused_node_id: Some(node.id.clone()),
-                            summary,
-                            error_code: None,
-                            finished_at: None,
-                            now: Utc::now(),
-                        })
+                        .update_run(
+                            UpdateRunState {
+                                run_id: run_arc.run_id,
+                                status: WorkflowRunStatus::WaitingApproval,
+                                paused_node_id: Some(node.id.clone()),
+                                summary,
+                                error_code: None,
+                                finished_at: None,
+                                now: Utc::now(),
+                            },
+                            ctx_arc.fence.as_ref(),
+                        )
                         .await?;
                     let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
                     return Ok(WorkflowRunDetail {
@@ -634,17 +673,20 @@ pub async fn execute_run(
                         last_summary = s.to_string();
                     }
                     deps.workflows
-                        .upsert_node_run(WorkflowNodeRunRecord {
-                            node_run_id: Uuid::new_v4(),
-                            run_id: run_arc.run_id,
-                            node_id: node.id.clone(),
-                            node_kind: node.kind,
-                            status: WorkflowNodeStatus::Completed,
-                            output_json: output.clone(),
-                            error_code: None,
-                            started_at: Some(step_started),
-                            finished_at: Some(Utc::now()),
-                        })
+                        .upsert_node_run(
+                            WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::Completed,
+                                output_json: output.clone(),
+                                error_code: None,
+                                started_at: Some(step_started),
+                                finished_at: Some(Utc::now()),
+                            },
+                            ctx_arc.fence.as_ref(),
+                        )
                         .await?;
                     statuses.insert(node.id.clone(), WorkflowNodeStatus::Completed);
                     outputs.insert(node.id.clone(), output);
@@ -660,17 +702,20 @@ pub async fn execute_run(
                         "summary": err_summary,
                     }));
                     deps.workflows
-                        .upsert_node_run(WorkflowNodeRunRecord {
-                            node_run_id: Uuid::new_v4(),
-                            run_id: run_arc.run_id,
-                            node_id: node.id.clone(),
-                            node_kind: node.kind,
-                            status: WorkflowNodeStatus::Failed,
-                            output_json: err_output.clone(),
-                            error_code: Some(code_str.clone()),
-                            started_at: Some(step_started),
-                            finished_at: Some(Utc::now()),
-                        })
+                        .upsert_node_run(
+                            WorkflowNodeRunRecord {
+                                node_run_id: Uuid::new_v4(),
+                                run_id: run_arc.run_id,
+                                node_id: node.id.clone(),
+                                node_kind: node.kind,
+                                status: WorkflowNodeStatus::Failed,
+                                output_json: err_output.clone(),
+                                error_code: Some(code_str.clone()),
+                                started_at: Some(step_started),
+                                finished_at: Some(Utc::now()),
+                            },
+                            ctx_arc.fence.as_ref(),
+                        )
                         .await?;
                     statuses.insert(node.id.clone(), WorkflowNodeStatus::Failed);
                     outputs.insert(node.id.clone(), err_output);
@@ -678,25 +723,15 @@ pub async fn execute_run(
                         handled_error_count += 1;
                         last_summary = err_summary;
                     } else {
-                        let summary: String =
-                            err_summary.chars().take(MAX_RUN_SUMMARY_CHARS).collect();
-                        let updated_run = deps
-                            .workflows
-                            .update_run(UpdateRunState {
-                                run_id: run_arc.run_id,
-                                status: WorkflowRunStatus::Failed,
-                                paused_node_id: None,
-                                summary,
-                                error_code: Some(code_str),
-                                finished_at: Some(Utc::now()),
-                                now: Utc::now(),
-                            })
-                            .await?;
-                        let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
-                        return Ok(WorkflowRunDetail {
-                            run: updated_run,
-                            node_runs,
-                        });
+                        return unhandled_failure(
+                            deps,
+                            run_arc.run_id,
+                            &ctx_arc,
+                            &node.id,
+                            err.code,
+                            safe_msg,
+                        )
+                        .await;
                     }
                 }
             }
@@ -721,17 +756,65 @@ pub async fn execute_run(
         .collect();
     let updated_run = deps
         .workflows
-        .update_run(UpdateRunState {
-            run_id: run_arc.run_id,
-            status: WorkflowRunStatus::Completed,
-            paused_node_id: None,
-            summary,
-            error_code: None,
-            finished_at: Some(Utc::now()),
-            now: Utc::now(),
-        })
+        .update_run(
+            UpdateRunState {
+                run_id: run_arc.run_id,
+                status: WorkflowRunStatus::Completed,
+                paused_node_id: None,
+                summary,
+                error_code: None,
+                finished_at: Some(Utc::now()),
+                now: Utc::now(),
+            },
+            ctx_arc.fence.as_ref(),
+        )
         .await?;
     let node_runs = deps.workflows.list_node_runs(run_arc.run_id).await?;
+    Ok(WorkflowRunDetail {
+        run: updated_run,
+        node_runs,
+    })
+}
+
+// Durable failures must reach fail(), even while the run stays running for a retry.
+// The synchronous admin API still returns the terminal detail.
+async fn unhandled_failure(
+    deps: &DagExecutorDeps,
+    run_id: Uuid,
+    ctx: &RunExecutionContext,
+    err_node_id: &str,
+    code: TriageErrorCode,
+    safe_msg: String,
+) -> Result<WorkflowRunDetail, TriageError> {
+    let code_str = code.as_str().to_string();
+    let summary: String = format!("Node '{err_node_id}' gagal ({code_str}): {safe_msg}")
+        .chars()
+        .take(MAX_RUN_SUMMARY_CHARS)
+        .collect();
+    if ctx.fence.as_ref().is_some_and(|f| {
+        f.expected_attempt < f.max_attempts && crate::jobs::is_retryable_error_code(code)
+    }) {
+        return Err(TriageError::new(code, safe_msg));
+    }
+    let updated_run = deps
+        .workflows
+        .update_run(
+            UpdateRunState {
+                run_id,
+                status: WorkflowRunStatus::Failed,
+                paused_node_id: None,
+                summary,
+                error_code: Some(code_str),
+                finished_at: Some(Utc::now()),
+                now: Utc::now(),
+            },
+            ctx.fence.as_ref(),
+        )
+        .await?;
+    if ctx.fence.is_some() {
+        return Err(TriageError::new(code, safe_msg));
+    }
+    let node_runs = deps.workflows.list_node_runs(run_id).await?;
     Ok(WorkflowRunDetail {
         run: updated_run,
         node_runs,
@@ -751,6 +834,22 @@ async fn execute_single_node(
     outputs: &HashMap<String, serde_json::Value>,
     ctx: &RunExecutionContext,
 ) -> Result<NodeExecOutcome, TriageError> {
+    if let Some(f) = &ctx.fence {
+        if !deps
+            .jobs
+            .renew_lease(
+                f.job_id,
+                &f.worker_id,
+                f.expected_attempt,
+                crate::jobs::DEFAULT_JOB_LEASE_SECS,
+                Utc::now(),
+            )
+            .await?
+            || !deps.workflows.owns_run(run.run_id, f).await?
+        {
+            return Err(super::conflict());
+        }
+    }
     let automation_source = match run.trigger_source {
         WorkflowTriggerSource::ScheduledDaemon => TriggerSource::ScheduledDaemon,
         WorkflowTriggerSource::ManualAdmin | WorkflowTriggerSource::KanbanResume => {
@@ -1177,6 +1276,10 @@ async fn execute_single_node(
             }));
             let mut resp = client
                 .post(raw_url)
+                .header(
+                    "Idempotency-Key",
+                    format!("ncx-wf:{}:{}", run.run_id, node.id),
+                )
                 .json(&payload)
                 .send()
                 .await
@@ -1187,17 +1290,21 @@ async fn execute_single_node(
                     )
                 })?;
             let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(TriageError::new(
+                    if matches!(status, 408 | 429 | 500..=599) {
+                        TriageErrorCode::DependencyUnavailable
+                    } else {
+                        TriageErrorCode::InvalidArgument
+                    },
+                    format!("internal webhook returned HTTP {status} (http_status={status})"),
+                ));
+            }
             let body_bytes = read_bounded_body(&mut resp, WEBHOOK_MAX_RESPONSE_BYTES).await?;
             let body_preview: String = scrub_secrets(&String::from_utf8_lossy(&body_bytes))
                 .chars()
                 .take(500)
                 .collect();
-            if !(200..300).contains(&status) {
-                return Err(TriageError::new(
-                    TriageErrorCode::DependencyUnavailable,
-                    format!("internal webhook returned HTTP {status}"),
-                ));
-            }
             Ok(NodeExecOutcome::Completed(json!({
                 "http_status": status,
                 "response_preview": body_preview,
@@ -1652,6 +1759,7 @@ mod tests {
             .resume_run(ResumeWorkflowRunInput {
                 run_id: first.run.run_id,
                 expected_node_id: Some("g1".to_string()),
+                approval_idempotency_key: None,
                 decision: crate::kanban::WorkflowResumeDecision::Approve,
                 review_note: Some("OK 1".to_string()),
                 actor_user_id: admin_id,
@@ -1660,6 +1768,24 @@ mod tests {
             })
             .await
             .expect("resume g1");
+        assert_eq!(second.run.status, WorkflowRunStatus::Running);
+        let job = wf_svc
+            .jobs()
+            .claim_next(
+                "inline",
+                &[crate::jobs::DurableJobKind::WorkflowRun],
+                60,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let second = wf_svc.execute_job(&job, "inline").await.unwrap();
+        assert!(wf_svc
+            .jobs()
+            .complete(job.job_id, "inline", job.attempts, Utc::now())
+            .await
+            .unwrap());
         assert_eq!(second.run.status, WorkflowRunStatus::WaitingApproval);
         assert_eq!(second.run.paused_node_id.as_deref(), Some("g2"));
 
@@ -1667,6 +1793,7 @@ mod tests {
             .resume_run(ResumeWorkflowRunInput {
                 run_id: first.run.run_id,
                 expected_node_id: Some("g2".to_string()),
+                approval_idempotency_key: None,
                 decision: crate::kanban::WorkflowResumeDecision::Approve,
                 review_note: Some("OK 2".to_string()),
                 actor_user_id: admin_id,
@@ -1675,6 +1802,24 @@ mod tests {
             })
             .await
             .expect("resume g2");
+        assert_eq!(third.run.status, WorkflowRunStatus::Running);
+        let job = wf_svc
+            .jobs()
+            .claim_next(
+                "inline",
+                &[crate::jobs::DurableJobKind::WorkflowRun],
+                60,
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let third = wf_svc.execute_job(&job, "inline").await.unwrap();
+        assert!(wf_svc
+            .jobs()
+            .complete(job.job_id, "inline", job.attempts, Utc::now())
+            .await
+            .unwrap());
         assert_eq!(third.run.status, WorkflowRunStatus::Completed);
     }
 

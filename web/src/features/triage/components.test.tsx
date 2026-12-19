@@ -577,6 +577,106 @@ describe("MessageList", () => {
       (screen.getByRole("button", { name: "Bagaimana cara verifikasi Quote?" }) as HTMLButtonElement).disabled,
     ).toBe(true);
   });
+
+  it("triage_ui_renders_live_sse_phase_labels_and_clears_on_first_token_or_done", () => {
+    const hit = {
+      doc_id: "d-phase",
+      source_filename: "SOP-EBIS.docx",
+      segment: "EBIS" as const,
+      doc_version: 3,
+      section_heading: "Prosedur",
+      content_sha256: "b".repeat(64),
+      asset_ids: [],
+    };
+    const { rerender } = render(
+      <MessageList
+        messages={[message({ turn_index: 0, role: "user", content: "Cek error EBIS" })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={null}
+        turnStatus={{ phase: "retrieving_sop", label: "Mencari SOP", turn_index: 0 }}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Mencari SOP");
+
+    rerender(
+      <MessageList
+        messages={[message({ turn_index: 0, role: "user", content: "Cek error EBIS" })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={{ status: "matched", hits: [hit] }}
+        turnStatus={{ phase: "drafting_answer", label: "Menyusun jawaban", turn_index: 0 }}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Menyusun jawaban");
+
+    rerender(
+      <MessageList
+        messages={[message({ turn_index: 0, role: "user", content: "Cek error EBIS" })]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={{ status: "matched", hits: [hit] }}
+        turnStatus={{
+          phase: "verifying_grounding",
+          label: "Memverifikasi terhadap SOP",
+          turn_index: 0,
+        }}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Memverifikasi terhadap SOP");
+
+    // Once first token arrives (turnStatus cleared / tokens started), verifying label clears.
+    rerender(
+      <MessageList
+        messages={[
+          message({ turn_index: 0, role: "user", content: "Cek error EBIS" }),
+          message({
+            turn_index: 0,
+            role: "assistant",
+            content: "Langkah pertama berdasarkan SOP...",
+            persisted: false,
+          }),
+        ]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming
+        citations={{ status: "matched", hits: [hit] }}
+        turnStatus={null}
+      />,
+    );
+    expect(screen.getByRole("status").textContent).not.toContain("Memverifikasi terhadap SOP");
+    expect(screen.getByRole("status").textContent).toContain("Menulis jawaban...");
+
+    // When done (streaming=false), status indicator disappears completely.
+    rerender(
+      <MessageList
+        messages={[
+          message({ turn_index: 0, role: "user", content: "Cek error EBIS" }),
+          message({
+            turn_index: 0,
+            role: "assistant",
+            content: "Langkah pertama berdasarkan SOP...",
+            persisted: true,
+          }),
+        ]}
+        notices={[]}
+        failure={null}
+        partial={false}
+        streaming={false}
+        citations={{ status: "matched", hits: [hit] }}
+        turnStatus={null}
+      />,
+    );
+    expect(screen.queryByText("Memverifikasi terhadap SOP")).toBeNull();
+    expect(screen.queryByText("Mencari SOP")).toBeNull();
+  });
 });
 
 describe("SessionSidebar", () => {

@@ -9,6 +9,7 @@ import type {
   NoticeEvent,
   SlotsEvent,
   StageEvent,
+  StatusEvent,
   TokenEvent,
 } from "./types";
 
@@ -18,6 +19,7 @@ export interface SuggestionsEvent {
 
 export interface SseHandlers {
   onStage?: (event: StageEvent) => void;
+  onStatus?: (event: StatusEvent) => void;
   onSlots?: (event: SlotsEvent) => void;
   onToken?: (event: TokenEvent) => void;
   onCitations?: (event: CitationsEvent) => void;
@@ -136,6 +138,34 @@ export async function streamMessage(
 
 const MAX_SUGGESTIONS = 5;
 
+const VALID_TURN_PHASES: ReadonlySet<string> = new Set([
+  "retrieving_sop",
+  "drafting_answer",
+  "verifying_grounding",
+]);
+
+function parseStatusEvent(payload: unknown): StatusEvent | null {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return null;
+  }
+  const candidate = payload as { phase?: unknown; label?: unknown; turn_index?: unknown };
+  if (
+    typeof candidate.phase !== "string" ||
+    !VALID_TURN_PHASES.has(candidate.phase) ||
+    typeof candidate.label !== "string" ||
+    candidate.label.trim().length === 0 ||
+    typeof candidate.turn_index !== "number" ||
+    !Number.isInteger(candidate.turn_index)
+  ) {
+    return null;
+  }
+  return {
+    phase: candidate.phase as StatusEvent["phase"],
+    label: candidate.label,
+    turn_index: candidate.turn_index,
+  };
+}
+
 function parseSuggestionsEvent(payload: unknown): SuggestionsEvent | null {
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
     return null;
@@ -190,6 +220,13 @@ function dispatchEvent(rawEvent: string, handlers: SseHandlers): boolean {
     case "stage":
       handlers.onStage?.(payload as StageEvent);
       return false;
+    case "status": {
+      const parsed = parseStatusEvent(payload);
+      if (parsed !== null) {
+        handlers.onStatus?.(parsed);
+      }
+      return false;
+    }
     case "slots":
       handlers.onSlots?.(payload as SlotsEvent);
       return false;

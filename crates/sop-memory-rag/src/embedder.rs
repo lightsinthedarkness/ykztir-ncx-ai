@@ -360,6 +360,18 @@ pub trait DenseEmbedder: Send + Sync {
     fn dimension(&self) -> usize;
     fn max_length(&self) -> usize;
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError>;
+
+    /// Thread-safe per-call cache status (`P2-13` / SPEC-F5 `D1`): `Some(true)` on an embedder
+    /// cache hit, `Some(false)` on a miss, `None` when this embedder has no cache.
+    ///
+    /// The default delegates to [embed](Self::embed) and reports `None`, so every existing
+    /// embedder and test double keeps working unchanged.
+    async fn embed_with_cache_info(
+        &self,
+        texts: &[String],
+    ) -> Result<(Vec<Vec<f32>>, Option<bool>), SopMemoryError> {
+        Ok((self.embed(texts).await?, None))
+    }
 }
 
 #[async_trait::async_trait]
@@ -374,6 +386,13 @@ impl<E: DenseEmbedder + ?Sized> DenseEmbedder for Arc<E> {
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
         (**self).embed(texts).await
+    }
+
+    async fn embed_with_cache_info(
+        &self,
+        texts: &[String],
+    ) -> Result<(Vec<Vec<f32>>, Option<bool>), SopMemoryError> {
+        (**self).embed_with_cache_info(texts).await
     }
 }
 
@@ -621,8 +640,17 @@ impl<E: DenseEmbedder> DenseEmbedder for CachedDenseEmbedder<E> {
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+        Ok(self.embed_with_cache_info(texts).await?.0)
+    }
+
+    /// Single-query calls report the exact per-call cache status; multi-text ingestion
+    /// batches bypass the cache and report `None`.
+    async fn embed_with_cache_info(
+        &self,
+        texts: &[String],
+    ) -> Result<(Vec<Vec<f32>>, Option<bool>), SopMemoryError> {
         if texts.len() != 1 {
-            return self.inner.embed(texts).await;
+            return Ok((self.inner.embed(texts).await?, None));
         }
         let dim = self.inner.dimension();
         let max_len = self.inner.max_length();
@@ -649,7 +677,7 @@ impl<E: DenseEmbedder> DenseEmbedder for CachedDenseEmbedder<E> {
         if !computed {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(vec![(*vec).clone()])
+        Ok((vec![(*vec).clone()], Some(!computed)))
     }
 }
 

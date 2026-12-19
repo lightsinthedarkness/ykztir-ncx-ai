@@ -3,6 +3,9 @@
 //! Gated by `TRIAGE_TEST_DATABASE_URL` (Module #2 pattern): without the variable every test
 //! returns early with a skip message, so `cargo test --workspace` stays offline.
 
+#[path = "support/latest_analysis_parity.rs"]
+mod latest_analysis_parity;
+
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -3318,4 +3321,15 @@ mod t10_reconcile {
             rejected(output, "unsafe SQL");
         }
     }
+}
+
+#[tokio::test]
+async fn pg_latest_analysis_message_limit_1_matches_legacy_stored_analysis_parity() {
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let user_id = seeded_user(&database).await;
+    let repo = SqlxSessionRepository::new(database.pool().clone());
+    latest_analysis_parity::assert_latest_analysis_parity(&repo, user_id).await;
 }

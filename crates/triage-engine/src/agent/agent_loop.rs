@@ -25,7 +25,7 @@ use super::compaction::{
 };
 use super::parser::{ParseOutcome, ToolCall, ToolCallParser, ToolParseError};
 use super::provider::{
-    ChatMessage, CompletionRequest, OpenAiToolDef, TokenUsage, TriageModelClient,
+    ChatMessage, CompletionRequest, OpenAiToolDef, ProviderTimings, TokenUsage, TriageModelClient,
 };
 use super::receipts::{canonical_json, ReceiptChain, ReceiptInput};
 use super::stream_scrubber::SecretStreamScrubber;
@@ -444,6 +444,7 @@ struct StreamedOutcome {
     usage: Option<TokenUsage>,
     provider_id: String,
     ttft_ms: Option<u64>,
+    provider_timings: Option<ProviderTimings>,
     parsed: Result<ParseOutcome, ToolParseError>,
 }
 
@@ -458,6 +459,7 @@ async fn streamed_reply(
     let started_ms = clock.now_ms();
     let has_tools = !request.tools.is_empty();
     let mut stream = model.complete_stream(request).await?;
+    let synthetic_non_streaming = stream.is_synthetic_non_streaming();
     let provider_id = stream.provider_id().to_string();
     let mut accumulated = String::new();
     let mut think_stripper = ThinkStripper::new();
@@ -468,10 +470,18 @@ async fn streamed_reply(
         ttft_ms: None,
     };
     let mut forwarder = TokenForwarder::new(&mut ttft_sink);
+    // Audit A1 (`P2-13`): TTFT is measured at the first non-empty visible delta straight off the
+    // provider/ThinkStripper boundary — BEFORE any tool-call holdback — so `llm_ttft_ms` stays
+    // consistent whether or not tools are enabled, and remains distinct from
+    // `first_visible_text_ms` (which is measured only when text actually reaches SSE).
+    let mut first_visible_ms: Option<u64> = None;
     while let Some(chunk) = stream.next_chunk().await {
         let delta = chunk?;
         let visible = think_stripper.push(&delta)?;
         if !visible.is_empty() {
+            if first_visible_ms.is_none() {
+                first_visible_ms = Some(clock.now_ms().saturating_sub(started_ms));
+            }
             accumulated.push_str(&visible);
             if !has_tools {
                 forwarder.observe(&visible).await;
@@ -480,12 +490,16 @@ async fn streamed_reply(
     }
     let tail_visible = think_stripper.finish()?;
     if !tail_visible.is_empty() {
+        if first_visible_ms.is_none() {
+            first_visible_ms = Some(clock.now_ms().saturating_sub(started_ms));
+        }
         accumulated.push_str(&tail_visible);
         if !has_tools {
             forwarder.observe(&tail_visible).await;
         }
     }
     let usage = stream.reported_usage();
+    let provider_timings = stream.reported_timings();
     let mut tool_call_tokens: usize = 0;
     let (reply, parsed) = if let Some(raw_tool_calls) = stream.take_tool_calls() {
         let scrubbed_tc = scrub_secrets(&raw_tool_calls);
@@ -518,12 +532,18 @@ async fn streamed_reply(
             .saturating_add(tool_call_tokens);
         u32::try_from(fallback).unwrap_or(u32::MAX)
     });
+    let ttft_ms = if synthetic_non_streaming {
+        None
+    } else {
+        first_visible_ms.or(ttft_sink.ttft_ms)
+    };
     Ok(StreamedOutcome {
         reply,
         estimated_tokens,
         usage,
         provider_id,
-        ttft_ms: ttft_sink.ttft_ms,
+        ttft_ms,
+        provider_timings,
         parsed,
     })
 }
@@ -539,6 +559,8 @@ pub struct LoopOutcome {
     pub provider_id: String,
     pub usage: Option<TokenUsage>,
     pub ttft_ms: Option<u64>,
+    /// Optional llama-server `timings` block for the last model step (`P2-13` / `SPEC-F5` `D1`).
+    pub provider_timings: Option<ProviderTimings>,
 }
 
 /// Escapes angle brackets that could terminate a data frame early, while preserving plain
@@ -1530,6 +1552,7 @@ Also note honestly that no specific active SOP excerpt matched this card directl
         let mut repeat_count: u8 = 0;
         let mut last_usage: Option<TokenUsage> = None;
         let mut first_ttft_ms: Option<u64> = None;
+        let mut last_provider_timings: Option<ProviderTimings> = None;
 
         let framed_user = self.frame_turn_input(input);
         self.push_turn(
@@ -1592,6 +1615,9 @@ Also note honestly that no specific active SOP excerpt matched this card directl
                     if first_ttft_ms.is_none() {
                         first_ttft_ms = streamed.ttft_ms;
                     }
+                    if streamed.provider_timings.is_some() {
+                        last_provider_timings = streamed.provider_timings;
+                    }
                     (
                         streamed.reply,
                         streamed.estimated_tokens,
@@ -1603,6 +1629,9 @@ Also note honestly that no specific active SOP excerpt matched this card directl
                     let response = self.model.complete(request).await?;
                     if let Some(usage) = response.usage {
                         last_usage = Some(usage);
+                    }
+                    if response.timings.is_some() {
+                        last_provider_timings = response.timings;
                     }
                     let stripped = strip_think_blocks(&response.content)?;
                     if stripped.trim().is_empty() {
@@ -1680,6 +1709,7 @@ Also note honestly that no specific active SOP excerpt matched this card directl
                         provider_id,
                         usage: last_usage,
                         ttft_ms: first_ttft_ms,
+                        provider_timings: last_provider_timings,
                     });
                 }
                 ParseOutcome::ToolCall(parsed) => {

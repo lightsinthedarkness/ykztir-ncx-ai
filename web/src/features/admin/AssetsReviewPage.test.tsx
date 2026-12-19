@@ -307,4 +307,30 @@ describe("AssetsReviewPage", () => {
     expect(placeholder).not.toBeNull();
     expect(placeholder?.textContent).toBe("Memuat gambar...");
   });
+
+  it("renders_exact_status_notice_for_both_indexed_and_unindexed_approvals", async () => {
+    const review = vi.spyOn(api, "reviewAsset");
+    review.mockResolvedValueOnce({
+      asset_id: "asset-1",
+      review_status: "approved",
+      reviewed_at: null,
+      caption_indexed: true,
+    });
+    const indexed = render(<AssetsReviewPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Setujui asset-1" }));
+    expect((await screen.findByRole("status")).textContent).toBe("Aset asset-1 ditandai approved.");
+    indexed.unmount();
+
+    review.mockResolvedValueOnce({
+      asset_id: "asset-1",
+      review_status: "approved",
+      reviewed_at: null,
+      caption_indexed: false,
+    });
+    render(<AssetsReviewPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Setujui asset-1" }));
+    expect((await screen.findByRole("status")).textContent).toBe(
+      "Aset asset-1 disetujui. Caption tidak diindeks pada tinjauan ini.",
+    );
+  });
 });

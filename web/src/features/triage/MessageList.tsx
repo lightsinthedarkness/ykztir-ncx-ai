@@ -5,6 +5,7 @@ import type {
   CitationsEvent,
   FeedbackDto,
   MessageDto,
+  StatusEvent,
   SubmitFeedbackRequest,
   VerdictKind,
 } from "../../lib/api/types";
@@ -129,6 +130,8 @@ interface MessageListProps {
   streaming: boolean;
   hasStreamedTokens?: boolean;
   citations: CitationsEvent | null;
+  /** Live `event: status` phase from the server (ephemeral progress label). */
+  turnStatus?: StatusEvent | null;
   suggestions?: string[];
   closed?: boolean;
   blocked?: boolean;
@@ -148,9 +151,16 @@ function hasActiveAssistantTokens(messages: MessageDto[]): boolean {
   );
 }
 
-function streamingStatusText(citations: CitationsEvent | null, hasTokens: boolean): string {
+function streamingStatusText(
+  citations: CitationsEvent | null,
+  hasTokens: boolean,
+  turnStatus: StatusEvent | null,
+): string {
   if (hasTokens) {
     return "Menulis jawaban...";
+  }
+  if (turnStatus !== null) {
+    return turnStatus.label;
   }
   if (citations !== null && citations.hits.length > 0) {
     return (
@@ -171,6 +181,7 @@ export function MessageList({
   streaming,
   hasStreamedTokens,
   citations,
+  turnStatus = null,
   suggestions = [],
   closed = false,
   blocked = false,
@@ -281,7 +292,7 @@ export function MessageList({
                   : "Pencarian SOP"}
             </span>
             <span className={styles.streamingText}>
-              {streamingStatusText(citations, tokensStarted)}
+              {streamingStatusText(citations, tokensStarted, turnStatus)}
             </span>
           </div>
           <span className={styles.streamingTrack} aria-hidden="true">

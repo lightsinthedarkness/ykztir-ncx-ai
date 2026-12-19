@@ -375,3 +375,71 @@ test("fails_case_when_forbidden_citation_appears_on_must_have_zero_citations_tur
     }
   }
 });
+
+test("holdout_live_assertion_failure_reports_deterministic_failure_without_redundant_metric_validation_error", async (t) => {
+  const { runner, gate, report } = await fixture(t);
+  assert.equal(await runner.main([...holdout, "--mock"], quiet), 0);
+  const data = json(report);
+  const failing = structuredClone(data);
+  failing.cases[0].pass = false;
+  failing.cases[0].failures = ["turns[0] must-contain gagal: keystore"];
+  const verdict = gate.evaluate(failing, { suite: "holdout" });
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.exitCode, 1);
+  assert.deepEqual(verdict.failures.map((f) => f.metric), ["deterministic_assertions_failed"]);
+  const empty = structuredClone(failing);
+  empty.cases[0].failures = [];
+  assert.deepEqual(
+    gate.evaluate(empty, { suite: "holdout" }).failures.map((f) => f.metric),
+    ["deterministic_assertions_failed"],
+  );
+  const notArray = structuredClone(failing);
+  notArray.cases[0].failures = "turns[0] must-contain gagal: keystore";
+  assert.ok(gate.evaluate(notArray, { suite: "holdout" }).failures
+    .some((f) => f.metric === "metric_validation_failed"));
+  // F5-FINAL-L1: contradictory `pass: true` with non-empty failures must fail closed, while a
+  // genuine `pass: false` failure still reports only deterministic_assertions_failed.
+  const contradictory = structuredClone(data);
+  contradictory.cases[0].pass = true;
+  contradictory.cases[0].failures = ["turns[0] must-contain gagal: keystore"];
+  const contradictionVerdict = gate.evaluate(contradictory, { suite: "holdout" });
+  assert.equal(contradictionVerdict.ok, false);
+  assert.equal(contradictionVerdict.exitCode, 1);
+  assert.ok(contradictionVerdict.failures.some((f) => f.metric === "metric_validation_failed"));
+  assert.equal(verdict.failures.some((f) => f.metric === "metric_validation_failed"), false);
+  writeFileSync(report, JSON.stringify(failing));
+  const out = [];
+  assert.equal(gate.main(holdout, { out: (line) => out.push(line), err: (line) => out.push(line) }), 1);
+  const printed = out.join("\n");
+  assert.match(printed, /FAIL deterministic_assertions_failed:/);
+  assert.doesNotMatch(printed, /metric_validation_failed/);
+});
+
+test("dedup_treats_empty_or_whitespace_chunk_id_as_absent_and_falls_back_to_heading", () => {
+  const first = { doc_id: "d", source_filename: "a.md", doc_version: 2, section_heading: "First step" };
+  const second = { ...first, section_heading: "Second step" };
+  const expected = [
+    { ...target, chunk_id: undefined, section_heading: "First step" },
+    { ...target, chunk_id: undefined, section_heading: "Second step" },
+  ];
+  for (const chunkId of ["", "   ", undefined]) {
+    const result = score(expected, obs({ ...first, chunk_id: chunkId }, { ...second, chunk_id: chunkId }));
+    assert.equal(result.duplicate_hits_in_top5, 0, "duplicate for chunk_id=" + JSON.stringify(chunkId));
+    assert.equal(result.chunk_recall_at_5, 1);
+    assert.equal(result.context_recall_citation_proxy, 1);
+  }
+  const repeated = score(expected, obs({ ...first, chunk_id: "" }, { ...first, chunk_id: "  " }));
+  assert.equal(repeated.duplicate_hits_in_top5, 1);
+  assert.equal(repeated.chunk_recall_at_5, 0.5);
+});
+
+test("evals_readme_has_unique_subsection_numbering", () => {
+  const readme = read(join(source, "README.md"));
+  const numbers = [...readme.matchAll(/^###\s+([0-9]+[a-z]?\.[0-9]+)\b/gm)].map((match) => match[1]);
+  assert.ok(numbers.length > 0);
+  assert.deepEqual(numbers.toSorted(), [...new Set(numbers)].toSorted(),
+    "duplicate subsection numbering: " + numbers.join(", "));
+  assert.equal(numbers.filter((number) => number === "3.1").length, 1);
+  assert.match(readme, /^### 3\.2 Holdout diagnostik F4\r?$/m);
+  assert.doesNotMatch(readme, /^### 3\.1 Holdout diagnostik F4\r?$/m);
+});

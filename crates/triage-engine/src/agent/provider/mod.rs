@@ -100,6 +100,45 @@ pub struct TokenUsage {
     pub total_tokens: u32,
 }
 
+/// Optional llama-server `timings` block (`P2-13` / SPEC-F5 `D1`).
+///
+/// Every field is `Option` because OpenAI-compatible backends that never report timings
+/// simply omit the block; parsing is tolerant and never fails a completion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderTimings {
+    /// Prompt-evaluation time in milliseconds (`timings.prompt_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_ms: Option<f64>,
+    /// Generation time in milliseconds (`timings.predicted_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_ms: Option<f64>,
+    /// Generation throughput in tokens/second (`timings.predicted_per_second`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_per_second: Option<f64>,
+    /// Prompt tokens served from the KV/prefix cache (`timings.cache_n`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_n: Option<u32>,
+    /// Prompt tokens actually evaluated (`timings.prompt_n`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_n: Option<u32>,
+    /// Tokens generated (`timings.predicted_n`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_n: Option<u32>,
+}
+
+impl ProviderTimings {
+    /// `cache_n / (cache_n + prompt_n)` when the backend reports both counts.
+    pub fn prompt_cache_hit_ratio(&self) -> Option<f64> {
+        let cache = self.cache_n?;
+        let prompt = self.prompt_n?;
+        let total = cache.saturating_add(prompt);
+        if total == 0 {
+            return None;
+        }
+        Some(f64::from(cache) / f64::from(total))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatRole {
@@ -209,6 +248,9 @@ pub struct CompletionResponse {
     pub estimated_tokens: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Optional llama-server `timings` block (`None` when the provider omits it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<ProviderTimings>,
     /// Hops that failed before this provider answered.
     pub fallbacks: Vec<ProviderFallback>,
 }
@@ -228,6 +270,7 @@ pub const STREAM_CHANNEL_CAPACITY: usize = 32;
 struct StreamSideState {
     usage: Option<TokenUsage>,
     tool_calls_json: Option<String>,
+    timings: Option<ProviderTimings>,
 }
 
 /// Out-of-band metadata populated by a streaming provider before closing its delta sender.
@@ -253,8 +296,18 @@ impl StreamSideChannel {
         }
     }
 
+    pub fn set_timings(&self, timings: ProviderTimings) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.timings = Some(timings);
+        }
+    }
+
     pub fn reported_usage(&self) -> Option<TokenUsage> {
         self.state.lock().ok().and_then(|guard| guard.usage)
+    }
+
+    pub fn reported_timings(&self) -> Option<ProviderTimings> {
+        self.state.lock().ok().and_then(|guard| guard.timings)
     }
 
     pub fn take_tool_calls(&self) -> Option<String> {
@@ -275,6 +328,9 @@ pub struct CompletionStream {
     provider_id: String,
     receiver: mpsc::Receiver<Result<String, TriageError>>,
     side: Arc<StreamSideChannel>,
+    /// True when the stream was synthesized from a non-streaming `complete()` fallback
+    /// (`SPEC-F5` `D1`: non-streaming fallbacks report `llm_ttft_ms = None` honestly).
+    synthetic_non_streaming: bool,
 }
 
 impl CompletionStream {
@@ -286,6 +342,7 @@ impl CompletionStream {
             provider_id: provider_id.into(),
             receiver,
             side: Arc::new(StreamSideChannel::new()),
+            synthetic_non_streaming: false,
         }
     }
 
@@ -311,6 +368,7 @@ impl CompletionStream {
             provider_id: provider_id.into(),
             receiver,
             side: Arc::clone(&side),
+            synthetic_non_streaming: false,
         };
         (sender, side, stream)
     }
@@ -320,12 +378,25 @@ impl CompletionStream {
         let (sender, stream) = Self::channel(provider_id);
         let _ = sender.try_send(Ok(content.into()));
         drop(sender);
-        stream
+        stream.with_synthetic_non_streaming(true)
     }
 
     pub fn with_provider_id(mut self, provider_id: impl Into<String>) -> Self {
         self.provider_id = provider_id.into();
         self
+    }
+
+    /// Flags a stream synthesized from a single non-streaming `complete()` response so callers
+    /// do not report full generation latency as `llm_ttft_ms`.
+    pub fn with_synthetic_non_streaming(mut self, synthetic: bool) -> Self {
+        self.synthetic_non_streaming = synthetic;
+        self
+    }
+
+    /// Returns true when the stream came from the non-streaming fallback rather than incremental
+    /// provider chunks.
+    pub fn is_synthetic_non_streaming(&self) -> bool {
+        self.synthetic_non_streaming
     }
 
     pub fn provider_id(&self) -> &str {
@@ -338,6 +409,11 @@ impl CompletionStream {
 
     pub fn take_tool_calls(&self) -> Option<String> {
         self.side.take_tool_calls()
+    }
+
+    /// Optional llama-server `timings` reported out-of-band before the stream closed.
+    pub fn reported_timings(&self) -> Option<ProviderTimings> {
+        self.side.reported_timings()
     }
 
     /// The next delta, or `None` once the provider closed the stream.
@@ -366,9 +442,12 @@ pub trait TriageModelClient: Send + Sync {
         if let Some(usage) = response.usage {
             side.set_usage(usage);
         }
+        if let Some(timings) = response.timings {
+            side.set_timings(timings);
+        }
         let _ = sender.try_send(Ok(response.content));
         drop(sender);
-        Ok(stream)
+        Ok(stream.with_synthetic_non_streaming(true))
     }
     async fn health(&self) -> Result<(), TriageError>;
 }

@@ -349,6 +349,15 @@ export interface SlotsEvent {
   missing: string[];
 }
 
+/** Fixed progress phase of one grounded turn (`event: status`, P2-13 / SPEC-F5 D2). */
+export type TurnPhase = "retrieving_sop" | "drafting_answer" | "verifying_grounding";
+
+export interface StatusEvent {
+  phase: TurnPhase;
+  label: string;
+  turn_index: number;
+}
+
 export interface TokenEvent {
   delta: string;
 }

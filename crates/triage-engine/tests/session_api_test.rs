@@ -316,11 +316,13 @@ impl SopRetriever for SpyRetriever {
             return Ok(SearchResponse {
                 status: MatchStatus::NoSopMatch,
                 hits: Vec::new(),
+                timings: Default::default(),
             });
         }
         Ok(SearchResponse {
             status: MatchStatus::Matched,
             hits: self.hits.clone(),
+            timings: Default::default(),
         })
     }
 

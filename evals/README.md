@@ -148,7 +148,7 @@ Exit code `check_thresholds.mjs` untuk rilis F5 (spec 5.4 — **tidak pernah** 0
 
 `--mock` menghasilkan `judge.present=false` dan selalu gagal pada gerbang rilis F5.
 
-### 3.1 Holdout diagnostik F4
+### 3.2 Holdout diagnostik F4
 
 [Manifest holdout](holdout_dataset/holdout_manifest.json) mengunci 120 [kasus sintetis](holdout_dataset/cases.yaml) dengan label **needs_human_domain_validation**. Setiap segmen EBIS, RETAIL, WIBS dan GENERAL memiliki 30 kasus yang terdiri dari 15 operasional, 5 konflik, 5 tanpa jawaban dan 5 percakapan panjang. [Katalog bukti](holdout_dataset/evidence_catalog.json) memetakan dokumen, versi, bagian dan chunk. Runner memvalidasi kasus dan katalog terhadap manifest sebelum evaluasi.
 

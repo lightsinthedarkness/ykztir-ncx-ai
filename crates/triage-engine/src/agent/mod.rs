@@ -40,9 +40,9 @@ pub use parser::{
 pub use provider::{
     optional_jev_hop, ChatMessage, ChatRole, CompletionRequest, CompletionResponse,
     CompletionStream, JevProvider, LocalModelClient, OpenAiCompatConfig, OpenAiFunctionDef,
-    OpenAiToolDef, ProviderChain, ProviderFallback, ResponseFormat, RigAdapter, StreamSideChannel,
-    TokenUsage, TriageModelClient, DEFAULT_MAX_TOKENS, PROVIDER_CHAIN, PROVIDER_JEV,
-    PROVIDER_LOCAL_OPENAI, PROVIDER_LOCAL_RIG, STREAM_CHANNEL_CAPACITY,
+    OpenAiToolDef, ProviderChain, ProviderFallback, ProviderTimings, ResponseFormat, RigAdapter,
+    StreamSideChannel, TokenUsage, TriageModelClient, DEFAULT_MAX_TOKENS, PROVIDER_CHAIN,
+    PROVIDER_JEV, PROVIDER_LOCAL_OPENAI, PROVIDER_LOCAL_RIG, STREAM_CHANNEL_CAPACITY,
 };
 pub use receipts::{ReceiptChain, ToolReceipt};
 pub use skills::{

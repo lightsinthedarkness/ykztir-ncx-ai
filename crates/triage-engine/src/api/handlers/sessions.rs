@@ -6,7 +6,6 @@
 //! event contract.
 
 use std::convert::Infallible;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -30,6 +29,13 @@ use crate::agent::agent_loop::{
 use crate::agent::compaction::{ConversationTurn, SessionDigest, TurnRole};
 use crate::agent::parser::ToolCallParser;
 use crate::api::handlers::request_id_from;
+use crate::api::handlers::sessions_analysis::{
+    parse_stored_analysis, select_turn_evidence, StoredAnalysis, TopicIdentity,
+};
+use crate::api::handlers::sessions_retrieval::{
+    build_followup_retrieval_query, build_retrieval_query, execute_turn_retrieval, RetrievalBranch,
+    TurnRetrievalOutcome, TurnRetrievalRequest,
+};
 use crate::api::models::{
     CloseSessionResponse, CreateSessionRequest, HandoverResponse, MessageDto, MessageQuery,
     MessageRequest, SessionCreatedResponse, SessionDetailQuery, SessionDetailResponse,
@@ -37,7 +43,7 @@ use crate::api::models::{
 };
 use crate::api::sse::{
     CitationHit, CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent, SseEvent,
-    StageEvent, SuggestionsEvent, TokenEvent, SSE_KEEPALIVE_SECS,
+    StageEvent, StatusEvent, SuggestionsEvent, TokenEvent, TurnPhase, SSE_KEEPALIVE_SECS,
 };
 use crate::api::state::{ApiState, InFlightTurnGuard};
 use crate::audit::{AuditEvent, AuditEventKind};
@@ -50,10 +56,9 @@ use crate::db::repositories::sessions::{
 };
 use crate::error::{TriageError, TriageErrorCode};
 use crate::mcp::{tool_specs, McpPrincipal, RegistryToolExecutor, ToolRegistry};
-use crate::retrieval::TurnQuery;
 use crate::state::{
-    Citation, Confirmation, ConfirmedAnalysis, RecordedGap, RouterRequest, StageSignal,
-    StateMachine, TriageSlots, TriageStage, VerdictKind,
+    Citation, Confirmation, ConfirmedAnalysis, RouterRequest, StageSignal, StateMachine,
+    TriageSlots, TriageStage, VerdictKind,
 };
 
 pub const MAX_CONTENT_BYTES: usize = 16 * 1024;
@@ -240,144 +245,6 @@ fn triage_state(session: &SessionRecord) -> Result<crate::state::TriageState, Tr
     })
 }
 
-/// Query retrieval ANALYZE: slot yang terkumpul pada turn sebelumnya
-/// (`component` lalu `symptom`) digabung dengan teks turn berjalan.
-///
-/// Tanpa ini, sesi 2-turn kehilangan gejala Turn 1: Turn 2 yang singkat
-/// ("lanjutkan analisis") menjadi query tunggal sehingga retrieval tidak lagi
-/// menemukan SOP yang relevan dan Recall@5 jatuh.
-fn strip_slot_boilerplate(raw: &str) -> String {
-    // Remove conversational slot-routing boilerplate (e.g. "di production general,",
-    // "di environment prod segment ebis") so generic slot words do not dilute in-domain
-    // retrieval or inflate BM25/dense scores on out-of-scope queries.
-    let mut out = raw.to_string();
-    for phrase in [
-        "di environment production",
-        "di environment prod",
-        "di environment prd",
-        "di environment consolidation",
-        "di environment conso",
-        "di environment cons",
-        "di environment sit/uat",
-        "di environment sit",
-        "di environment uat",
-        "di production general",
-        "di production ebis",
-        "di production retail",
-        "di production wibs",
-        "di prod general",
-        "di prod ebis",
-        "di prod retail",
-        "di prod wibs",
-        "di production",
-        "di prod",
-        "segment general",
-        "segmen general",
-        "segment ebis",
-        "segmen ebis",
-        "segment retail",
-        "segmen retail",
-        "segment wibs",
-        "segmen wibs",
-    ] {
-        let lower = out.to_ascii_lowercase();
-        if let Some(pos) = lower.find(phrase) {
-            let end = pos + phrase.len();
-            if out.is_char_boundary(pos) && out.is_char_boundary(end) {
-                let before_ok = pos == 0
-                    || !out[..pos]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric());
-                let after_ok = end == out.len()
-                    || !out[end..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric());
-                if before_ok && after_ok {
-                    let mut next = String::with_capacity(out.len());
-                    next.push_str(&out[..pos]);
-                    next.push(' ');
-                    next.push_str(&out[end..]);
-                    out = next;
-                }
-            }
-        }
-    }
-    let cleaned = out
-        .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if cleaned.chars().count() >= 6 {
-        cleaned
-    } else {
-        raw.trim().to_string()
-    }
-}
-
-/// Normalizes common Indonesian/NCX typing typos on token boundaries so BM25 & dense
-/// retrieval still match the intended SOP (e.g. `qoute` -> `quote`, `agrement` -> `agreement`).
-fn normalize_ncx_typos(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(|token| {
-            let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            let lower = trimmed.to_ascii_lowercase();
-            let replacement = match lower.as_str() {
-                "qoute" | "quoute" => Some("quote"),
-                "qoutes" => Some("quotes"),
-                "agrement" | "aggrement" => Some("agreement"),
-                "modif" => Some("modify"),
-                "instal" => Some("install"),
-                "changge" => Some("change"),
-                _ => None,
-            };
-            if let Some(fixed) = replacement {
-                token.replacen(trimmed, fixed, 1)
-            } else {
-                token.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> String {
-    const MAX_QUERY_CHARS: usize = 4_000;
-    let content = normalize_ncx_typos(&strip_slot_boilerplate(turn_content));
-    let mut parts: Vec<String> = Vec::new();
-    for value in [slots.component.as_deref(), slots.symptom.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        let value = normalize_ncx_typos(&strip_slot_boilerplate(value));
-        if !value.is_empty() && !content.contains(&value) && !parts.contains(&value) {
-            parts.push(value);
-        }
-    }
-    if !content.is_empty() {
-        parts.push(content);
-    }
-    let joined = parts.join("\n");
-    sop_core::scrub_secrets(&joined)
-        .chars()
-        .take(MAX_QUERY_CHARS)
-        .collect()
-}
-
-/// Builds a retrieval query for a substantive follow-up or topic switch inside an already
-/// active session (CONFIRM / VERDICT). Uses ONLY the latest user question (with typo
-/// normalization) so asking a new SOP topic in the same chat session is never drowned out
-/// by Turn 1's `slots.symptom`.
-fn build_followup_retrieval_query(turn_content: &str) -> String {
-    const MAX_QUERY_CHARS: usize = 4_000;
-    let cleaned = normalize_ncx_typos(&strip_slot_boilerplate(turn_content));
-    sop_core::scrub_secrets(&cleaned)
-        .chars()
-        .take(MAX_QUERY_CHARS)
-        .collect()
-}
-
 fn missing_prompt(state: &crate::state::TriageState) -> String {
     let mut recorded = Vec::new();
     if let Some(seg) = state.slots.segment {
@@ -460,117 +327,17 @@ fn verdict_reply(state: &crate::state::TriageState) -> String {
     }
 }
 
-struct StoredAnalysis {
-    citations: Vec<Citation>,
-    gap: Option<RecordedGap>,
-    status: String,
-    content: String,
-}
-
-fn segment_from_label(raw: &str) -> Option<SopSegment> {
-    match raw {
-        "EBIS" => Some(SopSegment::Ebis),
-        "RETAIL" => Some(SopSegment::Retail),
-        "WIBS" => Some(SopSegment::Wibs),
-        "GENERAL" => Some(SopSegment::General),
-        _ => None,
-    }
-}
-
-/// Rebuilds the analysis persisted on the last ANALYZE turn. Confirm and handover must not
+/// Rebuilds the analysis persisted on the last ANALYZE turn via a bounded per-session
+/// scan on the existing `(session_id, turn_index)` index. Confirm and handover must not
 /// call retrieval again: that would upsert the same SOP gap a second time.
 async fn stored_analysis(
     state: &ApiState,
     session_id: Uuid,
 ) -> Result<Option<StoredAnalysis>, TriageError> {
-    let messages = state.sessions.list_messages(session_id, None).await?;
-    for message in messages.iter().rev() {
-        if message.role != "assistant" {
-            continue;
-        }
-        let Some(value) = message.citations.as_ref() else {
-            continue;
-        };
-        let status = value
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("matched")
-            .to_string();
-        let mut citations = Vec::new();
-        if let Some(hits) = value.get("hits").and_then(serde_json::Value::as_array) {
-            for hit in hits {
-                let parsed: CitationHit = serde_json::from_value(hit.clone()).map_err(|_| {
-                    TriageError::new(
-                        TriageErrorCode::Internal,
-                        "stored citation payload is malformed",
-                    )
-                })?;
-                let segment = segment_from_label(&parsed.segment).ok_or_else(|| {
-                    TriageError::new(
-                        TriageErrorCode::Internal,
-                        "stored citation segment is unknown",
-                    )
-                })?;
-                let doc_version = NonZeroU32::new(parsed.doc_version).ok_or_else(|| {
-                    TriageError::new(
-                        TriageErrorCode::Internal,
-                        "stored citation version is invalid",
-                    )
-                })?;
-                citations.push(Citation {
-                    doc_id: parsed.doc_id,
-                    chunk_id: parsed.chunk_id,
-                    source_filename: parsed.source_filename,
-                    segment,
-                    doc_version,
-                    section_heading: parsed.section_heading,
-                    content_sha256: parsed.content_sha256,
-                    asset_ids: parsed.asset_ids,
-                });
-            }
-        }
-        let gap = value
-            .get("gap")
-            .and_then(serde_json::Value::as_object)
-            .and_then(|gap| {
-                let gap_id = gap
-                    .get("gap_id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|raw| Uuid::parse_str(raw).ok())?;
-                let segment = gap
-                    .get("segment")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(segment_from_label)?;
-                let occurrence_count = gap
-                    .get("occurrence_count")
-                    .and_then(serde_json::Value::as_i64)
-                    .and_then(|value| i32::try_from(value).ok())?;
-                Some(RecordedGap {
-                    gap_id,
-                    segment,
-                    occurrence_count,
-                })
-            });
-        if status == "error" || status == "stale_version" {
-            return Ok(Some(StoredAnalysis {
-                citations: Vec::new(),
-                gap: None,
-                status,
-                content: message.content.clone(),
-            }));
-        }
-        if citations.is_empty() && gap.is_none() {
-            // A VERDICT follow-up stores no new analysis; keep looking for the ANALYZE one.
-            continue;
-        }
-        return Ok(Some(StoredAnalysis {
-            citations,
-            gap,
-            status,
-            content: message.content.clone(),
-        }));
-    }
-    Ok(None)
+    let Some(message) = state.sessions.latest_analysis_message(session_id).await? else {
+        return Ok(None);
+    };
+    parse_stored_analysis(&message)
 }
 
 /// Longest persisted history replayed to the model; the compactor folds it further.
@@ -579,21 +346,65 @@ pub const MAX_HISTORY_TURNS: usize = 40;
 pub const SSE_EVENT_BUFFER: usize = 64;
 
 /// Writes events to one streaming response; a `None` sender drops them (JSON path).
-struct TurnEmitter {
+pub(crate) struct TurnEmitter {
     sender: Option<mpsc::Sender<SseEvent>>,
+    /// Wall-clock instant of the first SSE `token` frame (`P2-13` / `first_visible_text_ms`).
+    first_token_at: Option<std::time::Instant>,
 }
 
 impl TurnEmitter {
     fn streaming(sender: mpsc::Sender<SseEvent>) -> Self {
         Self {
             sender: Some(sender),
+            first_token_at: None,
         }
     }
 
     async fn emit(&mut self, event: SseEvent) {
         if let Some(sender) = &self.sender {
+            if self.first_token_at.is_none() && matches!(event, SseEvent::Token(_)) {
+                self.first_token_at = Some(std::time::Instant::now());
+            }
             let _ = sender.send(event).await;
         }
+    }
+}
+
+/// Internal (never wired to SSE) token sink used when `should_verify == true` (`P2-13`, `H1`).
+///
+/// The agent loop still consumes the provider stream so a real `llm_ttft_ms` is measured at the
+/// first visible delta, while this sink holds no `TurnEmitter` and drops every delta on the
+/// floor: 0 bytes of unverified draft text can reach the client before `verifier.verify()`.
+struct BufferingTimingSink;
+
+#[async_trait::async_trait]
+impl TokenSink for BufferingTimingSink {
+    async fn emit(&mut self, _delta: &str) {
+        // Deliberately discards the draft delta: buffering here means "never on the wire".
+    }
+}
+
+/// Where a turn's model output may go (`P2-13`).
+enum AgentSink<'a> {
+    /// Stream verified-safe deltas straight to the SSE emitter.
+    Stream(&'a mut TurnEmitter),
+    /// Verification-gated turn: stream into an internal timing sink, emit nothing to SSE.
+    BufferedTiming,
+    /// Non-streaming JSON path with verification disabled.
+    NonStreaming,
+}
+
+/// Emits one fixed-label phase progress event (`event: status`); a `None` emitter is the
+/// JSON path and emits nothing.
+pub(super) async fn emit_turn_phase(
+    emitter: Option<&mut TurnEmitter>,
+    phase: TurnPhase,
+    turn_index: u32,
+) {
+    if let Some(emitter) = emitter {
+        emitter
+            .emit(SseEvent::Status(StatusEvent::new(phase, turn_index)))
+            .await;
     }
 }
 
@@ -815,53 +626,6 @@ fn is_substantive_confirm_followup(raw: &str) -> bool {
     false
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TopicIdentity {
-    doc_id: String,
-    doc_version: u32,
-    chunk_id: Option<String>,
-    section_heading: String,
-}
-
-impl TopicIdentity {
-    fn from_citation(c: &Citation) -> Self {
-        Self {
-            doc_id: c.doc_id.clone(),
-            doc_version: c.doc_version.get(),
-            chunk_id: c.chunk_id.clone(),
-            section_heading: c.section_heading.clone(),
-        }
-    }
-
-    fn from_message_citations(raw: &serde_json::Value) -> Option<Self> {
-        let first = raw
-            .get("hits")
-            .and_then(serde_json::Value::as_array)?
-            .first()?;
-        let doc_id = first.get("doc_id")?.as_str()?.to_string();
-        let doc_version = first
-            .get("doc_version")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(1);
-        let chunk_id = first
-            .get("chunk_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let section_heading = first
-            .get("section_heading")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        Some(Self {
-            doc_id,
-            doc_version,
-            chunk_id,
-            section_heading,
-        })
-    }
-}
-
 async fn conversation_history(
     state: &ApiState,
     session_id: Uuid,
@@ -943,6 +707,181 @@ fn agent_loop_config(state: &ApiState, elapsed: std::time::Duration) -> AgentLoo
     config
 }
 
+/// Pure-numeric per-phase timings for one turn (`P2-13` / SPEC-F5 §5.2).
+///
+/// Every field is a number, a boolean, an enum name or a `Option` of those: zero user text,
+/// zero draft text, zero SOP text, zero identifiers beyond the UUID `session_id`.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnPhaseTimings {
+    should_verify: bool,
+    queue_wait_ms: u64,
+    router_ms: u64,
+    pub(super) retrieval: sop_memory_rag::RetrievalTimings,
+    pub(super) retrieval_ms: u64,
+    prompt_eval_ms: Option<f64>,
+    prompt_eval_source: &'static str,
+    llm_ttft_ms: Option<u64>,
+    generation_ms: Option<f64>,
+    tokens_per_sec: Option<f64>,
+    prompt_cache_hit_ratio: Option<f64>,
+    verifier_ms: Option<u64>,
+    first_visible_text_ms: Option<u64>,
+    e2e_ms: u64,
+}
+
+impl TurnPhaseTimings {
+    fn new(queue_wait_ms: u64) -> Self {
+        Self {
+            should_verify: false,
+            queue_wait_ms,
+            router_ms: 0,
+            retrieval: sop_memory_rag::RetrievalTimings::default(),
+            retrieval_ms: 0,
+            prompt_eval_ms: None,
+            prompt_eval_source: "unmeasured",
+            llm_ttft_ms: None,
+            generation_ms: None,
+            tokens_per_sec: None,
+            prompt_cache_hit_ratio: None,
+            verifier_ms: None,
+            first_visible_text_ms: None,
+            e2e_ms: 0,
+        }
+    }
+}
+
+/// Emits the single zero-PII structured `triage_perf` log line required by SPEC-F5 §5.2.
+///
+/// Only numbers, fixed enum names, and the session UUID leave this call: no user text, no
+/// reply text, no SOP text, no tokens, no emails, no IPs.
+fn log_turn_perf(
+    request_id: &str,
+    session_id: Uuid,
+    turn_index: u32,
+    stage: &str,
+    timed: &TurnPhaseTimings,
+) {
+    tracing::info!(
+        target: "triage_perf",
+        request_id = %request_id,
+        session_id = %session_id,
+        turn_index,
+        stage = %stage,
+        should_verify = timed.should_verify,
+        queue_wait_ms = timed.queue_wait_ms,
+        router_ms = timed.router_ms,
+        embed_ms = timed.retrieval.embed_ms,
+        embed_cache_hit = ?timed.retrieval.embed_cache_hit,
+        qdrant_batch_ms = timed.retrieval.qdrant_batch_ms,
+        qdrant_legs_count = timed.retrieval.qdrant_legs_count,
+        dense_hits = timed.retrieval.dense_hits,
+        bm25_hits = timed.retrieval.bm25_hits,
+        strict_hits = timed.retrieval.strict_hits,
+        rrf_admission_ms = timed.retrieval.rrf_admission_ms,
+        rerank_ms = timed.retrieval.rerank_ms,
+        adjacent_expand_ms = timed.retrieval.adjacent_expand_ms,
+        retrieval_ms = timed.retrieval_ms,
+        prompt_eval_ms = ?timed.prompt_eval_ms,
+        prompt_eval_source = timed.prompt_eval_source,
+        llm_ttft_ms = ?timed.llm_ttft_ms,
+        generation_ms = ?timed.generation_ms,
+        tokens_per_sec = ?timed.tokens_per_sec,
+        prompt_cache_hit_ratio = ?timed.prompt_cache_hit_ratio,
+        verifier_ms = ?timed.verifier_ms,
+        first_visible_text_ms = ?timed.first_visible_text_ms,
+        e2e_ms = timed.e2e_ms,
+        "turn_perf_profile"
+    );
+}
+
+/// Builds the sanitized numeric/enum attribute list attached to the `triage.turn` span.
+fn turn_perf_span_attributes(timed: &TurnPhaseTimings) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = vec![
+        (
+            "turn.should_verify".to_string(),
+            timed.should_verify.to_string(),
+        ),
+        (
+            "turn.queue_wait_ms".to_string(),
+            timed.queue_wait_ms.to_string(),
+        ),
+        ("turn.router_ms".to_string(), timed.router_ms.to_string()),
+        (
+            "retrieval.embed_ms".to_string(),
+            timed.retrieval.embed_ms.to_string(),
+        ),
+        (
+            "retrieval.qdrant_batch_ms".to_string(),
+            timed.retrieval.qdrant_batch_ms.to_string(),
+        ),
+        (
+            "retrieval.qdrant_legs_count".to_string(),
+            timed.retrieval.qdrant_legs_count.to_string(),
+        ),
+        (
+            "retrieval.dense_hits".to_string(),
+            timed.retrieval.dense_hits.to_string(),
+        ),
+        (
+            "retrieval.bm25_hits".to_string(),
+            timed.retrieval.bm25_hits.to_string(),
+        ),
+        (
+            "retrieval.strict_hits".to_string(),
+            timed.retrieval.strict_hits.to_string(),
+        ),
+        (
+            "retrieval.rrf_admission_ms".to_string(),
+            timed.retrieval.rrf_admission_ms.to_string(),
+        ),
+        (
+            "retrieval.rerank_ms".to_string(),
+            timed.retrieval.rerank_ms.to_string(),
+        ),
+        (
+            "retrieval.adjacent_expand_ms".to_string(),
+            timed.retrieval.adjacent_expand_ms.to_string(),
+        ),
+        (
+            "retrieval.total_ms".to_string(),
+            timed.retrieval.total_ms.to_string(),
+        ),
+        (
+            "turn.retrieval_ms".to_string(),
+            timed.retrieval_ms.to_string(),
+        ),
+        ("turn.e2e_ms".to_string(), timed.e2e_ms.to_string()),
+    ];
+    if let Some(cache_hit) = timed.retrieval.embed_cache_hit {
+        pairs.push((
+            "retrieval.embed_cache_hit".to_string(),
+            cache_hit.to_string(),
+        ));
+    }
+    if let Some(value) = timed.prompt_eval_ms {
+        pairs.push(("llm.prompt_eval_ms".to_string(), value.to_string()));
+    }
+    if let Some(value) = timed.llm_ttft_ms {
+        pairs.push(("llm.ttft_ms".to_string(), value.to_string()));
+    }
+    if let Some(value) = timed.generation_ms {
+        pairs.push(("llm.generation_ms".to_string(), value.to_string()));
+    }
+    if let Some(value) = timed.tokens_per_sec {
+        pairs.push(("llm.tokens_per_sec".to_string(), value.to_string()));
+    }
+    if let Some(value) = timed.prompt_cache_hit_ratio {
+        pairs.push(("llm.prompt_cache_hit_ratio".to_string(), value.to_string()));
+    }
+    if let Some(value) = timed.verifier_ms {
+        pairs.push(("verifier.duration_ms".to_string(), value.to_string()));
+    }
+    if let Some(value) = timed.first_visible_text_ms {
+        pairs.push(("turn.first_visible_text_ms".to_string(), value.to_string()));
+    }
+    crate::telemetry::turn_perf_attributes(pairs)
+}
+
 struct AgentTurnContext<'a> {
     session_id: Uuid,
     triage: &'a crate::state::TriageState,
@@ -959,7 +898,7 @@ async fn run_agent_turn(
     principal: &Principal,
     ctx: AgentTurnContext<'_>,
     input: TurnInput,
-    sink: Option<&mut TurnEmitter>,
+    sink: AgentSink<'_>,
 ) -> Result<(LoopOutcome, bool), TriageError> {
     let model = state.model().ok_or_else(|| {
         TriageError::new(TriageErrorCode::Internal, "the turn has no model to call")
@@ -1028,7 +967,16 @@ async fn run_agent_turn(
 
     let mut streamed = false;
     let outcome = match sink {
-        Some(emitter) => {
+        AgentSink::BufferedTiming => {
+            // P2-13 + P1-05/H1: measure a real `llm_ttft_ms` from the provider stream while the
+            // internal sink guarantees 0 unverified draft bytes reach SSE before `verify()`.
+            let mut buffering_sink = BufferingTimingSink;
+            agent
+                .run_turn_streaming(&input, &mut buffering_sink)
+                .await?
+        }
+        AgentSink::NonStreaming => agent.run_turn(&input).await?,
+        AgentSink::Stream(emitter) => {
             let mut emitted = false;
             let mut token_sink = EmitterTokenSink::new(emitter, &mut emitted);
             let outcome = agent.run_turn_streaming(&input, &mut token_sink).await?;
@@ -1053,18 +1001,21 @@ async fn run_agent_turn(
             streamed = emitted;
             outcome
         }
-        None => agent.run_turn(&input).await?,
     };
     Ok((outcome, streamed))
 }
 
-fn attach_span_attributes(span: &mut impl Span, attrs: Vec<(String, String)>) {
+pub(super) fn attach_span_attributes(span: &mut impl Span, attrs: Vec<(String, String)>) {
     for (k, v) in attrs {
         span.set_attribute(KeyValue::new(k, v));
     }
 }
 
-fn finish_child_span_error(span: &mut Option<impl Span>, err: &TriageError, duration_ms: u64) {
+pub(super) fn finish_child_span_error(
+    span: &mut Option<impl Span>,
+    err: &TriageError,
+    duration_ms: u64,
+) {
     if let Some(mut child) = span.take() {
         let code = err.code.as_str();
         attach_span_attributes(
@@ -1111,6 +1062,7 @@ struct StreamingTurn {
     request_id: String,
     guard: InFlightTurnGuard,
     timeout: std::time::Duration,
+    queue_wait_ms: u64,
 }
 
 fn sse_stream_response(turn: StreamingTurn) -> Response {
@@ -1123,6 +1075,7 @@ fn sse_stream_response(turn: StreamingTurn) -> Response {
         request_id,
         guard,
         timeout,
+        queue_wait_ms,
     } = turn;
     let (sender, mut event_rx) = mpsc::channel::<SseEvent>(SSE_EVENT_BUFFER);
     let (wire_tx, wire_rx) = mpsc::channel::<String>(SSE_EVENT_BUFFER);
@@ -1178,6 +1131,7 @@ fn sse_stream_response(turn: StreamingTurn) -> Response {
                     &request,
                     log_paste.as_deref(),
                     &request_id,
+                    queue_wait_ms,
                     Some(&mut emitter),
                 ),
             ) => Some(res),
@@ -1213,6 +1167,7 @@ fn sse_stream_response(turn: StreamingTurn) -> Response {
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     state: &ApiState,
     principal: &Principal,
@@ -1220,6 +1175,7 @@ async fn run_turn(
     request: &MessageRequest,
     log_paste: Option<&str>,
     request_id: &str,
+    queue_wait_ms: u64,
     mut sink: Option<&mut TurnEmitter>,
 ) -> Result<TurnResponse, TriageError> {
     let turn_started = std::time::Instant::now();
@@ -1245,14 +1201,19 @@ async fn run_turn(
         }
     });
 
+    let mut timed = TurnPhaseTimings::new(queue_wait_ms);
+    let mut perf_turn_index: u32 = 0;
+    let mut perf_stage: &'static str = "ERROR";
+
     let result: Result<TurnResponse, TriageError> = async {
-        let turn_started = std::time::Instant::now();
         let machine = StateMachine::default();
         let router = state.router();
         let retrieval = state.retrieval_service();
         let mut triage = triage_state(session)?;
         let previous_stage = triage.stage;
         let turn_index = triage.turn_count;
+        perf_turn_index = turn_index;
+        perf_stage = previous_stage.as_str();
         let now = Utc::now();
         let scrubbed_request = scrub_secrets(&request.content);
         let mut content = scrubbed_request.clone();
@@ -1331,6 +1292,7 @@ async fn run_turn(
             );
             span.end();
         }
+        timed.router_ms = u64::try_from(router_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let mut citations: Vec<crate::state::Citation> = Vec::new();
         let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
@@ -1368,44 +1330,24 @@ async fn run_turn(
                             // from INTERVIEW -> ANALYZE): immediately run SOP retrieval on this
                             // exact turn without forcing an extra "ketik lanjut" turn.
                             let retrieval_query = build_retrieval_query(&triage.slots, &content);
-                            let retrieval_started = std::time::Instant::now();
-                            let mut retrieval_span = parent_cx.as_ref().map(|cx| {
-                                opentelemetry::global::tracer("triage-engine")
-                                    .start_with_context("retrieval.hybrid", cx)
-                            });
-                            match retrieval
-                                .for_turn(TurnQuery {
+                            match execute_turn_retrieval(
+                                TurnRetrievalRequest {
+                                    retrieval: &retrieval,
                                     principal,
                                     query: &retrieval_query,
                                     segment: triage.slots.segment,
-                                    source_type: None,
-                                    include_inactive: false,
-                                    top_k: DEFAULT_TURN_TOP_K,
-                                    session_id: Some(session.session_id),
+                                    session_id: session.session_id,
+                                    turn_index,
                                     now,
-                                })
-                                .await
+                                    parent_cx: parent_cx.as_ref(),
+                                    branch: RetrievalBranch::Analyze,
+                                },
+                                sink.as_deref_mut(),
+                                &mut timed,
+                            )
+                            .await
                             {
-                                Ok(outcome) => {
-                                    if let Some(mut span) = retrieval_span.take() {
-                                        let status = if outcome.is_match() {
-                                            "matched"
-                                        } else {
-                                            "no_sop_match"
-                                        };
-                                        attach_span_attributes(
-                                            &mut span,
-                                            crate::telemetry::retrieval_span_attributes(
-                                                status,
-                                                outcome.citations.len(),
-                                                u64::try_from(
-                                                    retrieval_started.elapsed().as_millis(),
-                                                )
-                                                .unwrap_or(u64::MAX),
-                                            ),
-                                        );
-                                        span.end();
-                                    }
+                                TurnRetrievalOutcome::Completed(outcome) => {
                                     machine.apply(
                                         &mut triage,
                                         StageSignal::RetrievalDone {
@@ -1435,24 +1377,15 @@ async fn run_turn(
                                             .to_string()
                                     };
                                 }
-                                Err(err) => {
+                                TurnRetrievalOutcome::Failed => {
                                     // H4: Persist a hard retrieval-error retry boundary with HTTP 200
                                     // and non-VERDICT stage (blocking generation and stale confirm).
-                                    let elapsed =
-                                        u64::try_from(retrieval_started.elapsed().as_millis())
-                                            .unwrap_or(u64::MAX);
-                                    finish_child_span_error(&mut retrieval_span, &err, elapsed);
                                     citations = Vec::new();
                                     prompt_chunks = Vec::new();
                                     confirmed_analysis_excerpt = None;
                                     triage.citations = Vec::new();
                                     triage.pending_gap = None;
                                     retrieval_status = Some("error".to_string());
-                                    tracing::warn!(
-                                        session_id = %session.session_id,
-                                        error_code = err.code.as_str(),
-                                        "ANALYZE retrieval failed; persisted error retry boundary"
-                                    );
                                     reply = "Pencarian SOP sementara gagal. Mohon ulangi pertanyaan Anda setelah layanan pencarian pulih; analisis lama tidak digunakan.".to_string();
                                 }
                             }
@@ -1514,20 +1447,24 @@ async fn run_turn(
                         // `ambiguous_confirmations`, retrieve fresh SOP chunks for the question,
                         // and let the LLM answer naturally from grounded SOP context.
                         let followup_query = build_followup_retrieval_query(&content);
-                        match retrieval
-                            .for_turn(TurnQuery {
+                        match execute_turn_retrieval(
+                            TurnRetrievalRequest {
+                                retrieval: &retrieval,
                                 principal,
                                 query: &followup_query,
                                 segment: triage.slots.segment,
-                                source_type: None,
-                                include_inactive: false,
-                                top_k: DEFAULT_TURN_TOP_K,
-                                session_id: Some(session.session_id),
+                                session_id: session.session_id,
+                                turn_index,
                                 now,
-                            })
-                            .await
+                                parent_cx: parent_cx.as_ref(),
+                                branch: RetrievalBranch::ConfirmFollowUp,
+                            },
+                            sink.as_deref_mut(),
+                            &mut timed,
+                        )
+                        .await
                         {
-                            Ok(outcome) => {
+                            TurnRetrievalOutcome::Completed(outcome) => {
                                 if outcome.is_match() {
                                     citations = outcome.citations.clone();
                                     prompt_chunks = outcome.prompt_chunks.clone();
@@ -1542,16 +1479,11 @@ async fn run_turn(
                                     retrieval_status = Some("no_sop_match".to_string());
                                 }
                             }
-                            Err(err) => {
+                            TurnRetrievalOutcome::Failed => {
                                 citations = Vec::new();
                                 prompt_chunks = Vec::new();
                                 confirmed_analysis_excerpt = None;
                                 retrieval_status = Some("error".to_string());
-                                tracing::warn!(
-                                    session_id = %session.session_id,
-                                    error_code = err.code.as_str(),
-                                    "CONFIRM follow-up retrieval failed; cleared stale citations"
-                                );
                             }
                         }
                         reply = if !prompt_chunks.is_empty() {
@@ -1677,44 +1609,24 @@ async fn run_turn(
                                 }
                                 let correction_query =
                                     build_followup_retrieval_query(&correction_text);
-                                let retrieval_started = std::time::Instant::now();
-                                let mut retrieval_span = parent_cx.as_ref().map(|cx| {
-                                    opentelemetry::global::tracer("triage-engine")
-                                        .start_with_context("retrieval.hybrid", cx)
-                                });
-                                match retrieval
-                                    .for_turn(TurnQuery {
+                                match execute_turn_retrieval(
+                                    TurnRetrievalRequest {
+                                        retrieval: &retrieval,
                                         principal,
                                         query: &correction_query,
                                         segment: triage.slots.segment,
-                                        source_type: None,
-                                        include_inactive: false,
-                                        top_k: DEFAULT_TURN_TOP_K,
-                                        session_id: Some(session.session_id),
+                                        session_id: session.session_id,
+                                        turn_index,
                                         now,
-                                    })
-                                    .await
+                                        parent_cx: parent_cx.as_ref(),
+                                        branch: RetrievalBranch::ConfirmCorrection,
+                                    },
+                                    sink.as_deref_mut(),
+                                    &mut timed,
+                                )
+                                .await
                                 {
-                                    Ok(outcome) => {
-                                        if let Some(mut span) = retrieval_span.take() {
-                                            let status = if outcome.is_match() {
-                                                "matched"
-                                            } else {
-                                                "no_sop_match"
-                                            };
-                                            attach_span_attributes(
-                                                &mut span,
-                                                crate::telemetry::retrieval_span_attributes(
-                                                    status,
-                                                    outcome.citations.len(),
-                                                    u64::try_from(
-                                                        retrieval_started.elapsed().as_millis(),
-                                                    )
-                                                    .unwrap_or(u64::MAX),
-                                                ),
-                                            );
-                                            span.end();
-                                        }
+                                    TurnRetrievalOutcome::Completed(outcome) => {
                                         machine.apply(
                                             &mut triage,
                                             StageSignal::RetrievalDone {
@@ -1743,30 +1655,16 @@ async fn run_turn(
                                             "Tidak ada SOP yang cocok untuk topik koreksi tersebut; saya siapkan handover note.".to_string()
                                         }
                                     }
-                                    Err(err) => {
+                                    TurnRetrievalOutcome::Failed => {
                                         // H4: Persist a hard retrieval-error retry boundary instead
                                         // of returning Err before persisting, so stale topic A can
                                         // never be silently confirmed on the next "yes".
-                                        let elapsed = u64::try_from(
-                                            retrieval_started.elapsed().as_millis(),
-                                        )
-                                        .unwrap_or(u64::MAX);
-                                        finish_child_span_error(
-                                            &mut retrieval_span,
-                                            &err,
-                                            elapsed,
-                                        );
                                         citations = Vec::new();
                                         prompt_chunks = Vec::new();
                                         confirmed_analysis_excerpt = None;
                                         triage.citations = Vec::new();
                                         triage.pending_gap = None;
                                         retrieval_status = Some("error".to_string());
-                                        tracing::warn!(
-                                            session_id = %session.session_id,
-                                            error_code = err.code.as_str(),
-                                            "negative correction retrieval failed; persisted error retry boundary"
-                                        );
                                         "Pencarian SOP sementara gagal. Mohon ulangi pertanyaan Anda setelah layanan pencarian pulih; analisis lama tidak digunakan.".to_string()
                                     }
                                 }
@@ -1785,20 +1683,24 @@ async fn run_turn(
                     // quote dulu?") so small local models answer from grounded SOP context
                     // instead of receiving an empty chunk list and echoing system prompt tags.
                     let followup_query = build_followup_retrieval_query(&content);
-                    match retrieval
-                        .for_turn(TurnQuery {
+                    match execute_turn_retrieval(
+                        TurnRetrievalRequest {
+                            retrieval: &retrieval,
                             principal,
                             query: &followup_query,
                             segment: triage.slots.segment,
-                            source_type: None,
-                            include_inactive: false,
-                            top_k: DEFAULT_TURN_TOP_K,
-                            session_id: Some(session.session_id),
+                            session_id: session.session_id,
+                            turn_index,
                             now,
-                        })
-                        .await
+                            parent_cx: parent_cx.as_ref(),
+                            branch: RetrievalBranch::VerdictFollowUp,
+                        },
+                        sink.as_deref_mut(),
+                        &mut timed,
+                    )
+                    .await
                     {
-                        Ok(outcome) => {
+                        TurnRetrievalOutcome::Completed(outcome) => {
                             if outcome.is_match() {
                                 citations = outcome.citations.clone();
                                 prompt_chunks = outcome.prompt_chunks.clone();
@@ -1813,16 +1715,11 @@ async fn run_turn(
                                 retrieval_status = Some("no_sop_match".to_string());
                             }
                         }
-                        Err(err) => {
+                        TurnRetrievalOutcome::Failed => {
                             citations = Vec::new();
                             prompt_chunks = Vec::new();
                             confirmed_analysis_excerpt = None;
                             retrieval_status = Some("error".to_string());
-                            tracing::warn!(
-                                session_id = %session.session_id,
-                                error_code = err.code.as_str(),
-                                "VERDICT follow-up retrieval failed; cleared stale citations"
-                            );
                         }
                     }
                     reply = if retrieval_status.as_deref() == Some("no_sop_match") {
@@ -1838,131 +1735,18 @@ async fn run_turn(
         // H2: Select evidence ONCE under the configured prompt budget BEFORE emitting SSE
         // citations, running the generator, running the verifier, or persisting JSONB so all
         // layers agree on the exact included chunks, hashes, and truncation flags.
-        let mut hits: Vec<CitationHit> = Vec::new();
-        if !prompt_chunks.is_empty() {
-            let cfg = state.agent_config();
-            let (included_slices, excluded_indices) =
-                crate::agent::agent_loop::select_shared_evidence_slices(
-                    &prompt_chunks,
-                    cfg.max_sop_chunk_prompt_chars,
-                    cfg.max_sop_total_prompt_chars,
-                    crate::agent::verifier::MAX_VERIFIER_CHUNKS,
-                    sop_core::EvidenceTruncationReason::GeneratorChunkCap,
-                    sop_core::EvidenceTruncationReason::GeneratorTotalBudget,
-                );
-            let mut selected_prompt_chunks = Vec::with_capacity(included_slices.len());
-            let mut selected_citations = Vec::with_capacity(included_slices.len());
-            let mut prompt_records = Vec::with_capacity(prompt_chunks.len());
-            let mut final_citation_records = Vec::with_capacity(included_slices.len());
-
-            for slice in &included_slices {
-                let chunk = &prompt_chunks[slice.chunk_index];
-                selected_prompt_chunks.push(chunk.clone());
-                let (doc_version, source_filename, section_heading) =
-                    crate::agent::agent_loop::resolve_citation_metadata(chunk, &citations);
-                let scrubbed_full = scrub_secrets(&chunk.content);
-                let (visible_span, _core_sha, span_truncated) =
-                    sop_core::visible_slice_audit_for_existing(&scrubbed_full, &slice.visible_core);
-                let truncated = slice.truncated || span_truncated;
-                prompt_records.push(sop_core::EvidenceRecord {
-                    stage: sop_core::EvidenceStage::PromptIncludedChunks,
-                    doc_id: chunk.doc_id.clone(),
-                    doc_version,
-                    chunk_id: chunk.chunk_id.clone(),
-                    content_sha256: chunk.content_sha256.clone(),
-                    source_filename: source_filename.clone(),
-                    section_heading: section_heading.clone(),
-                    source_span: None,
-                    visible_span: Some(visible_span),
-                    visible_evidence_sha256: Some(slice.visible_evidence_sha256.clone()),
-                    truncated,
-                    truncation_reason: slice.truncation_reason,
-                    exclusion_reason: None,
-                });
-                final_citation_records.push(sop_core::EvidenceRecord {
-                    stage: sop_core::EvidenceStage::FinalCitations,
-                    doc_id: chunk.doc_id.clone(),
-                    doc_version,
-                    chunk_id: chunk.chunk_id.clone(),
-                    content_sha256: chunk.content_sha256.clone(),
-                    source_filename,
-                    section_heading,
-                    source_span: None,
-                    visible_span: Some(visible_span),
-                    visible_evidence_sha256: Some(slice.visible_evidence_sha256.clone()),
-                    truncated,
-                    truncation_reason: slice.truncation_reason,
-                    exclusion_reason: None,
-                });
-                if let Some(cit) = citations
-                    .iter()
-                    .find(|c| c.chunk_id.as_deref() == Some(chunk.chunk_id.as_str()))
-                    .or_else(|| {
-                        let mut legacy = citations.iter().filter(|c| {
-                            c.chunk_id.is_none()
-                                && c.doc_id == chunk.doc_id
-                                && c.doc_version.get() == chunk.doc_version
-                        });
-                        let first = legacy.next();
-                        if legacy.next().is_none() {
-                            first
-                        } else {
-                            None
-                        }
-                    })
-                {
-                    selected_citations.push(cit.clone());
-                    let mut hit = CitationHit::from(cit);
-                    hit.visible_evidence_sha256 = Some(slice.visible_evidence_sha256.clone());
-                    hit.truncated = Some(truncated);
-                    hits.push(hit);
-                }
-            }
-            for (idx, reason) in excluded_indices {
-                let chunk = &prompt_chunks[idx];
-                let (doc_version, source_filename, section_heading) =
-                    crate::agent::agent_loop::resolve_citation_metadata(chunk, &citations);
-                prompt_records.push(sop_core::EvidenceRecord {
-                    stage: sop_core::EvidenceStage::PromptIncludedChunks,
-                    doc_id: chunk.doc_id.clone(),
-                    doc_version,
-                    chunk_id: chunk.chunk_id.clone(),
-                    content_sha256: chunk.content_sha256.clone(),
-                    source_filename,
-                    section_heading,
-                    source_span: None,
-                    visible_span: None,
-                    visible_evidence_sha256: None,
-                    truncated: false,
-                    truncation_reason: None,
-                    exclusion_reason: Some(reason),
-                });
-            }
-            prompt_chunks = selected_prompt_chunks;
-            citations = selected_citations;
+        let selected = select_turn_evidence(
+            prompt_chunks,
+            citations,
+            evidence_trail,
+            state.agent_config(),
+        );
+        let hits = selected.hits;
+        prompt_chunks = selected.prompt_chunks;
+        citations = selected.citations;
+        evidence_trail = selected.evidence_trail;
+        if selected.had_prompt_chunks {
             triage.citations = citations.clone();
-            evidence_trail.prompt_included_chunks = prompt_records;
-            evidence_trail.final_citations = final_citation_records;
-        } else {
-            hits = citations.iter().map(CitationHit::from).collect::<Vec<_>>();
-            evidence_trail.final_citations = citations
-                .iter()
-                .map(|c| sop_core::EvidenceRecord {
-                    stage: sop_core::EvidenceStage::FinalCitations,
-                    doc_id: c.doc_id.clone(),
-                    doc_version: c.doc_version,
-                    chunk_id: c.chunk_id.clone().unwrap_or_default(),
-                    content_sha256: c.content_sha256.clone(),
-                    source_filename: scrub_secrets(&c.source_filename),
-                    section_heading: scrub_secrets(&c.section_heading),
-                    source_span: None,
-                    visible_span: None,
-                    visible_evidence_sha256: None,
-                    truncated: false,
-                    truncation_reason: None,
-                    exclusion_reason: None,
-                })
-                .collect();
         }
         // H5: Detect topic shift (doc_id, version, chunk_id, or section_heading) and reset
         // persistent digest, excerpts, and stale slots.component BEFORE emitting SSE Slots,
@@ -2127,19 +1911,27 @@ async fn run_turn(
                 citations: citations.clone(),
                 is_kanban_context,
             };
+            timed.should_verify = should_verify;
+            // D2: right before the model call, after `stage`/`slots`/`citations` were emitted.
+            emit_turn_phase(sink.as_deref_mut(), TurnPhase::DraftingAnswer, turn_index).await;
             let llm_started = std::time::Instant::now();
             let mut llm_span = parent_cx.as_ref().map(|cx| {
                 opentelemetry::global::tracer("triage-engine")
                     .start_with_context("llm.completion", cx)
             });
-            // H1/C1: When Self-RAG verification applies, buffer the entire reply (sink = None)
-            // before SSE emission; otherwise stream incrementally through `EmitterTokenSink`,
-            // which buffers sentence-by-sentence and runs `claims_direct_execution` before
-            // emitting each approved segment.
-            let stream_sink: Option<&mut TurnEmitter> = if should_verify {
-                None
+            // H1/C1 + P2-13: When Self-RAG verification applies, the reply is buffered before
+            // any SSE emission; the agent loop still consumes the provider stream through an
+            // internal timing-only sink so `llm_ttft_ms` is a real TTFT instead of `None`, while
+            // 0 unverified draft bytes can reach the client. Otherwise stream incrementally
+            // through `EmitterTokenSink`, which buffers sentence-by-sentence and runs
+            // `claims_direct_execution` before emitting each approved segment.
+            let agent_sink = if should_verify {
+                AgentSink::BufferedTiming
             } else {
-                sink.as_deref_mut()
+                match sink.as_deref_mut() {
+                    Some(emitter) => AgentSink::Stream(emitter),
+                    None => AgentSink::NonStreaming,
+                }
             };
             // Disable MCP tool schemas on Kanban turns (unless admin tools are later explicitly
             // enabled), on any untrusted `log_paste` turn (preventing indirect injection from
@@ -2171,7 +1963,7 @@ async fn run_turn(
                     initial_session_digest: scoped_session_digest,
                 },
                 input,
-                stream_sink,
+                agent_sink,
             )
             .await
             {
@@ -2183,19 +1975,63 @@ async fn run_turn(
                     return Err(err);
                 }
             };
+            let llm_elapsed_ms =
+                u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if let Some(mut span) = llm_span.take() {
                 attach_span_attributes(
                     &mut span,
-                    crate::telemetry::llm_completion_attributes(
+                    crate::telemetry::llm_completion_attributes_with_timings(
                         &outcome.provider_id,
                         outcome.usage,
                         outcome.ttft_ms,
-                        u64::try_from(llm_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        llm_elapsed_ms,
                         outcome.steps,
+                        outcome.provider_timings.as_ref(),
                     ),
                 );
                 span.end();
             }
+            // Multi-step tool-turn semantics (C9): `outcome.ttft_ms` records the first model
+            // step's TTFT (or `None` for non-streaming fallbacks), while `outcome.provider_timings`
+            // carries the final model step's llama-server timings. When `provider_timings` does
+            // not provide a finite non-negative `predicted_ms`, `generation_ms` falls back to
+            // `llm_elapsed_ms - ttft_ms` across the full agent loop.
+            timed.llm_ttft_ms = outcome.ttft_ms;
+            let provider_timings = outcome.provider_timings;
+            let measured_generation_ms = outcome
+                .ttft_ms
+                .map(|ttft| llm_elapsed_ms.saturating_sub(ttft) as f64);
+            timed.generation_ms = provider_timings
+                .and_then(|t| t.predicted_ms)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .or(measured_generation_ms);
+            if let Some(prompt_ms) = provider_timings
+                .and_then(|t| t.prompt_ms)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                timed.prompt_eval_ms = Some(prompt_ms);
+                timed.prompt_eval_source = "provider_timings";
+            } else if let Some(ttft) = outcome.ttft_ms {
+                timed.prompt_eval_ms = Some(ttft as f64);
+                timed.prompt_eval_source = "ttft_proxy";
+            }
+            let generation_for_tps = timed.generation_ms;
+            let computed_tokens_per_sec = provider_timings
+                .and_then(|t| t.predicted_per_second)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .or_else(|| {
+                    let completion_tokens = outcome.usage?.completion_tokens;
+                    let generation_ms = generation_for_tps?;
+                    if generation_ms > 0.0 && completion_tokens > 0 {
+                        Some(f64::from(completion_tokens) / (generation_ms / 1000.0))
+                    } else {
+                        None
+                    }
+                });
+            timed.tokens_per_sec = computed_tokens_per_sec;
+            timed.prompt_cache_hit_ratio = provider_timings
+                .and_then(|t| t.prompt_cache_hit_ratio())
+                .filter(|ratio| ratio.is_finite() && *ratio >= 0.0);
             tokens_streamed = streamed;
             persisted_session_tokens =
                 persisted_session_tokens.max(i64::from(outcome.session_tokens));
@@ -2208,6 +2044,13 @@ async fn run_turn(
 
             if should_verify {
                 if let Some(verifier) = verifier {
+                    // D2: draft is complete and about to be verified; still 0 token events sent.
+                    emit_turn_phase(
+                        sink.as_deref_mut(),
+                        TurnPhase::VerifyingGrounding,
+                        turn_index,
+                    )
+                    .await;
                     let mut verifier_span = parent_cx.as_ref().map(|cx| {
                         opentelemetry::global::tracer("triage-engine")
                             .start_with_context("triage.verifier", cx)
@@ -2221,7 +2064,12 @@ async fn run_turn(
                         citations: citations.clone(),
                         stage: triage.stage,
                     };
+                    let verifier_started = std::time::Instant::now();
                     let v_out = verifier.verify(&v_req, remaining_budget).await;
+                    timed.verifier_ms = Some(
+                        u64::try_from(verifier_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                    );
                     if let Some(mut span) = verifier_span.take() {
                         attach_span_attributes(
                             &mut span,
@@ -2496,7 +2344,7 @@ async fn run_turn(
                 )
                 .await?;
         }
-        if let Some(emitter) = sink {
+        if let Some(emitter) = sink.as_deref_mut() {
             // A deterministic reply (no model, or an empty stream) still needs one token event,
             // but a streamed answer must never be repeated here.
             if !tokens_streamed && !reply.is_empty() {
@@ -2590,6 +2438,17 @@ async fn run_turn(
                 .await;
         }
 
+        // P2-13: first_visible_text_ms is measured when the first SSE `token` frame actually
+        // left the emitter (after verification when `should_verify`); e2e_ms spans the turn.
+        timed.first_visible_text_ms = sink
+            .as_deref()
+            .and_then(|emitter| emitter.first_token_at)
+            .map(|at| {
+                u64::try_from(at.saturating_duration_since(turn_started).as_millis())
+                    .unwrap_or(u64::MAX)
+            });
+        timed.e2e_ms =
+            u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let response = TurnResponse {
             stage,
             previous_stage,
@@ -2603,9 +2462,27 @@ async fn run_turn(
     }
     .await;
 
+    // Emit the single zero-PII `triage_perf` line on every turn exit path (completed or early
+    // error) so SPEC-F5 §5.2 holds across router/model failures as well as completed turns (C9).
+    let perf_stage_final = match &result {
+        Ok(response) => response.stage.as_str(),
+        Err(_) => {
+            timed.e2e_ms = u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            perf_stage
+        }
+    };
+    log_turn_perf(
+        request_id,
+        session.session_id,
+        perf_turn_index,
+        perf_stage_final,
+        &timed,
+    );
+
     if let Some(mut span) = turn_span.take() {
+        attach_span_attributes(&mut span, turn_perf_span_attributes(&timed));
         if let Err(err) = &result {
-            let elapsed = u64::try_from(turn_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let elapsed = timed.e2e_ms;
             let code = err.code.as_str();
             attach_span_attributes(
                 &mut span,
@@ -2626,6 +2503,8 @@ pub async fn post_message(
     headers: HeaderMap,
     Json(request): Json<MessageRequest>,
 ) -> Result<Response, TriageError> {
+    // P2-13: `queue_wait_ms` spans handler entry until the in-flight turn gate is acquired.
+    let handler_started = std::time::Instant::now();
     if request.content.len() > MAX_CONTENT_BYTES {
         return Err(TriageError::new(
             TriageErrorCode::PayloadTooLarge,
@@ -2659,6 +2538,7 @@ pub async fn post_message(
         return Err(closed());
     }
     let guard = state.try_begin_turn(session_id, principal.user_id).await?;
+    let queue_wait_ms = u64::try_from(handler_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let (Some(original), Some(scrubbed)) = (request.log_paste.as_deref(), log_paste.as_deref()) {
         if original != scrubbed {
             state
@@ -2702,6 +2582,7 @@ pub async fn post_message(
             request_id,
             guard,
             timeout,
+            queue_wait_ms,
         }));
     }
     // The JSON path keeps the in-flight guard for the whole await below; only the streaming
@@ -2715,6 +2596,7 @@ pub async fn post_message(
             &request,
             log_paste.as_deref(),
             &request_id,
+            queue_wait_ms,
             None,
         ),
     )

@@ -333,10 +333,41 @@ pub struct RetrievedChunk {
     pub source_span: Option<UnicodeScalarSpan>,
 }
 
+/// Pure-numeric per-phase timings for one hybrid retrieval call (`P2-13` / SPEC-F5 `D1`).
+///
+/// Every field is a latency in milliseconds or a count: zero query text, zero chunk text,
+/// zero identifiers. `#[serde(default)]` + `Default` keep every existing mock/test response
+/// shape backward compatible.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RetrievalTimings {
+    /// Duration of `embed_query_checked()` (dense query embedding, cache included).
+    pub embed_ms: u64,
+    /// `Some(true)` on an embedder cache hit, `Some(false)` on a miss, `None` when unknown.
+    pub embed_cache_hit: Option<bool>,
+    /// Duration of the single batched `transport.query_batch()` RPC (dense + BM25 + strict).
+    pub qdrant_batch_ms: u64,
+    /// Number of query legs sent in that one RPC (2 or 3).
+    pub qdrant_legs_count: u8,
+    /// Raw hit counts returned per leg.
+    pub dense_hits: u16,
+    pub bm25_hits: u16,
+    pub strict_hits: u16,
+    /// RRF fusion + admission gate + diversity cap.
+    pub rrf_admission_ms: u64,
+    /// `reranker.score()` duration (`0` when the reranker is disabled).
+    pub rerank_ms: u64,
+    /// Bounded adjacent-chunk expansion (`0` when disabled or unused).
+    pub adjacent_expand_ms: u64,
+    /// Total wall time for the whole `search()` call.
+    pub total_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SearchResponse {
     pub status: MatchStatus,
     pub hits: Vec<RetrievedChunk>,
+    #[serde(default)]
+    pub timings: RetrievalTimings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

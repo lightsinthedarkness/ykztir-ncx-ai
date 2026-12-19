@@ -17,8 +17,8 @@ use sop_core::{
     EvidenceTruncationReason, SopSegment, SourceType, TurnEvidenceTrail, UnicodeScalarSpan,
 };
 use sop_memory_rag::{
-    MatchStatus, RetrievedChunk, SearchRequest, SearchResponse, SimilarDocCandidate,
-    SopMemoryError, SopMemoryErrorCode, SopRetriever,
+    MatchStatus, RetrievalTimings, RetrievedChunk, SearchRequest, SearchResponse,
+    SimilarDocCandidate, SopMemoryError, SopMemoryErrorCode, SopRetriever,
 };
 use uuid::Uuid;
 
@@ -56,6 +56,8 @@ pub struct TurnRetrieval {
     pub recorded_gap: Option<RecordedGap>,
     /// Phase 2B.1 metadata-only evidence trail (populated with `retrieved_chunks` and `selected_chunks`).
     pub evidence_trail: TurnEvidenceTrail,
+    /// Phase 5 (`P2-13` / SPEC-F5 `D1`): pure-numeric per-phase timings forwarded from Module #2.
+    pub timings: RetrievalTimings,
 }
 
 impl TurnRetrieval {
@@ -188,6 +190,7 @@ impl RetrievalService {
         }
         .map_err(|err| map_memory_error(&err))?;
 
+        let timings = response.timings;
         match response.status {
             MatchStatus::Matched => {
                 let (citations, prompt_chunks, evidence_trail) =
@@ -195,7 +198,9 @@ impl RetrievalService {
                 if citations.is_empty() {
                     // Every hit lost its evidence (no approved assets / invalid payload):
                     // treat it as a miss so the caller cannot produce an ungrounded verdict.
-                    return self.record_gap(segment, &scrubbed, session_id, now).await;
+                    let mut miss = self.record_gap(segment, &scrubbed, session_id, now).await?;
+                    miss.timings = timings;
+                    return Ok(miss);
                 }
                 Ok(TurnRetrieval {
                     status: MatchStatus::Matched,
@@ -203,9 +208,14 @@ impl RetrievalService {
                     prompt_chunks,
                     recorded_gap: None,
                     evidence_trail,
+                    timings,
                 })
             }
-            MatchStatus::NoSopMatch => self.record_gap(segment, &scrubbed, session_id, now).await,
+            MatchStatus::NoSopMatch => {
+                let mut miss = self.record_gap(segment, &scrubbed, session_id, now).await?;
+                miss.timings = timings;
+                Ok(miss)
+            }
         }
     }
 
@@ -377,6 +387,7 @@ impl RetrievalService {
                 occurrence_count: gap.occurrence_count,
             }),
             evidence_trail: TurnEvidenceTrail::default(),
+            timings: RetrievalTimings::default(),
         })
     }
 
@@ -451,11 +462,13 @@ impl SopRetriever for StaticRetriever {
             return Ok(SearchResponse {
                 status: MatchStatus::NoSopMatch,
                 hits: Vec::new(),
+                timings: Default::default(),
             });
         }
         Ok(SearchResponse {
             status: MatchStatus::Matched,
             hits: self.hits.clone(),
+            timings: Default::default(),
         })
     }
 

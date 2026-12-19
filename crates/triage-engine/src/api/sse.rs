@@ -175,9 +175,61 @@ pub struct ErrorEvent {
     pub request_id: String,
 }
 
+/// Fixed progress phase of one grounded turn (`P2-13` / SPEC-F5 `D2`).
+///
+/// The variant set is closed: the SSE `status` event can only ever carry one of these
+/// enum names plus its fixed label, never user, draft, or SOP text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnPhase {
+    RetrievingSop,
+    DraftingAnswer,
+    VerifyingGrounding,
+}
+
+impl TurnPhase {
+    /// Fixed portal label for the phase.
+    pub fn label(self) -> &'static str {
+        match self {
+            TurnPhase::RetrievingSop => "Mencari SOP",
+            TurnPhase::DraftingAnswer => "Menyusun jawaban",
+            TurnPhase::VerifyingGrounding => "Memverifikasi terhadap SOP",
+        }
+    }
+
+    /// Wire name of the phase (`retrieving_sop`, `drafting_answer`, `verifying_grounding`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnPhase::RetrievingSop => "retrieving_sop",
+            TurnPhase::DraftingAnswer => "drafting_answer",
+            TurnPhase::VerifyingGrounding => "verifying_grounding",
+        }
+    }
+}
+
+/// Ephemeral progress event (`event: status`) shown by the portal while a turn runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusEvent {
+    pub phase: TurnPhase,
+    pub label: String,
+    pub turn_index: u32,
+}
+
+impl StatusEvent {
+    pub fn new(phase: TurnPhase, turn_index: u32) -> Self {
+        Self {
+            phase,
+            label: phase.label().to_string(),
+            turn_index,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SseEvent {
     Stage(StageEvent),
+    Status(StatusEvent),
     Token(TokenEvent),
     Slots(SlotsEvent),
     ToolCall(ToolCallEvent),
@@ -193,6 +245,7 @@ impl SseEvent {
     pub fn name(&self) -> &'static str {
         match self {
             SseEvent::Stage(_) => "stage",
+            SseEvent::Status(_) => "status",
             SseEvent::Token(_) => "token",
             SseEvent::Slots(_) => "slots",
             SseEvent::ToolCall(_) => "tool_call",
@@ -208,6 +261,7 @@ impl SseEvent {
     pub fn data(&self) -> Value {
         match self {
             SseEvent::Stage(data) => serde_json::to_value(data),
+            SseEvent::Status(data) => serde_json::to_value(data),
             SseEvent::Token(data) => serde_json::to_value(data),
             SseEvent::Slots(data) => serde_json::to_value(data),
             SseEvent::ToolCall(data) => serde_json::to_value(data),

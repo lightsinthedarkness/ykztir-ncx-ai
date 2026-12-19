@@ -14,9 +14,9 @@ pub use embedder::{
 pub use engine::{HybridRetriever, SopRetriever, MAX_ADJACENT_EXPANSION_CHUNKS};
 pub use error::{PartialUpsertReport, SopMemoryError, SopMemoryErrorCode};
 pub use models::{
-    LocalBgem3Config, LocalRerankerConfig, MatchStatus, RetrievedChunk, ScoreKind, SearchRequest,
-    SearchResponse, SimilarDocCandidate, SopMemoryConfig, UpsertOptions, UpsertReport,
-    DEFAULT_BGE_M3_DIM, MAX_MODEL_CONTEXT_LENGTH,
+    LocalBgem3Config, LocalRerankerConfig, MatchStatus, RetrievalTimings, RetrievedChunk,
+    ScoreKind, SearchRequest, SearchResponse, SimilarDocCandidate, SopMemoryConfig, UpsertOptions,
+    UpsertReport, DEFAULT_BGE_M3_DIM, MAX_MODEL_CONTEXT_LENGTH,
 };
 pub use reranker::{LocalOnnxReranker, NoopReranker, Reranker};
 pub use store::{QdrantSopStore, SopVectorStore, REQUIRED_PAYLOAD_INDEXES};

@@ -66,6 +66,7 @@ impl TriageModelClient for OkClient {
             estimated_tokens: 7,
             usage: None,
             fallbacks: Vec::new(),
+            timings: None,
         })
     }
 

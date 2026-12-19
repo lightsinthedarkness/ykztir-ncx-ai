@@ -1381,6 +1381,7 @@ mod tests {
                 estimated_tokens: 12,
                 usage: None,
                 fallbacks: Vec::new(),
+                timings: None,
             })
         }
     }
@@ -1847,6 +1848,7 @@ mod tests {
                 estimated_tokens: 16,
                 usage: None,
                 fallbacks: Vec::new(),
+                timings: None,
             })
         }
     }

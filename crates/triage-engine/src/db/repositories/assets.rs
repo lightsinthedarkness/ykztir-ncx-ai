@@ -543,6 +543,10 @@ impl SqlxAssetRepository {
 
 #[async_trait]
 impl AssetRepository for SqlxAssetRepository {
+    /// Invariant (F4-FINAL-L5): production ingest always promotes through
+    /// `promote_in_tx`, which calls `upsert_many_in_tx` inside the transaction that
+    /// already locked the document row; this standalone entry point intentionally
+    /// does not pre-lock `sop_documents` and keeps the pool default isolation.
     async fn upsert_many(&self, assets: &[AssetUpsert]) -> Result<usize, TriageError> {
         let mut tx = self
             .pool
@@ -665,6 +669,10 @@ impl AssetRepository for SqlxAssetRepository {
         Ok(outcome)
     }
 
+    /// Invariant (F4-FINAL-L5): runs at the pool default READ COMMITTED isolation,
+    /// consistent with `apply_review`, and holds the `FOR UPDATE` row locks across
+    /// the vector write so concurrent document writers wait for publication to
+    /// finish; accepted N5 trade-off for low-volume internal admin traffic.
     async fn reindex_if_current(
         &self,
         receipt: &ApprovalReceipt,

@@ -1,8 +1,8 @@
 use crate::embedder::DenseEmbedder;
 use crate::error::{SopMemoryError, SopMemoryErrorCode};
 use crate::models::{
-    MatchStatus, RetrievedChunk, ScoreKind, SearchRequest, SearchResponse, SimilarDocCandidate,
-    SopMemoryConfig,
+    MatchStatus, RetrievalTimings, RetrievedChunk, ScoreKind, SearchRequest, SearchResponse,
+    SimilarDocCandidate, SopMemoryConfig,
 };
 use crate::reranker::Reranker;
 use crate::tokens::{
@@ -80,6 +80,10 @@ pub(crate) fn select_adjacent_chunk_indices(
     }
 
     wanted
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn apply_per_doc_diversity_cap<T, F>(
@@ -639,17 +643,21 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
         Ok(merged)
     }
 
-    async fn embed_query_checked(&self, clean_query: &str) -> Result<Vec<f32>, SopMemoryError> {
+    async fn embed_query_checked(
+        &self,
+        clean_query: &str,
+    ) -> Result<(Vec<f32>, Option<bool>), SopMemoryError> {
         let timeout = Duration::from_millis(self.config.query_timeout_ms);
         let inputs = vec![clean_query.to_string()];
-        let mut vecs = tokio::time::timeout(timeout, self.embedder.embed(&inputs))
-            .await
-            .map_err(|_| {
-                SopMemoryError::new(
-                    SopMemoryErrorCode::EmbeddingFailed,
-                    "query embedding timed out",
-                )
-            })??;
+        let (mut vecs, cache_hit) =
+            tokio::time::timeout(timeout, self.embedder.embed_with_cache_info(&inputs))
+                .await
+                .map_err(|_| {
+                    SopMemoryError::new(
+                        SopMemoryErrorCode::EmbeddingFailed,
+                        "query embedding timed out",
+                    )
+                })??;
         let expected_dim = self.embedder.dimension();
         if vecs.len() != 1 {
             return Err(SopMemoryError::new(
@@ -664,7 +672,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                 "query embedder returned wrong dimension or non-finite values",
             ));
         }
-        Ok(q_vec)
+        Ok((q_vec, cache_hit))
     }
 
     fn build_segments(
@@ -686,9 +694,16 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
         base_filter: PointFilter,
         prefetch_limit: u64,
         include_inactive: bool,
-    ) -> Result<Vec<FusedCandidate>, SopMemoryError> {
+    ) -> Result<(Vec<FusedCandidate>, RetrievalTimings), SopMemoryError> {
         let strict: StrictTokens = extract_strict_tokens(clean_query);
-        let q_vec = self.embed_query_checked(clean_query).await?;
+        let embed_started = Instant::now();
+        let (q_vec, embed_cache_hit) = self.embed_query_checked(clean_query).await?;
+        let embed_ms = elapsed_ms(embed_started);
+        let mut timings = RetrievalTimings {
+            embed_ms,
+            embed_cache_hit,
+            ..Default::default()
+        };
 
         let mut legs = Vec::with_capacity(3);
         // Leg A: Dense semantic search
@@ -717,6 +732,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
 
         let expected_legs = legs.len();
         let timeout = Duration::from_millis(self.config.query_timeout_ms);
+        let qdrant_started = Instant::now();
         let batch = tokio::time::timeout(
             timeout,
             self.transport.query_batch(&self.config.collection, legs),
@@ -728,6 +744,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                 "Qdrant query_batch timed out",
             )
         })??;
+        let qdrant_batch_ms = elapsed_ms(qdrant_started);
 
         if batch.len() != expected_legs {
             return Err(SopMemoryError::new(
@@ -735,7 +752,21 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
                 "Qdrant query_batch returned unexpected leg count",
             ));
         }
+        let leg_counts: Vec<usize> = batch.iter().map(Vec::len).collect();
+        let leg_hits = |idx: usize| -> u16 {
+            leg_counts
+                .get(idx)
+                .copied()
+                .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+                .unwrap_or(0)
+        };
+        timings.qdrant_batch_ms = qdrant_batch_ms;
+        timings.qdrant_legs_count = u8::try_from(expected_legs).unwrap_or(u8::MAX);
+        timings.dense_hits = leg_hits(0);
+        timings.bm25_hits = leg_hits(1);
+        timings.strict_hits = leg_hits(2);
 
+        let rrf_started = Instant::now();
         let domain_set: HashSet<&str> = strict.domain_ids.iter().map(String::as_str).collect();
         let rrf_k = self.config.rrf_k;
 
@@ -863,7 +894,8 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
             });
         }
 
-        Ok(admitted)
+        timings.rrf_admission_ms = elapsed_ms(rrf_started);
+        Ok((admitted, timings))
     }
 
     fn to_retrieved_chunk(p: ChunkPayload, score: f32, score_kind: ScoreKind) -> RetrievedChunk {
@@ -940,7 +972,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             ..Default::default()
         };
 
-        let mut admitted = self
+        let (mut admitted, mut timings) = self
             .execute_hybrid_pipeline(
                 &clean_query,
                 base_filter,
@@ -951,6 +983,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
 
         let admitted_count = admitted.len();
         if admitted.is_empty() {
+            timings.total_ms = elapsed_ms(started);
             tracing::info!(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 status = "no_sop_match",
@@ -958,14 +991,19 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
                 hit_count = 0usize,
                 strict_token_count,
                 reranker_enabled = self.reranker.is_enabled(),
+                embed_ms = timings.embed_ms,
+                qdrant_batch_ms = timings.qdrant_batch_ms,
+                rrf_admission_ms = timings.rrf_admission_ms,
                 "hybrid_retrieval_completed"
             );
             return Ok(SearchResponse {
                 status: MatchStatus::NoSopMatch,
                 hits: vec![],
+                timings,
             });
         }
 
+        let rerank_started = Instant::now();
         let hits: Vec<RetrievedChunk> = if self.reranker.is_enabled() {
             let min_rerank = self.config.min_rerank_score.ok_or_else(|| {
                 SopMemoryError::new(
@@ -1032,17 +1070,25 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
                 .map(|c| Self::to_retrieved_chunk(c.payload, c.rrf_score, ScoreKind::Rrf))
                 .collect()
         };
+        if self.reranker.is_enabled() {
+            timings.rerank_ms = elapsed_ms(rerank_started);
+        }
 
         let status = if hits.is_empty() {
             MatchStatus::NoSopMatch
         } else {
             MatchStatus::Matched
         };
+        let expand_started = Instant::now();
         let hits = if self.expand_adjacent_chunks && matches!(status, MatchStatus::Matched) {
             self.expand_adjacent_chunks(&req, hits).await?
         } else {
             hits
         };
+        if self.expand_adjacent_chunks {
+            timings.adjacent_expand_ms = elapsed_ms(expand_started);
+        }
+        timings.total_ms = elapsed_ms(started);
         let top_score = hits.first().map(|h| h.score).unwrap_or(0.0);
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1056,15 +1102,31 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             strict_token_count,
             reranker_enabled = self.reranker.is_enabled(),
             top_score,
+            embed_ms = timings.embed_ms,
+            embed_cache_hit = ?timings.embed_cache_hit,
+            qdrant_batch_ms = timings.qdrant_batch_ms,
+            rrf_admission_ms = timings.rrf_admission_ms,
+            rerank_ms = timings.rerank_ms,
+            adjacent_expand_ms = timings.adjacent_expand_ms,
             "hybrid_retrieval_completed"
         );
-        Ok(SearchResponse { status, hits })
+        Ok(SearchResponse {
+            status,
+            hits,
+            timings,
+        })
     }
 
     async fn search_expanded(&self, req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
         let mut resp = self.search(req.clone()).await?;
         if !self.expand_adjacent_chunks && matches!(resp.status, MatchStatus::Matched) {
+            let expand_started = Instant::now();
             resp.hits = self.expand_adjacent_chunks(&req, resp.hits).await?;
+            resp.timings.adjacent_expand_ms = elapsed_ms(expand_started);
+            resp.timings.total_ms = resp
+                .timings
+                .total_ms
+                .saturating_add(resp.timings.adjacent_expand_ms);
         }
         Ok(resp)
     }
@@ -1110,7 +1172,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
             ..Default::default()
         };
 
-        let admitted = self
+        let (admitted, _timings) = self
             .execute_hybrid_pipeline(&clean_title, base_filter, prefetch_limit, false)
             .await?;
 
@@ -1174,5 +1236,208 @@ mod adjacent_window_tests {
 
         // Already contiguous 3-chunk window [0, 1, 2] -> zero extra fetches.
         assert!(select_adjacent_chunk_indices(&[0, 1, 2], 2).is_empty());
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_populates_phase_timings_and_embed_cache_hit_flag() {
+        use crate::embedder::{CachedDenseEmbedder, EmbeddingCacheConfig};
+        use crate::reranker::NoopReranker;
+        use crate::transport::{
+            CollectionSchemaInfo, PayloadIndexSpec, PayloadUpdate, ScoredChunkHit, StoredPoint,
+        };
+        use chrono::Utc;
+        use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubEmbedder {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl DenseEmbedder for StubEmbedder {
+            fn dimension(&self) -> usize {
+                4
+            }
+            fn max_length(&self) -> usize {
+                128
+            }
+            async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(texts.iter().map(|_| vec![0.5, 0.5, 0.5, 0.5]).collect())
+            }
+        }
+
+        struct StubTransport {
+            payload: ChunkPayload,
+        }
+
+        #[async_trait::async_trait]
+        impl QdrantTransport for StubTransport {
+            async fn health_check(&self, _collection: &str) -> Result<(), SopMemoryError> {
+                Ok(())
+            }
+            async fn collection_schema(
+                &self,
+                _collection: &str,
+            ) -> Result<Option<CollectionSchemaInfo>, SopMemoryError> {
+                Ok(None)
+            }
+            async fn create_collection(
+                &self,
+                _collection: &str,
+                _dense_dim: u64,
+            ) -> Result<(), SopMemoryError> {
+                Ok(())
+            }
+            async fn create_payload_index(
+                &self,
+                _collection: &str,
+                _spec: PayloadIndexSpec,
+            ) -> Result<(), SopMemoryError> {
+                Ok(())
+            }
+            async fn max_doc_version(
+                &self,
+                _collection: &str,
+                _doc_id: &str,
+                _active_only: bool,
+            ) -> Result<Option<NonZeroU32>, SopMemoryError> {
+                Ok(None)
+            }
+            async fn upsert_points(
+                &self,
+                _collection: &str,
+                _points: Vec<StoredPoint>,
+            ) -> Result<(), SopMemoryError> {
+                Ok(())
+            }
+            async fn count_points(
+                &self,
+                _collection: &str,
+                _filter: &PointFilter,
+            ) -> Result<u64, SopMemoryError> {
+                Ok(1)
+            }
+            async fn set_payload(
+                &self,
+                _collection: &str,
+                _filter: &PointFilter,
+                _update: &PayloadUpdate,
+            ) -> Result<(), SopMemoryError> {
+                Ok(())
+            }
+            async fn delete_points(
+                &self,
+                _collection: &str,
+                _filter: &PointFilter,
+            ) -> Result<(), SopMemoryError> {
+                Ok(())
+            }
+            async fn query_batch(
+                &self,
+                _collection: &str,
+                legs: Vec<QueryLeg>,
+            ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError> {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok(legs
+                    .into_iter()
+                    .map(|leg| match leg {
+                        QueryLeg::Dense { .. } => vec![ScoredChunkHit {
+                            payload: self.payload.clone(),
+                            score: 0.92,
+                            dense_vector: None,
+                        }],
+                        QueryLeg::Bm25 { .. } => vec![ScoredChunkHit {
+                            payload: self.payload.clone(),
+                            score: 5.2,
+                            dense_vector: Some(vec![0.5, 0.5, 0.5, 0.5]),
+                        }],
+                        QueryLeg::StrictVector { .. } => vec![ScoredChunkHit {
+                            payload: self.payload.clone(),
+                            score: 0.91,
+                            dense_vector: None,
+                        }],
+                    })
+                    .collect())
+            }
+        }
+
+        let payload = ChunkPayload {
+            revision_seq: 1,
+            chunk_id: "doc-perf:v1:0".to_string(),
+            chunk_index: 0,
+            doc_id: "doc-perf".to_string(),
+            source_filename: "sop_ebis_perf.docx".to_string(),
+            source_file_sha256: "a".repeat(64),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            doc_version: NonZeroU32::new(1).expect("nz"),
+            is_active: true,
+            valid_from: Utc::now(),
+            valid_until: None,
+            role_acl: vec!["user_kantor".to_string()],
+            section_path: vec!["Troubleshooting".to_string()],
+            section_heading: "Error ORA-00942".to_string(),
+            content: "Periksa tabel S_INV_PROF saat ORA-00942 muncul.".to_string(),
+            has_code_or_cli: false,
+            oversized_atomic_split: false,
+            asset_ids: Vec::new(),
+            asset_captions: Vec::new(),
+            content_sha256: "b".repeat(64),
+            lexical_text: "Error ORA-00942 Periksa tabel S_INV_PROF".to_string(),
+            strict_tokens: vec!["ORA-00942".to_string()],
+            ingest_run_id: "run-1".to_string(),
+            source_span: None,
+        };
+
+        let cached = Arc::new(
+            CachedDenseEmbedder::new(
+                StubEmbedder {
+                    calls: AtomicUsize::new(0),
+                },
+                EmbeddingCacheConfig::default(),
+            )
+            .expect("cached embedder"),
+        );
+        let retriever = HybridRetriever::new(
+            SopMemoryConfig::default(),
+            Arc::new(StubTransport { payload }),
+            Arc::clone(&cached),
+            Arc::new(NoopReranker),
+        )
+        .expect("retriever");
+
+        let mut req = SearchRequest::new("Error ORA-00942 pada tabel S_INV_PROF", "user_kantor");
+        req.segment = Some(SopSegment::Ebis);
+
+        let cold = retriever.search(req.clone()).await.expect("cold search");
+        assert_eq!(cold.status, MatchStatus::Matched);
+        assert_eq!(cold.timings.embed_cache_hit, Some(false));
+        assert_eq!(cold.timings.qdrant_legs_count, 3);
+        assert_eq!(cold.timings.dense_hits, 1);
+        assert_eq!(cold.timings.bm25_hits, 1);
+        assert_eq!(cold.timings.strict_hits, 1);
+        assert!(
+            cold.timings.embed_ms >= 1,
+            "cold embed_ms={}",
+            cold.timings.embed_ms
+        );
+        assert!(
+            cold.timings.qdrant_batch_ms >= 1,
+            "qdrant_batch_ms={}",
+            cold.timings.qdrant_batch_ms
+        );
+        assert_eq!(cold.timings.rerank_ms, 0);
+        assert_eq!(cold.timings.adjacent_expand_ms, 0);
+        assert!(cold.timings.total_ms >= cold.timings.qdrant_batch_ms);
+
+        let warm = retriever.search(req).await.expect("warm search");
+        assert_eq!(warm.status, MatchStatus::Matched);
+        assert_eq!(warm.timings.embed_cache_hit, Some(true));
+        assert_eq!(warm.timings.qdrant_legs_count, 3);
+        assert_eq!(warm.timings.dense_hits, 1);
+        assert_eq!(warm.timings.bm25_hits, 1);
+        assert_eq!(warm.timings.strict_hits, 1);
     }
 }

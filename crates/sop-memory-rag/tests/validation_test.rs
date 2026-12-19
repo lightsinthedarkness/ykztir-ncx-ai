@@ -95,6 +95,7 @@ fn public_dtos_support_serde_and_json_schema() {
             score_kind: ScoreKind::Rrf,
             source_span: None,
         }],
+        timings: Default::default(),
     };
     let json = serde_json::to_string(&resp).expect("serialize resp");
     assert!(json.contains("\"matched\""));

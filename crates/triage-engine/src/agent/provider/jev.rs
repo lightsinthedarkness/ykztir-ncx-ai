@@ -57,6 +57,7 @@ impl TriageModelClient for JevProvider {
             estimated_tokens,
             usage: None,
             fallbacks: Vec::new(),
+            timings: None,
         })
     }
 

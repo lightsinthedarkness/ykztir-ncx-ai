@@ -13,6 +13,8 @@ pub mod jobs;
 pub mod kanban;
 pub mod memory;
 pub mod sessions;
+pub(crate) mod sessions_analysis;
+pub(crate) mod sessions_retrieval;
 pub mod workflows;
 
 use axum::http::HeaderMap;

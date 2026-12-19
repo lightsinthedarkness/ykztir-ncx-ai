@@ -320,6 +320,7 @@ async fn hybrid_router_enforces_refusal_short_circuit_bounds_slot_immutability_a
                 estimated_tokens: 16,
                 usage: None,
                 fallbacks: Vec::new(),
+                timings: None,
             })
         }
 

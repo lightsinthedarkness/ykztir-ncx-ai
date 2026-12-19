@@ -341,7 +341,14 @@ async fn post_turn(app: &axum::Router, token: &str, session_id: Uuid, content: &
 
 fn assert_turn_events(events: &[(String, Value)], expected_stage: &str) {
     let names = event_names(events);
-    assert_eq!(names.first().copied(), Some("stage"));
+    // F5.1 (SPEC-F5 D2): ephemeral `status` progress frames may precede the structural `stage`
+    // event; the structural order itself is unchanged.
+    let structural: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| *name != "status")
+        .collect();
+    assert_eq!(structural.first().copied(), Some("stage"));
     assert_eq!(names.last().copied(), Some("done"));
     assert!(
         !names.contains(&"error"),

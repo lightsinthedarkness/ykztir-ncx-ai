@@ -53,6 +53,7 @@ impl TriageModelClient for StubModel {
             estimated_tokens: 16,
             usage: None,
             fallbacks: Vec::new(),
+            timings: None,
         })
     }
 }
@@ -2227,6 +2228,7 @@ impl TriageModelClient for InvestigationStubModel {
             estimated_tokens: 24,
             usage: None,
             fallbacks: Vec::new(),
+            timings: None,
         })
     }
 }

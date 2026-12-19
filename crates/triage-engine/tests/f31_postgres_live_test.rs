@@ -338,6 +338,7 @@ impl triage_engine::agent::TriageModelClient for RecoveringModel {
             estimated_tokens: 1,
             usage: None,
             fallbacks: vec![],
+            timings: None,
         })
     }
 }

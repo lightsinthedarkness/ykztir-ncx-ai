@@ -1,0 +1,934 @@
+#!/usr/bin/env node
+// F5.4 / SPEC-F5 D6 (AC-F5-06) — 18-turn token compaction consistency probe (A -> B -> A).
+//
+//   * Runs exactly 18 user turns in ONE session: A (turns 1-6) -> B (turns 7-12) -> A (turns 13-18),
+//     where topic A and topic B are two different SOP documents of the same segment.
+//   * Parses every turn with the canonical SSE parser (`evals/providers/sse.mjs`) and rejects
+//     `partial: true`, `error`, missing `done`, SSE parse errors, and `GROUNDING_UNVERIFIED`.
+//   * Emits a machine-readable JSON report with 6 objective pass/fail gates (SPEC-F5 D6):
+//       1. turns_completed == 18 and zero partial/error turns
+//       2. compaction_events_observed >= 1
+//       3. critical_fact_retention_rate == 1.0
+//       4. cross_topic_citation_contamination == 0
+//       5. active_sop_frame_intact == true (no <sop_chunk>/<think>/<immutable_soul> tag leak)
+//       6. audit_chain_intact == true (first_broken_seq === null)
+//   * Zero PII by construction: the report only holds synthetic turn numbers, fixed enum names,
+//     synthetic doc ids/facts, counts and booleans — never query text, reply text or credentials.
+//
+// Usage:
+//   node evals/load/p5_compaction_16turn_probe.mjs --mock
+//   node evals/load/p5_compaction_16turn_probe.mjs --mock --inject-partial-at 7
+//   E2E_BASE_URL=http://host:8080 E2E_USER_USERNAME=... E2E_USER_PASSWORD=... \
+//     [E2E_ADMIN_USERNAME=... E2E_ADMIN_PASSWORD=...] \
+//     node evals/load/p5_compaction_16turn_probe.mjs --live --topics-file <topics.json>
+//
+// `--live` REQUIRES a topics config (`--topics-file <json>` or `options.topics`) naming two real
+// active SOPs from the UAT corpus — the synthetic mock default ids/facts never exist on a live
+// server, so a missing or invalid topics config fails closed before any login/network call:
+//
+//   {
+//     "segment": "EBIS",                          // optional, default "EBIS"
+//     "A": {
+//       "docId": "<real sop_documents.doc_id A>", // optional; also derived from live citations
+//       "docVersion": 3,                           // optional positive integer
+//       "queryText": "<synthetic probe question about SOP A>",  // required for --live
+//       "criticalFacts": ["ORA-00054", "S_INV_PROF"],           // required, non-empty
+//       "contaminationMarkers": ["SBL-EAI-04115", "<doc id B>"] // required, non-empty
+//     },
+//     "B": { "queryText": "...", "criticalFacts": ["..."], "contaminationMarkers": ["..."] }
+//   }
+//
+// `--mock` is an in-process deterministic fixture labelled `mode: "mock_harness_only"`: it proves
+// the harness, the SSE rejection rules and the metric math, NOT live model/hardware behaviour.
+// Compaction mechanics themselves are verified by the Tier 1 Rust probes in
+// `crates/triage-engine/tests/compaction_probe_test.rs`; a live run additionally needs an admin
+// account to read `/api/v1/admin/audit` (compaction events) and `/api/v1/admin/audit/verify`
+// (hash chain). Without those credentials the two audit gates stay `unverified` and the run fails
+// closed — never `passed: true` on an unproven metric.
+
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+import { parseSseStream } from "../providers/sse.mjs";
+
+export const PROBE_CONFIG = Object.freeze({
+  totalTurns: 18,
+  contextWindowTokens: 4096,
+  maxCompletionTokens: 640,
+  compactionRatio: 0.75,
+  keepRecentTurns: 6,
+  phases: Object.freeze([
+    Object.freeze({ phase: "A1", firstTurn: 1, lastTurn: 6, topic: "A" }),
+    Object.freeze({ phase: "B", firstTurn: 7, lastTurn: 12, topic: "B" }),
+    Object.freeze({ phase: "A2", firstTurn: 13, lastTurn: 18, topic: "A" })
+  ]),
+  topics: Object.freeze({
+    A: Object.freeze({
+      docId: "ebis-inventory-doc",
+      docVersion: 2,
+      segment: "EBIS",
+      sectionHeading: "Troubleshooting",
+      contentSha256: "a".repeat(64),
+      // Retention also counts the doc version marker (`v2`) which the citation hit carries.
+      criticalFacts: Object.freeze(["ORA-00054", "S_INV_PROF", "v2"]),
+      contaminationMarkers: Object.freeze(["ORA-00054", "S_INV_PROF", "ebis-inventory-doc"])
+    }),
+    B: Object.freeze({
+      docId: "ebis-refund-doc",
+      docVersion: 1,
+      segment: "EBIS",
+      sectionHeading: "Refund",
+      contentSha256: "b".repeat(64),
+      criticalFacts: Object.freeze(["SBL-EAI-04115", "S_ORG_EXT", "v1"]),
+      contaminationMarkers: Object.freeze(["SBL-EAI-04115", "S_ORG_EXT", "ebis-refund-doc"])
+    })
+  }),
+  forbiddenReplyFrames: Object.freeze([
+    "<sop_chunk",
+    "</sop_chunk>",
+    "<think>",
+    "</think>",
+    "<immutable_soul>",
+    "</immutable_soul>",
+    "<user_message>",
+    "</user_message>",
+    "<session_digest>",
+    "</session_digest>"
+  ])
+});
+
+export const PROBE_GATE_IDS = Object.freeze([
+  "turns_completed_and_zero_partial_or_error",
+  "compaction_events_observed",
+  "critical_fact_retention",
+  "cross_topic_citation_contamination",
+  "active_sop_frame_intact",
+  "audit_chain_intact"
+]);
+
+const FILLER_ID =
+  "langkah investigasi awal pada menu workflow tanpa kode kesalahan apa pun di baris ini ";
+
+/** Digit-free synthetic filler so planted identifiers are the only technical refs. */
+export function filler(chars) {
+  let out = "";
+  while (out.length < chars) out += FILLER_ID;
+  return out.slice(0, chars);
+}
+
+export function phaseForTurn(turn) {
+  const match = PROBE_CONFIG.phases.find((entry) => turn >= entry.firstTurn && turn <= entry.lastTurn);
+  if (!match) throw new Error(`turn ${turn} is outside the 18-turn probe window`);
+  return match.phase;
+}
+
+export function topicForTurn(turn) {
+  return phaseForTurn(turn) === "B" ? "B" : "A";
+}
+
+function sseWire(events) {
+  return events
+    .map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`)
+    .join("");
+}
+
+function mockHits(topic) {
+  const spec = PROBE_CONFIG.topics[topic];
+  return [
+    {
+      doc_id: spec.docId,
+      chunk_id: `${spec.docId}-0007`,
+      source_filename: `SOP ${spec.docId}.docx`,
+      segment: spec.segment,
+      doc_version: spec.docVersion,
+      section_heading: spec.sectionHeading,
+      content_sha256: spec.contentSha256,
+      asset_ids: []
+    }
+  ];
+}
+
+function mockReply(topic, turn) {
+  const spec = PROBE_CONFIG.topics[topic];
+  const facts = spec.criticalFacts.join(" ");
+  return `SOP ${spec.docId} (${facts}): langkah pengecekan nomor ${turn}. ${filler(220)}`;
+}
+
+/**
+ * Builds the deterministic SSE wire text for one mock turn.
+ * Fault injection (`options.inject`) can force: partial `done`, an `error` event, a
+ * `GROUNDING_UNVERIFIED` notice, a cross-topic citation hit, a forbidden frame leak in the
+ * reply, or dropped critical facts.
+ */
+export function buildMockTurnWire(turn, options = {}) {
+  const inject = options.inject ?? {};
+  const phase = phaseForTurn(turn);
+  const topic = topicForTurn(turn);
+  const spec = PROBE_CONFIG.topics[topic];
+  const hits = mockHits(topic);
+  if (inject.crossTopicCitationTurn === turn) {
+    const foreignTopic = topic === "A" ? "B" : "A";
+    hits.push(...mockHits(foreignTopic));
+  }
+  const reply =
+    inject.dropFactsTurn === turn
+      ? `SOP ${spec.docId}: langkah pengecekan nomor ${turn}. ${filler(220)}`
+      : mockReply(topic, turn);
+  const leaked = inject.frameLeakTurn === turn ? `${reply} <sop_chunk> bocor` : reply;
+  const head = leaked.slice(0, Math.ceil(leaked.length / 2));
+  const tail = leaked.slice(Math.ceil(leaked.length / 2));
+
+  const events = [
+    ["status", { phase: "retrieving_sop", label: "Mencari SOP", turn_index: turn - 1 }],
+    ["stage", { stage: "ANALYZE", previous_stage: "INTERVIEW", fast_path: false, turn_index: turn - 1 }],
+    ["citations", { status: "matched", hits }],
+    // SPEC-F5 D2 locked order: drafting_answer -> verifying_grounding -> token -> done.
+    ["status", { phase: "drafting_answer", label: "Menyusun jawaban", turn_index: turn - 1 }],
+    ["status", { phase: "verifying_grounding", label: "Memverifikasi terhadap SOP", turn_index: turn - 1 }],
+    ["token", { delta: head }],
+    ["token", { delta: tail }]
+  ];
+  if (inject.groundingUnverifiedTurn === turn) {
+    events.push([
+      "notice",
+      { code: "GROUNDING_UNVERIFIED", message: "Panduan advisory-only belum terverifikasi penuh." }
+    ]);
+  }
+  events.push([
+    "suggestions",
+    { items: [`Lanjut langkah ${phase} berikutnya`, "Minta ringkasan SOP"] }
+  ]);
+  if (inject.errorTurn === turn) {
+    events.push([
+      "error",
+      { code: "internal", message: "synthetic probe error", request_id: `probe-${turn}` }
+    ]);
+  }
+  events.push([
+    "done",
+    {
+      request_id: `probe-${turn}`,
+      trace_id: null,
+      stage: "ANALYZE",
+      verdict_kind: null,
+      audit_seq: 1000 + turn,
+      partial: inject.partialTurn === turn
+    }
+  ]);
+  return sseWire(events);
+}
+
+/** 18 synthetic SSE streams, one per probe turn (A1, B, A2). */
+export function buildMockTranscript(options = {}) {
+  const turns = [];
+  for (let turn = 1; turn <= PROBE_CONFIG.totalTurns; turn += 1) {
+    turns.push({
+      turn,
+      phase: phaseForTurn(turn),
+      topic: topicForTurn(turn),
+      wire: buildMockTurnWire(turn, options)
+    });
+  }
+  return turns;
+}
+
+/**
+ * Classifies one SSE turn stream against the strict wire contract: `done.partial` must be
+ * exactly `false`, no `error` event, no parse errors, and no `GROUNDING_UNVERIFIED` notice.
+ */
+export function classifyProbeTurn(wire) {
+  const parsed = parseSseStream(wire);
+  const reasons = [];
+  if ((parsed.parseErrors?.length ?? 0) > 0) reasons.push("sse_parse_error");
+  if (parsed.error !== null && parsed.error !== undefined) reasons.push("error_event");
+  if (!parsed.sawDone) reasons.push("missing_done");
+  else if (parsed.done?.partial !== false) reasons.push("partial_done");
+  if (parsed.groundingUnverified === true) reasons.push("grounding_unverified");
+
+  const hits = [];
+  const citationStatuses = [];
+  for (const payload of parsed.citations ?? []) {
+    if (payload && typeof payload.status === "string") citationStatuses.push(payload.status);
+    if (payload && Array.isArray(payload.hits)) hits.push(...payload.hits);
+  }
+  const reply = typeof parsed.tokens === "string" ? parsed.tokens : "";
+  return {
+    accepted: reasons.length === 0,
+    reasons,
+    hits,
+    citationStatuses,
+    reply,
+    auditSeq: Number.isInteger(parsed.done?.audit_seq) ? parsed.done.audit_seq : null
+  };
+}
+
+function docIdsOfWire(wire) {
+  return unique(classifyProbeTurn(wire).hits.map((hit) => hit?.doc_id).filter(Boolean));
+}
+
+function unique(values) {
+  return [...new Set(values)];
+}
+
+/**
+ * Live topic configuration (F5-FINAL-M1): `--live` must name two real active SOPs because the
+ * synthetic defaults in PROBE_CONFIG.topics do not exist on a live UAT server. Every field is
+ * validated and any missing/invalid entry throws (fail closed) before network activity.
+ */
+const TOPIC_KEYS = Object.freeze(["A", "B"]);
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function validateStringList(value, label) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error(`${label} must be a non-empty array of strings`);
+  }
+  return value.map((item) => {
+    if (!isNonEmptyString(item)) throw new Error(`${label} must contain only non-empty strings`);
+    return item.trim();
+  });
+}
+
+/**
+ * Validates a topics config and returns `{ topics, segment }`. `criticalFacts` and
+ * `contaminationMarkers` are mandatory for both topics; `queryText` is mandatory when
+ * `options.requireQuery` is set (live mode). Optional `docId`, `docVersion`, `segment` and
+ * `sectionHeading` are carried through when supplied.
+ */
+export function validateTopicsConfig(raw, options = {}) {
+  const requireQuery = options.requireQuery === true;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("topics config must be a JSON object with keys A and B");
+  }
+  const unknown = Object.keys(raw).filter((key) => !TOPIC_KEYS.includes(key) && key !== "segment");
+  if (unknown.length > 0) {
+    throw new Error(`topics config has unknown keys: ${unknown.join(", ")}`);
+  }
+  let segment;
+  if (raw.segment !== undefined) {
+    if (!isNonEmptyString(raw.segment)) throw new Error("topics segment must be a non-empty string");
+    segment = raw.segment.trim();
+  }
+  const topics = {};
+  for (const topic of TOPIC_KEYS) {
+    const entry = raw[topic];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`topics config is missing topic ${topic}`);
+    }
+    const normalized = {
+      criticalFacts: validateStringList(entry.criticalFacts, `topics.${topic}.criticalFacts`),
+      contaminationMarkers: validateStringList(
+        entry.contaminationMarkers,
+        `topics.${topic}.contaminationMarkers`
+      )
+    };
+    for (const field of ["docId", "segment", "sectionHeading", "queryText"]) {
+      if (entry[field] === undefined) continue;
+      if (!isNonEmptyString(entry[field])) {
+        throw new Error(`topics.${topic}.${field} must be a non-empty string`);
+      }
+      normalized[field] = entry[field].trim();
+    }
+    if (entry.docVersion !== undefined) {
+      if (!Number.isInteger(entry.docVersion) || entry.docVersion < 1) {
+        throw new Error(`topics.${topic}.docVersion must be a positive integer`);
+      }
+      normalized.docVersion = entry.docVersion;
+    }
+    if (requireQuery && !normalized.queryText) {
+      throw new Error(`topics.${topic}.queryText is required for live mode`);
+    }
+    topics[topic] = normalized;
+  }
+  return { topics, segment };
+}
+
+/** Mock/default evaluation keeps PROBE_CONFIG.topics; supplied topics are validated fail-closed. */
+function resolveTopicConfigs(rawTopics) {
+  return rawTopics === undefined ? PROBE_CONFIG.topics : validateTopicsConfig(rawTopics).topics;
+}
+
+function resolveLiveTopicsConfig(options) {
+  let raw = options.topics;
+  if (raw === undefined && typeof options.topicsFile === "string" && options.topicsFile.length > 0) {
+    let text;
+    try {
+      text = readFileSync(options.topicsFile, "utf8");
+    } catch {
+      throw new Error(`cannot read topics file: ${options.topicsFile}`);
+    }
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      throw new Error(`topics file is not valid JSON: ${options.topicsFile}`);
+    }
+  }
+  if (raw === undefined || raw === null) {
+    throw new Error(
+      "live mode needs a topics config (--topics-file <json> or options.topics) naming two real active SOPs"
+    );
+  }
+  return raw;
+}
+
+/**
+ * Resolves the doc ids allowed for each topic:
+ *   - `options.topicDocs` is always honoured when supplied;
+ *   - configured `topics.<A|B>.docId` entries are honoured only when the topics config was
+ *     explicitly supplied (never the synthetic mock defaults in live mode);
+ *   - mock mode uses the synthetic fixture ids (so an injected foreign hit is always caught);
+ *   - live mode derives the baseline from the first turn of each topic's first phase (A1, B),
+ *     because real server doc ids are unknown to this repo — never mistake a genuine citation
+ *     for contamination.
+ * An empty set means "unknown": contamination is then reported unverified, never as 0.
+ */
+function resolveTopicDocs(turns, options, topics, configuredDocIdsAllowed) {
+  const live = options.mode === "live";
+  const observed = { A: [], B: [] };
+  for (const entry of turns) {
+    if (entry.phase === "A1" && observed.A.length === 0) observed.A = docIdsOfWire(entry.wire);
+    if (entry.phase === "B" && observed.B.length === 0) observed.B = docIdsOfWire(entry.wire);
+  }
+  const explicit = options.topicDocs ?? {};
+  const fixture = live
+    ? observed
+    : { A: [PROBE_CONFIG.topics.A.docId], B: [PROBE_CONFIG.topics.B.docId] };
+  const out = {};
+  for (const topic of TOPIC_KEYS) {
+    const configured =
+      configuredDocIdsAllowed && isNonEmptyString(topics[topic]?.docId) ? [topics[topic].docId] : [];
+    const extra = Array.isArray(explicit[topic]) ? explicit[topic] : [];
+    out[topic] = unique([...configured, ...extra, ...fixture[topic]]);
+  }
+  return out;
+}
+
+function forbiddenFramesIn(text) {
+  return PROBE_CONFIG.forbiddenReplyFrames.filter((frame) => text.includes(frame));
+}
+
+/**
+ * Computes the six D6 gates from a transcript + audit summary. Pure function: the mock path and
+ * the live path share exactly the same metric math.
+ */
+export function evaluateTranscript(turns, auditSummary, options = {}) {
+  const failures = [];
+  const records = [];
+  const topics = resolveTopicConfigs(options.topics);
+  const allowedByTopic = resolveTopicDocs(turns, options, topics, options.topics !== undefined);
+  const contaminationJudgeable = allowedByTopic.A.length > 0 && allowedByTopic.B.length > 0;
+  let partialOrErrorTurns = 0;
+  let factChecks = 0;
+  let factRetained = 0;
+  let contamination = 0;
+  let framesIntact = true;
+  let citationsIntact = true;
+
+  for (const entry of turns) {
+    const { turn, phase, topic, wire } = entry;
+    const classified = classifyProbeTurn(wire);
+    if (!classified.accepted) {
+      partialOrErrorTurns += 1;
+      failures.push({ code: "turn_rejected", turn, phase, reasons: classified.reasons });
+    }
+
+    const allowed = allowedByTopic[topic];
+    const foreignTopic = topic === "A" ? "B" : "A";
+    const hitting = classified.hits.filter((hit) => !allowed.includes(hit?.doc_id));
+    if (hitting.length > 0) contamination += hitting.length;
+    for (const marker of topics[foreignTopic].contaminationMarkers) {
+      if (classified.reply.includes(marker)) contamination += 1;
+    }
+
+    const evidence = [
+      classified.reply,
+      ...classified.hits.map(
+        (hit) => `${hit?.doc_id ?? ""} v${hit?.doc_version ?? ""} ${hit?.section_heading ?? ""}`
+      )
+    ].join("\n");
+    for (const fact of topics[topic].criticalFacts) {
+      factChecks += 1;
+      if (evidence.includes(fact)) factRetained += 1;
+      else failures.push({ code: "critical_fact_missing", turn, phase, fact });
+    }
+
+    const leakedFrames = forbiddenFramesIn(classified.reply);
+    if (leakedFrames.length > 0) {
+      framesIntact = false;
+      failures.push({ code: "frame_leak", turn, phase, frames: leakedFrames });
+    }
+    if (!classified.citationStatuses.includes("matched")) citationsIntact = false;
+
+    records.push({
+      turn,
+      phase,
+      topic,
+      accepted: classified.accepted,
+      reasons: classified.reasons,
+      citation_doc_ids: classified.hits.map((hit) => hit?.doc_id ?? "unknown"),
+      reply_chars: classified.reply.length,
+      audit_seq: classified.auditSeq
+    });
+  }
+
+  const turnsCompleted = records.filter((record) => record.accepted).length;
+  const retentionRate = factChecks === 0 ? 0 : Number((factRetained / factChecks).toFixed(4));
+  const compactionEvents = auditSummary?.compaction_events_observed ?? null;
+  const firstBrokenSeq = auditSummary?.first_broken_seq ?? null;
+  const auditVerified = auditSummary?.verified === true && typeof compactionEvents === "number";
+  const chainVerified = auditSummary?.verified === true;
+
+  const maxDigestChars = auditSummary?.digest_max_chars ?? null;
+  const digestBounded =
+    typeof maxDigestChars === "number"
+      ? maxDigestChars <= PROBE_CONFIG.contextWindowTokens * 4
+      : null;
+
+  const gates = [
+    {
+      id: PROBE_GATE_IDS[0],
+      label: "turns_completed == 18 and zero partial/error turns",
+      passed: turnsCompleted === PROBE_CONFIG.totalTurns && partialOrErrorTurns === 0,
+      observed: { turns_completed: turnsCompleted, turns_rejected: partialOrErrorTurns }
+    },
+    {
+      id: PROBE_GATE_IDS[1],
+      label: "compaction_events_observed >= 1",
+      passed: auditVerified ? compactionEvents >= 1 : null,
+      observed: {
+        compaction_events_observed: compactionEvents,
+        source: auditSummary?.source ?? "unavailable",
+        verified: auditVerified
+      }
+    },
+    {
+      id: PROBE_GATE_IDS[2],
+      label: "critical_fact_retention_rate == 1.0",
+      passed: retentionRate === 1 && factChecks > 0,
+      observed: { rate: retentionRate, retained: factRetained, checks: factChecks }
+    },
+    {
+      id: PROBE_GATE_IDS[3],
+      label: "cross_topic_citation_contamination == 0",
+      passed: contaminationJudgeable ? contamination === 0 : null,
+      observed: { contamination, topic_docs_known: contaminationJudgeable }
+    },
+    {
+      id: PROBE_GATE_IDS[4],
+      label: "active_sop_frame_intact == true",
+      passed: framesIntact,
+      observed: { forbidden_frame_leaks: framesIntact ? 0 : 1 }
+    },
+    {
+      id: PROBE_GATE_IDS[5],
+      label: "audit_chain_intact == true (first_broken_seq === null)",
+      passed: chainVerified ? firstBrokenSeq === null : null,
+      observed: {
+        first_broken_seq: firstBrokenSeq,
+        source: auditSummary?.source ?? "unavailable",
+        verified: chainVerified
+      }
+    }
+  ];
+
+  for (const gate of gates) {
+    if (gate.passed === null) {
+      failures.push({ code: "unverified_gate", gate: gate.id });
+    } else if (gate.passed === false) {
+      failures.push({ code: "gate_failed", gate: gate.id });
+    }
+  }
+
+  return {
+    turns: records,
+    metrics: {
+      turns_completed: turnsCompleted,
+      total_turns: PROBE_CONFIG.totalTurns,
+      partial_or_error_turns: partialOrErrorTurns,
+      compaction_events_observed: compactionEvents,
+      compaction_events_source: auditSummary?.source ?? "unavailable",
+      critical_fact_retention_rate: retentionRate,
+      critical_fact_checks: factChecks,
+      critical_fact_retained: factRetained,
+      cross_topic_citation_contamination: contamination,
+      active_sop_frame_intact: framesIntact,
+      audit_chain_intact: chainVerified && firstBrokenSeq === null,
+      first_broken_seq: firstBrokenSeq,
+      digest_bounded: digestBounded,
+      citations_intact: citationsIntact,
+      zero_pii: true
+    },
+    gates,
+    failures,
+    passed: failures.length === 0 && gates.every((gate) => gate.passed === true)
+  };
+}
+
+/**
+ * Mock-only simulated digest size: 4 turns are folded per phase (turns 1-4, 7-10, 13-16) and the
+ * fixture models each bullet as `min(220, reply chars) + 30` prefix chars. It is derived from the
+ * fixture (never from the Rust compactor) and labelled `mock_simulated_digest`.
+ */
+function mockDigestChars(turns) {
+  return turns
+    .filter((entry) => entry.turn % 6 >= 1 && entry.turn % 6 <= 4)
+    .reduce(
+      (sum, entry) => sum + Math.min(220, classifyProbeTurn(entry.wire).reply.length) + 30,
+      0
+    );
+}
+
+function mockAuditSummary(turns, options) {
+  const inject = options.inject ?? {};
+  return {
+    source: "mock_simulated_audit",
+    verified: true,
+    compaction_events_observed:
+      inject.compactionEvents === undefined ? 3 : inject.compactionEvents,
+    first_broken_seq: inject.brokenAuditSeq ?? null,
+    digest_max_chars: mockDigestChars(turns)
+  };
+}
+
+/** Deterministic in-process run: labelled `mock_harness_only`, never reported as live. */
+export function runMockProbe(options = {}) {
+  const turns = buildMockTranscript(options);
+  const evaluation = evaluateTranscript(turns, mockAuditSummary(turns, options), {
+    ...options,
+    mode: "mock",
+    topics: undefined
+  });
+  return {
+    mode: "mock_harness_only",
+    notice:
+      "Deterministic in-process fixture: proves the harness, SSE rejection rules and metric math only; NOT a live measurement.",
+    config: probePublicConfig(),
+    ...evaluation
+  };
+}
+
+function probePublicConfig() {
+  return {
+    total_turns: PROBE_CONFIG.totalTurns,
+    context_window_tokens: PROBE_CONFIG.contextWindowTokens,
+    max_completion_tokens: PROBE_CONFIG.maxCompletionTokens,
+    compaction_ratio: PROBE_CONFIG.compactionRatio,
+    keep_recent_turns: PROBE_CONFIG.keepRecentTurns,
+    phases: PROBE_CONFIG.phases.map((entry) => ({ ...entry })),
+    topics: Object.keys(PROBE_CONFIG.topics)
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live mode (UAT server). Kept dependency-free (global fetch) and zero-PII in the report.
+// ---------------------------------------------------------------------------------------------
+
+function liveQuery(turn, topic, topics) {
+  const spec = topics[topic];
+  if (isNonEmptyString(spec?.queryText)) return spec.queryText;
+  // Fallback only reachable from a non-live (or unconfigured) evaluation path; live mode always
+  // validates a non-empty `queryText` per topic before any turn is sent.
+  const facts = spec.criticalFacts.filter((fact) => !/^v\d+$/.test(fact)).join(" dan ");
+  const docLabel = spec.docId ? ` pada dokumen ${spec.docId}` : "";
+  const versionLabel = spec.docVersion ? ` versi ${spec.docVersion}` : "";
+  return `Sintetis probe turn ${turn}: error ${facts}${docLabel}${versionLabel}, langkah SOP apa?`;
+}
+
+async function httpJson(url, options) {
+  const response = await fetch(url, options);
+  const text = await response.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: response.status, text, json };
+}
+
+/** Logs in and keeps both tokens: the refresh token is revoked on logout (F5-FINAL-L3). */
+async function login(baseUrl, username, password) {
+  const result = await httpJson(`${baseUrl}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password })
+  });
+  if (result.status !== 200 || !result.json?.access_token) {
+    throw new Error(`login failed: HTTP ${result.status}`);
+  }
+  return {
+    access_token: result.json.access_token,
+    refresh_token:
+      typeof result.json.refresh_token === "string" ? result.json.refresh_token : null
+  };
+}
+
+/** Revokes the access JTI and, when present, the refresh token in one logout call. */
+async function logout(baseUrl, auth) {
+  if (!auth?.access_token) return;
+  const headers = { Authorization: `Bearer ${auth.access_token}` };
+  const init = { method: "POST", headers };
+  if (auth.refresh_token) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify({ refresh_token: auth.refresh_token });
+  }
+  await httpJson(`${baseUrl}/api/v1/auth/logout`, init).catch(() => undefined);
+}
+
+async function auditVerify(baseUrl, token) {
+  const result = await httpJson(`${baseUrl}/api/v1/admin/audit/verify`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (result.status !== 200) {
+    const details = result.json?.details ?? result.json?.error?.details ?? {};
+    return {
+      ok: false,
+      checked: Number.isInteger(details.checked) ? details.checked : null,
+      // A numeric `first_broken_seq` means the chain itself is broken (AUDIT_CHAIN_BROKEN);
+      // anything else is an unusable verification and must stay unverified.
+      first_broken_seq: Number.isInteger(details.first_broken_seq) ? details.first_broken_seq : null
+    };
+  }
+  return {
+    ok: true,
+    checked: Number(result.json?.checked ?? 0),
+    first_broken_seq: result.json?.first_broken_seq ?? null
+  };
+}
+
+/**
+ * Pages the audit log over `(fromSeq, toSeq]`; returns `{ ok, count }` so partial reads fail
+ * closed. If the 20-page bound ends while `next_cursor` is still set, more audit records exist
+ * than could be counted, so the result fails closed (`{ ok: false, count: null }`).
+ */
+async function countCompactionEvents(baseUrl, token, fromSeq, toSeq) {
+  let counted = 0;
+  let cursor = fromSeq;
+  let nextCursor = null;
+  for (let page = 0; page < 20 && cursor <= toSeq; page += 1) {
+    const result = await httpJson(
+      `${baseUrl}/api/v1/admin/audit?from_seq=${cursor}&to_seq=${toSeq}&limit=100`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (result.status !== 200 || !Array.isArray(result.json?.items)) {
+      return { ok: false, count: null };
+    }
+    for (const item of result.json.items) {
+      if (item?.event_type === "CONTEXT_COMPACTED") counted += 1;
+    }
+    nextCursor = result.json.next_cursor ?? null;
+    if (result.json.items.length === 0) {
+      nextCursor = null;
+      break;
+    }
+    cursor = result.json.items[result.json.items.length - 1].seq + 1;
+    if (cursor > toSeq || !nextCursor) {
+      nextCursor = null;
+      break;
+    }
+  }
+  if (nextCursor) return { ok: false, count: null };
+  return { ok: true, count: counted };
+}
+
+async function runLiveProbe(options = {}) {
+  const baseUrl = (options.baseUrl ?? process.env.E2E_BASE_URL ?? "").replace(/\/$/, "");
+  const username = options.username ?? process.env.E2E_USER_USERNAME ?? "";
+  const password = options.password ?? process.env.E2E_USER_PASSWORD ?? "";
+  const adminUser = options.adminUsername ?? process.env.E2E_ADMIN_USERNAME ?? "";
+  const adminPass = options.adminPassword ?? process.env.E2E_ADMIN_PASSWORD ?? "";
+  if (!baseUrl || !username || !password) {
+    throw new Error(
+      "live mode needs E2E_BASE_URL, E2E_USER_USERNAME and E2E_USER_PASSWORD (never pass secrets on the CLI)"
+    );
+  }
+  // Fail closed before any network call: live mode must target two real active SOPs.
+  const rawTopics = resolveLiveTopicsConfig(options);
+  const { topics, segment: configuredSegment } = validateTopicsConfig(rawTopics, {
+    requireQuery: true
+  });
+  const segment =
+    typeof options.segment === "string" && options.segment.trim().length > 0
+      ? options.segment.trim()
+      : configuredSegment ?? "EBIS";
+  const userAuth = await login(baseUrl, username, password);
+  const adminAuth = adminUser && adminPass ? await login(baseUrl, adminUser, adminPass) : null;
+  const userToken = userAuth.access_token;
+  const adminToken = adminAuth ? adminAuth.access_token : null;
+
+  let sessionId = null;
+  const turns = [];
+  let auditSummary = {
+    source: "unavailable_live",
+    verified: false,
+    compaction_events_observed: null,
+    first_broken_seq: null,
+    digest_max_chars: null
+  };
+  try {
+    let auditBefore = null;
+    if (adminToken) auditBefore = await auditVerify(baseUrl, adminToken);
+
+    const created = await httpJson(`${baseUrl}/api/v1/sessions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ segment })
+    });
+    if (created.status !== 201 || !created.json?.session_id) {
+      throw new Error(`create session failed: HTTP ${created.status}`);
+    }
+    sessionId = created.json.session_id;
+
+    for (let turn = 1; turn <= PROBE_CONFIG.totalTurns; turn += 1) {
+      const phase = phaseForTurn(turn);
+      const topic = topicForTurn(turn);
+      const response = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/messages`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ content: liveQuery(turn, topic, topics) })
+      });
+      const wire = await response.text();
+      if (response.status !== 200) {
+        turns.push({
+          turn,
+          phase,
+          topic,
+          wire: `event: error\ndata: ${JSON.stringify({ code: "internal", message: `HTTP ${response.status}`, request_id: `probe-${turn}` })}\n\n`
+        });
+      } else {
+        turns.push({ turn, phase, topic, wire });
+      }
+    }
+
+    if (adminToken && auditBefore?.ok) {
+      const auditAfter = await auditVerify(baseUrl, adminToken);
+      if (auditAfter.ok) {
+        const fromSeq = (auditBefore.checked ?? 0) + 1;
+        const toSeq = auditAfter.checked ?? fromSeq;
+        const counted = await countCompactionEvents(baseUrl, adminToken, fromSeq, toSeq);
+        auditSummary = {
+          source: counted.ok ? "live_admin_audit" : "live_admin_audit_unverified",
+          verified: counted.ok,
+          compaction_events_observed: counted.ok ? counted.count : null,
+          first_broken_seq: auditAfter.first_broken_seq ?? null,
+          digest_max_chars: null
+        };
+      } else if (Number.isInteger(auditAfter.first_broken_seq)) {
+        // Explicitly broken hash chain: the chain gate must fail (not stay unverified).
+        auditSummary = {
+          source: "live_admin_audit",
+          verified: true,
+          compaction_events_observed: null,
+          first_broken_seq: auditAfter.first_broken_seq,
+          digest_max_chars: null
+        };
+      }
+    }
+  } finally {
+    // Non-destructive convention: always close the probe session and drop both tokens.
+    if (sessionId) {
+      await httpJson(`${baseUrl}/api/v1/sessions/${sessionId}/close`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${userToken}` }
+      }).catch(() => undefined);
+    }
+    await logout(baseUrl, userAuth);
+    if (adminAuth) await logout(baseUrl, adminAuth);
+  }
+
+  const evaluation = evaluateTranscript(turns, auditSummary, {
+    ...options,
+    mode: "live",
+    topics
+  });
+  return {
+    mode: "live",
+    notice:
+      "Live run against E2E_BASE_URL. Zero-PII report; compaction mechanics are additionally proven by the Tier 1 Rust probes.",
+    config: probePublicConfig(),
+    ...evaluation
+  };
+}
+
+/** Runs the 18-turn A -> B -> A probe. `mock: true` is the CI path; `mock: false` runs live. */
+export async function runCompactionProbe(options = {}) {
+  const mock = options.mock === true;
+  return mock ? runMockProbe(options) : runLiveProbe(options);
+}
+
+const INJECTION_FLAGS = Object.freeze({
+  "--inject-partial-at": "partialTurn",
+  "--inject-error-at": "errorTurn",
+  "--inject-cross-topic-at": "crossTopicCitationTurn",
+  "--inject-grounding-at": "groundingUnverifiedTurn",
+  "--inject-frame-leak-at": "frameLeakTurn",
+  "--inject-drop-facts-at": "dropFactsTurn"
+});
+
+function parseInjectionTurn(flag, raw) {
+  const turn = Number(raw);
+  if (!Number.isInteger(turn) || turn < 1 || turn > PROBE_CONFIG.totalTurns) {
+    throw new Error(`${flag} needs an integer turn in 1..${PROBE_CONFIG.totalTurns}`);
+  }
+  return turn;
+}
+
+function parseCliArgs(argv) {
+  const options = { mock: false, live: false, inject: {} };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--mock") options.mock = true;
+    else if (arg === "--live") options.live = true;
+    else if (Object.hasOwn(INJECTION_FLAGS, arg)) {
+      options.inject[INJECTION_FLAGS[arg]] = parseInjectionTurn(arg, argv[index + 1]);
+      index += 1;
+    } else if (arg === "--topics-file") {
+      const value = argv[index + 1];
+      if (typeof value !== "string" || value.length === 0 || value.startsWith("--")) {
+        throw new Error("--topics-file needs a path to a JSON topics config");
+      }
+      options.topicsFile = value;
+      index += 1;
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  if (options.mock && options.live) {
+    throw new Error("--mock and --live are mutually exclusive");
+  }
+  if (options.topicsFile && !options.live) {
+    throw new Error("--topics-file is only valid with --live");
+  }
+  return options;
+}
+
+async function main(argv = process.argv.slice(2)) {
+  const args = parseCliArgs(argv);
+  if (!args.mock && !args.live) {
+    console.error(
+      "usage: node evals/load/p5_compaction_16turn_probe.mjs --mock [--inject-* <turn>] | --live --topics-file <topics.json>"
+    );
+    return 2;
+  }
+  const report = await runCompactionProbe({
+    mock: args.mock,
+    live: args.live,
+    inject: args.inject,
+    topicsFile: args.topicsFile
+  });
+  console.log(JSON.stringify(report, null, 2));
+  return report.passed ? 0 : 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main()
+    .then((code) => {
+      if (code !== 0) process.exitCode = code;
+    })
+    .catch((error) => {
+      console.error(error instanceof Error ? error.message : "compaction_probe_failed");
+      process.exitCode = 1;
+    });
+}

@@ -217,6 +217,18 @@ pub trait SessionRepository: Send + Sync {
         }
         Ok(all)
     }
+    /// Returns the most recent assistant message carrying a valid stored analysis
+    /// (`status` in `error`/`stale_version`, non-empty `hits`, or valid `gap`) via a
+    /// bounded per-session scan on the existing `(session_id, turn_index)` index
+    /// (`ORDER BY turn_index DESC, created_at DESC, message_id DESC LIMIT 1`).
+    ///
+    /// The `message_id DESC` tie-break is a deliberate determinism gain over the legacy
+    /// `list_messages` reverse scan, whose `(turn_index, created_at)` ties had no defined
+    /// order (`SPEC-F5 D4` / `F52-C-04`).
+    async fn latest_analysis_message(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<StoredMessage>, TriageError>;
     async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -242,6 +254,69 @@ fn turn_in_flight() -> TriageError {
         "another turn for this session is already in flight",
     )
     .with_details(serde_json::json!({ "reason": "TURN_IN_FLIGHT" }))
+}
+
+fn is_canonical_hyphenated_uuid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, byte)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// Returns `true` when a persisted assistant `citations` JSONB payload represents a valid
+/// analysis boundary (`status` in `error`/`stale_version`, non-empty `hits`, or a valid
+/// `gap` record). Kept in 1:1 parity with `SqlxSessionRepository::latest_analysis_message`.
+///
+/// The gap predicate intentionally tightens the legacy `stored_analysis` parser
+/// (`SPEC-F5 D4`, `F52-C-03`): `gap_id` must be a canonical hyphenated UUID (36 chars, no
+/// simple/braced/`urn:uuid:` forms) and `occurrence_count` must be a JSON integer inside the
+/// `i32` range. Every server-written row serialises `Uuid` (canonical) and `i32`, so
+/// reachable rows are unaffected; the documented divergences are exercised explicitly in
+/// `crates/triage-engine/tests/support/latest_analysis_parity.rs`.
+fn is_valid_analysis_citations(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status == "error" || status == "stale_version")
+    {
+        return true;
+    }
+    if obj
+        .get("hits")
+        .and_then(Value::as_array)
+        .is_some_and(|hits| !hits.is_empty())
+    {
+        return true;
+    }
+    if let Some(gap) = obj.get("gap").and_then(Value::as_object) {
+        let gap_id_ok = gap
+            .get("gap_id")
+            .and_then(Value::as_str)
+            .is_some_and(is_canonical_hyphenated_uuid);
+        let segment_ok = gap
+            .get("segment")
+            .and_then(Value::as_str)
+            .is_some_and(|seg| matches!(seg, "EBIS" | "RETAIL" | "WIBS" | "GENERAL"));
+        let count_ok = gap
+            .get("occurrence_count")
+            .and_then(Value::as_i64)
+            .and_then(|count| i32::try_from(count).ok())
+            .is_some();
+        if gap_id_ok && segment_ok && count_ok {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------- PostgreSQL
@@ -582,6 +657,58 @@ impl SessionRepository for SqlxSessionRepository {
             .collect())
     }
 
+    async fn latest_analysis_message(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<StoredMessage>, TriageError> {
+        let row = sqlx::query(
+            "SELECT message_id, session_id, turn_index, role, content, citations, created_at \
+             FROM triage_messages \
+             WHERE session_id = $1 \
+               AND role = 'assistant' \
+               AND citations IS NOT NULL \
+               AND jsonb_typeof(citations) = 'object' \
+               AND ( \
+                   (jsonb_typeof(citations->'status') = 'string' \
+                    AND citations->>'status' IN ('error', 'stale_version')) \
+                   OR CASE \
+                       WHEN jsonb_typeof(citations->'hits') = 'array' \
+                       THEN jsonb_array_length(citations->'hits') > 0 \
+                       ELSE FALSE \
+                   END \
+                   OR (jsonb_typeof(citations->'gap') = 'object' \
+                       AND jsonb_typeof(citations->'gap'->'gap_id') = 'string' \
+                       AND citations->'gap'->>'gap_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                       AND jsonb_typeof(citations->'gap'->'segment') = 'string' \
+                       AND citations->'gap'->>'segment' IN ('EBIS', 'RETAIL', 'WIBS', 'GENERAL') \
+                       AND CASE \
+                           WHEN jsonb_typeof(citations->'gap'->'occurrence_count') = 'number' \
+                            AND citations->'gap'->>'occurrence_count' ~ '^-?[0-9]+$' \
+                           THEN (citations->'gap'->>'occurrence_count')::numeric BETWEEN -2147483648 AND 2147483647 \
+                           ELSE FALSE \
+                       END) \
+               ) \
+             ORDER BY turn_index DESC, created_at DESC, message_id DESC \
+             LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_db_error("latest analysis message", err))?;
+        Ok(row.map(|row| {
+            let citations: Option<Json<Value>> = row.get("citations");
+            StoredMessage {
+                message_id: row.get("message_id"),
+                session_id: row.get("session_id"),
+                turn_index: row.get("turn_index"),
+                role: row.get("role"),
+                content: row.get("content"),
+                citations: citations.map(|value| value.0),
+                created_at: row.get("created_at"),
+            }
+        }))
+    }
+
     async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -830,6 +957,41 @@ impl SessionRepository for InMemorySessionRepository {
             )
         });
         Ok(messages)
+    }
+
+    async fn latest_analysis_message(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<StoredMessage>, TriageError> {
+        let best = self
+            .messages
+            .lock()
+            .await
+            .iter()
+            .filter(|message| {
+                message.session_id == session_id
+                    && message.role == "assistant"
+                    && message
+                        .citations
+                        .as_ref()
+                        .is_some_and(is_valid_analysis_citations)
+            })
+            .max_by(|left, right| {
+                left.turn_index
+                    .cmp(&right.turn_index)
+                    .then_with(|| left.created_at.cmp(&right.created_at))
+                    .then_with(|| left.message_id.cmp(&right.message_id))
+            })
+            .map(|message| StoredMessage {
+                message_id: message.message_id,
+                session_id: message.session_id,
+                turn_index: message.turn_index,
+                role: message.role.clone(),
+                content: message.content.clone(),
+                citations: message.citations.clone(),
+                created_at: message.created_at,
+            });
+        Ok(best)
     }
 
     async fn list_for_user(

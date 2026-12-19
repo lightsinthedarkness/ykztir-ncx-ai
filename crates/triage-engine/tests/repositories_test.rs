@@ -1,3 +1,6 @@
+#[path = "support/latest_analysis_parity.rs"]
+mod latest_analysis_parity;
+
 use chrono::{Duration, Utc};
 use serde_json::json;
 use sop_core::{AssetReviewStatus, SopSegment, SourceType};
@@ -876,4 +879,10 @@ async fn rejection_is_applied_without_an_approval_receipt() {
     );
     let stored = repo.get("reject").await.unwrap().unwrap();
     assert_eq!(stored.reviewed_at, Some(reviewed_at));
+}
+
+#[tokio::test]
+async fn in_memory_latest_analysis_message_matches_legacy_scan_across_all_edge_cases() {
+    let repo = InMemorySessionRepository::new();
+    latest_analysis_parity::assert_latest_analysis_parity(&repo, Uuid::new_v4()).await;
 }

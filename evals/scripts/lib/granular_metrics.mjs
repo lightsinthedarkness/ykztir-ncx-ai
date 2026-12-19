@@ -27,7 +27,7 @@ function unique(hits) {
   const seen = new Set();
   return hits.filter((hit) => {
     const key = JSON.stringify([hit.doc_id || basename(hit.source_filename), hit.doc_version,
-      hit.chunk_id ?? heading(hit.section_heading)]);
+      (typeof hit.chunk_id === "string" && hit.chunk_id.trim()) || heading(hit.section_heading)]);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

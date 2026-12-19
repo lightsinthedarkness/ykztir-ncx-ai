@@ -17,8 +17,8 @@ use crate::error::{TriageError, TriageErrorCode};
 use crate::http_client::{read_bounded_body, OutboundClientConfig};
 
 use super::{
-    CompletionRequest, CompletionResponse, CompletionStream, ResponseFormat, StreamSideChannel,
-    TokenUsage, TriageModelClient, PROVIDER_LOCAL_OPENAI,
+    CompletionRequest, CompletionResponse, CompletionStream, ProviderTimings, ResponseFormat,
+    StreamSideChannel, TokenUsage, TriageModelClient, PROVIDER_LOCAL_OPENAI,
 };
 
 pub const DEFAULT_COMPLETION_PATH: &str = "/v1/chat/completions";
@@ -106,12 +106,55 @@ impl OpenAiCompatConfig {
     }
 }
 
+/// Optional `timings` object emitted by `llama-server` (`P2-13` / SPEC-F5 `D1`).
+///
+/// Unknown extra fields (e.g. `prompt_per_token_ms`, `predicted_per_token_ms`) are ignored
+/// and every field is optional, so OpenAI-compatible servers that omit `timings` (or emit a
+/// partial object) still parse cleanly.
+#[derive(Debug, Default, Deserialize)]
+struct LlamaTimings {
+    #[serde(default)]
+    prompt_ms: Option<f64>,
+    #[serde(default)]
+    predicted_ms: Option<f64>,
+    #[serde(default)]
+    predicted_per_second: Option<f64>,
+    #[serde(default)]
+    cache_n: Option<u32>,
+    #[serde(default)]
+    prompt_n: Option<u32>,
+    #[serde(default)]
+    predicted_n: Option<u32>,
+}
+
+impl LlamaTimings {
+    /// Returns `None` when the backend sent an empty/absent timings object so callers can
+    /// report an honest `None` instead of fabricated zeros.
+    fn to_provider_timings(&self) -> Option<ProviderTimings> {
+        let timings = ProviderTimings {
+            prompt_ms: self.prompt_ms,
+            predicted_ms: self.predicted_ms,
+            predicted_per_second: self.predicted_per_second,
+            cache_n: self.cache_n,
+            prompt_n: self.prompt_n,
+            predicted_n: self.predicted_n,
+        };
+        if timings == ProviderTimings::default() {
+            None
+        } else {
+            Some(timings)
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatResponse {
     #[serde(default)]
     choices: Vec<ChatChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
+    #[serde(default)]
+    timings: Option<LlamaTimings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +209,8 @@ struct StreamResponse {
     choices: Vec<StreamChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
+    #[serde(default)]
+    timings: Option<LlamaTimings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,7 +389,7 @@ impl LocalModelClient {
     async fn post_once(
         &self,
         request: &CompletionRequest,
-    ) -> Result<(String, u32, Option<TokenUsage>), AttemptError> {
+    ) -> Result<(String, u32, Option<TokenUsage>, Option<ProviderTimings>), AttemptError> {
         let url = format!(
             "{}{DEFAULT_COMPLETION_PATH}",
             self.config.base_url.trim_end_matches('/')
@@ -401,10 +446,14 @@ impl LocalModelClient {
             ));
         }
         let usage = parsed.usage.as_ref().and_then(ChatUsage::to_token_usage);
+        let timings = parsed
+            .timings
+            .as_ref()
+            .and_then(LlamaTimings::to_provider_timings);
         let tokens = usage
             .map(|u| u.total_tokens)
             .unwrap_or_else(|| estimate_tokens(&content));
-        Ok((content, tokens, usage))
+        Ok((content, tokens, usage, timings))
     }
 }
 
@@ -421,12 +470,13 @@ impl TriageModelClient for LocalModelClient {
         let mut attempts = 0u8;
         loop {
             match self.post_once(&request).await {
-                Ok((content, tokens, usage)) => {
+                Ok((content, tokens, usage, timings)) => {
                     return Ok(CompletionResponse {
                         provider_id: PROVIDER_LOCAL_OPENAI.to_string(),
                         content,
                         estimated_tokens: tokens,
                         usage,
+                        timings,
                         fallbacks: Vec::new(),
                     })
                 }
@@ -540,6 +590,13 @@ async fn pump_sse(
             };
             if let Some(usage) = parsed.usage.as_ref().and_then(ChatUsage::to_token_usage) {
                 side.set_usage(usage);
+            }
+            if let Some(timings) = parsed
+                .timings
+                .as_ref()
+                .and_then(LlamaTimings::to_provider_timings)
+            {
+                side.set_timings(timings);
             }
             if let Some(delta) = parsed
                 .choices

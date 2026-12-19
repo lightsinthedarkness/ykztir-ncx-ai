@@ -163,6 +163,8 @@ class HttpResponse:
 @dataclasses.dataclass
 class SseAggregate:
     stages: List[str] = dataclasses.field(default_factory=list)
+    # Fase progres `event: status` (SPEC-F5 D2) — hanya enum fase + label tetap.
+    statuses: List[Any] = dataclasses.field(default_factory=list)
     turn_index: Optional[int] = None
     tokens: str = ""
     slots: List[Any] = dataclasses.field(default_factory=list)
@@ -210,6 +212,8 @@ def parse_sse_stream(raw_text: str) -> SseAggregate:
             t_idx = payload.get("turn_index")
             if isinstance(t_idx, int) and not isinstance(t_idx, bool):
                 agg.turn_index = t_idx
+        elif event_name == "status":
+            agg.statuses.append(payload)
         elif event_name == "token" and isinstance(payload, dict):
             delta = payload.get("delta")
             if isinstance(delta, str):
@@ -502,6 +506,16 @@ def evaluate_confirm_verdict_handover(
         return False, "turn2_prompt_leak_detected"
     if turn2_sse.stages and not any(s.upper() == "VERDICT" for s in turn2_sse.stages):
         return False, "turn2_not_verdict"
+    # N5/H8: stage `turn_index` must advance across CONFIRM -> VERDICT turns, and
+    # Turn 1 must expose a stage `turn_index` whenever the persisted session is inspected.
+    if (
+        turn1_sse.turn_index is not None
+        and turn2_sse.turn_index is not None
+        and turn2_sse.turn_index <= turn1_sse.turn_index
+    ):
+        return False, "turn2_non_monotonic_turn_index"
+    if session_json is not None and turn1_sse.turn_index is None:
+        return False, "turn1_missing_stage_turn_index"
     if session_json is not None:
         if turn2_sse.turn_index is None:
             return False, "turn2_missing_stage_turn_index"

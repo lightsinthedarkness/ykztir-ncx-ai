@@ -593,7 +593,8 @@ export function evaluate(results, options) {
     if (holdout) {
       const def = holdoutById.get(entry.case_id);
       const eligible = def?.turns.filter((turn) => turn.expected_evidence?.length).length;
-      if (!def || entry.segment !== def.segment || !Array.isArray(entry.failures) || entry.failures.length ||
+      if (!def || entry.segment !== def.segment || !Array.isArray(entry.failures) ||
+          (entry.pass === true && entry.failures.length > 0) ||
           !validGranularMetrics(entry.metrics?.granular_retrieval, eligible)) {
         validationErrors.push(cid + " hasil holdout tidak valid");
       }

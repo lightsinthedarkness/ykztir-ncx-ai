@@ -83,6 +83,7 @@ impl TriageModelClient for ScriptedVerifierModel {
             estimated_tokens: 20,
             usage: None,
             fallbacks: Vec::new(),
+            timings: None,
         })
     }
 

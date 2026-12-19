@@ -796,3 +796,375 @@ async fn agent_loop_streaming_rejects_think_only_reply_with_model_unavailable() 
         "no think content may reach the sink"
     );
 }
+
+#[tokio::test]
+async fn local_client_parses_optional_llama_timings_and_tolerates_absent_timings() {
+    let server = MockServer::start().await;
+
+    // 1. Streaming response with llama-server `timings` (including extra unknown fields).
+    let stream_with_timings = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Langkah \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"pertama.\"}}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":24,\"total_tokens\":144},\"timings\":{\"prompt_ms\":312.5,\"predicted_ms\":480.2,\"predicted_per_second\":49.98,\"cache_n\":80,\"prompt_n\":40,\"predicted_n\":24,\"prompt_per_token_ms\":7.81}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(stream_with_timings))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let mut stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream with timings");
+    let mut text = String::new();
+    while let Some(chunk) = stream.next_chunk().await {
+        text.push_str(&chunk.expect("delta"));
+    }
+    assert_eq!(text, "Langkah pertama.");
+    let timings = stream
+        .reported_timings()
+        .expect("llama timings must be parsed from stream");
+    assert_eq!(timings.prompt_ms, Some(312.5));
+    assert_eq!(timings.predicted_ms, Some(480.2));
+    assert_eq!(timings.predicted_per_second, Some(49.98));
+    assert_eq!(timings.cache_n, Some(80));
+    assert_eq!(timings.prompt_n, Some(40));
+    assert_eq!(timings.predicted_n, Some(24));
+    let ratio = timings.prompt_cache_hit_ratio().expect("cache hit ratio");
+    assert!((ratio - (80.0 / 120.0)).abs() < 1e-6);
+
+    // 2. Non-streaming JSON response WITH llama-server `timings`.
+    let json_with_timings = json!({
+        "choices": [{
+            "message": { "content": "Jawaban non-streaming." },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60 },
+        "timings": {
+            "prompt_ms": 140.0,
+            "predicted_ms": 200.0,
+            "predicted_per_second": 50.0,
+            "cache_n": 25,
+            "prompt_n": 25,
+            "predicted_n": 10
+        }
+    });
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_with_timings))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let resp = local_client(&server)
+        .complete(CompletionRequest::new("system", "question"))
+        .await
+        .expect("complete with timings");
+    let json_timings = resp
+        .timings
+        .expect("llama timings must be parsed from JSON response");
+    assert_eq!(json_timings.prompt_ms, Some(140.0));
+    assert_eq!(json_timings.predicted_per_second, Some(50.0));
+    assert_eq!(json_timings.prompt_cache_hit_ratio(), Some(0.5));
+
+    // 3. OpenAI-compatible responses WITHOUT `timings` (both streaming and non-streaming) succeed with None.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(NORMAL_STREAM))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let mut plain_stream = local_client(&server)
+        .complete_stream(CompletionRequest::new("system", "question"))
+        .await
+        .expect("stream without timings");
+    while let Some(chunk) = plain_stream.next_chunk().await {
+        let _ = chunk.expect("delta");
+    }
+    assert!(plain_stream.reported_timings().is_none());
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": { "content": "Tanpa timings." },
+                "finish_reason": "stop"
+            }]
+        })))
+        .mount(&server)
+        .await;
+    let plain_resp = local_client(&server)
+        .complete(CompletionRequest::new("system", "question"))
+        .await
+        .expect("complete without timings");
+    assert!(plain_resp.timings.is_none());
+}
+
+#[tokio::test]
+async fn buffered_verified_turn_measures_real_llm_ttft_without_streaming_unverified_tokens() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use triage_engine::agent::provider::{CompletionResponse, CompletionStream, ProviderTimings};
+
+    struct SteppingClock {
+        now: AtomicU64,
+        release_after_ms: u64,
+        first_visible_observed: Notify,
+    }
+    impl SteppingClock {
+        fn new(release_after_ms: u64) -> Self {
+            Self {
+                now: AtomicU64::new(0),
+                release_after_ms,
+                first_visible_observed: Notify::new(),
+            }
+        }
+        fn advance(&self, ms: u64) {
+            self.now.fetch_add(ms, Ordering::SeqCst);
+        }
+    }
+    impl LoopClock for SteppingClock {
+        fn now_ms(&self) -> u64 {
+            let now = self.now.load(Ordering::SeqCst);
+            if now >= self.release_after_ms {
+                self.first_visible_observed.notify_one();
+            }
+            now
+        }
+    }
+
+    struct TimedStreamingModel {
+        clock: Arc<SteppingClock>,
+        deltas: Vec<(u64, &'static str)>,
+    }
+
+    #[async_trait::async_trait]
+    impl TriageModelClient for TimedStreamingModel {
+        fn provider_id(&self) -> &'static str {
+            "timed-streaming-test"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, TriageError> {
+            Ok(CompletionResponse {
+                provider_id: "timed-streaming-test".to_string(),
+                content: self.deltas.iter().map(|(_, s)| *s).collect(),
+                estimated_tokens: 12,
+                usage: None,
+                timings: None,
+                fallbacks: Vec::new(),
+            })
+        }
+
+        async fn complete_stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionStream, TriageError> {
+            let (tx, side, stream) = CompletionStream::channel_with_side("timed-streaming-test");
+            let clock = Arc::clone(&self.clock);
+            let deltas = self.deltas.clone();
+            tokio::spawn(async move {
+                for (index, (delay_ms, text)) in deltas.into_iter().enumerate() {
+                    clock.advance(delay_ms);
+                    if tx.send(Ok(text.to_string())).await.is_err() {
+                        return;
+                    }
+                    // Synchronize deterministically on the consumer reading the first visible
+                    // delta's timestamp before advancing the clock for subsequent chunks.
+                    if index == 1 {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            clock.first_visible_observed.notified(),
+                        )
+                        .await;
+                    }
+                }
+                side.set_timings(ProviderTimings {
+                    prompt_ms: Some(18.0),
+                    predicted_ms: Some(120.0),
+                    predicted_per_second: Some(40.0),
+                    cache_n: Some(60),
+                    prompt_n: Some(40),
+                    predicted_n: Some(12),
+                });
+            });
+            Ok(stream)
+        }
+
+        async fn health(&self) -> Result<(), TriageError> {
+            Ok(())
+        }
+    }
+
+    /// Buffered sink mimicking `BufferingTimingSink`: counts every emitted byte and checks
+    /// whether any byte arrived before stream completion, while keeping the external SSE wire
+    /// channel completely empty of unverified draft tokens.
+    struct NoWireBufferingSink {
+        clock: Arc<SteppingClock>,
+        stream_end_ms: u64,
+        buffered_bytes: usize,
+        pre_completion_emitted_bytes: usize,
+        wire_tx: tokio::sync::mpsc::Sender<String>,
+    }
+    #[async_trait::async_trait]
+    impl TokenSink for NoWireBufferingSink {
+        async fn emit(&mut self, delta: &str) {
+            self.buffered_bytes += delta.len();
+            if self.clock.now_ms() < self.stream_end_ms {
+                self.pre_completion_emitted_bytes += delta.len();
+            }
+            // Deliberately keep `wire_tx` idle so unverified draft bytes never reach SSE.
+            let _ = &self.wire_tx;
+        }
+    }
+
+    // Audit A1: With tools enabled (`has_tools == true`, Analyze stage with registered tool),
+    // AgentLoop holds prose from the downstream sink until stream end, yet `llm_ttft_ms`
+    // MUST still be measured at the first visible delta from the provider/ThinkStripper boundary
+    // so `ttft_ms < generation_ms`!
+    let clock = Arc::new(SteppingClock::new(35));
+    let model = Arc::new(TimedStreamingModel {
+        clock: Arc::clone(&clock),
+        deltas: vec![
+            (15, "<think>analisa dulu</think>"),
+            (20, "Langkah 1: periksa SOP aktif. "),
+            (45, "Langkah 2: verifikasi manual parameter. "),
+            (55, "Langkah 3: laporkan hasil."),
+        ],
+    });
+    let parser = ToolCallParser::new(vec![ToolSpec::new(
+        "sop_search",
+        json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+    )]);
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        model,
+        Arc::new(EchoTool),
+        parser,
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::clone(&clock) as Arc<dyn LoopClock>,
+    )
+    .expect("agent");
+
+    let (wire_tx, mut wire_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let mut buffering_sink = NoWireBufferingSink {
+        clock: Arc::clone(&clock),
+        stream_end_ms: 135,
+        buffered_bytes: 0,
+        pre_completion_emitted_bytes: 0,
+        wire_tx,
+    };
+    let start_ms = clock.now_ms();
+    let outcome = agent
+        .run_turn_streaming(
+            &TurnInput::new("Periksa SOP error ORA-00942", TriageStage::Analyze),
+            &mut buffering_sink,
+        )
+        .await
+        .expect("buffered streaming turn succeeds");
+    let generation_ms = clock.now_ms().saturating_sub(start_ms);
+
+    assert_eq!(
+        buffering_sink.buffered_bytes,
+        outcome.reply.len(),
+        "buffered sink must observe all finalized reply bytes"
+    );
+    assert_eq!(
+        buffering_sink.pre_completion_emitted_bytes, 0,
+        "0 unverified bytes may be emitted before stream completion"
+    );
+    assert!(
+        matches!(
+            wire_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "0 unverified bytes may be written to SSE wire"
+    );
+    let ttft_ms = outcome
+        .ttft_ms
+        .expect("buffered streaming turn MUST measure real llm_ttft_ms");
+    assert!(
+        ttft_ms < generation_ms,
+        "A1: TTFT with tools enabled ({ttft_ms}ms) MUST be strictly less than total generation duration ({generation_ms}ms)"
+    );
+    assert_eq!(
+        ttft_ms, 35,
+        "TTFT must deterministically reflect first visible delta (35ms), got {ttft_ms}ms"
+    );
+    assert_eq!(
+        generation_ms, 135,
+        "total generation duration must reflect all streamed chunks (135ms), got {generation_ms}ms"
+    );
+    assert!(
+        outcome.provider_timings.is_some(),
+        "ProviderTimings must be forwarded on LoopOutcome"
+    );
+    assert!(outcome.reply.contains("Langkah 1: periksa SOP aktif."));
+}
+
+#[tokio::test]
+async fn non_streaming_fallback_provider_reports_none_ttft_honestly() {
+    use triage_engine::agent::provider::CompletionResponse;
+
+    /// Mirrors `JevProvider`: implements only `complete()` and relies on the default
+    /// `TriageModelClient::complete_stream()` single-chunk fallback.
+    struct NonStreamingFallbackModel;
+
+    #[async_trait::async_trait]
+    impl TriageModelClient for NonStreamingFallbackModel {
+        fn provider_id(&self) -> &'static str {
+            "jev-fallback-test"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, TriageError> {
+            Ok(CompletionResponse {
+                provider_id: "jev-fallback-test".to_string(),
+                content: "Langkah fallback advisory-only terverifikasi.".to_string(),
+                estimated_tokens: 8,
+                usage: None,
+                timings: None,
+                fallbacks: Vec::new(),
+            })
+        }
+
+        async fn health(&self) -> Result<(), TriageError> {
+            Ok(())
+        }
+    }
+
+    let mut agent = AgentLoop::new(
+        AgentLoopConfig::default(),
+        Arc::new(NonStreamingFallbackModel),
+        Arc::new(EchoTool),
+        ToolCallParser::new(Vec::new()),
+        Arc::new(InMemoryAuditSink::new()),
+        Arc::new(DummyClock),
+    )
+    .expect("agent");
+
+    let mut sink = RecordingSink { deltas: Vec::new() };
+    let outcome = agent
+        .run_turn_streaming(
+            &TurnInput::new("Periksa SOP error ORA-00942", TriageStage::Analyze),
+            &mut sink,
+        )
+        .await
+        .expect("fallback turn succeeds");
+
+    assert_eq!(
+        outcome.ttft_ms, None,
+        "SPEC-F5 D1: non-streaming fallback providers must report llm_ttft_ms = None honestly"
+    );
+    assert_eq!(
+        outcome.reply,
+        "Langkah fallback advisory-only terverifikasi."
+    );
+    assert_eq!(
+        sink.deltas.concat(),
+        "Langkah fallback advisory-only terverifikasi."
+    );
+}

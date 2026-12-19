@@ -8,6 +8,7 @@ import type {
   MessageDto,
   SessionDetailResponse,
   SopSegment,
+  StatusEvent,
   SubmitFeedbackRequest,
   TriageStage,
   VerdictKind,
@@ -35,6 +36,8 @@ interface TriageState {
   activeTurnIndex: number | null;
   draftTurn: number | null;
   feedbackByTurn: Record<number, FeedbackDto>;
+  /** Live `event: status` phase label; cleared on the first token or when the turn ends. */
+  turnStatus: StatusEvent | null;
 }
 
 type Action =
@@ -45,6 +48,7 @@ type Action =
   | { type: "failed"; failure: StreamFailure }
   | { type: "sendStart"; content: string }
   | { type: "stage"; stage: TriageStage; fastPath: boolean; turnIndex: number }
+  | { type: "status"; status: StatusEvent }
   | { type: "slots"; slots: JsonValue; missing: string[] }
   | { type: "token"; delta: string }
   | { type: "citations"; citations: CitationsEvent }
@@ -75,6 +79,7 @@ const initialState = (): TriageState => ({
   activeTurnIndex: null,
   draftTurn: null,
   feedbackByTurn: {},
+  turnStatus: null,
 });
 
 function nextTurn(messages: MessageDto[]): number {
@@ -142,6 +147,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         suggestions: [],
         activeTurnIndex: null,
         draftTurn: null,
+        turnStatus: null,
         messages: [
           ...committed,
           {
@@ -173,6 +179,8 @@ function reducer(state: TriageState, action: Action): TriageState {
         messages: reconciled,
       };
     }
+    case "status":
+      return { ...state, turnStatus: action.status };
     case "slots":
       return { ...state, slots: action.slots, missing: action.missing };
     case "token": {
@@ -180,6 +188,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         const turn = state.activeTurnIndex ?? nextTurn(state.messages);
         return {
           ...state,
+          turnStatus: null,
           draftTurn: turn,
           messages: [
             ...state.messages,
@@ -196,6 +205,7 @@ function reducer(state: TriageState, action: Action): TriageState {
       }
       return {
         ...state,
+        turnStatus: null,
         messages: state.messages.map((message) =>
           message.turn_index === state.draftTurn &&
           message.role === "assistant" &&
@@ -219,6 +229,7 @@ function reducer(state: TriageState, action: Action): TriageState {
           const turn = state.activeTurnIndex ?? nextTurn(state.messages);
           return {
             ...state,
+            turnStatus: null,
             draftTurn: turn,
             notices: [...state.notices, sanitizedNotice],
             messages: [
@@ -236,6 +247,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         }
         return {
           ...state,
+          turnStatus: null,
           notices: [...state.notices, sanitizedNotice],
           messages: state.messages.map((message) =>
             message.turn_index === state.draftTurn &&
@@ -249,7 +261,7 @@ function reducer(state: TriageState, action: Action): TriageState {
       return { ...state, notices: [...state.notices, action.notice] };
     }
     case "error":
-      return { ...state, failure: action.failure, suggestions: [] };
+      return { ...state, failure: action.failure, suggestions: [], turnStatus: null };
     case "done": {
       let attachedCitations = false;
       const messages =
@@ -278,6 +290,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         stage: action.stage,
         verdictKind: action.verdictKind,
         partial: action.partial,
+        turnStatus: null,
         citations: attachedCitations ? null : state.citations,
         messages,
       };
@@ -287,7 +300,7 @@ function reducer(state: TriageState, action: Action): TriageState {
     case "closed":
       return { ...state, closedAt: new Date().toISOString(), suggestions: [] };
     case "finish":
-      return { ...state, streaming: false };
+      return { ...state, streaming: false, turnStatus: null };
   }
 }
 
@@ -335,6 +348,7 @@ export interface TriageSession {
   streaming: boolean;
   partial: boolean;
   feedbackByTurn: Record<number, FeedbackDto>;
+  turnStatus: StatusEvent | null;
   sendTurn: (content: string, logPaste?: string) => Promise<void>;
   submitFeedback: (payload: SubmitFeedbackRequest) => Promise<FeedbackDto>;
   stop: () => void;
@@ -428,6 +442,9 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
                 fastPath: event.fast_path,
                 turnIndex: event.turn_index,
               });
+            },
+            onStatus: (event) => {
+              guarded({ type: "status", status: event });
             },
             onSlots: (event) => {
               guarded({ type: "slots", slots: event.slots, missing: event.missing });

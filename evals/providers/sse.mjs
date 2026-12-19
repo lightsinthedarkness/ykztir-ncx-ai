@@ -1,6 +1,7 @@
 // Parser SSE triage-engine (api/sse.rs) dengan paritas penuh terhadap frontend (web/src/lib/api/sse.ts & useTriageSession.ts).
 export const SSE_EVENT_NAMES = Object.freeze([
   "stage",
+  "status",
   "token",
   "slots",
   "tool_call",
@@ -31,6 +32,7 @@ const normalizeSuggestions = (payload) => {
 
 const emptyAggregate = () => ({
   stages: [],
+  statuses: [],
   tokens: "",
   rawTokens: "",
   sanitized: false,
@@ -53,6 +55,16 @@ function applyEvent(aggregate, eventName, payload) {
   switch (eventName) {
     case "stage":
       if (payload && typeof payload.stage === "string") aggregate.stages.push(payload.stage);
+      break;
+    case "status":
+      // Fase progres sopan (SPEC-F5 D2): hanya label enum tetap, tanpa teks draft/pengguna.
+      if (payload && typeof payload.phase === "string") {
+        aggregate.statuses.push({
+          phase: payload.phase,
+          label: typeof payload.label === "string" ? payload.label : "",
+          turn_index: Number.isInteger(payload.turn_index) ? payload.turn_index : null
+        });
+      }
       break;
     case "token": {
       const delta = payload && typeof payload.delta === "string" ? payload.delta : "";
@@ -103,7 +115,7 @@ function applyEvent(aggregate, eventName, payload) {
 }
 
 /** Parse satu blok event SSE (sudah dinormalisasi ke LF). */
-function dispatchBlock(block, aggregate) {
+function dispatchBlock(block, aggregate, onEvent) {
   if (aggregate.sawDone) return;
   let eventName = null;
   const dataLines = [];
@@ -121,22 +133,23 @@ function dispatchBlock(block, aggregate) {
     aggregate.parseErrors.push({ event: eventName, raw: joined, message: err.message });
     return;
   }
+  if (typeof onEvent === "function") onEvent(eventName, payload);
   applyEvent(aggregate, eventName, payload);
 }
 
 /** Parse blok SSE (boleh berisi banyak event) ke dalam agregat yang diberikan. */
-function parseInto(text, aggregate) {
+function parseInto(text, aggregate, onEvent) {
   const blocks = String(text ?? "").replace(/\r\n/g, "\n").split("\n\n");
   for (const block of blocks) {
     if (aggregate.sawDone) break;
-    dispatchBlock(block, aggregate);
+    dispatchBlock(block, aggregate, onEvent);
   }
 }
 
 /** Parse satu aliran SSE utuh menjadi agregat yang siap di-assert. */
-export function parseSseStream(text) {
+export function parseSseStream(text, options = {}) {
   const aggregate = emptyAggregate();
-  parseInto(text, aggregate);
+  parseInto(text, aggregate, options.onEvent);
   return aggregate;
 }
 
@@ -145,10 +158,11 @@ export function parseSseStream(text) {
  * antar-chunk (termasuk 1-byte / UTF-8 multibyte / split CRLF) tetap utuh.
  * Berhenti pada event done pertama (paritas web/src/lib/api/sse.ts).
  */
-export async function parseSseStreamFromStream(streamLike) {
+export async function parseSseStreamFromStream(streamLike, options = {}) {
   const aggregate = emptyAggregate();
+  const onEvent = typeof options.onEvent === "function" ? options.onEvent : undefined;
   if (!streamLike || typeof streamLike.getReader !== "function") {
-    return parseSseStream(typeof streamLike === "string" ? streamLike : "");
+    return parseSseStream(typeof streamLike === "string" ? streamLike : "", options);
   }
   const reader = streamLike.getReader();
   const decoder = new TextDecoder();
@@ -177,7 +191,7 @@ export async function parseSseStreamFromStream(streamLike) {
       while (separator >= 0) {
         const rawEvent = buffer.slice(0, separator);
         buffer = buffer.slice(separator + 2);
-        dispatchBlock(rawEvent, aggregate);
+        dispatchBlock(rawEvent, aggregate, onEvent);
         if (aggregate.sawDone) {
           await reader.cancel().catch(() => undefined);
           return aggregate;
@@ -191,7 +205,7 @@ export async function parseSseStreamFromStream(streamLike) {
       trailingCr = false;
     }
     if (!aggregate.sawDone && buffer.trim().length > 0) {
-      parseInto(buffer, aggregate);
+      parseInto(buffer, aggregate, onEvent);
     }
     return aggregate;
   } finally {

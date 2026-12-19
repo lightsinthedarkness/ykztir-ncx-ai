@@ -442,6 +442,7 @@ export function TriageWorkspacePage() {
                   )
                 }
                 citations={triage.citations}
+                turnStatus={triage.turnStatus}
                 suggestions={triage.suggestions}
                 closed={triage.closedAt !== null}
                 blocked={logOverLimit}

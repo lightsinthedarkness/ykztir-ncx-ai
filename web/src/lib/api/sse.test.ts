@@ -45,6 +45,7 @@ function recorder() {
   const events: string[] = [];
   const handlers: SseHandlers = {
     onStage: (event) => events.push("stage:" + event.stage),
+    onStatus: (event) => events.push("status:" + event.phase + ":" + event.label),
     onSlots: () => events.push("slots"),
     onToken: (event) => events.push("token:" + event.delta),
     onCitations: (event) => events.push("citations:" + event.status),
@@ -374,6 +375,29 @@ describe("streamMessage hardening", () => {
 
     expect(result.sawDone).toBe(false);
     expect(events).toEqual(["token:A", "token:B"]);
+  });
+
+  it("dispatches valid status events in order and safely ignores unknown phases or malformed payloads", async () => {
+    const text =
+      'event: status\ndata: {"phase":"retrieving_sop","label":"Mencari SOP","turn_index":0}\n\n' +
+      'event: status\ndata: {"phase":"unknown_future_phase","label":"Abai","turn_index":0}\n\n' +
+      'event: status\ndata: {"phase":"drafting_answer","label":"   ","turn_index":0}\n\n' +
+      'event: status\ndata: null\n\n' +
+      'event: status\ndata: {"phase":"drafting_answer","label":"Menyusun jawaban","turn_index":0}\n\n' +
+      'event: status\ndata: {"phase":"verifying_grounding","label":"Memverifikasi terhadap SOP","turn_index":0}\n\n' +
+      'event: done\ndata: {"partial":false}\n\n';
+    vi.stubGlobal("fetch", vi.fn(async () => textStream(text)));
+    const { events, handlers } = recorder();
+
+    const result = await streamMessage("s-1", { content: "halo" }, handlers);
+
+    expect(result.sawDone).toBe(true);
+    expect(events).toEqual([
+      "status:retrieving_sop:Mencari SOP",
+      "status:drafting_answer:Menyusun jawaban",
+      "status:verifying_grounding:Memverifikasi terhadap SOP",
+      "done:partial=false",
+    ]);
   });
 });
 

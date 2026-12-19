@@ -54,6 +54,7 @@ impl TriageModelClient for ScriptedModel {
             estimated_tokens: 1,
             usage: None,
             fallbacks: Vec::new(),
+            timings: None,
         })
     }
 

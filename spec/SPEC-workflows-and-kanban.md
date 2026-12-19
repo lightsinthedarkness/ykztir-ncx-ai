@@ -1,7 +1,7 @@
 # SPEC — Visual Workflow Builder & Unified Operations Kanban (`F15-workflows-and-kanban`)
 
 - **Feature ID:** `F15-workflows-and-kanban`
-- **Status:** Draft v2 (Gate G1 adversarial audit complete — `R1`–`R6` & `M1` closed; ready for Owner approval before Task 0)
+- **Status:** Implemented (`F15-workflows-and-kanban` done @ `3f0d821`; extended by Wave 4 `0015`–`0016` & Phase 3B `0017`; historical note: Gate G1 adversarial audit complete — `R1`–`R6` & `M1` closed before Task 0)
 - **Branch:** `feat/F15-workflows-and-kanban`
 - **Dependencies:** `F14-pre-uat-rc3-closure` (`main` @ `3b485d7`, tag `v1.0.0-uat-rc3`)
 - **Authoritative Constraints:** `CONSTRAINTS.md` (immutable), `ADR-002` (Zero Direct DB / Zero Prod Execution), `ADR-003` (100% Pure Rust backend, standalone OpenDesign intranet web portal, strict CSP `style-src 'self'`, offline bundle, `<= 500,000 B` per JS chunk)

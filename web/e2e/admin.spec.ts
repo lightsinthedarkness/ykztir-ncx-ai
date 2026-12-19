@@ -59,9 +59,18 @@ test.describe("Admin RBAC, Asset Review and Audit Hash-Chain E2E", () => {
     await approveButton.click();
     const reviewResponse = await reviewResponsePromise;
     expect(reviewResponse.status()).toBe(200);
+    const reviewBody = (await reviewResponse.json()) as {
+      review_status?: string;
+      caption_indexed?: boolean;
+    };
+    expect(reviewBody.review_status).toBe("approved");
     expect(capturedBody).toEqual({ decision: "approved" });
     await expect(page.getByRole("alert")).toHaveCount(0);
-    await expect(page.getByRole("status")).toContainText(/ditandai approved/i);
+    await expect(page.getByRole("status")).toContainText(
+      reviewBody.caption_indexed === false
+        ? /disetujui\. Caption tidak diindeks pada tinjauan ini\./i
+        : /ditandai approved/i,
+    );
 
     // Navigate to Audit Log and verify hash-chain (200 OK path).
     await page.getByRole("link", { name: "Audit Log" }).click();

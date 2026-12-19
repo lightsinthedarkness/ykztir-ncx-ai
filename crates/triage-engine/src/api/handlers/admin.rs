@@ -11,7 +11,7 @@ use axum::Json;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sop_core::ExtractedAsset;
+use sop_core::{AssetReviewStatus, ExtractedAsset};
 use sop_memory_rag::{
     store::{canonical_chunks_sha256, validate_ingest_input},
     SopMemoryErrorCode, UpsertOptions, UpsertReport,
@@ -30,7 +30,8 @@ use crate::assets::{read_local_asset, validate_mime_type};
 use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::RequireAdmin;
 use crate::db::repositories::assets::{
-    AssetScope, AssetUpsert, CaptionPublication, ReviewDecision, ReviewOutcome,
+    AssetScope, AssetUpsert, CaptionPublication, CaptionPublicationOutcome, ReviewDecision,
+    ReviewOutcome,
 };
 use crate::db::repositories::documents::DocumentPromotion;
 use crate::error::{TriageError, TriageErrorCode};
@@ -181,6 +182,13 @@ pub async fn register_ingest(
         .map_err(|_| invalid("invalid chunk ids"))?;
         let mut tx = pool.begin().await.map_err(sync_db)?;
         let seq = SqlxDocumentRepository::promote_in_tx(&mut tx, &promotion, Some(&digest)).await?;
+        crate::memory::SqlxTemporalMemoryRepository::invalidate_obsolete_in_tx(
+            &mut tx,
+            id,
+            now,
+            Some(version),
+        )
+        .await?;
         let count = SqlxAssetRepository::upsert_many_in_tx(&mut tx, &upserts).await?;
         sqlx::query("INSERT INTO sop_revision_outbox_payloads(doc_id,revision_seq,doc_version,content_sha256,chunk_count,allow_rollback,scrubbed_chunks_json) VALUES($1,$2,$3,$4,$5,$6,$7)")
             .bind(id).bind(seq).bind(version).bind(&digest).bind(promotion.chunk_count).bind(promotion.allow_rollback).bind(sqlx::types::Json(&ingest))
@@ -439,6 +447,10 @@ pub async fn archive_document(
     let (points_deactivated, queued) = if let Some(pool) = state.documents.postgres_pool() {
         let mut tx = pool.begin().await.map_err(sync_db)?;
         let seq = SqlxDocumentRepository::archive_in_tx(&mut tx, &doc_id, now).await?;
+        crate::memory::SqlxTemporalMemoryRepository::invalidate_obsolete_in_tx(
+            &mut tx, &doc_id, now, None,
+        )
+        .await?;
         let job = enqueue_document(&mut tx, &doc_id, seq, None)
             .await?
             .job
@@ -541,10 +553,20 @@ pub async fn review_asset(
     Json(request): Json<ReviewAssetRequest>,
 ) -> Result<Json<ReviewAssetResponse>, TriageError> {
     let decision = parse_review_decision(&request.decision)?;
-    let outcome = state
-        .assets
-        .decide_review(&asset_id, decision, principal.user_id, Utc::now())
-        .await?;
+    let outcome = match decision {
+        ReviewDecision::Approve => {
+            state
+                .assets
+                .decide_review_recovering(&asset_id, decision, principal.user_id, Utc::now())
+                .await?
+        }
+        ReviewDecision::Reject => {
+            state
+                .assets
+                .decide_review(&asset_id, decision, principal.user_id, Utc::now())
+                .await?
+        }
+    };
     if matches!(
         outcome,
         ReviewOutcome::Applied(_) | ReviewOutcome::AppliedRejected { .. }
@@ -591,6 +613,16 @@ pub async fn review_asset(
             (Some(receipt.reviewed_at), indexed)
         }
         ReviewOutcome::AppliedRejected { reviewed_at } => (Some(reviewed_at), false),
+        ReviewOutcome::UnchangedApproved(receipt) => {
+            let publication = state
+                .assets
+                .reindex_if_current_detailed(&receipt, state.vector_store.as_ref())
+                .await?;
+            (
+                Some(receipt.reviewed_at),
+                publication == CaptionPublicationOutcome::Repaired,
+            )
+        }
         ReviewOutcome::Unchanged => {
             let asset = state.assets.get(&asset_id).await?.ok_or_else(|| {
                 TriageError::new(TriageErrorCode::AssetNotFound, "asset does not exist")
@@ -636,11 +668,119 @@ pub struct BulkReviewAssetsResponse {
     pub caption_indexed: usize,
     #[serde(default)]
     pub caption_suppressed: usize,
+    #[serde(default)]
+    pub caption_already_complete: usize,
+    #[serde(default)]
+    pub caption_receipt_mismatch: usize,
     pub unchanged: usize,
     pub conflicts: usize,
     pub missing: usize,
     #[serde(default)]
     pub skipped_out_of_scope: usize,
+}
+
+const BULK_SHA_CANDIDATE_PAGE_SIZE: usize = 500;
+
+/// A01/H10c: read-only paginated inspection that prioritises approved candidates whose
+/// caption publication is incomplete (failed/partial) BEFORE pending review candidates, then
+/// already-published or ineligible approvals, truncated to `MAX_BULK_REVIEW_ASSETS`.
+async fn select_sha_approval_targets(
+    state: &ApiState,
+    sha: &str,
+    doc_filter: Option<&str>,
+    scope: AssetScope,
+) -> Result<Vec<String>, TriageError> {
+    let mut recovery = Vec::new();
+    let mut pending = Vec::new();
+    let mut complete = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = state
+            .assets
+            .list_bulk_sha_candidates_page(
+                sha,
+                doc_filter,
+                scope,
+                after.as_deref(),
+                BULK_SHA_CANDIDATE_PAGE_SIZE,
+            )
+            .await?;
+        let fetched = page.len();
+        if fetched == 0 {
+            break;
+        }
+        let last_id = page.last().map(|candidate| candidate.asset_id.clone());
+        for candidate in page {
+            match candidate.review_status {
+                AssetReviewStatus::PendingReview => {
+                    if pending.len() < MAX_BULK_REVIEW_ASSETS {
+                        pending.push(candidate.asset_id);
+                    }
+                }
+                AssetReviewStatus::Approved => {
+                    // Scope opt-ins allow review, but cannot make these captions publishable.
+                    let publish_eligible = !candidate.doc_is_archived
+                        && candidate.is_active_version
+                        && candidate.has_stored_receipt
+                        && !sop_core::scrub_secrets(&candidate.caption)
+                            .trim()
+                            .is_empty();
+                    if publish_eligible {
+                        let version = u32::try_from(candidate.doc_version)
+                            .ok()
+                            .and_then(std::num::NonZeroU32::new)
+                            .ok_or_else(|| {
+                                TriageError::new(
+                                    TriageErrorCode::Internal,
+                                    "invalid approved asset version",
+                                )
+                            })?;
+                        let published = state
+                            .vector_store
+                            .is_asset_caption_published(
+                                &candidate.doc_id,
+                                version,
+                                &candidate.asset_id,
+                                &candidate.caption,
+                            )
+                            .await
+                            .map_err(|err| {
+                                TriageError::new(
+                                    TriageErrorCode::Internal,
+                                    format!("failed to inspect asset caption publication: {err}"),
+                                )
+                            })?;
+                        if !published {
+                            recovery.push(candidate.asset_id);
+                            if recovery.len() == MAX_BULK_REVIEW_ASSETS {
+                                return Ok(recovery);
+                            }
+                            continue;
+                        }
+                    }
+                    if complete.len() < MAX_BULK_REVIEW_ASSETS {
+                        complete.push(candidate.asset_id);
+                    }
+                }
+                AssetReviewStatus::Rejected => {}
+            }
+        }
+        if fetched < BULK_SHA_CANDIDATE_PAGE_SIZE {
+            break;
+        }
+        match last_id {
+            Some(id) if after.as_deref() != Some(id.as_str()) => after = Some(id),
+            _ => break,
+        }
+    }
+    let mut targets = Vec::with_capacity(MAX_BULK_REVIEW_ASSETS);
+    for asset_id in recovery.into_iter().chain(pending).chain(complete) {
+        if targets.len() >= MAX_BULK_REVIEW_ASSETS {
+            break;
+        }
+        targets.push(asset_id);
+    }
+    Ok(targets)
 }
 
 /// Audited bulk asset review endpoint (`POST /api/v1/admin/assets/bulk-review`) accepting
@@ -707,10 +847,17 @@ pub async fn bulk_review_assets(
             }
 
             normalized_sha = Some(sha.clone());
-            state
-                .assets
-                .list_ids_by_sha256(&sha, doc_filter, MAX_BULK_REVIEW_ASSETS, scope)
-                .await?
+            match decision {
+                ReviewDecision::Approve => {
+                    select_sha_approval_targets(&state, &sha, doc_filter, scope).await?
+                }
+                ReviewDecision::Reject => {
+                    state
+                        .assets
+                        .list_ids_by_sha256(&sha, doc_filter, MAX_BULK_REVIEW_ASSETS, scope)
+                        .await?
+                }
+            }
         }
         _ => {
             return Err(TriageError::new(
@@ -724,6 +871,8 @@ pub async fn bulk_review_assets(
     let mut applied = 0usize;
     let mut caption_indexed = 0usize;
     let mut caption_suppressed = 0usize;
+    let mut caption_already_complete = 0usize;
+    let mut caption_receipt_mismatch = 0usize;
     let mut unchanged = 0usize;
     let mut conflicts = 0usize;
     let mut missing = 0usize;
@@ -732,8 +881,22 @@ pub async fn bulk_review_assets(
 
     let mut skipped_out_of_scope = 0;
     for asset_id in &target_ids {
-        let outcome = match normalized_sha.as_deref() {
-            Some(sha) => {
+        let outcome = match (normalized_sha.as_deref(), decision) {
+            (Some(sha), ReviewDecision::Approve) => {
+                state
+                    .assets
+                    .decide_review_scoped_recovering(
+                        asset_id,
+                        sha,
+                        doc_filter,
+                        scope,
+                        decision,
+                        principal.user_id,
+                        reviewed_at,
+                    )
+                    .await
+            }
+            (Some(sha), ReviewDecision::Reject) => {
                 state
                     .assets
                     .decide_review_scoped(
@@ -747,33 +910,37 @@ pub async fn bulk_review_assets(
                     )
                     .await
             }
-            None => {
+            (None, ReviewDecision::Approve) => {
+                state
+                    .assets
+                    .decide_review_recovering(asset_id, decision, principal.user_id, reviewed_at)
+                    .await
+            }
+            (None, ReviewDecision::Reject) => {
                 state
                     .assets
                     .decide_review(asset_id, decision, principal.user_id, reviewed_at)
                     .await
             }
         };
+        let mut publication_receipt = None;
         match outcome {
-            Ok(item @ (ReviewOutcome::Applied(_) | ReviewOutcome::AppliedRejected { .. })) => {
+            Ok(ReviewOutcome::Applied(receipt)) => {
                 applied += 1;
                 if applied_sample.len() < MAX_AUDIT_BULK_ASSET_IDS {
                     applied_sample.push(asset_id.clone());
                 }
-                if let ReviewOutcome::Applied(receipt) = item {
-                    match state
-                        .assets
-                        .reindex_if_current(&receipt, state.vector_store.as_ref())
-                        .await
-                    {
-                        Ok(CaptionPublication::Published) => caption_indexed += 1,
-                        Ok(CaptionPublication::NotPublished) => caption_suppressed += 1,
-                        Err(err) => {
-                            loop_error = Some(err);
-                            break;
-                        }
-                    }
+                publication_receipt = Some(receipt);
+            }
+            Ok(ReviewOutcome::AppliedRejected { .. }) => {
+                applied += 1;
+                if applied_sample.len() < MAX_AUDIT_BULK_ASSET_IDS {
+                    applied_sample.push(asset_id.clone());
                 }
+            }
+            Ok(ReviewOutcome::UnchangedApproved(receipt)) => {
+                unchanged += 1;
+                publication_receipt = Some(receipt);
             }
             Ok(ReviewOutcome::OutOfScope) => skipped_out_of_scope += 1,
             Ok(ReviewOutcome::Unchanged) => unchanged += 1,
@@ -782,6 +949,25 @@ pub async fn bulk_review_assets(
             Err(err) => {
                 loop_error = Some(err);
                 break;
+            }
+        }
+        if let Some(receipt) = publication_receipt {
+            match state
+                .assets
+                .reindex_if_current_detailed(&receipt, state.vector_store.as_ref())
+                .await
+            {
+                Ok(CaptionPublicationOutcome::Repaired) => caption_indexed += 1,
+                Ok(CaptionPublicationOutcome::AlreadyComplete) => caption_already_complete += 1,
+                Ok(CaptionPublicationOutcome::ReceiptMismatch) => {
+                    caption_suppressed += 1;
+                    caption_receipt_mismatch += 1;
+                }
+                Ok(CaptionPublicationOutcome::Suppressed) => caption_suppressed += 1,
+                Err(err) => {
+                    loop_error = Some(err);
+                    break;
+                }
             }
         }
     }
@@ -805,6 +991,8 @@ pub async fn bulk_review_assets(
                         "include_inactive_versions": normalized_sha.is_some() && request.include_inactive_versions,
                         "caption_indexed_count": caption_indexed,
                         "caption_suppressed_count": caption_suppressed,
+                        "caption_already_complete_count": caption_already_complete,
+                        "caption_receipt_mismatch_count": caption_receipt_mismatch,
                         "skipped_out_of_scope_count":skipped_out_of_scope,
                         "applied_count": applied,
                         "unchanged_count": unchanged,
@@ -831,6 +1019,8 @@ pub async fn bulk_review_assets(
         applied,
         caption_indexed,
         caption_suppressed,
+        caption_already_complete,
+        caption_receipt_mismatch,
         unchanged,
         conflicts,
         missing,

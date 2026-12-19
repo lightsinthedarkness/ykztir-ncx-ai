@@ -2,9 +2,9 @@ use chrono::{DateTime, Duration, Utc};
 use sop_core::{IngestResult, SopChunk, SopMetadata, SopSegment, SourceType};
 use sop_memory_rag::{
     CollectionSchemaInfo, DenseEmbedder, PayloadIndexKind, PayloadIndexSpec, PayloadUpdate,
-    PointFilter, QdrantSopStore, QdrantTransport, QueryLeg, ScoredChunkHit, SopMemoryConfig,
-    SopMemoryError, SopMemoryErrorCode, SopVectorStore, StoredPoint, UpsertOptions,
-    REQUIRED_PAYLOAD_INDEXES,
+    PointFilter, QdrantSopStore, QdrantTransport, QueryLeg, ScoredChunkHit, ScrollCursor,
+    ScrollPage, SopMemoryConfig, SopMemoryError, SopMemoryErrorCode, SopVectorStore, StoredPoint,
+    UpsertOptions, REQUIRED_PAYLOAD_INDEXES,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -21,6 +21,7 @@ struct FakeState {
     fail_on_set_payload: bool,
     fail_on_delete_points: bool,
     upsert_delay_ms: u64,
+    scroll_pages: Vec<(u32, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -238,6 +239,49 @@ impl QdrantTransport for FakeTransport {
         _legs: Vec<QueryLeg>,
     ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError> {
         Ok(vec![])
+    }
+
+    async fn scroll_chunks_page(
+        &self,
+        _collection: &str,
+        filter: &PointFilter,
+        page_limit: u32,
+        offset: Option<ScrollCursor>,
+    ) -> Result<ScrollPage, SopMemoryError> {
+        if page_limit == 0 {
+            return Ok(ScrollPage::default());
+        }
+        let mut st = self.state.lock().expect("lock");
+        let offset_token = offset.as_ref().map(|cursor| cursor.token().to_string());
+        st.scroll_pages.push((page_limit, offset_token.clone()));
+        let mut matching: Vec<(String, Uuid)> = st
+            .points
+            .values()
+            .filter(|pt| Self::matches(pt, filter))
+            .map(|pt| (pt.point_id.to_string(), pt.point_id))
+            .collect();
+        matching.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(after) = offset_token.as_deref() {
+            matching.retain(|(token, _)| token.as_str() > after);
+        }
+        let limit = page_limit as usize;
+        let more = matching.len() > limit;
+        let page_items: Vec<(String, Uuid)> = matching.into_iter().take(limit).collect();
+        let next_offset = if more {
+            page_items
+                .last()
+                .map(|(token, _)| ScrollCursor::from_token(token.clone()))
+        } else {
+            None
+        };
+        let points = page_items
+            .iter()
+            .filter_map(|(_, id)| st.points.get(id).map(|pt| pt.payload.clone()))
+            .collect();
+        Ok(ScrollPage {
+            points,
+            next_offset,
+        })
     }
 }
 
@@ -893,4 +937,304 @@ async fn step5_upsert_batches_at_64_points_and_mid_upsert_failure_returns_partia
         .expect("idempotent retry ok");
     assert_eq!(retry_rep.points_upserted, 130);
     assert_eq!(retry_rep.points_deactivated, 130);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 F6.3 / H10a + H10b (D6)
+// ---------------------------------------------------------------------------
+
+fn f6_approved_asset(
+    doc_id: &str,
+    version: NonZeroU32,
+    asset_id: &str,
+    caption: &str,
+) -> sop_core::ExtractedAsset {
+    sop_core::ExtractedAsset {
+        asset_id: asset_id.to_string(),
+        doc_id: doc_id.to_string(),
+        doc_version: version,
+        filename: "diagram.png".to_string(),
+        mime_type: "image/png".to_string(),
+        storage_uri: format!("local://{doc_id}/v{}/{}.png", version.get(), asset_id),
+        caption: caption.to_string(),
+        caption_status: sop_core::CaptionStatus::Ok,
+        review_status: sop_core::AssetReviewStatus::Approved,
+        section_path: vec!["BAB 1".to_string()],
+        section_heading: "Step 0".to_string(),
+        block_index: 0,
+        order_index: 0,
+    }
+}
+
+#[tokio::test]
+async fn f6_h10_upsert_blocks_unapproved_captions_even_when_assets_vec_is_empty() {
+    let transport = Arc::new(FakeTransport::default());
+    let emb = Arc::new(MockEmbedder::new(16));
+    let store =
+        QdrantSopStore::new(SopMemoryConfig::default(), transport.clone(), emb).expect("store");
+    store.ensure_collection().await.expect("ensure");
+
+    let mut ingest = make_ingest(
+        "doc_h10a",
+        1,
+        Utc::now(),
+        &["Langkah reset gateway operasional"],
+    );
+    ingest.chunks[0].asset_ids = vec!["asset-unapproved".to_string()];
+    ingest.chunks[0].asset_captions = vec!["caption pending rahasia".to_string()];
+    // Legacy bug path: an empty `assets` vec must NOT bypass the asset review gate.
+    ingest.assets = Vec::new();
+    store
+        .upsert_ingest_result(&ingest, UpsertOptions::default())
+        .await
+        .expect("upsert blocked captions");
+    let payload = transport
+        .state
+        .lock()
+        .expect("lock")
+        .points
+        .values()
+        .next()
+        .expect("point")
+        .payload
+        .clone();
+    assert_eq!(
+        payload.asset_captions,
+        vec![String::new()],
+        "unapproved caption must be blanked even when result.assets is empty"
+    );
+    assert!(!payload.lexical_text.contains("caption pending rahasia"));
+    assert!(!payload.lexical_text.contains("rahasia"));
+    assert!(!payload.strict_tokens.iter().any(|t| t.contains("rahasia")));
+
+    // The same caption is indexed once an Approved ExtractedAsset is present.
+    let version = NonZeroU32::new(1).expect("v1");
+    ingest.assets = vec![f6_approved_asset(
+        "doc_h10a",
+        version,
+        "asset-unapproved",
+        "caption pending rahasia",
+    )];
+    store
+        .upsert_ingest_result(&ingest, UpsertOptions::default())
+        .await
+        .expect("upsert approved caption");
+    let payloads: Vec<_> = transport
+        .state
+        .lock()
+        .expect("lock")
+        .points
+        .values()
+        .map(|pt| pt.payload.clone())
+        .collect();
+    let indexed = payloads
+        .iter()
+        .find(|payload| payload.chunk_id == "doc_h10a:v1:0")
+        .expect("chunk");
+    assert_eq!(
+        indexed.asset_captions,
+        vec!["caption pending rahasia".to_string()]
+    );
+    assert!(indexed.lexical_text.contains("caption pending rahasia"));
+}
+
+#[tokio::test]
+async fn f6_h10_reindex_approved_asset_caption_paginates_beyond_2048_chunks() {
+    let transport = Arc::new(FakeTransport::default());
+    let emb = Arc::new(MockEmbedder::new(16));
+    let store =
+        QdrantSopStore::new(SopMemoryConfig::default(), transport.clone(), emb).expect("store");
+    store.ensure_collection().await.expect("ensure");
+
+    let texts: Vec<String> = (0..2100)
+        .map(|idx| format!("langkah operasional gateway nomor {idx}"))
+        .collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let mut ingest = make_ingest("doc_paged_h10", 1, Utc::now(), &refs);
+    let target = 2050usize;
+    ingest.chunks[target].asset_ids = vec!["asset-deep-2050".to_string()];
+    ingest.chunks[target].asset_captions = vec![String::new()];
+    store
+        .upsert_ingest_result(&ingest, UpsertOptions::default())
+        .await
+        .expect("upsert 2100 chunks");
+    {
+        let mut st = transport.state.lock().expect("lock");
+        st.ops.clear();
+        st.scroll_pages.clear();
+        st.upsert_calls = 0;
+    }
+
+    let updated = sop_memory_rag::SopVectorStore::reindex_approved_asset_caption(
+        &store,
+        "doc_paged_h10",
+        NonZeroU32::new(1).expect("v1"),
+        "asset-deep-2050",
+        "Tangkapan layar error TNS-12541 pada gateway",
+    )
+    .await
+    .expect("paged reindex");
+    assert_eq!(updated, 1, "chunk #2050 (>2048) must be repaired");
+
+    {
+        let st = transport.state.lock().expect("lock");
+        assert!(
+            st.scroll_pages.len() >= 17,
+            "2100 chunks must be scrolled in pages of 128 by the paged reindex sweep"
+        );
+        assert!(st.scroll_pages.iter().all(|(limit, _)| *limit == 128));
+        let fresh_scans = st
+            .scroll_pages
+            .iter()
+            .filter(|(_, offset)| offset.is_none())
+            .count();
+        assert_eq!(
+            fresh_scans, 1,
+            "reindex is a single paged sweep; the read-only publication inspection is the separate is_asset_caption_published pass"
+        );
+        assert!(
+            st.scroll_pages
+                .iter()
+                .filter(|(_, offset)| offset.is_some())
+                .count()
+                >= 16,
+            "the reindex sweep must paginate beyond 2048 chunks"
+        );
+        assert_eq!(st.ops, vec!["upsert:1".to_string()]);
+    }
+    let payloads: Vec<_> = transport
+        .state
+        .lock()
+        .expect("lock")
+        .points
+        .values()
+        .map(|pt| pt.payload.clone())
+        .collect();
+    let repaired = payloads
+        .iter()
+        .find(|payload| payload.chunk_id == format!("doc_paged_h10:v1:{target}"))
+        .expect("target chunk");
+    assert_eq!(
+        repaired.asset_captions,
+        vec!["Tangkapan layar error TNS-12541 pada gateway".to_string()]
+    );
+    assert!(repaired.lexical_text.contains("TNS-12541"));
+    assert!(repaired.strict_tokens.contains(&"tns-12541".to_string()));
+    let untouched = payloads
+        .iter()
+        .find(|payload| payload.chunk_id == "doc_paged_h10:v1:0")
+        .expect("chunk 0");
+    assert!(untouched.asset_captions.is_empty());
+
+    // Replay on an already-published caption performs zero writes (check-before-write).
+    {
+        let mut st = transport.state.lock().expect("lock");
+        st.ops.clear();
+    }
+    let replay = sop_memory_rag::SopVectorStore::reindex_approved_asset_caption(
+        &store,
+        "doc_paged_h10",
+        NonZeroU32::new(1).expect("v1"),
+        "asset-deep-2050",
+        "Tangkapan layar error TNS-12541 pada gateway",
+    )
+    .await
+    .expect("replay reindex");
+    assert_eq!(
+        replay, 0,
+        "already-published caption must not rewrite chunks"
+    );
+    assert!(transport.state.lock().expect("lock").ops.is_empty());
+    let found = sop_memory_rag::SopVectorStore::is_asset_caption_published(
+        &store,
+        "doc_paged_h10",
+        NonZeroU32::new(1).expect("v1"),
+        "asset-deep-2050",
+        "Tangkapan layar error TNS-12541 pada gateway",
+    )
+    .await
+    .expect("inspection");
+    assert!(found);
+}
+
+#[tokio::test]
+async fn f6_h10_reindex_approved_asset_caption_resumes_after_midway_failure() {
+    let transport = Arc::new(FakeTransport::default());
+    let emb = Arc::new(MockEmbedder::new(16));
+    let store =
+        QdrantSopStore::new(SopMemoryConfig::default(), transport.clone(), emb).expect("store");
+    store.ensure_collection().await.expect("ensure");
+
+    let texts: Vec<String> = (0..300)
+        .map(|idx| format!("langkah operasional gateway nomor {idx}"))
+        .collect();
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let mut ingest = make_ingest("doc_resume_h10", 1, Utc::now(), &refs);
+    for chunk in &mut ingest.chunks {
+        chunk.asset_ids = vec!["asset-all-300".to_string()];
+        chunk.asset_captions = vec![String::new()];
+    }
+    store
+        .upsert_ingest_result(&ingest, UpsertOptions::default())
+        .await
+        .expect("upsert 300 chunks");
+    {
+        let mut st = transport.state.lock().expect("lock");
+        st.ops.clear();
+        st.upsert_calls = 0;
+        st.fail_on_upsert_after = Some(1);
+    }
+    let err = sop_memory_rag::SopVectorStore::reindex_approved_asset_caption(
+        &store,
+        "doc_resume_h10",
+        NonZeroU32::new(1).expect("v1"),
+        "asset-all-300",
+        "Caption gateway TNS-12541",
+    )
+    .await
+    .expect_err("midway upsert failure must surface");
+    assert_eq!(err.code, SopMemoryErrorCode::QdrantUnavailable);
+    let repaired_after_failure = transport
+        .state
+        .lock()
+        .expect("lock")
+        .points
+        .values()
+        .filter(|pt| {
+            pt.payload
+                .asset_captions
+                .first()
+                .is_some_and(|caption| caption == "Caption gateway TNS-12541")
+        })
+        .count();
+    assert_eq!(
+        repaired_after_failure, 64,
+        "one bounded 64-point upsert batch must have been committed before failure"
+    );
+
+    transport.state.lock().expect("lock").fail_on_upsert_after = None;
+    let retried = sop_memory_rag::SopVectorStore::reindex_approved_asset_caption(
+        &store,
+        "doc_resume_h10",
+        NonZeroU32::new(1).expect("v1"),
+        "asset-all-300",
+        "Caption gateway TNS-12541",
+    )
+    .await
+    .expect("retry reindex");
+    assert_eq!(retried, 300 - 64);
+    let repaired_total = transport
+        .state
+        .lock()
+        .expect("lock")
+        .points
+        .values()
+        .filter(|pt| {
+            pt.payload
+                .asset_captions
+                .first()
+                .is_some_and(|caption| caption == "Caption gateway TNS-12541")
+        })
+        .count();
+    assert_eq!(repaired_total, 300);
 }

@@ -130,6 +130,8 @@ pub(crate) fn parse_stored_analysis(
                 section_heading: parsed.section_heading,
                 content_sha256: parsed.content_sha256,
                 asset_ids: parsed.asset_ids,
+                visible_evidence_sha256: parsed.visible_evidence_sha256,
+                truncated: parsed.truncated,
             });
         }
     }
@@ -203,8 +205,8 @@ pub(crate) fn select_turn_evidence(
                 section_heading: scrub_secrets(&c.section_heading),
                 source_span: None,
                 visible_span: None,
-                visible_evidence_sha256: None,
-                truncated: false,
+                visible_evidence_sha256: c.visible_evidence_sha256.clone(),
+                truncated: c.truncated.unwrap_or(false),
                 truncation_reason: None,
                 exclusion_reason: None,
             })
@@ -288,8 +290,11 @@ pub(crate) fn select_turn_evidence(
                 }
             })
         {
-            selected_citations.push(cit.clone());
-            let mut hit = CitationHit::from(cit);
+            let mut selected = cit.clone();
+            selected.visible_evidence_sha256 = Some(slice.visible_evidence_sha256.clone());
+            selected.truncated = Some(truncated);
+            selected_citations.push(selected.clone());
+            let mut hit = CitationHit::from(&selected);
             hit.visible_evidence_sha256 = Some(slice.visible_evidence_sha256.clone());
             hit.truncated = Some(truncated);
             hits.push(hit);

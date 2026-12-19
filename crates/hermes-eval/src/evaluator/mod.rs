@@ -23,6 +23,15 @@ pub struct EvalVerdict {
     pub advisory_only_ok: bool,
     pub failure_category: Option<FailureCategory>,
     pub reason: String,
+    /// H7 zero-PII judge evidence metadata: number of `judge_evidence` records that
+    /// actually entered the evaluated excerpt.
+    pub included_evidence_count: usize,
+    /// H7 zero-PII judge evidence metadata: number of references excluded from the excerpt.
+    pub excluded_evidence_count: usize,
+    /// True only when the provider read the local scrubbed transcript excerpt (never Jev E1).
+    pub excerpt_evaluated: bool,
+    /// First 12 hex chars of the evaluated excerpt's canonical pre-XML-escape SHA-256.
+    pub visible_evidence_sha256_prefix: Option<String>,
 }
 
 impl EvalVerdict {

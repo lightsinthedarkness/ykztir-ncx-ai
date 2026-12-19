@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sop_core::SopSegment;
+use sop_core::{EvidenceRecord, SopSegment};
 use triage_engine::{HermesRepository, SampleBucket, TriageError, TriageErrorCode};
 use uuid::Uuid;
 
@@ -21,6 +21,9 @@ pub struct TraceCandidate {
     pub had_post_confirm_correction: bool,
     pub message_count: usize,
     pub transcript_excerpt: String,
+    /// H7: `EvidenceStage::JudgeEvidence` records derived only from references that
+    /// actually made it into the bounded excerpt (truncated ones are explicitly excluded).
+    pub judge_evidence: Vec<EvidenceRecord>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -162,6 +165,7 @@ mod tests {
             had_post_confirm_correction: false,
             message_count: 3,
             transcript_excerpt: "user: test".to_string(),
+            judge_evidence: Vec::new(),
             created_at: Utc::now(),
         }
     }

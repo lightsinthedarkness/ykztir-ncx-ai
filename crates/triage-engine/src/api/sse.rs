@@ -102,8 +102,8 @@ impl From<&Citation> for CitationHit {
             section_heading: sop_core::scrub_secrets(&citation.section_heading),
             content_sha256: citation.content_sha256.clone(),
             asset_ids: citation.asset_ids.clone(),
-            visible_evidence_sha256: None,
-            truncated: None,
+            visible_evidence_sha256: citation.visible_evidence_sha256.clone(),
+            truncated: citation.truncated,
         }
     }
 }
@@ -337,6 +337,8 @@ mod tests {
             section_heading: "BAB 2 password=SecretInHeading".to_string(),
             content_sha256: "a".repeat(64),
             asset_ids: vec!["asset-1".to_string()],
+            visible_evidence_sha256: None,
+            truncated: None,
         };
         let hit = CitationHit::from(&citation);
         assert_eq!(hit.chunk_id.as_deref(), Some("doc-1:v2:0"));

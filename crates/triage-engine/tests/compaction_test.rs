@@ -39,6 +39,8 @@ fn citation() -> Citation {
         section_heading: "Troubleshooting".to_string(),
         content_sha256: sha256_bytes(b"chunk"),
         asset_ids: vec!["ebis-doc:v2:img0".to_string()],
+        visible_evidence_sha256: None,
+        truncated: None,
     }
 }
 

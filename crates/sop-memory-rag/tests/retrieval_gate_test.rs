@@ -1103,6 +1103,259 @@ fn controlled_point(
     }
 }
 
+async fn assert_bm25_fallback(query: &str, doc: &str, expected: MatchStatus) {
+    // Only the BM25 leg returns a point. Keep its cosine strictly between each
+    // source's lexical floor and dense threshold, and leave strict_tokens empty.
+    let cfg = SopMemoryConfig::default();
+    let emb = Arc::new(ControlledConstEmbedder {
+        vec: vec![1.0, 0.0],
+    });
+    for (source, floor, dense) in [
+        (
+            SourceType::Sop,
+            cfg.min_lexical_floor_cosine,
+            cfg.min_dense_cosine,
+        ),
+        (
+            SourceType::DomainPack,
+            cfg.min_domain_pack_lexical_floor_cosine,
+            cfg.min_domain_pack_dense_cosine,
+        ),
+    ] {
+        let mut hit = controlled_point(
+            "doc",
+            1,
+            "c0",
+            cfg.min_bm25_solo_score,
+            (floor + dense) / 2.0,
+        );
+        hit.payload.source_type = source;
+        hit.payload.lexical_text = doc.to_owned();
+        hit.payload.content = doc.to_owned();
+        let retriever = HybridRetriever::new(
+            cfg.clone(),
+            Arc::new(ControlledBm25Transport { hits: vec![hit] }),
+            emb.clone(),
+            Arc::new(NoopReranker),
+        )
+        .expect("BM25 fallback retriever");
+        let result = retriever
+            .search(SearchRequest::new(query, "user_kantor"))
+            .await
+            .expect("BM25 fallback search");
+        assert_eq!(result.status, expected, "{source:?}: {query:?} vs {doc:?}");
+        assert_eq!(result.hits.is_empty(), expected == MatchStatus::NoSopMatch);
+    }
+}
+
+#[tokio::test]
+async fn f6_bm25_quantity_conflict_rejects_mismatched_number_or_unit_across_3_of_4_overlap() {
+    for (query, doc) in [
+        (
+            "timeout 30 menit retry 3 kali",
+            "timeout 99 menit retry 3 kali",
+        ),
+        (
+            "prosedur restart timeout 30 menit",
+            "prosedur restart timeout 45 detik",
+        ),
+        ("timeout koneksi 30 menit", "timeout koneksi 99 menit"),
+        ("timeout 30 menit", "timeout 45 detik"),
+        ("timeout 30 menit", "timeout 30 detik"),
+        ("ukuran 30 mb", "ukuran 30 gb"),
+        ("suhu -5 derajat", "suhu +5 derajat"),
+        ("timeout - 5 detik", "timeout 5 detik"),
+        ("timeout = − 5 detik", "timeout = + 5 detik"),
+        ("timeout: ﹣5 detik", "timeout: 5 detik"),
+        ("timeout －5 detik", "timeout 5 detik"),
+        ("restart v2 -5 detik", "restart v2 +5 detik"),
+        ("timeout = − 1.5 detik", "timeout = 1,50 detik"),
+        ("timeout .5 detik", "timeout 5 detik"),
+        (
+            "timeout 5.000000000000000001s",
+            "timeout 5.000000000000000002s",
+        ),
+        ("timeout 30m", "timeout 99m"),
+        ("retry 3x", "retry 5x"),
+        ("prosedur retry 3x", "prosedur retry 5x"),
+        ("beban maksimum 95%", "beban maksimum 99%"),
+        ("timeout 1,50 menit", "timeout 1.51 menit"),
+        // A08: the multiset of values is identical, but both bindings are wrong.
+        (
+            "timeout 30 menit jeda 5 menit",
+            "timeout 5 menit jeda 30 menit",
+        ),
+        (
+            "timeout 5 menit jeda 30 menit",
+            "timeout 30 menit jeda 5 menit",
+        ),
+        ("timeout 30m; jeda 5m", "jeda 1800s; timeout 300s"),
+        // In reverse, both requested timeouts must be satisfied.
+        ("timeout 30 menit; timeout 5 menit", "timeout 30 menit"),
+        ("timeout 5 menit; timeout 30 menit", "timeout 30 menit"),
+        ("30 menit prosedur restart", "prosedur restart 45 detik"),
+        ("prosedur restart timeout 30m", "prosedur restart jeda 99m"),
+        // Quantity overlap alone is never context, even for one compact term.
+        ("30 menit", "30m"),
+        ("30m", "30 menit"),
+        ("30 menit", "30 menit"),
+        ("30 menit", "30 kali"),
+        ("timeout 30 menit", "timeout 30 kali"),
+        ("timeout 30 menit", "jeda 30 menit"),
+        ("jeda 30 menit", "timeout 30 menit"),
+        // One document word must not satisfy both timeout and its synonym.
+        ("batas waktu timeout 30m reset koneksi", "timeout 30m"),
+        ("30 menit 3 kali", "30m 3x"),
+        (
+            "timeout 30m reset koneksi gateway server",
+            "timeout 30 menit",
+        ),
+        // Canonical credit must never override H9.
+        ("restart v2 timeout 30m", "restart v1 timeout 30 menit"),
+        (
+            "restart versi 2 timeout 30m",
+            "restart version 3 timeout 30m",
+        ),
+        ("error ORA-01017 timeout 30m", "error ORA-01018 timeout 30m"),
+    ] {
+        assert_bm25_fallback(query, doc, MatchStatus::NoSopMatch).await;
+    }
+    for (left, right) in [
+        ("timeout koneksi 30 menit", "timeout koneksi 99-menit"),
+        ("timeout koneksi 30 menit", "timeout koneksi 99 menitnya"),
+        ("timeout koneksi 30 menit", "timeout koneksi 99 menits"),
+        ("timeout koneksi 30 detik", "timeout koneksi 99 DETIKNYA."),
+        ("jumlah retry 3 kali", "jumlah retry 4 kalinya"),
+        ("ukuran file 30 mb", "ukuran file 99 mbs"),
+        ("timeout 30 menit", "timeout 1.900 detik"),
+        ("timeout koneksi 30 menit", "timeout koneksi 1,900 detik"),
+        ("timeout 30 menit", "waktu 30 menit"),
+        ("timeout 30 menit", "batas 30 menit"),
+        // Different labels allow literal overlap only, even with shared context.
+        ("atur timeout 30 menit", "atur jeda 1800s"),
+        ("timeout 30 menit", "batas waktu 1800s"),
+    ] {
+        assert_bm25_fallback(left, right, MatchStatus::NoSopMatch).await;
+        assert_bm25_fallback(right, left, MatchStatus::NoSopMatch).await;
+    }
+}
+
+#[tokio::test]
+async fn f6_bm25_quantity_accepts_exact_and_synonym_unit_matches_without_regressing_non_numeric_queries(
+) {
+    for (left, right) in [
+        ("timeout 30 menit", "timeout 30m"),
+        ("timeout 30 menit", "timeout 30 mnt"),
+        ("timeout 30 menit", "timeout 1.800 detik"),
+        ("timeout 30 menit", "timeout 1,800 detik"),
+        ("timeout 3.000 detik", "timeout 50 menit"),
+        ("timeout 1.800 detik", "timeout 1800ms"),
+        ("timeout 1,50 menit", "timeout 1.5 menit"),
+        ("timeout 30 menit", "timeout 30-MENITNYA!"),
+        ("timeout 10 detik", "timeout 10s"),
+        ("retry 3 kali", "retry 3x"),
+        ("timeout 60 detik", "timeout 1 menit"),
+        ("timeout 30 menit", "timeout 1800 detik"),
+        ("timeout 1 jam", "timeout 60 minutes"),
+        ("timeout 1 day", "timeout 24hr"),
+        ("timeout 1,50 min", "timeout 1.5 menit"),
+        ("timeout 500ms", "timeout 0,5 detik"),
+        ("timeout = - ,5 detik", "timeout -500ms"),
+        ("timeout 5 s", "timeout 5s"),
+        ("timeout 0.00025 sec", "timeout 0,25ms"),
+        ("timeout: − 0.50 detik", "timeout = -500 milidetik"),
+        ("timeout + 1.500 seconds", "timeout 1500 milliseconds"),
+        ("timeout 10detik", "timeout 10 sec"),
+        ("beban 95%", "beban 95 persen"),
+        ("beban 5%", "beban 5 pct"),
+        ("kapasitas 100MB", "kapasitas 100 mb"),
+        ("ukuran 50 bytes", "ukuran 50b"),
+        ("ukuran 1 byte", "ukuran 1 b"),
+        ("retry 3 times", "retry 3x"),
+        (
+            "timeout 30 menit jeda 5 menit",
+            "jeda 5 menit timeout 30 menit",
+        ),
+        ("timeout 30 menit jeda 5 menit", "jeda 300s; timeout 1800s"),
+    ] {
+        assert_bm25_fallback(left, right, MatchStatus::Matched).await;
+        assert_bm25_fallback(right, left, MatchStatus::Matched).await;
+    }
+    for (query, doc) in [
+        // A matching timeout takes precedence over another mention, in either order.
+        ("timeout 30 menit", "timeout 30 menit; timeout 5 menit"),
+        ("timeout 30 menit", "timeout 5 menit; timeout 30 menit"),
+        // A08: equal numbers in unrelated dimensions neither conflict nor
+        // earn canonical credit. The shared prose can still meet the ratio.
+        (
+            "timeout 30 menit prosedur restart",
+            "prosedur restart timeout 30 menit retry 30 kali",
+        ),
+        (
+            "prosedur restart 30 menit",
+            "prosedur restart retry 30 kali",
+        ),
+        (
+            "prosedur restart 30 menit",
+            "prosedur restart retry 9999999999999999999999999999999999999999 kali",
+        ),
+        (
+            "prosedur restart retry 9999999999999999999999999999999999999999 kali",
+            "prosedur restart 30 menit",
+        ),
+        ("timeout 30m reset koneksi gateway", "timeout 30 menit"),
+        ("langkah 1 restart gateway", "langkah 2 restart gateway"),
+        ("step 2 restart gateway", "step 3 restart gateway"),
+        (
+            "prosedur restart tahap 3 hari ini",
+            "prosedur restart timeout 1 hari",
+        ),
+        ("restart v2 timeout 30m", "restart versi 2 timeout 30 menit"),
+        ("restart v1.2 hari ini", "restart v1.2 timeout 3 hari"),
+        ("restart version 3 hari ini", "restart v3 timeout 5 hari"),
+        ("error ORA-01017 hari ini", "error ORA 01017 timeout 3 hari"),
+        (
+            "error SBL-UIF-12345 hari ini",
+            "error SBL-UIF-12345 timeout 3 hari",
+        ),
+        (
+            "prosedur restart 192.0.2.1 hari ini",
+            "prosedur restart 192.0.2.1 timeout 3 hari",
+        ),
+        ("panduan ukuran 30mb", "panduan ukuran 5 blok"),
+        ("timeout 10 detik", "timeout 5-10 detik"),
+        ("timeout 10 detik", "timeout 5 - 10 detik"),
+        ("restart", "prosedur restart gateway"),
+        ("mengaktifkan layanan", "aktivasi layanan"),
+        ("restart gatway", "restart gateway"),
+    ] {
+        assert_bm25_fallback(query, doc, MatchStatus::Matched).await;
+    }
+}
+
+#[tokio::test]
+async fn f6_bm25_quantity_preserves_literal_overlap_across_label_variations() {
+    for (left, right) in [
+        ("timeout 30 menit", "timeout koneksi 30 menit"),
+        ("retry 3 kali", "retry maksimal 3 kali"),
+        ("ukuran 30 mb", "ukuran file 30 mb"),
+        ("timeout 30 menit", "batas waktu 30 menit"),
+        (
+            "timeout 30 menit",
+            "restart gateway. batas waktu tunggu 30 menit",
+        ),
+        // Skip overflow during unit scaling on either side.
+        (
+            "prosedur restart 30 menit",
+            "prosedur restart 999999999999999999999999999999999999 menit",
+        ),
+        ("prosedur restart 30 menit", "prosedur restart 99 menitku"),
+    ] {
+        assert_bm25_fallback(left, right, MatchStatus::Matched).await;
+        assert_bm25_fallback(right, left, MatchStatus::Matched).await;
+    }
+}
+
 #[tokio::test]
 async fn isolated_bm25_floor_clause_and_deterministic_tie_breaking_work() {
     // Query vector [1.0, 0.0]: cosine = target_cosine exactly, Leg A empty, no strict_tokens.

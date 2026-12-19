@@ -38,3 +38,6 @@ ts	id	event	commit	hash	note	result
 2026-12-16T10:35:14Z	sop-doc-id-bounds-and-collision	run	e92a307	547d1b6c44d985d5	exit 0, 0.2 s	holds
 2026-12-16T10:35:28Z	zero-db-and-ssh-policy	sync	e92a307	94a251284d48fbcb	Re-read all 8 manifests plus Cargo.lock after Phase 2 remediation: no oracle/sibyl/oci crate, no Siebel SSH exec dependency added; only sop-core gained serde_json as a dev-dependency. Checker passes exit 0.	holds
 2026-12-16T10:35:28Z	sop-doc-id-bounds-and-collision	sync	e92a307	547d1b6c44d985d5	Re-read crates/sop-core/src/lib.rs (now re-exports the evidence module) and src/scrubber.rs: make_doc_id bounds/case-idempotence/segment-distinctness and all 9 scrubber rules unchanged; the covered hash moved only because of additive evidence-module exports. Checker passes exit 0.	holds
+2026-12-19T12:25:06Z	zero-db-and-ssh-policy	run	9cdbc6d	8ce9cfe69cf38fad	exit 0, 0.1 s	holds
+2026-12-19T12:35:14Z	zero-db-and-ssh-policy	run	no-commit	8ce9cfe69cf38fad	exit 0, 0.1 s	holds
+2026-12-19T12:35:17Z	zero-db-and-ssh-policy	sync	no-commit	8ce9cfe69cf38fad	Reviewed F6.1/F6.2 working-tree changes; zero-db/ssh check still passes exit 0, and the Cargo.lock serde_json line is only the pre-existing sop-core dev-dep lock sync (0 new crates, 0 Cargo.toml change).	holds

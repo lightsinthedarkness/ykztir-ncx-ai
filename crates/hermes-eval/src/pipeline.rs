@@ -129,6 +129,20 @@ impl HermesPipeline {
                 match self.evaluator.evaluate(&item.candidate).await {
                     Ok(verdict) => {
                         let is_unmeasured = verdict.faithfulness_score.is_none();
+                        // H7: forward zero-PII judge evidence metadata into structured logs
+                        // (counts + hash prefix only; never raw excerpt text).
+                        tracing::debug!(
+                            session_id = %item.candidate.session_id,
+                            judge_provider = %verdict.judge_provider,
+                            excerpt_evaluated = verdict.excerpt_evaluated,
+                            included_evidence_count = verdict.included_evidence_count,
+                            excluded_evidence_count = verdict.excluded_evidence_count,
+                            visible_evidence_sha256_prefix = verdict
+                                .visible_evidence_sha256_prefix
+                                .as_deref()
+                                .unwrap_or(""),
+                            "hermes verdict evidence metadata"
+                        );
                         let record = EvalFindingRecord {
                             finding_id: Uuid::new_v4(),
                             run_id,

@@ -259,6 +259,14 @@ impl TemporalMemoryService {
         &self,
         input: SopRevisionSyncInput,
     ) -> Result<RecordEpisodeOutcome, TriageError> {
+        self.record_sop_revision_at(input, None).await
+    }
+
+    pub(crate) async fn record_sop_revision_at(
+        &self,
+        input: SopRevisionSyncInput,
+        expected_seq: Option<i64>,
+    ) -> Result<RecordEpisodeOutcome, TriageError> {
         let doc_id = truncate_chars(input.doc_id.trim(), MAX_DOC_ID_CHARS);
         let safe_filename = truncate_chars(&scrub_secrets(&input.source_filename), 180);
         let tokens = extract_ncx_error_tokens(&input.chunk_texts);
@@ -394,24 +402,28 @@ impl TemporalMemoryService {
         }
 
         let episode_id = Uuid::new_v4();
-        let outcome = self
-            .repo
-            .record_episode(RecordEpisodeInput {
-                episode_id,
-                episode_kind: EpisodeKind::SopRevision,
-                segment: input.segment,
-                role_acl: MemoryRoleAcl::AllOffice,
-                source_ref: source_ref.clone(),
-                summary: summary.clone(),
-                valid_at: input.valid_from,
-                content_sha256: content_sha256.clone(),
-                invalidate_active_doc_id: Some(doc_id.clone()),
-                edges,
-            })
-            .await?;
+        let episode = RecordEpisodeInput {
+            episode_id,
+            episode_kind: EpisodeKind::SopRevision,
+            segment: input.segment,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: source_ref.clone(),
+            summary: summary.clone(),
+            valid_at: input.valid_from,
+            content_sha256: content_sha256.clone(),
+            invalidate_active_doc_id: Some(doc_id.clone()),
+            edges,
+        };
+        let outcome = if let Some(seq) = expected_seq {
+            self.repo
+                .record_sop_if_current(episode, seq, input.doc_version, &tokens)
+                .await?
+        } else {
+            self.repo.record_episode(episode).await?
+        };
 
         let mut invalidated_gaps = 0u64;
-        if !tokens.is_empty() {
+        if expected_seq.is_none() && !tokens.is_empty() {
             invalidated_gaps = self
                 .repo
                 .invalidate_no_sop_match_edges_for_codes(&tokens, input.valid_from)
@@ -457,6 +469,14 @@ impl TemporalMemoryService {
         &self,
         input: SopArchiveSyncInput,
     ) -> Result<RecordEpisodeOutcome, TriageError> {
+        self.record_sop_archive_at(input, None).await
+    }
+
+    pub(crate) async fn record_sop_archive_at(
+        &self,
+        input: SopArchiveSyncInput,
+        expected_seq: Option<i64>,
+    ) -> Result<RecordEpisodeOutcome, TriageError> {
         let doc_id = truncate_chars(input.doc_id.trim(), MAX_DOC_ID_CHARS);
         let ver_label = input
             .doc_version
@@ -483,21 +503,28 @@ impl TemporalMemoryService {
             .as_bytes(),
         );
         let episode_id = Uuid::new_v4();
-        let outcome = self
-            .repo
-            .record_episode(RecordEpisodeInput {
-                episode_id,
-                episode_kind: EpisodeKind::SopArchive,
-                segment: input.segment,
-                role_acl: MemoryRoleAcl::AllOffice,
-                source_ref: source_ref.clone(),
-                summary: summary.clone(),
-                valid_at: input.archived_at,
-                content_sha256: content_sha256.clone(),
-                invalidate_active_doc_id: Some(doc_id.clone()),
-                edges: Vec::new(),
-            })
-            .await?;
+        let episode = RecordEpisodeInput {
+            episode_id,
+            episode_kind: EpisodeKind::SopArchive,
+            segment: input.segment,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: source_ref.clone(),
+            summary: summary.clone(),
+            valid_at: input.archived_at,
+            content_sha256: content_sha256.clone(),
+            invalidate_active_doc_id: Some(doc_id.clone()),
+            edges: Vec::new(),
+        };
+        let outcome = if let Some(seq) = expected_seq {
+            let version = input.doc_version.ok_or_else(|| {
+                TriageError::new(TriageErrorCode::InvalidArgument, "missing archive version")
+            })?;
+            self.repo
+                .record_sop_if_current(episode, seq, version, &[])
+                .await?
+        } else {
+            self.repo.record_episode(episode).await?
+        };
 
         if outcome.inserted {
             let _ = self

@@ -22,6 +22,8 @@ fn citation(doc_id: &str) -> Citation {
         section_heading: "Konfigurasi HTTPS".to_string(),
         content_sha256: "a".repeat(64),
         asset_ids: vec!["ebis:v2:img0".to_string()],
+        visible_evidence_sha256: None,
+        truncated: None,
     }
 }
 

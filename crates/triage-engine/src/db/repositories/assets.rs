@@ -200,6 +200,10 @@ pub enum ReviewOutcome {
     OutOfScope,
     /// The asset already carried exactly this decision (idempotent replay).
     Unchanged,
+    /// A13/H10c: replay of an `Approve` on an already-approved asset via the dedicated
+    /// recovery path; carries the receipt rebuilt atomically from stored
+    /// `reviewed_by`/`reviewed_at` (never a fresh actor/timestamp).
+    UnchangedApproved(ApprovalReceipt),
     /// The asset carried a different, already reviewed decision.
     Conflict,
 }
@@ -209,6 +213,33 @@ pub enum CaptionPublication {
     Published,
     /// The receipt was ineligible or the store updated no matching points.
     NotPublished,
+}
+
+/// A02/H10c: internal four-way outcome of a caption publication attempt so bulk review can
+/// distinguish already-complete, receipt-mismatch, suppressed, and repaired publications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionPublicationOutcome {
+    /// Receipt valid and every matching chunk already carries the exact target caption (0 writes).
+    AlreadyComplete,
+    /// Guard failed: stored reviewed_at/by, receipt fields, or document revision no longer match.
+    ReceiptMismatch,
+    /// Receipt valid but publication is ineligible (archived/inactive scope, non-approved state,
+    /// empty caption) or the store had no chunk referencing the asset to repair.
+    Suppressed,
+    /// At least one chunk was actually updated and written.
+    Repaired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkShaCandidate {
+    pub asset_id: String,
+    pub doc_id: String,
+    pub doc_version: i32,
+    pub doc_is_archived: bool,
+    pub is_active_version: bool,
+    pub has_stored_receipt: bool,
+    pub caption: String,
+    pub review_status: AssetReviewStatus,
 }
 
 struct DocumentState {
@@ -255,6 +286,7 @@ fn check_review(
     decision: ReviewDecision,
     by: Uuid,
     at: DateTime<Utc>,
+    recover_replay: bool,
 ) -> ReviewOutcome {
     let Some(doc) = doc.filter(|d| d.id == a.doc_id) else {
         return ReviewOutcome::OutOfScope;
@@ -265,8 +297,17 @@ fn check_review(
         }
     }
     if a.review_status == decision.status() {
-        ReviewOutcome::Unchanged
-    } else if a.review_status != AssetReviewStatus::PendingReview {
+        if recover_replay
+            && decision == ReviewDecision::Approve
+            && a.review_status == AssetReviewStatus::Approved
+        {
+            if let (Some(reviewed_by), Some(reviewed_at)) = (a.reviewed_by, a.reviewed_at) {
+                return ReviewOutcome::UnchangedApproved(receipt(a, doc, reviewed_by, reviewed_at));
+            }
+        }
+        return ReviewOutcome::Unchanged;
+    }
+    if a.review_status != AssetReviewStatus::PendingReview {
         ReviewOutcome::Conflict
     } else if decision == ReviewDecision::Reject {
         ReviewOutcome::AppliedRejected { reviewed_at: at }
@@ -281,15 +322,20 @@ impl ApprovalReceipt {
         a: &AssetRecord,
         doc: &DocumentState,
         store: &dyn SopVectorStore,
-    ) -> Result<CaptionPublication, TriageError> {
-        if !doc.admits(a, AssetScope::default())
-            || a.review_status != AssetReviewStatus::Approved
-            || a.reviewed_at != Some(self.reviewed_at)
+    ) -> Result<CaptionPublicationOutcome, TriageError> {
+        if a.reviewed_at != Some(self.reviewed_at)
             || a.reviewed_by != Some(self.reviewed_by)
             || receipt(a, doc, self.reviewed_by, self.reviewed_at) != *self
-            || self.approved_caption.trim().is_empty()
         {
-            return Ok(CaptionPublication::NotPublished);
+            return Ok(CaptionPublicationOutcome::ReceiptMismatch);
+        }
+        if !doc.admits(a, AssetScope::default())
+            || a.review_status != AssetReviewStatus::Approved
+            || sop_core::scrub_secrets(&self.approved_caption)
+                .trim()
+                .is_empty()
+        {
+            return Ok(CaptionPublicationOutcome::Suppressed);
         }
         let version = u32::try_from(self.doc_version)
             .ok()
@@ -297,6 +343,25 @@ impl ApprovalReceipt {
             .ok_or_else(|| {
                 TriageError::new(TriageErrorCode::Internal, "invalid approved asset version")
             })?;
+        // H10c check-before-write: a fully published replay must not invoke the store write
+        // path at all (keeps the legacy replay contract: 0 extra writes, caption_indexed=false).
+        let already_published = store
+            .is_asset_caption_published(
+                &self.doc_id,
+                version,
+                &self.asset_id,
+                &self.approved_caption,
+            )
+            .await
+            .map_err(|err| {
+                TriageError::new(
+                    TriageErrorCode::Internal,
+                    format!("failed to inspect approved asset caption: {}", err.message),
+                )
+            })?;
+        if already_published {
+            return Ok(CaptionPublicationOutcome::AlreadyComplete);
+        }
         let updated = store
             .reindex_approved_asset_caption(
                 &self.doc_id,
@@ -312,9 +377,9 @@ impl ApprovalReceipt {
                 )
             })?;
         Ok(if updated > 0 {
-            CaptionPublication::Published
+            CaptionPublicationOutcome::Repaired
         } else {
-            CaptionPublication::NotPublished
+            CaptionPublicationOutcome::Suppressed
         })
     }
 }
@@ -383,12 +448,75 @@ pub trait AssetRepository: Send + Sync {
         reviewed_by: Uuid,
         reviewed_at: DateTime<Utc>,
     ) -> Result<ReviewOutcome, TriageError>;
+
+    /// H10c recovery replay path: identical atomic locking/guards as `decide_review`, but an
+    /// `Approve` replay on an already-approved asset returns `UnchangedApproved(receipt)`
+    /// rebuilt from the stored `reviewed_by`/`reviewed_at` (or `Unchanged` when absent).
+    async fn decide_review_recovering(
+        &self,
+        asset_id: &str,
+        decision: ReviewDecision,
+        reviewed_by: Uuid,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<ReviewOutcome, TriageError> {
+        self.apply_review_recovering(asset_id, None, decision, reviewed_by, reviewed_at)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_review_scoped_recovering(
+        &self,
+        asset_id: &str,
+        expected_sha256: &str,
+        expected_doc_id: Option<&str>,
+        scope: AssetScope,
+        decision: ReviewDecision,
+        reviewed_by: Uuid,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<ReviewOutcome, TriageError> {
+        self.apply_review_recovering(
+            asset_id,
+            Some((expected_sha256, expected_doc_id, scope)),
+            decision,
+            reviewed_by,
+            reviewed_at,
+        )
+        .await
+    }
+
+    async fn apply_review_recovering(
+        &self,
+        asset_id: &str,
+        expected: Option<(&str, Option<&str>, AssetScope)>,
+        decision: ReviewDecision,
+        reviewed_by: Uuid,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<ReviewOutcome, TriageError>;
+
     /// Revalidate the committed receipt and exclude replacements until publication finishes.
+    /// Keeps the legacy Published/NotPublished contract by collapsing the detailed outcome.
     async fn reindex_if_current(
         &self,
         receipt: &ApprovalReceipt,
         store: &dyn SopVectorStore,
-    ) -> Result<CaptionPublication, TriageError>;
+    ) -> Result<CaptionPublication, TriageError> {
+        Ok(
+            match self.reindex_if_current_detailed(receipt, store).await? {
+                CaptionPublicationOutcome::Repaired => CaptionPublication::Published,
+                CaptionPublicationOutcome::AlreadyComplete
+                | CaptionPublicationOutcome::ReceiptMismatch
+                | CaptionPublicationOutcome::Suppressed => CaptionPublication::NotPublished,
+            },
+        )
+    }
+
+    /// A02/H10c: four-way classification of the publication attempt.
+    async fn reindex_if_current_detailed(
+        &self,
+        receipt: &ApprovalReceipt,
+        store: &dyn SopVectorStore,
+    ) -> Result<CaptionPublicationOutcome, TriageError>;
+
     /// Approved asset ids for one document version filtered by the caller's roles.
     async fn approved_ids(
         &self,
@@ -406,6 +534,17 @@ pub trait AssetRepository: Send + Sync {
         limit: usize,
         scope: AssetScope,
     ) -> Result<Vec<String>, TriageError>;
+
+    /// A01/H10c: deterministic read-only page of in-scope `pending_review` and `approved`
+    /// candidates matching `content_sha256`, ordered by `asset_id ASC` after the cursor.
+    async fn list_bulk_sha_candidates_page(
+        &self,
+        content_sha256: &str,
+        doc_id: Option<&str>,
+        scope: AssetScope,
+        after_asset_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BulkShaCandidate>, TriageError>;
 }
 
 // ---------------------------------------------------------------- PostgreSQL
@@ -539,6 +678,57 @@ impl SqlxAssetRepository {
             reviewed_at: row.get("reviewed_at"),
         })
     }
+
+    async fn apply_review_with_replay(
+        &self,
+        asset_id: &str,
+        expected: Option<(&str, Option<&str>, AssetScope)>,
+        decision: ReviewDecision,
+        reviewed_by: Uuid,
+        reviewed_at: DateTime<Utc>,
+        recover_replay: bool,
+    ) -> Result<ReviewOutcome, TriageError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(|e| map_db_error("begin asset review", e))?;
+        let (doc, row) =
+            Self::lock_pair(&mut tx, asset_id, expected.and_then(|(_, id, _)| id)).await?;
+        let a = row.ok_or_else(missing_asset)?;
+        let mut outcome = check_review(
+            &a,
+            doc.as_ref(),
+            expected,
+            decision,
+            reviewed_by,
+            reviewed_at,
+            recover_replay,
+        );
+        let timestamp = match &mut outcome {
+            ReviewOutcome::Applied(r) => Some(&mut r.reviewed_at),
+            ReviewOutcome::AppliedRejected { reviewed_at } => Some(reviewed_at),
+            _ => None,
+        };
+        if let Some(timestamp) = timestamp {
+            // Both decision types must reflect PostgreSQL's actual precision.
+            *timestamp = sqlx::query_scalar(
+                "UPDATE sop_assets SET review_status=$2,reviewed_by=$3,reviewed_at=$4
+                 WHERE asset_id=$1 RETURNING reviewed_at",
+            )
+            .bind(asset_id)
+            .bind(review_status_to_str(decision.status()))
+            .bind(reviewed_by)
+            .bind(reviewed_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_error("store asset review", e))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_db_error("commit asset review", e))?;
+        Ok(outcome)
+    }
 }
 
 #[async_trait]
@@ -628,56 +818,38 @@ impl AssetRepository for SqlxAssetRepository {
         reviewed_by: Uuid,
         reviewed_at: DateTime<Utc>,
     ) -> Result<ReviewOutcome, TriageError> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await
-            .map_err(|e| map_db_error("begin asset review", e))?;
-        let (doc, row) =
-            Self::lock_pair(&mut tx, asset_id, expected.and_then(|(_, id, _)| id)).await?;
-        let a = row.ok_or_else(missing_asset)?;
-        let mut outcome = check_review(
-            &a,
-            doc.as_ref(),
+        self.apply_review_with_replay(
+            asset_id,
             expected,
             decision,
             reviewed_by,
             reviewed_at,
-        );
-        let timestamp = match &mut outcome {
-            ReviewOutcome::Applied(r) => Some(&mut r.reviewed_at),
-            ReviewOutcome::AppliedRejected { reviewed_at } => Some(reviewed_at),
-            _ => None,
-        };
-        if let Some(timestamp) = timestamp {
-            // Both decision types must reflect PostgreSQL's actual precision.
-            *timestamp = sqlx::query_scalar(
-                "UPDATE sop_assets SET review_status=$2,reviewed_by=$3,reviewed_at=$4
-                 WHERE asset_id=$1 RETURNING reviewed_at",
-            )
-            .bind(asset_id)
-            .bind(review_status_to_str(decision.status()))
-            .bind(reviewed_by)
-            .bind(reviewed_at)
-            .fetch_one(&mut *tx)
+            false,
+        )
+        .await
+    }
+
+    async fn apply_review_recovering(
+        &self,
+        asset_id: &str,
+        expected: Option<(&str, Option<&str>, AssetScope)>,
+        decision: ReviewDecision,
+        reviewed_by: Uuid,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<ReviewOutcome, TriageError> {
+        self.apply_review_with_replay(asset_id, expected, decision, reviewed_by, reviewed_at, true)
             .await
-            .map_err(|e| map_db_error("store asset review", e))?;
-        }
-        tx.commit()
-            .await
-            .map_err(|e| map_db_error("commit asset review", e))?;
-        Ok(outcome)
     }
 
     /// Invariant (F4-FINAL-L5): runs at the pool default READ COMMITTED isolation,
     /// consistent with `apply_review`, and holds the `FOR UPDATE` row locks across
     /// the vector write so concurrent document writers wait for publication to
     /// finish; accepted N5 trade-off for low-volume internal admin traffic.
-    async fn reindex_if_current(
+    async fn reindex_if_current_detailed(
         &self,
         receipt: &ApprovalReceipt,
         store: &dyn SopVectorStore,
-    ) -> Result<CaptionPublication, TriageError> {
+    ) -> Result<CaptionPublicationOutcome, TriageError> {
         let mut tx = self
             .pool
             .begin()
@@ -688,7 +860,7 @@ impl AssetRepository for SqlxAssetRepository {
         let publication = if let (Some(doc), Some(row)) = (doc, row) {
             receipt.publish_if_current(&row, &doc, store).await?
         } else {
-            CaptionPublication::NotPublished
+            CaptionPublicationOutcome::ReceiptMismatch
         };
         tx.commit()
             .await
@@ -748,6 +920,55 @@ impl AssetRepository for SqlxAssetRepository {
             .map(|row| row.get::<String, _>("asset_id"))
             .collect())
     }
+
+    async fn list_bulk_sha_candidates_page(
+        &self,
+        content_sha256: &str,
+        doc_id: Option<&str>,
+        scope: AssetScope,
+        after_asset_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BulkShaCandidate>, TriageError> {
+        let capped = limit.clamp(1, 500) as i64;
+        let rows = sqlx::query(
+            "SELECT a.asset_id, a.doc_id, a.doc_version, a.caption, a.review_status, \
+                    d.is_archived AS doc_is_archived, \
+                    (d.active_version = a.doc_version) AS is_active_version, \
+                    (a.reviewed_by IS NOT NULL AND a.reviewed_at IS NOT NULL) AS has_stored_receipt \
+             FROM sop_assets a INNER JOIN sop_documents d ON d.doc_id = a.doc_id \
+             WHERE a.content_sha256 = $1 \
+               AND ($2::text IS NULL OR a.doc_id = $2) \
+               AND (NOT $3 OR NOT d.is_archived) \
+               AND (NOT $4 OR a.doc_version = d.active_version) \
+               AND a.review_status IN ('pending_review', 'approved') \
+               AND ($5::text IS NULL OR a.asset_id > $5) \
+             ORDER BY a.asset_id ASC \
+             LIMIT $6",
+        )
+        .bind(content_sha256)
+        .bind(doc_id)
+        .bind(scope.exclude_archived)
+        .bind(scope.active_version_only)
+        .bind(after_asset_id)
+        .bind(capped)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| map_db_error("list bulk sha candidates", err))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(BulkShaCandidate {
+                asset_id: row.get("asset_id"),
+                doc_id: row.get("doc_id"),
+                doc_version: row.get("doc_version"),
+                doc_is_archived: row.get("doc_is_archived"),
+                is_active_version: row.get("is_active_version"),
+                has_stored_receipt: row.get("has_stored_receipt"),
+                caption: row.get("caption"),
+                review_status: parse_review_status(&row.get::<String, _>("review_status"))?,
+            });
+        }
+        Ok(out)
+    }
 }
 
 // ---------------------------------------------------------------- in-memory fake
@@ -796,6 +1017,41 @@ impl InMemoryAssetRepository {
     /// validating upsert would refuse, e.g. a non-whitelisted mime type).
     pub async fn seed(&self, record: AssetRecord) {
         self.assets.lock().await.push(record);
+    }
+
+    async fn apply_review_with_replay(
+        &self,
+        asset_id: &str,
+        expected: Option<(&str, Option<&str>, AssetScope)>,
+        decision: ReviewDecision,
+        reviewed_by: Uuid,
+        reviewed_at: DateTime<Utc>,
+        recover_replay: bool,
+    ) -> Result<ReviewOutcome, TriageError> {
+        let mut assets = self.assets.lock().await;
+        let a = assets
+            .iter_mut()
+            .find(|a| a.asset_id == asset_id)
+            .ok_or_else(missing_asset)?;
+        let doc = self.document(a).await?;
+        let outcome = check_review(
+            a,
+            doc.as_ref(),
+            expected,
+            decision,
+            reviewed_by,
+            reviewed_at,
+            recover_replay,
+        );
+        if matches!(
+            outcome,
+            ReviewOutcome::Applied(_) | ReviewOutcome::AppliedRejected { .. }
+        ) {
+            a.review_status = decision.status();
+            a.reviewed_at = Some(reviewed_at);
+            a.reviewed_by = Some(reviewed_by);
+        }
+        Ok(outcome)
     }
 }
 
@@ -910,43 +1166,41 @@ impl AssetRepository for InMemoryAssetRepository {
         reviewed_by: Uuid,
         reviewed_at: DateTime<Utc>,
     ) -> Result<ReviewOutcome, TriageError> {
-        let mut assets = self.assets.lock().await;
-        let a = assets
-            .iter_mut()
-            .find(|a| a.asset_id == asset_id)
-            .ok_or_else(missing_asset)?;
-        let doc = self.document(a).await?;
-        let outcome = check_review(
-            a,
-            doc.as_ref(),
+        self.apply_review_with_replay(
+            asset_id,
             expected,
             decision,
             reviewed_by,
             reviewed_at,
-        );
-        if matches!(
-            outcome,
-            ReviewOutcome::Applied(_) | ReviewOutcome::AppliedRejected { .. }
-        ) {
-            a.review_status = decision.status();
-            a.reviewed_at = Some(reviewed_at);
-            a.reviewed_by = Some(reviewed_by);
-        }
-        Ok(outcome)
+            false,
+        )
+        .await
     }
 
-    async fn reindex_if_current(
+    async fn apply_review_recovering(
+        &self,
+        asset_id: &str,
+        expected: Option<(&str, Option<&str>, AssetScope)>,
+        decision: ReviewDecision,
+        reviewed_by: Uuid,
+        reviewed_at: DateTime<Utc>,
+    ) -> Result<ReviewOutcome, TriageError> {
+        self.apply_review_with_replay(asset_id, expected, decision, reviewed_by, reviewed_at, true)
+            .await
+    }
+
+    async fn reindex_if_current_detailed(
         &self,
         receipt: &ApprovalReceipt,
         store: &dyn SopVectorStore,
-    ) -> Result<CaptionPublication, TriageError> {
+    ) -> Result<CaptionPublicationOutcome, TriageError> {
         let assets = self.assets.lock().await;
         if let Some(a) = assets.iter().find(|a| a.asset_id == receipt.asset_id) {
             if let Some(doc) = self.document(a).await? {
                 return receipt.publish_if_current(a, &doc, store).await;
             }
         }
-        Ok(CaptionPublication::NotPublished)
+        Ok(CaptionPublicationOutcome::ReceiptMismatch)
     }
 
     async fn approved_ids(
@@ -1004,5 +1258,42 @@ impl AssetRepository for InMemoryAssetRepository {
         ids.sort();
         ids.truncate(limit.clamp(1, 500));
         Ok(ids)
+    }
+
+    async fn list_bulk_sha_candidates_page(
+        &self,
+        content_sha256: &str,
+        doc_id: Option<&str>,
+        scope: AssetScope,
+        after_asset_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BulkShaCandidate>, TriageError> {
+        let assets = self.assets.lock().await;
+        let mut out = Vec::new();
+        for a in assets.iter() {
+            if a.content_sha256 != content_sha256
+                || matches!(a.review_status, AssetReviewStatus::Rejected)
+                || doc_id.is_some_and(|id| id != a.doc_id)
+                || after_asset_id.is_some_and(|after| a.asset_id.as_str() <= after)
+            {
+                continue;
+            }
+            let Some(doc) = self.document(a).await?.filter(|d| d.admits(a, scope)) else {
+                continue;
+            };
+            out.push(BulkShaCandidate {
+                asset_id: a.asset_id.clone(),
+                doc_id: a.doc_id.clone(),
+                doc_version: a.doc_version,
+                doc_is_archived: doc.archived,
+                is_active_version: doc.version == a.doc_version,
+                has_stored_receipt: a.reviewed_by.is_some() && a.reviewed_at.is_some(),
+                caption: a.caption.clone(),
+                review_status: a.review_status,
+            });
+        }
+        out.sort_by(|a, b| a.asset_id.cmp(&b.asset_id));
+        out.truncate(limit.clamp(1, 500));
+        Ok(out)
     }
 }

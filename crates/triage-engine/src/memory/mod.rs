@@ -255,9 +255,8 @@ pub struct RecordEpisodeInput {
     pub summary: String,
     pub valid_at: DateTime<Utc>,
     pub content_sha256: String,
-    /// When `Some(doc_id)`, all currently active edges for that `doc_id` (excluding the new
-    /// episode) are invalidated atomically with `invalid_at = GREATEST(valid_at, episode.valid_at)`
-    /// AFTER the episode idempotency gate succeeds.
+    /// Replace prior SOP relationships and obsolete versions atomically.
+    /// An archive also retires current-version incidents.
     pub invalidate_active_doc_id: Option<String>,
     pub edges: Vec<NewTemporalEdge>,
 }
@@ -330,6 +329,19 @@ pub struct MemoryHealthCounts {
     pub total_episodes: u64,
 }
 
+impl RecordEpisodeInput {
+    fn retain_current_incidents(&mut self, active: impl Fn(&str) -> Option<i32>) {
+        if self.episode_kind == EpisodeKind::IncidentSummary {
+            self.edges
+                .retain(|edge| match (&edge.doc_id, edge.doc_version) {
+                    (Some(id), Some(version)) => active(id) == Some(version),
+                    (None, None) => true,
+                    _ => false,
+                });
+        }
+    }
+}
+
 /// Append-only bi-temporal memory repository port (intentionally exposes no delete method).
 #[async_trait]
 pub trait TemporalMemoryRepository: Send + Sync {
@@ -356,6 +368,21 @@ pub trait TemporalMemoryRepository: Send + Sync {
         &self,
         input: RecordEpisodeInput,
     ) -> Result<RecordEpisodeOutcome, TriageError>;
+
+    /// Only the durable outbox may write against a registry revision.
+    /// Adapters without a transactional registry must fail closed.
+    async fn record_sop_if_current(
+        &self,
+        _input: RecordEpisodeInput,
+        _revision_seq: i64,
+        _version: i32,
+        _gap_codes: &[String],
+    ) -> Result<RecordEpisodeOutcome, TriageError> {
+        Err(TriageError::new(
+            TriageErrorCode::DependencyUnavailable,
+            "outbox requires a transactional SOP registry",
+        ))
+    }
 
     async fn mark_sidecar_synced(&self, episode_id: Uuid) -> Result<(), TriageError>;
 

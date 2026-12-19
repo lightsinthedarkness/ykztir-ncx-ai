@@ -43,6 +43,12 @@ impl TraceEvaluator for JevScoreEvaluator {
                         advisory_only_ok: verdict.advisory_only_ok,
                         failure_category: None,
                         reason: verdict.reason,
+                        // H7: Jev E1 only ever receives `RedactedEvalSummary`; it must never
+                        // claim attribution to the local scrubbed excerpt or judge_evidence.
+                        included_evidence_count: 0,
+                        excluded_evidence_count: 0,
+                        excerpt_evaluated: false,
+                        visible_evidence_sha256_prefix: None,
                     });
                 }
                 let mut fb = self.fallback.evaluate(candidate).await?;
@@ -113,6 +119,7 @@ mod tests {
                 had_post_confirm_correction: false,
                 message_count: 2,
                 transcript_excerpt: "user: test".to_string(),
+                judge_evidence: Vec::new(),
                 created_at: Utc::now(),
             })
             .await

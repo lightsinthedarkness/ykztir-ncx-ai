@@ -800,19 +800,29 @@ impl AutomationService {
         // Re-read on a fresh pool connection so a lost lock session cannot
         // suppress repair. Repeat after Temporal to cover a concurrent commit.
         if !repair_if_superseded(pool, id, seq).await? {
-            if let Some(input) = revision {
-                self.temporal_memory.record_sop_revision(input).await?;
+            let result = if let Some(input) = revision {
+                self.temporal_memory
+                    .record_sop_revision_at(input, Some(seq))
+                    .await
             } else {
                 self.temporal_memory
-                    .record_sop_archive(crate::memory::SopArchiveSyncInput {
-                        doc_id: id.into(),
-                        doc_version: Some(version),
-                        segment: parse_segment(&segment)?,
-                        archived_at: updated,
-                        actor_user_id: None,
-                        request_id: Some(job.job_id.to_string()),
-                    })
-                    .await?;
+                    .record_sop_archive_at(
+                        crate::memory::SopArchiveSyncInput {
+                            doc_id: id.into(),
+                            doc_version: Some(version),
+                            segment: parse_segment(&segment)?,
+                            archived_at: updated,
+                            actor_user_id: None,
+                            request_id: Some(job.job_id.to_string()),
+                        },
+                        Some(seq),
+                    )
+                    .await
+            };
+            if let Err(error) = result {
+                if error.code != TriageErrorCode::StaleVersionRejected {
+                    return Err(error);
+                }
             }
             repair_if_superseded(pool, id, seq).await?;
         }
@@ -878,6 +888,7 @@ const LEGACY_MANUAL: &str = "LEGACY_PAYLOAD_MISSING_MANUAL_REINGEST";
 pub struct ConsistencySyncConfig {
     pub page_size: usize,
     pub max_pages_per_tick: usize,
+    pub lease_ttl_secs: i32,
 }
 
 impl Default for ConsistencySyncConfig {
@@ -885,6 +896,7 @@ impl Default for ConsistencySyncConfig {
         Self {
             page_size: 100,
             max_pages_per_tick: 100,
+            lease_ttl_secs: 60,
         }
     }
 }
@@ -912,6 +924,8 @@ pub struct ConsistencyOutcome {
     pub converged: bool,
     pub truncated: bool,
     pub cap_exceeded: bool,
+    #[serde(default)]
+    pub busy: bool,
 }
 
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -926,6 +940,10 @@ enum ScanPhase {
 /// A partial clean pass can never be mistaken for an entire clean pass.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SyncCursor {
+    #[serde(default)]
+    lease_token: Option<Uuid>,
+    #[serde(default)]
+    lease_expires_at: Option<DateTime<Utc>>,
     after: Option<String>,
     phase: ScanPhase,
     ticks: usize,
@@ -958,12 +976,132 @@ fn invalid_cursor() -> TriageError {
     TriageError::new(TriageErrorCode::Internal, "invalid knowledge sync cursor")
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ConsistencyLease {
+    cycle: Uuid,
+    token: Uuid,
+    ttl: chrono::Duration,
+    expires_at: DateTime<Utc>,
+}
+
+fn lease_lost() -> TriageError {
+    TriageError::new(
+        TriageErrorCode::StageConflict,
+        "knowledge consistency lease lost",
+    )
+}
+
+async fn database_now(tx: &mut Tx<'_>) -> Result<DateTime<Utc>, TriageError> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(sync_db)
+}
+
+async fn lock_cursor(tx: &mut Tx<'_>) -> Result<(Uuid, SyncCursor, DateTime<Utc>), TriageError> {
+    // Evaluate the clock outside the locking subquery, after any row wait.
+    let (cycle, raw, now): (Uuid, Option<String>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT cycle_id,cursor_value,clock_timestamp() FROM (
+            SELECT cycle_id,cursor_value FROM automation_sync_cursors
+            WHERE sync_kind='knowledge_consistency_sync' FOR UPDATE
+        ) AS locked_cursor",
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(sync_db)?
+    .ok_or_else(lease_lost)?;
+    let cursor = raw
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| invalid_cursor())?
+        .unwrap_or_default();
+    Ok((cycle, cursor, now))
+}
+
+async fn assert_lease_held_in_tx(
+    tx: &mut Tx<'_>,
+    expected_cycle: Uuid,
+    expected_token: Uuid,
+) -> Result<(SyncCursor, DateTime<Utc>), TriageError> {
+    let (cycle, stored, now) = lock_cursor(tx).await?;
+    if cycle != expected_cycle
+        || stored.lease_token != Some(expected_token)
+        || !stored.lease_expires_at.is_some_and(|exp| exp > now)
+    {
+        return Err(lease_lost());
+    }
+    Ok((stored, now))
+}
+
+// The row lock protects cycle and token until commit. Time can still advance
+// during a uniqueness, row or audit-chain wait. Check it after the last write.
+pub(crate) async fn commit_before_expiry(
+    mut tx: Tx<'_>,
+    expires_at: DateTime<Utc>,
+) -> Result<(), TriageError> {
+    if database_now(&mut tx).await? >= expires_at {
+        tx.rollback().await.map_err(sync_db)?;
+        return Err(lease_lost());
+    }
+    tx.commit().await.map_err(sync_db)
+}
+
+impl ConsistencyLease {
+    pub(crate) async fn fence(self, tx: &mut Tx<'_>) -> Result<DateTime<Utc>, TriageError> {
+        let (stored, _) = assert_lease_held_in_tx(tx, self.cycle, self.token).await?;
+        stored.lease_expires_at.ok_or_else(lease_lost)
+    }
+
+    async fn store(self, tx: &mut Tx<'_>, cursor: &SyncCursor) -> Result<(), TriageError> {
+        let raw = serde_json::to_string(cursor).map_err(|_| invalid_cursor())?;
+        sqlx::query("UPDATE automation_sync_cursors SET cycle_id=$1,cursor_value=$2,updated_at=clock_timestamp()
+            WHERE sync_kind='knowledge_consistency_sync'")
+            .bind(self.cycle).bind(raw).execute(&mut **tx).await.map_err(sync_db)?;
+        Ok(())
+    }
+
+    async fn renew(&mut self, pool: &PgPool, between_pages: bool) -> Result<(), TriageError> {
+        if !between_pages {
+            let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(pool)
+                .await
+                .map_err(sync_db)?;
+            if self.expires_at - now >= self.ttl / 3 {
+                return Ok(());
+            }
+        }
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        let (mut stored, now) = assert_lease_held_in_tx(&mut tx, self.cycle, self.token).await?;
+        let previous = stored.lease_expires_at.ok_or_else(lease_lost)?;
+        self.expires_at = now + self.ttl;
+        // Renew the persisted checkpoint only. A failed scan must retry its
+        // entire uncommitted suffix, even if a renewal was already committed.
+        stored.lease_expires_at = Some(self.expires_at);
+        self.store(&mut tx, &stored).await?;
+        commit_before_expiry(tx, previous).await
+    }
+
+    async fn release(self, pool: &PgPool) -> Result<(), TriageError> {
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        let (mut stored, _) = assert_lease_held_in_tx(&mut tx, self.cycle, self.token).await?;
+        let expires = stored.lease_expires_at.take().ok_or_else(lease_lost)?;
+        stored.lease_token = None;
+        self.store(&mut tx, &stored).await?;
+        commit_before_expiry(tx, expires).await
+    }
+}
+
 impl AutomationService {
     pub async fn consistency_tick(
         &self,
         cfg: ConsistencySyncConfig,
     ) -> Result<ConsistencyOutcome, TriageError> {
-        if cfg.page_size == 0 || cfg.max_pages_per_tick == 0 || cfg.page_size >= i64::MAX as usize {
+        if cfg.page_size == 0
+            || cfg.max_pages_per_tick == 0
+            || cfg.page_size >= i64::MAX as usize
+            || cfg.lease_ttl_secs <= 0
+        {
             return Err(TriageError::new(
                 TriageErrorCode::InvalidArgument,
                 "invalid scan budget",
@@ -972,16 +1110,18 @@ impl AutomationService {
         let pool = self.pool()?;
         let mut tx = pool.begin().await.map_err(sync_db)?;
         sqlx::query("INSERT INTO automation_sync_cursors(sync_kind,cycle_id,scanned_count,drift_count,updated_at)
-            VALUES('knowledge_consistency_sync',$1,0,0,now()) ON CONFLICT DO NOTHING")
+            VALUES('knowledge_consistency_sync',$1,0,0,clock_timestamp()) ON CONFLICT DO NOTHING")
             .bind(Uuid::new_v4()).execute(&mut *tx).await.map_err(sync_db)?;
-        let (mut cycle,raw):(Uuid,Option<String>)=sqlx::query_as("SELECT cycle_id,cursor_value FROM automation_sync_cursors WHERE sync_kind='knowledge_consistency_sync' FOR UPDATE")
-            .fetch_one(&mut *tx).await.map_err(sync_db)?;
-        let mut cursor: SyncCursor = raw
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|_| invalid_cursor())?
-            .unwrap_or_default();
+        let (mut cycle, mut cursor, now) = lock_cursor(&mut tx).await?;
+        if cursor.lease_token.is_some() && cursor.lease_expires_at.ok_or_else(invalid_cursor)? > now
+        {
+            tx.commit().await.map_err(sync_db)?;
+            return Ok(ConsistencyOutcome {
+                busy: true,
+                truncated: true,
+                ..Default::default()
+            });
+        }
         let pending = pending_repairs(&mut tx).await?;
         if cursor.budget == 0 || cursor.outcome.cap_exceeded {
             cycle = Uuid::new_v4();
@@ -1008,8 +1148,39 @@ impl AutomationService {
                 ..Default::default()
             };
         }
-        cursor.ticks += 1;
+        let ttl = chrono::Duration::seconds(i64::from(cfg.lease_ttl_secs));
+        let lease = ConsistencyLease {
+            cycle,
+            token: Uuid::new_v4(),
+            ttl,
+            expires_at: database_now(&mut tx).await? + ttl,
+        };
+        cursor.lease_token = Some(lease.token);
+        cursor.lease_expires_at = Some(lease.expires_at);
         cursor.outcome.cap_exceeded = false;
+        lease.store(&mut tx, &cursor).await?;
+        commit_before_expiry(tx, lease.expires_at).await?;
+
+        let result = self.scan_and_finalize(cfg, lease, cursor, pending).await;
+        if result.is_err() {
+            if let Err(err) = lease.release(pool).await {
+                tracing::warn!(%cycle,code=?err.code,"consistency lease release declined");
+            }
+        }
+        result
+    }
+
+    async fn scan_and_finalize(
+        &self,
+        cfg: ConsistencySyncConfig,
+        mut lease: ConsistencyLease,
+        mut cursor: SyncCursor,
+        pending: i64,
+    ) -> Result<ConsistencyOutcome, TriageError> {
+        let pool = self.pool()?;
+        let cycle = lease.cycle;
+        cursor.ticks += 1;
+
         // A repair appearing during a clean pass disqualifies that pass.
         // Finish its suffix before draining, without discarding the last key.
         if cursor.phase == ScanPhase::Clean && pending > 0 {
@@ -1022,14 +1193,19 @@ impl AutomationService {
             cursor.interrupted = false;
         }
         if cursor.phase != ScanPhase::Drain {
-            self.scan_pages(&mut tx, cfg, &mut cursor).await?;
+            self.scan_pages(&mut lease, cfg, &mut cursor).await?;
             if cursor.after.is_none() {
-                self.scan_feedback(&mut cursor.outcome).await?;
+                self.scan_feedback(&mut lease, &mut cursor.outcome).await?;
+                lease.renew(pool, true).await?;
                 cursor.outcome.drift_count += crate::SqlxHermesRepository::new(pool.clone())
-                    .inspect_consistency()
+                    .inspect_consistency_with_lease(Some(lease))
                     .await?;
             }
         }
+        let mut tx = pool.begin().await.map_err(sync_db)?;
+        let expires = lease.fence(&mut tx).await?;
+        cursor.lease_token = None;
+        cursor.lease_expires_at = None;
         let result = &mut cursor.outcome;
         result.pending_repairs = pending_repairs(&mut tx).await?;
         let finished = cursor.after.is_none() && cursor.phase != ScanPhase::Drain;
@@ -1074,26 +1250,32 @@ impl AutomationService {
         };
         sqlx::query("UPDATE automation_sync_cursors SET cycle_id=$1,cursor_value=$2,scanned_count=$3,drift_count=$4,updated_at=clock_timestamp() WHERE sync_kind='knowledge_consistency_sync'")
             .bind(cycle).bind(value).bind(result.scanned_count as i64).bind(result.drift_count as i64).execute(&mut *tx).await.map_err(sync_db)?;
-        tx.commit().await.map_err(sync_db)?;
+        commit_before_expiry(tx, expires).await?;
         Ok(result)
     }
 
     async fn scan_pages(
         &self,
-        tx: &mut Tx<'_>,
+        lease: &mut ConsistencyLease,
         cfg: ConsistencySyncConfig,
         cursor: &mut SyncCursor,
     ) -> Result<(), TriageError> {
         // Include archived rows. Unlike updated_at, doc_id is immutable and
         // repairs or promotions never move a row behind the paging boundary.
-        for _ in 0..cfg.max_pages_per_tick {
+        let pool = self.pool()?;
+        for page in 0..cfg.max_pages_per_tick {
+            if page > 0 {
+                lease.renew(pool, true).await?;
+            }
             let rows=sqlx::query_as::<_,RegistryRow>("SELECT d.doc_id,d.revision_seq,d.active_version,d.is_archived,d.chunk_count,d.content_sha256,
                 EXISTS(SELECT 1 FROM sop_revision_outbox_payloads p WHERE p.doc_id=d.doc_id AND p.revision_seq=d.revision_seq) AS has_payload
                 FROM sop_documents d WHERE ($1::text IS NULL OR d.doc_id>$1) ORDER BY d.doc_id LIMIT $2")
-                .bind(&cursor.after).bind(cfg.page_size as i64+1).fetch_all(&mut **tx).await.map_err(sync_db)?;
+                .bind(&cursor.after).bind(cfg.page_size as i64+1).fetch_all(pool).await.map_err(sync_db)?;
             let more = rows.len() > cfg.page_size;
             for doc in rows.into_iter().take(cfg.page_size) {
-                self.inspect_registry_row(&doc, &mut cursor.outcome).await?;
+                lease.renew(pool, false).await?;
+                self.inspect_registry_row(*lease, &doc, &mut cursor.outcome)
+                    .await?;
                 cursor.outcome.scanned_count += 1;
                 cursor.after = Some(doc.doc_id);
             }
@@ -1107,6 +1289,7 @@ impl AutomationService {
 
     async fn inspect_registry_row(
         &self,
+        lease: ConsistencyLease,
         doc: &RegistryRow,
         out: &mut ConsistencyOutcome,
     ) -> Result<(), TriageError> {
@@ -1141,6 +1324,7 @@ impl AutomationService {
             return Ok(());
         }
         let mut tx = self.pool()?.begin().await.map_err(sync_db)?;
+        let expires = lease.fence(&mut tx).await?;
         if let Some(hash) = backfill {
             let updated=sqlx::query("UPDATE sop_documents SET content_sha256=$3 WHERE doc_id=$1 AND revision_seq=$2 AND content_sha256 IS NULL")
                 .bind(id).bind(doc.revision_seq).bind(hash).execute(&mut *tx).await.map_err(sync_db)?.rows_affected();
@@ -1177,14 +1361,19 @@ impl AutomationService {
                 audit_repair(&mut tx, &queued).await?;
             }
         }
-        tx.commit().await.map_err(sync_db)?;
+        commit_before_expiry(tx, expires).await?;
         Ok(())
     }
 
-    async fn scan_feedback(&self, out: &mut ConsistencyOutcome) -> Result<(), TriageError> {
+    async fn scan_feedback(
+        &self,
+        lease: &mut ConsistencyLease,
+        out: &mut ConsistencyOutcome,
+    ) -> Result<(), TriageError> {
         let mut after: Option<Uuid> = None;
         let pool = self.pool()?;
         loop {
+            lease.renew(pool, true).await?;
             let rows:Vec<(Uuid,Uuid,bool)>=sqlx::query_as("SELECT f.feedback_id,f.session_id,c.card_id IS NOT NULL
                 FROM triage_feedback f LEFT JOIN kanban_cards c ON c.linked_feedback_id=f.feedback_id
                 WHERE f.rating='unhelpful' AND ($1::uuid IS NULL OR f.feedback_id>$1) ORDER BY f.feedback_id LIMIT 100")
@@ -1193,6 +1382,7 @@ impl AutomationService {
                 break;
             }
             for (id, session, linked) in rows {
+                lease.renew(pool, false).await?;
                 after = Some(id);
                 let active = self.temporal_memory.active_incident_exists(session).await?;
                 if linked && !active {
@@ -1200,6 +1390,7 @@ impl AutomationService {
                 }
                 out.drift_count += 1;
                 let mut tx = pool.begin().await.map_err(sync_db)?;
+                let expires = lease.fence(&mut tx).await?;
                 for (kind, needed) in [
                     (Kind::OutboxFeedbackInvalidate, active),
                     (Kind::OutboxFeedbackKanbanEscalate, !linked),
@@ -1209,7 +1400,7 @@ impl AutomationService {
                         audit_repair(&mut tx, &queued).await?;
                     }
                 }
-                tx.commit().await.map_err(sync_db)?;
+                commit_before_expiry(tx, expires).await?;
             }
         }
         Ok(())

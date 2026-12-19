@@ -27,12 +27,14 @@ struct StoredEntity {
 
 #[derive(Debug, Clone)]
 struct StoredEdge {
+    episode_kind: EpisodeKind,
     view: TemporalEdgeView,
     expired_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
 struct State {
+    active_versions: HashMap<String, i32>,
     episodes: Vec<TemporalEpisode>,
     episode_dedup: HashMap<(EpisodeKind, String, String), Uuid>,
     entities: HashMap<(EntityKind, String), StoredEntity>,
@@ -69,62 +71,72 @@ impl InMemoryTemporalMemoryRepository {
 #[async_trait]
 impl TemporalMemoryRepository for InMemoryTemporalMemoryRepository {
     async fn active_doc_version(&self, doc_id: &str) -> Result<Option<i32>, TriageError> {
-        let state = self.state.lock().await;
-        let version = state
-            .edges
-            .iter()
-            .filter(|e| {
-                e.view.doc_id.as_deref() == Some(doc_id)
-                    && e.view.invalid_at.is_none()
-                    && e.expired_at.is_none()
-            })
-            .filter_map(|e| e.view.doc_version)
-            .max();
-        Ok(version)
+        Ok(self.state.lock().await.active_versions.get(doc_id).copied())
     }
 
     async fn record_episode(
         &self,
-        input: RecordEpisodeInput,
+        mut input: RecordEpisodeInput,
     ) -> Result<RecordEpisodeOutcome, TriageError> {
         let mut state = self.state.lock().await;
+        input.retain_current_incidents(|id| state.active_versions.get(id).copied());
+        let version = input.edges.first().and_then(|e| e.doc_version);
         let dedup_key = (
             input.episode_kind,
             input.source_ref.clone(),
             input.content_sha256.clone(),
         );
-        if let Some(&existing_id) = state.episode_dedup.get(&dedup_key) {
-            return Ok(RecordEpisodeOutcome {
-                inserted: false,
-                episode_id: existing_id,
-                invalidated_edges: 0,
-                created_edges: 0,
+        let now = Utc::now();
+        let existing = state.episode_dedup.get(&dedup_key).copied();
+        if let Some(id) = existing {
+            // A rollback may need to rebuild a previously invalidated SOP.
+            // Never resurrect incident edges on replay.
+            if !matches!(
+                input.episode_kind,
+                EpisodeKind::SopRevision | EpisodeKind::SopArchive
+            ) {
+                return Ok(RecordEpisodeOutcome {
+                    inserted: false,
+                    episode_id: id,
+                    invalidated_edges: 0,
+                    created_edges: 0,
+                });
+            }
+            input.episode_id = id;
+        } else {
+            state.episode_dedup.insert(dedup_key, input.episode_id);
+            state.episodes.push(TemporalEpisode {
+                episode_id: input.episode_id,
+                episode_kind: input.episode_kind,
+                segment: input.segment,
+                role_acl: input.role_acl,
+                source_ref: input.source_ref,
+                summary: input.summary,
+                valid_at: input.valid_at,
+                created_at: now,
+                sidecar_synced: false,
+                content_sha256: input.content_sha256,
             });
         }
-
-        let now = Utc::now();
-        let episode = TemporalEpisode {
-            episode_id: input.episode_id,
-            episode_kind: input.episode_kind,
-            segment: input.segment,
-            role_acl: input.role_acl,
-            source_ref: input.source_ref,
-            summary: input.summary,
-            valid_at: input.valid_at,
-            created_at: now,
-            sidecar_synced: false,
-            content_sha256: input.content_sha256,
-        };
-        state.episode_dedup.insert(dedup_key, input.episode_id);
-        state.episodes.push(episode);
-
         let mut invalidated_edges = 0u64;
         if let Some(ref doc_id) = input.invalidate_active_doc_id {
+            match (input.episode_kind, version) {
+                (EpisodeKind::SopRevision, Some(v)) => {
+                    state.active_versions.insert(doc_id.clone(), v);
+                }
+                (EpisodeKind::SopArchive, _) => {
+                    state.active_versions.remove(doc_id);
+                }
+                _ => {}
+            }
             for edge in &mut state.edges {
                 if edge.view.doc_id.as_deref() == Some(doc_id.as_str())
                     && edge.view.invalid_at.is_none()
                     && edge.expired_at.is_none()
                     && edge.view.episode_id != input.episode_id
+                    && (input.episode_kind == EpisodeKind::SopArchive
+                        || edge.view.doc_version != version
+                        || edge.episode_kind == EpisodeKind::SopRevision)
                 {
                     let clamped_invalid_at = if input.valid_at < edge.view.valid_at {
                         edge.view.valid_at
@@ -139,10 +151,25 @@ impl TemporalMemoryRepository for InMemoryTemporalMemoryRepository {
 
         let mut created_edges = 0u64;
         for edge in input.edges {
+            if existing.is_some()
+                && state.edges.iter().any(|e| {
+                    e.view.episode_id == input.episode_id
+                        && e.view.invalid_at.is_none()
+                        && e.expired_at.is_none()
+                        && e.view.source_kind == edge.source.entity_kind
+                        && e.view.source_key == edge.source.canonical_key
+                        && e.view.target_kind == edge.target.entity_kind
+                        && e.view.target_key == edge.target.canonical_key
+                        && e.view.relation == edge.relation
+                })
+            {
+                continue;
+            }
             let src = Self::upsert_entity(&mut state, &edge.source);
             let dst = Self::upsert_entity(&mut state, &edge.target);
             let _ = (src.entity_id, dst.entity_id, src.segment, dst.segment);
             state.edges.push(StoredEdge {
+                episode_kind: input.episode_kind,
                 view: TemporalEdgeView {
                     edge_id: Uuid::new_v4(),
                     episode_id: input.episode_id,
@@ -168,7 +195,7 @@ impl TemporalMemoryRepository for InMemoryTemporalMemoryRepository {
         }
 
         Ok(RecordEpisodeOutcome {
-            inserted: true,
+            inserted: existing.is_none(),
             episode_id: input.episode_id,
             invalidated_edges,
             created_edges,

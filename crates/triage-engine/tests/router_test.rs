@@ -538,6 +538,8 @@ async fn f13_wave1_confirmation_no_clears_stale_symptom_and_component() {
         section_heading: "SSL".to_string(),
         content_sha256: "a".repeat(64),
         asset_ids: Vec::new(),
+        visible_evidence_sha256: None,
+        truncated: None,
     };
     machine
         .apply(

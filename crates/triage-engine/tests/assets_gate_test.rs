@@ -1304,3 +1304,585 @@ async fn bulk_review_explicit_ids_bypasses_scope_by_design_and_skips_reindex_on_
     assert_eq!(events[0].detail["include_inactive_versions"], false);
     assert!(h.captions.writes.lock().await.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Phase 6 F6.3 / H10c + A01 / A02 / A13
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn f6_h10_unchanged_approval_retry_reindexes_after_transient_store_failure_and_reject_never_reindexes(
+) {
+    let h = harness().await;
+    *h.captions.fail_next_writes.lock().await = 1;
+    let uri = format!("/api/v1/admin/assets/{}/review", h.pending_id);
+
+    // First approval commits in storage, then publication fails transiently.
+    let (status, _, bytes) = send(
+        &h.app,
+        "POST",
+        &uri,
+        &h.admin_token,
+        Some(json!({ "decision": "approved" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{:?}",
+        json_body(&bytes)
+    );
+    assert_eq!(
+        h.assets
+            .get(&h.pending_id)
+            .await
+            .expect("get")
+            .expect("asset")
+            .review_status,
+        AssetReviewStatus::Approved
+    );
+    assert!(h.captions.writes.lock().await.is_empty());
+
+    // Identical retry (UnchangedApproved receipt from stored reviewed_by/reviewed_at) repairs it.
+    let (status, _, bytes) = send(
+        &h.app,
+        "POST",
+        &uri,
+        &h.admin_token,
+        Some(json!({ "decision": "approved" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", json_body(&bytes));
+    assert_eq!(json_body(&bytes)["review_status"], "approved");
+    assert_eq!(json_body(&bytes)["caption_indexed"], true);
+    assert_eq!(*h.captions.writes.lock().await, ["konfigurasi"]);
+
+    // A third replay is fully published: 0 extra writes and caption_indexed=false.
+    let (status, _, bytes) = send(
+        &h.app,
+        "POST",
+        &uri,
+        &h.admin_token,
+        Some(json!({ "decision": "approved" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", json_body(&bytes));
+    assert_eq!(json_body(&bytes)["caption_indexed"], false);
+    assert_eq!(h.captions.writes.lock().await.len(), 1);
+    let approved_audits = h
+        .audit
+        .kinds()
+        .await
+        .into_iter()
+        .filter(|kind| *kind == AuditEventKind::AssetApproved)
+        .count();
+    assert_eq!(
+        approved_audits, 1,
+        "replay must not duplicate AssetApproved audit"
+    );
+
+    // Reject never reindexes (first decision and replay).
+    seed_asset(
+        &h.assets,
+        "reject-target",
+        AssetReviewStatus::PendingReview,
+        "image/png",
+        format!("local://{DOC_ID}/v2/reject.png"),
+        sha256_bytes(b"reject-png"),
+    )
+    .await;
+    for _ in 0..2 {
+        let (status, _, bytes) = send(
+            &h.app,
+            "POST",
+            "/api/v1/admin/assets/reject-target/review",
+            &h.admin_token,
+            Some(json!({ "decision": "rejected" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{:?}", json_body(&bytes));
+        assert_eq!(json_body(&bytes)["caption_indexed"], false);
+        assert_eq!(h.captions.writes.lock().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn f6_r6_h10c_bulk_sha_recovery_prioritizes_incomplete_publication_at_501_boundary() {
+    let h = harness().await;
+    let sha = sha256_bytes(b"bulk-501-caption");
+    for idx in 0..501usize {
+        seed_asset(
+            &h.assets,
+            &format!("bulk501-{idx:04}"),
+            AssetReviewStatus::PendingReview,
+            "image/png",
+            format!("local://{DOC_ID}/v2/bulk-{idx:04}.png"),
+            sha.clone(),
+        )
+        .await;
+    }
+    *h.captions.fail_next_writes.lock().await = 1;
+    let body = json!({ "decision": "approved", "content_sha256": sha });
+
+    // First request: first asset approval commits, publication fails transiently.
+    let (status, _, bytes) = send(&h.app, "POST", BULK, &h.admin_token, Some(body.clone())).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{:?}",
+        json_body(&bytes)
+    );
+    assert_eq!(
+        h.assets
+            .get("bulk501-0000")
+            .await
+            .expect("get")
+            .expect("asset")
+            .review_status,
+        AssetReviewStatus::Approved
+    );
+    assert_eq!(
+        h.assets
+            .get("bulk501-0500")
+            .await
+            .expect("get")
+            .expect("asset")
+            .review_status,
+        AssetReviewStatus::PendingReview
+    );
+    assert!(h.captions.writes.lock().await.is_empty());
+
+    // Retry: the incomplete-publication approved asset is prioritised over the 500 pending.
+    let result = bulk(&h, body.clone()).await;
+    assert_eq!(result["total"], 500);
+    assert_eq!(result["applied"], 499);
+    assert_eq!(result["unchanged"], 1);
+    assert_eq!(result["caption_indexed"], 500);
+    assert_eq!(result["caption_suppressed"], 0);
+    assert_eq!(result["caption_already_complete"], 0);
+    assert_eq!(result["caption_receipt_mismatch"], 0);
+    assert_eq!(
+        h.assets
+            .get("bulk501-0000")
+            .await
+            .expect("get")
+            .expect("asset")
+            .review_status,
+        AssetReviewStatus::Approved
+    );
+    assert_eq!(
+        h.assets
+            .get("bulk501-0500")
+            .await
+            .expect("get")
+            .expect("asset")
+            .review_status,
+        AssetReviewStatus::PendingReview,
+        "hard cap 500 must keep the 501st pending asset untouched"
+    );
+    assert_eq!(h.captions.writes.lock().await.len(), 500);
+    let events = h.audit.events().await;
+    assert_eq!(events.len(), 2, "failed request + retry audit records");
+    let retry_audit = events.last().expect("retry audit");
+    assert_eq!(retry_audit.kind, AuditEventKind::AssetApproved);
+    assert_eq!(retry_audit.detail["applied_count"], 499);
+    assert_eq!(retry_audit.detail["unchanged_count"], 1);
+    assert_eq!(retry_audit.detail["caption_indexed_count"], 500);
+    assert_eq!(retry_audit.detail["caption_suppressed_count"], 0);
+}
+
+#[tokio::test]
+async fn f6_bulk_sha_skips_500_ineligible_approvals_for_pending_501() {
+    let h = harness().await;
+    let mut archived = promotion(vec!["user_kantor".into()]);
+    archived.doc_id = "archived".into();
+    h.documents.promote_version(&archived).await.unwrap();
+    h.documents.archive("archived", Utc::now()).await.unwrap();
+    let pending = h.assets.get(&h.pending_id).await.unwrap().unwrap();
+    for idx in 0..500 {
+        let mut row = AssetRecord {
+            asset_id: format!("boundary-{idx:04}"),
+            review_status: AssetReviewStatus::Approved,
+            ..pending.clone()
+        };
+        match idx % 3 {
+            0 => row.caption = "  ".into(),
+            1 => row.doc_id = "archived".into(),
+            _ => row.doc_version = 1,
+        }
+        h.assets.seed(row).await;
+    }
+    let body = json!({"decision":"approved", "content_sha256":pending.content_sha256,
+        "include_archived":true, "include_inactive_versions":true});
+    let response = bulk(&h, body).await;
+    asset_review::assert_boundary_counts(&response, 1, 499);
+    assert_eq!(
+        h.assets
+            .get(&h.pending_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review_status,
+        AssetReviewStatus::Approved
+    );
+    assert_eq!(
+        h.captions.inspections.lock().await.as_slice(),
+        [h.pending_id.as_str()]
+    );
+    assert_eq!(h.captions.published.lock().await[0].2, h.pending_id);
+    let events = h.audit.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, AuditEventKind::AssetApproved);
+    assert_eq!(events[0].detail["sample_asset_ids"], json!([h.pending_id]));
+    assert_eq!(events[0].detail["applied_count"], 1);
+    assert_eq!(events[0].detail["unchanged_count"], 499);
+    assert_eq!(events[0].detail["caption_indexed_count"], 1);
+    assert_eq!(events[0].detail["caption_suppressed_count"], 499);
+}
+
+#[tokio::test]
+async fn f6_bulk_sha_repairs_approved_501_after_500_published() {
+    let h = harness().await;
+    let tail = h.assets.get(&h.approved_id).await.unwrap().unwrap();
+    for idx in 0..500 {
+        let asset_id = format!("boundary-{idx:04}");
+        h.captions.published.lock().await.push((
+            DOC_ID.into(),
+            2,
+            asset_id.clone(),
+            tail.caption.clone(),
+        ));
+        h.assets
+            .seed(AssetRecord {
+                asset_id,
+                ..tail.clone()
+            })
+            .await;
+    }
+    let response = bulk(
+        &h,
+        json!({"decision":"approved", "content_sha256":tail.content_sha256}),
+    )
+    .await;
+    asset_review::assert_boundary_counts(&response, 0, 0);
+    assert_eq!(h.captions.writes.lock().await.len(), 1);
+    assert_eq!(h.captions.published.lock().await[500].2, h.approved_id);
+    assert_eq!(h.audit.count().await, 0);
+}
+
+#[tokio::test]
+async fn f6_bulk_sha_inspection_failure_stops_before_review() {
+    let h = harness().await;
+    let pending = h.assets.get(&h.pending_id).await.unwrap().unwrap();
+    h.assets
+        .seed(AssetRecord {
+            asset_id: "absent-receipt".into(),
+            review_status: AssetReviewStatus::Approved,
+            reviewed_at: None,
+            ..pending.clone()
+        })
+        .await;
+    for id in ["first", "second"] {
+        h.assets
+            .seed(AssetRecord {
+                asset_id: id.into(),
+                review_status: AssetReviewStatus::Approved,
+                ..pending.clone()
+            })
+            .await;
+    }
+    *h.captions.fail_next_inspection.lock().await = true;
+    let body = json!({"decision":"approved","content_sha256":pending.content_sha256});
+    let (status, _, bytes) = send(&h.app, "POST", BULK, &h.admin_token, Some(body)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(&bytes)["error"]["code"], "INTERNAL");
+    assert_eq!(*h.captions.inspections.lock().await, ["first"]);
+    assert_eq!(h.assets.get(&h.pending_id).await.unwrap(), Some(pending));
+    assert!(h.captions.writes.lock().await.is_empty());
+    assert_eq!(h.audit.count().await, 0);
+}
+
+#[tokio::test]
+async fn f6_bulk_explicit_ids_repairs_failed_write_once_without_reapproval() {
+    let h = harness().await;
+    *h.captions.fail_next_writes.lock().await = 1;
+    let body = json!({"decision":"approved","asset_ids":[h.pending_id]});
+    let (status, _, bytes) = send(&h.app, "POST", BULK, &h.admin_token, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_body(&bytes)["error"]["code"], "INTERNAL");
+    let approved = h.assets.get(&h.pending_id).await.unwrap().unwrap();
+    assert_eq!(approved.review_status, AssetReviewStatus::Approved);
+    assert!(h.captions.writes.lock().await.is_empty());
+    let events = h.audit.events().await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, AuditEventKind::AssetApproved);
+    assert_eq!(events[0].detail["scope_mode"], "explicit_ids");
+    assert_eq!(events[0].detail["partial_error"], true);
+    for (indexed, complete) in [(1, 0), (0, 1)] {
+        let result = bulk(&h, body.clone()).await;
+        assert_eq!(result["applied"], 0);
+        assert_eq!(result["unchanged"], 1);
+        assert_eq!(result["caption_indexed"], indexed);
+        assert_eq!(result["caption_already_complete"], complete);
+        assert_eq!(result["caption_suppressed"], 0);
+        assert_eq!(result["caption_receipt_mismatch"], 0);
+        assert_eq!(
+            h.assets.get(&h.pending_id).await.unwrap().as_ref(),
+            Some(&approved)
+        );
+        assert_eq!(*h.captions.writes.lock().await, ["konfigurasi"]);
+        assert_eq!(h.audit.count().await, 1);
+    }
+}
+
+#[tokio::test]
+async fn f6_r6_a02_bulk_review_distinguishes_complete_mismatch_suppressed_repaired() {
+    use triage_engine::api::state::NoopVectorStore;
+    use triage_engine::db::repositories::assets::CaptionPublicationOutcome;
+    use triage_engine::{ReviewDecision, ReviewOutcome};
+
+    // Repaired then AlreadyComplete via bulk SHA replay.
+    let h = harness().await;
+    let sha = sha256_bytes(b"pending-png");
+    let body = json!({ "decision": "approved", "content_sha256": sha });
+    let repaired = bulk(&h, body.clone()).await;
+    assert_eq!(repaired["applied"], 1);
+    assert_eq!(repaired["caption_indexed"], 1);
+    assert_eq!(repaired["caption_suppressed"], 0);
+    assert_eq!(repaired["caption_already_complete"], 0);
+    assert_eq!(repaired["caption_receipt_mismatch"], 0);
+    let complete = bulk(&h, body).await;
+    assert_eq!(complete["applied"], 0);
+    assert_eq!(complete["unchanged"], 1);
+    assert_eq!(complete["caption_indexed"], 0);
+    assert_eq!(complete["caption_suppressed"], 0);
+    assert_eq!(complete["caption_already_complete"], 1);
+    assert_eq!(*h.captions.writes.lock().await, ["konfigurasi"]);
+
+    // Suppressed: approving an archived-document asset leaves caption publication ineligible.
+    // Explicit `asset_ids` bypass selection scope, so the scope flags are not part of the request;
+    // publication checks admission against the default scope (archived documents excluded).
+    let h2 = queue().await;
+    let suppressed = bulk(
+        &h2,
+        json!({
+            "decision": "approved",
+            "asset_ids": ["archive"]
+        }),
+    )
+    .await;
+    assert_eq!(suppressed["applied"], 1);
+    assert_eq!(suppressed["caption_indexed"], 0);
+    assert_eq!(suppressed["caption_suppressed"], 1);
+    assert_eq!(suppressed["caption_already_complete"], 0);
+    assert_eq!(suppressed["caption_receipt_mismatch"], 0);
+    assert!(h2.captions.writes.lock().await.is_empty());
+
+    // ReceiptMismatch: a stale receipt (different reviewed_at) is explicitly distinguished.
+    let h3 = harness().await;
+    let actor = Uuid::new_v4();
+    let reviewed_at = Utc::now();
+    let outcome = h3
+        .assets
+        .decide_review(&h3.pending_id, ReviewDecision::Approve, actor, reviewed_at)
+        .await
+        .expect("approve");
+    let ReviewOutcome::Applied(receipt) = outcome else {
+        panic!("expected Applied receipt");
+    };
+    let mut wrong_time = receipt.clone();
+    wrong_time.reviewed_at += chrono::Duration::seconds(1);
+    assert_eq!(
+        h3.assets
+            .reindex_if_current_detailed(&wrong_time, h3.captions.as_ref())
+            .await
+            .expect("detailed mismatch"),
+        CaptionPublicationOutcome::ReceiptMismatch
+    );
+    assert!(h3.captions.writes.lock().await.is_empty());
+
+    // Repaired via detailed path, then AlreadyComplete on replay (0 extra writes).
+    assert_eq!(
+        h3.assets
+            .reindex_if_current_detailed(&receipt, h3.captions.as_ref())
+            .await
+            .expect("detailed repair"),
+        CaptionPublicationOutcome::Repaired
+    );
+    assert_eq!(h3.captions.writes.lock().await.len(), 1);
+    assert_eq!(
+        h3.assets
+            .reindex_if_current_detailed(&receipt, h3.captions.as_ref())
+            .await
+            .expect("detailed complete"),
+        CaptionPublicationOutcome::AlreadyComplete
+    );
+    assert_eq!(h3.captions.writes.lock().await.len(), 1);
+
+    // Suppressed internal outcome: valid receipt but store has no chunk to repair.
+    let h4 = harness().await;
+    let outcome = h4
+        .assets
+        .decide_review(
+            &h4.pending_id,
+            ReviewDecision::Approve,
+            Uuid::new_v4(),
+            Utc::now(),
+        )
+        .await
+        .expect("approve");
+    let ReviewOutcome::Applied(receipt) = outcome else {
+        panic!("expected Applied receipt");
+    };
+    assert_eq!(
+        h4.assets
+            .reindex_if_current_detailed(&receipt, &NoopVectorStore)
+            .await
+            .expect("detailed suppressed"),
+        CaptionPublicationOutcome::Suppressed
+    );
+}
+
+#[tokio::test]
+async fn f6_r6_a13_decide_review_replay_keeps_unchanged_contract_while_recovering_path_returns_receipt(
+) {
+    use triage_engine::db::repositories::assets::AssetScope;
+    use triage_engine::{ReviewDecision, ReviewOutcome};
+
+    let h = harness().await;
+    let original_actor = Uuid::new_v4();
+    let original_at = Utc::now();
+    let applied = h
+        .assets
+        .decide_review(
+            &h.pending_id,
+            ReviewDecision::Approve,
+            original_actor,
+            original_at,
+        )
+        .await
+        .expect("approve");
+    assert!(matches!(applied, ReviewOutcome::Applied(_)));
+
+    // A13: the legacy `decide_review` replay contract stays exactly `ReviewOutcome::Unchanged`.
+    assert_eq!(
+        h.assets
+            .decide_review(
+                &h.pending_id,
+                ReviewDecision::Approve,
+                Uuid::new_v4(),
+                Utc::now(),
+            )
+            .await
+            .expect("replay"),
+        ReviewOutcome::Unchanged
+    );
+
+    // Dedicated recovery path returns a receipt rebuilt from stored reviewed_by/reviewed_at.
+    let recovered = h
+        .assets
+        .decide_review_recovering(
+            &h.pending_id,
+            ReviewDecision::Approve,
+            Uuid::new_v4(),
+            Utc::now(),
+        )
+        .await
+        .expect("recovering replay");
+    let ReviewOutcome::UnchangedApproved(stored_receipt) = recovered else {
+        panic!("expected UnchangedApproved receipt");
+    };
+    assert_eq!(stored_receipt.reviewed_by, original_actor);
+    assert_eq!(stored_receipt.reviewed_at, original_at);
+    assert_eq!(stored_receipt.asset_id, h.pending_id);
+    assert_eq!(stored_receipt.approved_caption, "konfigurasi");
+
+    // Scoped recovery path keeps all scope/sha guards intact.
+    let sha = sha256_bytes(b"pending-png");
+    let scoped = h
+        .assets
+        .decide_review_scoped_recovering(
+            &h.pending_id,
+            &sha,
+            Some(DOC_ID),
+            AssetScope::default(),
+            ReviewDecision::Approve,
+            Uuid::new_v4(),
+            Utc::now(),
+        )
+        .await
+        .expect("scoped recovering replay");
+    assert!(matches!(scoped, ReviewOutcome::UnchangedApproved(_)));
+    assert_eq!(
+        h.assets
+            .decide_review_scoped_recovering(
+                &h.pending_id,
+                &"0".repeat(64),
+                Some(DOC_ID),
+                AssetScope::default(),
+                ReviewDecision::Approve,
+                Uuid::new_v4(),
+                Utc::now(),
+            )
+            .await
+            .expect("wrong sha"),
+        ReviewOutcome::OutOfScope
+    );
+    assert_eq!(
+        h.assets
+            .decide_review_scoped_recovering(
+                &h.pending_id,
+                &sha,
+                Some("another-doc"),
+                AssetScope::default(),
+                ReviewDecision::Approve,
+                Uuid::new_v4(),
+                Utc::now(),
+            )
+            .await
+            .expect("wrong doc"),
+        ReviewOutcome::OutOfScope
+    );
+
+    // Reject replay never produces an approval receipt.
+    assert_eq!(
+        h.assets
+            .decide_review_recovering(
+                &h.rejected_id,
+                ReviewDecision::Reject,
+                Uuid::new_v4(),
+                Utc::now(),
+            )
+            .await
+            .expect("reject replay"),
+        ReviewOutcome::Unchanged
+    );
+
+    // Approved asset without stored reviewed_by/reviewed_at degrades to plain Unchanged.
+    let template = h
+        .assets
+        .get(&h.pending_id)
+        .await
+        .expect("get")
+        .expect("asset");
+    h.assets
+        .seed(AssetRecord {
+            asset_id: "approved-no-audit".to_string(),
+            review_status: AssetReviewStatus::Approved,
+            reviewed_by: None,
+            reviewed_at: None,
+            ..template
+        })
+        .await;
+    assert_eq!(
+        h.assets
+            .decide_review_recovering(
+                "approved-no-audit",
+                ReviewDecision::Approve,
+                Uuid::new_v4(),
+                Utc::now(),
+            )
+            .await
+            .expect("no stored receipt"),
+        ReviewOutcome::Unchanged
+    );
+}

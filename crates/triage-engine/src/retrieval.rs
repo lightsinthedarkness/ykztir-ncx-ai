@@ -325,6 +325,8 @@ impl RetrievalService {
                 section_heading: hit.section_heading,
                 content_sha256: hit.content_sha256,
                 asset_ids,
+                visible_evidence_sha256: Some(slice_audit.visible_evidence_sha256.clone()),
+                truncated: Some(slice_audit.truncated),
             };
             citation.validate()?;
             trail.selected_chunks.push(EvidenceRecord {

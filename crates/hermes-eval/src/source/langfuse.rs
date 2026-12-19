@@ -189,6 +189,7 @@ impl LangfuseTraceSource {
                 had_post_confirm_correction: has_tag("post_confirm_correction"),
                 message_count: 1,
                 transcript_excerpt: excerpt.chars().take(1_200).collect(),
+                judge_evidence: Vec::new(),
                 created_at: item.timestamp.unwrap_or(until),
             });
         }

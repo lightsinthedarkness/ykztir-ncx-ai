@@ -12,7 +12,7 @@ use crate::tokens::{
 use crate::transport::{ChunkPayload, PointFilter, QdrantTransport, QueryLeg};
 use sop_core::{scrub_secrets, SopSegment, SourceType};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 const ADMIN_ROLE: &str = "admin_sop";
@@ -305,6 +305,234 @@ fn error_code_family(term: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dimension {
+    Time,
+    Ratio,
+    Size,
+    Count,
+    Degrees,
+}
+
+fn quantity_unit(unit: &str) -> Option<(Dimension, &'static str, i128)> {
+    // Prefer exact units (especially "ms"), then allow just one known ending.
+    let unit = unit.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '%');
+    exact_quantity_unit(unit).or_else(|| {
+        let stem = unit
+            .strip_suffix("nya")
+            .or_else(|| unit.strip_suffix('s'))?;
+        exact_quantity_unit(stem)
+    })
+}
+
+// Time has an exact millisecond base. Keep size prefixes distinct rather
+// than guessing whether a document uses decimal or binary multiples.
+fn exact_quantity_unit(unit: &str) -> Option<(Dimension, &'static str, i128)> {
+    use Dimension::*;
+    // D7 treats m as minutes, b as bytes, d as days and s as seconds.
+    Some(match unit {
+        "ms" | "milidetik" | "millisecond" | "milliseconds" => (Time, "ms", 1),
+        "s" | "sec" | "secs" | "detik" | "second" | "seconds" => (Time, "ms", 1_000),
+        "m" | "mnt" | "min" | "mins" | "menit" | "minute" | "minutes" => (Time, "ms", 60_000),
+        "h" | "hr" | "jam" | "hour" | "hours" => (Time, "ms", 3_600_000),
+        "d" | "hari" | "day" | "days" => (Time, "ms", 86_400_000),
+        "%" | "pct" | "persen" | "percent" => (Ratio, "%", 1),
+        "b" | "byte" | "bytes" => (Size, "byte", 1),
+        "kb" => (Size, "kb", 1),
+        "mb" => (Size, "mb", 1),
+        "gb" => (Size, "gb", 1),
+        "tb" => (Size, "tb", 1),
+        "x" | "kali" | "times" => (Count, "x", 1),
+        "derajat" | "degree" | "degrees" => (Degrees, "derajat", 1),
+        _ => return None,
+    })
+}
+
+// Exact decimal (coefficient, scale), including fractions of a millisecond.
+fn scaled_decimal(raw: &str, negative: bool, factor: i128) -> Option<(i128, usize)> {
+    let (whole, fraction) = raw.split_once(['.', ',']).unwrap_or((raw, ""));
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let fraction = fraction.trim_end_matches('0');
+    let mut scale = fraction.len();
+    let mut value = format!("{whole}{fraction}")
+        .parse::<i128>()
+        .ok()?
+        .checked_mul(factor)?;
+    while scale > 0 && value % 10 == 0 {
+        value /= 10;
+        scale -= 1;
+    }
+    Some((if negative { -value } else { value }, scale))
+}
+
+struct Quantity<'a> {
+    raw: &'a str,
+    number: (i128, usize),
+    grouped: Option<(i128, usize)>,
+    unit: &'static str,
+    dimension: Dimension,
+    attribute: Option<String>,
+}
+
+impl Quantity<'_> {
+    fn equivalent(&self, other: &Self) -> bool {
+        self.unit == other.unit
+            && (self.number == other.number
+                || self.grouped == Some(other.number)
+                || other.grouped == Some(self.number)
+                || (self.grouped.is_some() && self.grouped == other.grouped))
+    }
+}
+
+fn quantity_attribute(prefix: &str, stopwords: &HashSet<&str>) -> Option<String> {
+    // Only look back within this clause, stopping at the previous measurement.
+    // ':' and '=' introduce values, so keep the label on their left.
+    let clause = prefix
+        .rsplit([';', '.', ',', '!', '?', '|', '\n', '\r'])
+        .next()?;
+    let label = clause
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(4)
+        .map(str::to_ascii_lowercase)
+        .find(|word| {
+            !stopwords.contains(word.as_str())
+                && !is_exact_numeric_or_code_token(word)
+                && quantity_unit(word).is_none()
+                && !matches!(word.as_str(), "selama" | "sebesar" | "sebanyak")
+        })?;
+    Some(match label.as_str() {
+        "maksimal" | "maksimum" | "maximum" => "max".into(),
+        "batas" => "limit".into(),
+        "ukuran" => "size".into(),
+        "kuota" => "quota".into(),
+        _ => label,
+    })
+}
+
+fn extract_quantities<'a>(text: &'a str, stopwords: &HashSet<&str>) -> Option<Vec<Quantity<'a>>> {
+    let mut quantities = Vec::new();
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return Some(quantities);
+    }
+    // Consume markers and H9 identifiers whole so their numeric suffixes
+    // cannot borrow a following unit. Multi-dot addresses are one token too.
+    static NUMBERS: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+                \b(?:langkah|step|tahap|versi|version|v)[\x20\t:=]*[0-9]+(?:\.[0-9]+)*
+              | \b(?:ora|tns|osb)[-\x20\t]?[0-9]+
+              | \bsbl-(?:[a-z0-9]+-)*[0-9]+
+              | \b[0-9]+(?:[.,][0-9]+)*
+              | \B[.,][0-9]+",
+        )
+        .ok()
+    });
+    const SPACING: [char; 3] = [' ', '\t', '\u{a0}'];
+    let mut label_start = 0;
+    let mut range_endpoint = None;
+    for token in NUMBERS.as_ref()?.find_iter(text) {
+        let raw = token.as_str();
+        if raw.starts_with(char::is_alphabetic) || raw.matches(['.', ',']).count() > 1 {
+            label_start = token.end();
+            range_endpoint = None;
+            continue;
+        }
+        let tail = text[token.end()..].trim_start_matches(SPACING);
+        let tail = tail
+            .strip_prefix('-')
+            .unwrap_or(tail)
+            .trim_start_matches(SPACING);
+        let suffix = if tail.starts_with('%') {
+            "%"
+        } else {
+            tail.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()?
+        };
+        let Some((dimension, unit, factor)) = quantity_unit(&suffix.to_ascii_lowercase()) else {
+            range_endpoint = Some(token.end());
+            continue;
+        };
+        // Only a number or measurement on the same line can start a range
+        // (5-10, 5s - 10s). A sign after a version or code is still a sign.
+        let negative = text[..token.start()]
+            .trim_end_matches(SPACING)
+            .strip_suffix(['-', '−', '﹣', '－'])
+            .is_some_and(|left| Some(left.trim_end_matches(SPACING).len()) != range_endpoint);
+        let end = text.len() - tail.len() + suffix.len();
+        if let Some(number) = scaled_decimal(raw, negative, factor) {
+            // A single three-digit group can be decimal or a thousands separator.
+            let grouped = raw
+                .split_once(['.', ','])
+                .filter(|(whole, fraction)| !whole.is_empty() && fraction.len() == 3)
+                .and_then(|(whole, fraction)| {
+                    scaled_decimal(&format!("{whole}{fraction}"), negative, factor)
+                });
+            quantities.push(Quantity {
+                raw: &text[token.start()..end],
+                number,
+                grouped,
+                unit,
+                dimension,
+                attribute: quantity_attribute(&text[label_start..token.start()], stopwords),
+            });
+        }
+        label_start = end;
+        range_endpoint = Some(end);
+    }
+    Some(quantities)
+}
+
+/// For each query quantity, only compare measurements in its own dimension.
+/// A08: "30 kali" neither contradicts nor credits "30 menit". A matching
+/// binding wins over repeated values, but a swapped binding still conflicts.
+fn quantity_credits(
+    query: &[Quantity<'_>],
+    lexical_text: &str,
+    doc_terms: &HashSet<String>,
+    stopwords: &HashSet<&str>,
+) -> Option<HashMap<String, bool>> {
+    let mut credits = HashMap::new();
+    if query.is_empty() {
+        return Some(credits);
+    }
+    let document = extract_quantities(lexical_text, stopwords)?;
+    for q in query {
+        let mut same_dimension = false;
+        let mut label_conflict = false;
+        let mut equal_elsewhere = false;
+        let mut matched = false;
+        for d in document.iter().filter(|d| d.dimension == q.dimension) {
+            same_dimension = true;
+            if q.equivalent(d) {
+                if q.attribute.is_none() || d.attribute.is_none() || q.attribute == d.attribute {
+                    matched = true;
+                    break;
+                }
+                equal_elsewhere = true;
+            } else if q.attribute.is_some() && q.attribute == d.attribute {
+                label_conflict = true;
+            }
+        }
+        if !matched && (label_conflict || (same_dimension && !equal_elsewhere)) {
+            return None;
+        }
+        // Use precisely the original query spelling and deduplication. A
+        // shared term (e.g. "menit" in two measurements) earns credit once.
+        let mut terms = extract_lexical_terms(q.raw, stopwords);
+        if terms.is_empty() {
+            // Both parts of "5 s" or "5%" are shorter than the lexical floor.
+            terms.insert(q.raw.to_ascii_lowercase());
+        }
+        for term in terms {
+            // A different label allows literal overlap only, never context.
+            let overlap = matched || (equal_elsewhere && doc_terms.contains(&term));
+            *credits.entry(term).or_insert(false) |= overlap;
+        }
+    }
+    Some(credits)
+}
+
 /// Guards the BM25-only fallback clause (`dense_cos < min_dense_cosine`) against single-term
 /// high-IDF incidental overlap on out-of-scope queries while admitting Indonesian morphological
 /// stems (`normalize_id_stem`, >=5 chars) and 1-char typos (`within_edit_distance_one`, >=5 chars)
@@ -313,6 +541,7 @@ fn error_code_family(term: &str) -> Option<&'static str> {
 fn has_sufficient_bm25_lexical_coverage(
     clean_query: &str,
     query_terms: &HashSet<String>,
+    query_quantities: &[Quantity<'_>],
     lexical_text: &str,
     stopwords: &HashSet<&str>,
 ) -> bool {
@@ -356,8 +585,13 @@ fn has_sufficient_bm25_lexical_coverage(
         }
     }
 
+    let Some(credits) = quantity_credits(query_quantities, lexical_text, &doc_terms, stopwords)
+    else {
+        return false;
+    };
     let effective_terms: Vec<&str> = query_terms
         .iter()
+        .chain(credits.keys().filter(|term| !query_terms.contains(*term)))
         .map(String::as_str)
         .filter(|t| !is_version_token(t))
         .collect();
@@ -369,10 +603,28 @@ fn has_sufficient_bm25_lexical_coverage(
         .filter(|d| !is_exact_numeric_or_code_token(d))
         .map(|d| normalize_id_stem(d))
         .collect();
-    let matched = effective_terms
+    // "Batas waktu" supplies one context word for a timeout, without
+    // changing the quantity's label or granting canonical overlap.
+    static BATAS_WAKTU: LazyLock<Option<regex::Regex>> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\bbatas[ \t]+waktu\b").ok());
+    let has_time = query_quantities
         .iter()
+        .any(|q| q.dimension == Dimension::Time);
+    let has_batas_waktu =
+        |text: &str| has_time && BATAS_WAKTU.as_ref().is_some_and(|re| re.is_match(text));
+    let timeout_alias = match (
+        query_terms.contains("timeout"),
+        doc_terms.contains("timeout"),
+    ) {
+        (true, false) if has_batas_waktu(lexical_text) => Some("timeout"),
+        (false, true) if has_batas_waktu(clean_query) => Some("waktu"),
+        _ => None,
+    };
+    let non_quantity_matched = effective_terms
+        .iter()
+        .filter(|t| !credits.contains_key(**t))
         .filter(|t| {
-            if doc_terms.contains(**t) {
+            if doc_terms.contains(**t) || timeout_alias == Some(**t) {
                 return true;
             }
             // Never apply stemming or 1-char fuzzy edit distance to numbers, versions, or codes!
@@ -395,6 +647,10 @@ fn has_sufficient_bm25_lexical_coverage(
             false
         })
         .count();
+    if non_quantity_matched == 0 {
+        return false;
+    }
+    let matched = non_quantity_matched + credits.values().filter(|&&matched| matched).count();
     if effective_terms.len() == 1 {
         matched == 1
     } else {
@@ -822,14 +1078,19 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> HybridRetriever<T, E, R>
         // (ALWAYS runs before optional reranker!).
         let stopwords: HashSet<&str> = custom_stopwords().iter().copied().collect();
         let query_terms = extract_lexical_terms(clean_query, &stopwords);
+        let query_quantities = extract_quantities(clean_query, &stopwords);
         let mut admitted: Vec<FusedCandidate> = acc
             .into_values()
             .filter(|c| {
                 let dense_cos = c.dense_cosine.unwrap_or(f32::NEG_INFINITY);
                 let bm25_covered = || {
+                    let Some(quantities) = &query_quantities else {
+                        return false;
+                    };
                     has_sufficient_bm25_lexical_coverage(
                         clean_query,
                         &query_terms,
+                        quantities,
                         &c.payload.lexical_text,
                         &stopwords,
                     )

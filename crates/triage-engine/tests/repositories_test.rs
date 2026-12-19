@@ -886,3 +886,66 @@ async fn in_memory_latest_analysis_message_matches_legacy_scan_across_all_edge_c
     let repo = InMemorySessionRepository::new();
     latest_analysis_parity::assert_latest_analysis_parity(&repo, Uuid::new_v4()).await;
 }
+
+#[path = "support/temporal_episode.rs"]
+mod temporal_episode;
+
+#[tokio::test]
+async fn f6_in_memory_temporal_memory_validates_active_version_atomically_inside_record_episode() {
+    use temporal_episode::episode;
+    use triage_engine::memory::{
+        EpisodeKind::{IncidentSummary, SopArchive, SopRevision},
+        InMemoryTemporalMemoryRepository, TemporalMemoryRepository,
+    };
+    let repo = InMemoryTemporalMemoryRepository::new();
+    let record = |input| repo.record_episode(input);
+    assert_eq!(
+        record(episode(IncidentSummary, 1))
+            .await
+            .unwrap()
+            .created_edges,
+        0
+    );
+    let first = episode(SopRevision, 1);
+    record(first.clone()).await.unwrap();
+    let late = episode(IncidentSummary, 1);
+    assert_eq!(repo.active_doc_version("race").await.unwrap(), Some(1));
+    record(episode(IncidentSummary, 1)).await.unwrap();
+    // Simulate a promotion between the service pre-check and record_episode.
+    assert_eq!(
+        record(episode(SopRevision, 2))
+            .await
+            .unwrap()
+            .invalidated_edges,
+        2
+    );
+    assert_eq!(record(late).await.unwrap().created_edges, 0);
+    let mut mixed = episode(IncidentSummary, 2);
+    mixed.edges.extend(episode(IncidentSummary, 1).edges);
+    assert_eq!(record(mixed).await.unwrap().created_edges, 1);
+    let refresh = episode(SopRevision, 2);
+    assert_eq!(record(refresh.clone()).await.unwrap().invalidated_edges, 1);
+    assert_eq!(record(refresh).await.unwrap().invalidated_edges, 0);
+    assert_eq!(repo.health_counts().await.unwrap().active_edges, 2);
+    let (revision, incident) = tokio::join!(record(first), record(episode(IncidentSummary, 2)));
+    revision.unwrap();
+    incident.unwrap();
+    assert_eq!(repo.active_doc_version("race").await.unwrap(), Some(1));
+    assert_eq!(repo.health_counts().await.unwrap().active_edges, 1);
+    record(episode(IncidentSummary, 1)).await.unwrap();
+    assert_eq!(
+        record(episode(SopArchive, 1))
+            .await
+            .unwrap()
+            .invalidated_edges,
+        2
+    );
+    assert_eq!(
+        record(episode(IncidentSummary, 1))
+            .await
+            .unwrap()
+            .created_edges,
+        0
+    );
+    assert_eq!(repo.active_doc_version("race").await.unwrap(), None);
+}

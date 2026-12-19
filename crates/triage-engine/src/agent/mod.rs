@@ -7,6 +7,7 @@
 //! which reuse [build_outbound_client](crate::http_client::build_outbound_client).
 
 pub mod agent_loop;
+mod claim_grounding;
 pub mod compaction;
 pub mod parser;
 pub mod provider;

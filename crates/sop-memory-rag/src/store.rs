@@ -4,7 +4,7 @@ use crate::models::{SopMemoryConfig, UpsertOptions, UpsertReport};
 use crate::tokens::{chunk_point_id, extract_strict_tokens, join_lexical_text};
 use crate::transport::{
     ChunkPayload, PayloadIndexKind, PayloadIndexSpec, PayloadUpdate, PointFilter, QdrantTransport,
-    StoredPoint,
+    ScrollCursor, ScrollPage, StoredPoint,
 };
 use chrono::{DateTime, Utc};
 use sop_core::{scrub_secrets, sha256_text, IngestResult};
@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 const LONG_CHUNK_CHAR_THRESHOLD: usize = 1500;
 const UPSERT_POINTS_BATCH_SIZE: usize = 64;
+const REINDEX_SCROLL_PAGE_SIZE: u32 = 128;
 
 pub const REQUIRED_PAYLOAD_INDEXES: &[PayloadIndexSpec] = &[
     PayloadIndexSpec {
@@ -266,7 +267,11 @@ pub trait SopVectorStore: Send + Sync {
     async fn active_version(&self, doc_id: &str) -> Result<Option<NonZeroU32>, SopMemoryError>;
 
     /// Reindexes an approved asset's scrubbed caption into `asset_captions`, `lexical_text`,
-    /// `strict_tokens`, and dense vectors for matching chunks (H10).
+    /// `strict_tokens`, and dense vectors for matching chunks (H10). Returns the number of
+    /// chunks actually repaired (0 when every matching chunk already matches the target).
+    /// The sweep is a single paged traversal (`scroll_chunks_page`, 128 points per page, until
+    /// `next_offset` is `None`); the read-only publication inspection is the separate
+    /// `is_asset_caption_published` pass.
     async fn reindex_approved_asset_caption(
         &self,
         _doc_id: &str,
@@ -275,6 +280,19 @@ pub trait SopVectorStore: Send + Sync {
         _approved_caption: &str,
     ) -> Result<u64, SopMemoryError> {
         Ok(0)
+    }
+
+    /// H10c read-only inspection: returns `true` only when at least one chunk of
+    /// `(doc_id, doc_version)` references `asset_id` AND every referencing chunk already carries
+    /// the scrubbed caption plus matching derived `lexical_text`/`strict_tokens`.
+    async fn is_asset_caption_published(
+        &self,
+        _doc_id: &str,
+        _doc_version: NonZeroU32,
+        _asset_id: &str,
+        _approved_caption: &str,
+    ) -> Result<bool, SopMemoryError> {
+        Ok(false)
     }
 }
 
@@ -356,6 +374,149 @@ impl<T: QdrantTransport, E: DenseEmbedder> QdrantSopStore<T, E> {
             }
         }
         Ok(vectors)
+    }
+
+    fn normalized_asset_caption(approved_caption: &str) -> String {
+        scrub_secrets(approved_caption).trim().to_string()
+    }
+
+    /// H10c: rebuilds caption-derived payload fields for one chunk referencing `asset_id`.
+    /// Returns `None` when the chunk does not reference the asset; otherwise `(payload, changed)`
+    /// where `changed == false` means the stored payload already matches the exact target.
+    fn rebuilt_payload_with_caption(
+        payload: &ChunkPayload,
+        asset_id: &str,
+        scrubbed_caption: &str,
+    ) -> Option<(ChunkPayload, bool)> {
+        let pos = payload.asset_ids.iter().position(|id| id == asset_id)?;
+        let mut candidate = payload.clone();
+        let mut changed = false;
+        if candidate.asset_captions.len() < candidate.asset_ids.len() {
+            candidate
+                .asset_captions
+                .resize(candidate.asset_ids.len(), String::new());
+            changed = true;
+        }
+        if candidate.asset_captions.get(pos).map(String::as_str) != Some(scrubbed_caption) {
+            if candidate.asset_captions.len() <= pos {
+                candidate.asset_captions.resize(pos + 1, String::new());
+            }
+            candidate.asset_captions[pos] = scrubbed_caption.to_string();
+            changed = true;
+        }
+        let filename_stem = std::path::Path::new(&candidate.source_filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim();
+        let mut lexical_path = Vec::with_capacity(candidate.section_path.len() + 1);
+        if !filename_stem.is_empty()
+            && !candidate
+                .section_path
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(filename_stem))
+        {
+            lexical_path.push(filename_stem.to_string());
+        }
+        lexical_path.extend(candidate.section_path.iter().cloned());
+        let lexical_text =
+            join_lexical_text(&lexical_path, &candidate.content, &candidate.asset_captions);
+        let strict_tokens = extract_strict_tokens(&lexical_text).all_tokens();
+        if candidate.lexical_text != lexical_text || candidate.strict_tokens != strict_tokens {
+            changed = true;
+        }
+        candidate.lexical_text = lexical_text;
+        candidate.strict_tokens = strict_tokens;
+        Some((candidate, changed))
+    }
+
+    /// H10b: embeds one page's repaired payloads using the bounded default ingest batching
+    /// (`UpsertOptions::default().batch_size`, long chunks forced to batch size 1).
+    async fn embed_updated_payloads(
+        &self,
+        payloads: &[ChunkPayload],
+    ) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_size = UpsertOptions::default().batch_size.max(1);
+        let char_lens: Vec<usize> = payloads
+            .iter()
+            .map(|payload| payload.lexical_text.chars().count())
+            .collect();
+        let mut order: Vec<usize> = (0..payloads.len()).collect();
+        order.sort_by_key(|&idx| char_lens[idx]);
+        let mut embeddings: Vec<Option<Vec<f32>>> = vec![None; payloads.len()];
+        let mut cursor = 0usize;
+        while cursor < order.len() {
+            let first_len = char_lens[order[cursor]];
+            let batch_indices: Vec<usize> = if first_len > LONG_CHUNK_CHAR_THRESHOLD {
+                let single = vec![order[cursor]];
+                cursor += 1;
+                single
+            } else {
+                let mut batch = Vec::with_capacity(batch_size);
+                while cursor < order.len() && batch.len() < batch_size {
+                    if char_lens[order[cursor]] > LONG_CHUNK_CHAR_THRESHOLD {
+                        break;
+                    }
+                    batch.push(order[cursor]);
+                    cursor += 1;
+                }
+                batch
+            };
+            let texts: Vec<String> = batch_indices
+                .iter()
+                .map(|&idx| payloads[idx].lexical_text.clone())
+                .collect();
+            let vectors = self.embed_batch_checked(&texts).await?;
+            for (idx, vector) in batch_indices.into_iter().zip(vectors) {
+                embeddings[idx] = Some(vector);
+            }
+        }
+        embeddings
+            .into_iter()
+            .map(|maybe| {
+                maybe.ok_or_else(|| {
+                    SopMemoryError::new(
+                        SopMemoryErrorCode::EmbeddingFailed,
+                        "missing embedding vector after batching",
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// H10b: writes one page's repaired payloads in bounded gRPC upsert batches (`64`).
+    async fn write_repaired_payloads(
+        &self,
+        payloads: Vec<ChunkPayload>,
+    ) -> Result<u64, SopMemoryError> {
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        let vectors = self.embed_updated_payloads(&payloads).await?;
+        let mut points: Vec<StoredPoint> = payloads
+            .into_iter()
+            .zip(vectors)
+            .map(|(payload, dense_vector)| StoredPoint {
+                point_id: chunk_point_id(&payload.doc_id, payload.doc_version, &payload.chunk_id),
+                dense_vector,
+                payload,
+            })
+            .collect();
+        let mut written = 0u64;
+        while !points.is_empty() {
+            let split_at = points.len().min(UPSERT_POINTS_BATCH_SIZE);
+            let rest = points.split_off(split_at);
+            let batch_len = points.len() as u64;
+            self.transport
+                .upsert_points(&self.config.collection, points)
+                .await?;
+            written += batch_len;
+            points = rest;
+        }
+        Ok(written)
     }
 }
 
@@ -488,7 +649,8 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
             .filter(|a| a.review_status == sop_core::AssetReviewStatus::Approved)
             .map(|a| a.asset_id.as_str())
             .collect();
-        let enforce_asset_review = !result.assets.is_empty();
+        // H10a: fail-closed asset review gate — every caption is filtered against
+        // `approved_asset_ids`, even when `result.assets` is empty.
         for chunk in &result.chunks {
             let scrubbed_path: Vec<String> = chunk
                 .section_path
@@ -497,21 +659,17 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
                 .collect();
             let scrubbed_heading = scrub_secrets(&chunk.section_heading);
             let scrubbed_content = scrub_secrets(&chunk.content);
-            // H10: Gate captions by AssetReviewStatus::Approved at index time as well as chunking
-            // time so PendingReview/Rejected captions never leak into lexical_text or strict_tokens.
             let scrubbed_captions: Vec<String> = chunk
                 .asset_captions
                 .iter()
                 .enumerate()
                 .map(|(idx, s)| {
-                    if enforce_asset_review {
-                        let is_approved = chunk
-                            .asset_ids
-                            .get(idx)
-                            .is_some_and(|id| approved_asset_ids.contains(id.as_str()));
-                        if !is_approved {
-                            return String::new();
-                        }
+                    let is_approved = chunk
+                        .asset_ids
+                        .get(idx)
+                        .is_some_and(|id| approved_asset_ids.contains(id.as_str()));
+                    if !is_approved {
+                        return String::new();
                     }
                     scrub_secrets(s)
                 })
@@ -808,7 +966,7 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
         approved_caption: &str,
     ) -> Result<u64, SopMemoryError> {
         Self::validate_doc_id(doc_id)?;
-        let scrubbed_caption = scrub_secrets(approved_caption).trim().to_string();
+        let scrubbed_caption = Self::normalized_asset_caption(approved_caption);
         if scrubbed_caption.is_empty() {
             return Ok(0);
         }
@@ -819,62 +977,97 @@ impl<T: QdrantTransport, E: DenseEmbedder> SopVectorStore for QdrantSopStore<T, 
             doc_version_eq: Some(doc_version.get()),
             ..Default::default()
         };
-        let chunks = self
-            .transport
-            .scroll_chunks(&self.config.collection, &filter, 2_048)
-            .await?;
-        let mut updated_payloads = Vec::new();
-        for mut payload in chunks {
-            let Some(pos) = payload.asset_ids.iter().position(|id| id == asset_id) else {
-                continue;
-            };
-            if payload.asset_captions.len() < payload.asset_ids.len() {
-                payload
-                    .asset_captions
-                    .resize(payload.asset_ids.len(), String::new());
+        let mut cursor: Option<ScrollCursor> = None;
+        let mut repaired_total = 0u64;
+        loop {
+            let page = self
+                .transport
+                .scroll_chunks_page(
+                    &self.config.collection,
+                    &filter,
+                    REINDEX_SCROLL_PAGE_SIZE,
+                    cursor,
+                )
+                .await?;
+            let ScrollPage {
+                points,
+                next_offset,
+            } = page;
+            if points.is_empty() {
+                break;
             }
-            payload.asset_captions[pos] = scrubbed_caption.clone();
-            let filename_stem = std::path::Path::new(&payload.source_filename)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .trim();
-            let mut lexical_path = Vec::with_capacity(payload.section_path.len() + 1);
-            if !filename_stem.is_empty()
-                && !payload
-                    .section_path
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(filename_stem))
-            {
-                lexical_path.push(filename_stem.to_string());
+            let mut to_write = Vec::new();
+            for payload in points {
+                if let Some((rebuilt, changed)) =
+                    Self::rebuilt_payload_with_caption(&payload, asset_id, &scrubbed_caption)
+                {
+                    if changed {
+                        to_write.push(rebuilt);
+                    }
+                }
             }
-            lexical_path.extend(payload.section_path.iter().cloned());
-            payload.lexical_text =
-                join_lexical_text(&lexical_path, &payload.content, &payload.asset_captions);
-            payload.strict_tokens = extract_strict_tokens(&payload.lexical_text).all_tokens();
-            updated_payloads.push(payload);
+            if !to_write.is_empty() {
+                repaired_total += self.write_repaired_payloads(to_write).await?;
+            }
+            match next_offset {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
         }
-        if updated_payloads.is_empty() {
-            return Ok(0);
+        Ok(repaired_total)
+    }
+
+    async fn is_asset_caption_published(
+        &self,
+        doc_id: &str,
+        doc_version: NonZeroU32,
+        asset_id: &str,
+        approved_caption: &str,
+    ) -> Result<bool, SopMemoryError> {
+        Self::validate_doc_id(doc_id)?;
+        let scrubbed_caption = Self::normalized_asset_caption(approved_caption);
+        if scrubbed_caption.is_empty() {
+            return Ok(false);
         }
-        let texts: Vec<String> = updated_payloads
-            .iter()
-            .map(|p| p.lexical_text.clone())
-            .collect();
-        let vecs = self.embed_batch_checked(&texts).await?;
-        let mut points = Vec::with_capacity(updated_payloads.len());
-        for (payload, dense_vector) in updated_payloads.into_iter().zip(vecs) {
-            let point_id = chunk_point_id(&payload.doc_id, payload.doc_version, &payload.chunk_id);
-            points.push(StoredPoint {
-                point_id,
-                dense_vector,
-                payload,
-            });
+        let filter = PointFilter {
+            doc_id: Some(doc_id.to_string()),
+            doc_version_eq: Some(doc_version.get()),
+            ..Default::default()
+        };
+        let mut cursor: Option<ScrollCursor> = None;
+        let mut found = false;
+        loop {
+            let page = self
+                .transport
+                .scroll_chunks_page(
+                    &self.config.collection,
+                    &filter,
+                    REINDEX_SCROLL_PAGE_SIZE,
+                    cursor,
+                )
+                .await?;
+            let ScrollPage {
+                points,
+                next_offset,
+            } = page;
+            if points.is_empty() {
+                break;
+            }
+            for payload in &points {
+                if let Some((_, changed)) =
+                    Self::rebuilt_payload_with_caption(payload, asset_id, &scrubbed_caption)
+                {
+                    found = true;
+                    if changed {
+                        return Ok(false);
+                    }
+                }
+            }
+            match next_offset {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
         }
-        let count = points.len() as u64;
-        self.transport
-            .upsert_points(&self.config.collection, points)
-            .await?;
-        Ok(count)
+        Ok(found)
     }
 }

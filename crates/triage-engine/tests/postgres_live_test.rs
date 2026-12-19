@@ -2942,6 +2942,204 @@ mod asset_queue {
             .unwrap();
         check(false).await;
     }
+
+    // The queue's unique img0 sorts after all 500 boundary rows for this document.
+    async fn seed_boundary_page(q: &Queue, published: bool) {
+        let rows: Vec<_> = (0..500)
+            .map(|idx| AssetUpsert {
+                asset_id: format!("{}:v1:boundary-{idx:04}", q.row.doc_id),
+                storage_uri: format!("local://{}/v1/{idx:04}.png", q.row.doc_id),
+                caption: if published {
+                    q.row.caption.clone()
+                } else {
+                    String::new()
+                },
+                ..q.row.clone()
+            })
+            .collect();
+        q.state.assets.upsert_many(&rows).await.unwrap();
+        let updated = sqlx::query(
+            "UPDATE sop_assets SET review_status='approved', reviewed_by=$1, reviewed_at=now()
+             WHERE doc_id=$2 AND (asset_id <> $3 OR $4)",
+        )
+        .bind(q.actor.user_id)
+        .bind(&q.row.doc_id)
+        .bind(&q.row.asset_id)
+        .bind(published)
+        .execute(&q.pool)
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), if published { 501 } else { 500 });
+        if published {
+            q.captions.published.lock().await.extend(
+                rows.into_iter()
+                    .map(|row| (row.doc_id, 1, row.asset_id, row.caption)),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn f6_pg_bulk_sha_skips_500_empty_approvals_for_pending_501() {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        seed_boundary_page(&q, false).await;
+        let result = q.bulk(false).await;
+        asset_review::assert_boundary_counts(&serde_json::to_value(result).unwrap(), 1, 499);
+        assert_eq!(
+            q.state
+                .assets
+                .get(&q.row.asset_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .review_status,
+            AssetReviewStatus::Approved
+        );
+        assert_eq!(
+            q.captions.inspections.lock().await.as_slice(),
+            [q.row.asset_id.as_str()]
+        );
+        assert_eq!(q.captions.published.lock().await[0].2, q.row.asset_id);
+        let events = q.audit.events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, triage_engine::AuditEventKind::AssetApproved);
+        assert_eq!(
+            events[0].detail["sample_asset_ids"],
+            json!([q.row.asset_id])
+        );
+        assert_eq!(events[0].detail["applied_count"], 1);
+        assert_eq!(events[0].detail["unchanged_count"], 499);
+        assert_eq!(events[0].detail["caption_indexed_count"], 1);
+        assert_eq!(events[0].detail["caption_suppressed_count"], 499);
+    }
+
+    #[tokio::test]
+    async fn f6_pg_bulk_sha_repairs_approved_501_after_500_published() {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        seed_boundary_page(&q, true).await;
+        let result = q.bulk(false).await;
+        asset_review::assert_boundary_counts(&serde_json::to_value(result).unwrap(), 0, 0);
+        assert_eq!(q.captions.writes.lock().await.len(), 1);
+        assert_eq!(q.captions.published.lock().await[500].2, q.row.asset_id);
+        assert_eq!(q.audit.count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn f6_r6_pg_bulk_sha_recovery_prioritizes_incomplete_publication_at_501_boundary() {
+        let Some(q) = Queue::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let sha = "c".repeat(64);
+        let assets: Vec<AssetUpsert> = (0..501usize)
+            .map(|idx| AssetUpsert {
+                asset_id: format!("pg501-{idx:04}"),
+                doc_id: q.row.doc_id.clone(),
+                doc_version: 1,
+                storage_uri: format!("local://{}/v1/pg-{idx:04}.png", q.row.doc_id),
+                mime_type: "image/png".into(),
+                content_sha256: sha.clone(),
+                caption: "caption bulk".into(),
+                section_heading: "Diagram".into(),
+                section_path: vec!["Diagram".into()],
+            })
+            .collect();
+        q.state.assets.upsert_many(&assets).await.unwrap();
+        *q.captions.fail_next_writes.lock().await = 1;
+        let body = json!({"decision":"approved","content_sha256":sha});
+
+        let first = bulk_review_assets(
+            State(q.state.clone()),
+            RequireAdmin(q.actor.clone()),
+            Default::default(),
+            Json(serde_json::from_value(body.clone()).unwrap()),
+        )
+        .await;
+        assert!(
+            first.is_err(),
+            "first request must surface the transient publication failure"
+        );
+        assert_eq!(
+            q.state
+                .assets
+                .get("pg501-0000")
+                .await
+                .unwrap()
+                .unwrap()
+                .review_status,
+            AssetReviewStatus::Approved
+        );
+        assert_eq!(
+            q.state
+                .assets
+                .get("pg501-0500")
+                .await
+                .unwrap()
+                .unwrap()
+                .review_status,
+            AssetReviewStatus::PendingReview
+        );
+        assert!(q.captions.writes.lock().await.is_empty());
+
+        let r = bulk_review_assets(
+            State(q.state.clone()),
+            RequireAdmin(q.actor.clone()),
+            Default::default(),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+        .await
+        .expect("retry response")
+        .0;
+        assert_eq!(
+            (
+                r.total,
+                r.applied,
+                r.unchanged,
+                r.caption_indexed,
+                r.caption_suppressed,
+                r.caption_already_complete,
+                r.caption_receipt_mismatch
+            ),
+            (500, 499, 1, 500, 0, 0, 0)
+        );
+        assert_eq!(
+            q.state
+                .assets
+                .get("pg501-0000")
+                .await
+                .unwrap()
+                .unwrap()
+                .review_status,
+            AssetReviewStatus::Approved
+        );
+        assert_eq!(
+            q.state
+                .assets
+                .get("pg501-0500")
+                .await
+                .unwrap()
+                .unwrap()
+                .review_status,
+            AssetReviewStatus::PendingReview
+        );
+        assert_eq!(q.captions.writes.lock().await.len(), 500);
+        let events = q.audit.events().await;
+        assert_eq!(events.len(), 2);
+        let retry_audit = events.last().unwrap();
+        assert_eq!(
+            retry_audit.kind,
+            triage_engine::AuditEventKind::AssetApproved
+        );
+        assert_eq!(retry_audit.detail["applied_count"], 499);
+        assert_eq!(retry_audit.detail["unchanged_count"], 1);
+        assert_eq!(retry_audit.detail["caption_indexed_count"], 500);
+        assert_eq!(retry_audit.detail["caption_suppressed_count"], 0);
+    }
 }
 
 mod t10_reconcile {
@@ -3332,4 +3530,142 @@ async fn pg_latest_analysis_message_limit_1_matches_legacy_stored_analysis_parit
     let user_id = seeded_user(&database).await;
     let repo = SqlxSessionRepository::new(database.pool().clone());
     latest_analysis_parity::assert_latest_analysis_parity(&repo, user_id).await;
+}
+
+#[path = "support/outbox_fixture.rs"]
+pub mod outbox_fixture;
+#[path = "support/temporal_episode.rs"]
+mod temporal_episode;
+
+#[tokio::test]
+async fn f6_pg_incident_summary_concurrent_sop_promotion_or_archive_never_writes_stale_active_edges(
+) {
+    use outbox_fixture::Fixture;
+    use temporal_episode::episode;
+    use triage_engine::memory::{
+        EpisodeKind::IncidentSummary, SqlxTemporalMemoryRepository, TemporalMemoryRepository,
+    };
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let repo = SqlxTemporalMemoryRepository::new(f.pool.clone());
+    let active = || {
+        f.count("SELECT count(*) FROM temporal_edges e JOIN temporal_episodes ep USING(episode_id)
+        WHERE e.doc_id='race' AND ep.episode_kind='incident_summary' AND e.invalid_at IS NULL AND e.expired_at IS NULL")
+    };
+    let stale = || {
+        f.count("SELECT count(*) FROM temporal_edges e JOIN sop_documents d USING(doc_id)
+        WHERE e.invalid_at IS NULL AND e.expired_at IS NULL AND (d.is_archived OR e.doc_version IS DISTINCT FROM d.active_version)")
+    };
+    f.register("race", 1).await.unwrap();
+    f.drain().await;
+
+    // An entity-table barrier parks the incident after its document SHARE.
+    // Promotion must queue behind it, then invalidate it before outbox runs.
+    let mut barrier = f.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE temporal_entities IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap();
+    let writer = async {
+        let reader = f.blocked_on(pid).await;
+        let unlock = async {
+            f.blocked_on(reader).await;
+            barrier.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(f.register("race", 2), unlock);
+        result.unwrap();
+    };
+    let (old, ()) = tokio::join!(repo.record_episode(episode(IncidentSummary, 1)), writer);
+    assert_eq!(old.unwrap().created_edges, 1);
+    assert_eq!((active().await, stale().await), (0, 0));
+
+    // A03: the first legitimate v2 job and replay must keep the v2 incident.
+    assert_eq!(
+        repo.record_episode(episode(IncidentSummary, 2))
+            .await
+            .unwrap()
+            .created_edges,
+        1
+    );
+    assert_eq!(active().await, 1);
+    let v2 = f.claim().await;
+    for _ in 0..2 {
+        assert!(f.apply(&v2).await.unwrap());
+        assert_eq!(active().await, 1);
+        assert!(repo.sop_edges_match("race", Some(2)).await.unwrap());
+    }
+    f.complete(&v2).await;
+
+    // Let the rollback writer reach its last audit before a delayed v2
+    // citation. It must re-read the committed v1 row after the lock wait.
+    let (lock, pid) = f.audit_barrier().await;
+    let late = async {
+        let writer = f.blocked_on(pid).await;
+        let unlock = async {
+            f.blocked_on(writer).await;
+            lock.commit().await.unwrap();
+        };
+        let (incident, ()) = tokio::join!(repo.record_episode(episode(IncidentSummary, 2)), unlock);
+        assert_eq!(incident.unwrap().created_edges, 0);
+    };
+    let (rollback, ()) = tokio::join!(f.register("race", 1), late);
+    rollback.unwrap();
+    assert_eq!((active().await, stale().await), (0, 0));
+    repo.record_episode(episode(IncidentSummary, 1))
+        .await
+        .unwrap();
+    f.drain().await;
+    assert_eq!(active().await, 1);
+    assert!(repo.sop_edges_match("race", Some(1)).await.unwrap());
+
+    // Hold SHARE so the outbox pre-check succeeds but the temporal FOR
+    // UPDATE waits. Supersede the job with another revision of the same
+    // version: only the sequence can distinguish them.
+    f.register("race", 1).await.unwrap();
+    // A missing SOP relationship would be recreated by an unfenced replay.
+    f.sql("DELETE FROM temporal_edges WHERE episode_id IN (SELECT episode_id FROM temporal_episodes WHERE episode_kind='sop_revision')").await;
+    let superseded = f.claim().await;
+    let mut blocker = f.pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM sop_documents WHERE doc_id='race' FOR SHARE",
+    )
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let supersede = async {
+        f.blocked_on(pid).await;
+        sqlx::query("UPDATE sop_documents SET revision_seq=revision_seq+1 WHERE doc_id='race'")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        blocker.commit().await.unwrap();
+    };
+    let (job, ()) = tokio::join!(f.apply(&superseded), supersede);
+    assert!(job.unwrap());
+    f.complete(&superseded).await;
+    assert!(repo.sop_edges_match("race", None).await.unwrap());
+    assert_eq!(active().await, 1);
+    assert_eq!(stale().await, 0);
+
+    let (lock, pid) = f.audit_barrier().await;
+    let late = async {
+        let writer = f.blocked_on(pid).await;
+        let unlock = async {
+            f.blocked_on(writer).await;
+            lock.commit().await.unwrap();
+        };
+        let (incident, ()) = tokio::join!(repo.record_episode(episode(IncidentSummary, 1)), unlock);
+        assert_eq!(incident.unwrap().created_edges, 0);
+    };
+    let (archive, ()) = tokio::join!(f.archive("race"), late);
+    archive.unwrap();
+    assert_eq!((active().await, stale().await), (0, 0));
+    f.drain().await;
+    assert!(repo.sop_edges_match("race", None).await.unwrap());
+    f.close().await;
 }

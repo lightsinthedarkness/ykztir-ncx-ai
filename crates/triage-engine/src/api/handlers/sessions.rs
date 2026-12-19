@@ -459,15 +459,25 @@ impl<'a> EmitterTokenSink<'a> {
         // (including across blank lines) so multi-line unfinished first-person leads are held.
         let mut last_end = None;
         let mut clause_start = 0usize;
+        let mut held_line = false;
         let mut paren_depth = 0usize;
         let bytes = self.pending.as_bytes();
         for (idx, ch) in self.pending.char_indices() {
+            // A lone punctuation mark on a continuation line has no
+            // predicate to terminate. Keep the held lead for the next line.
+            if held_line && matches!(ch, '.' | '!' | '?' | ';') {
+                continue;
+            }
+            if !ch.is_whitespace() {
+                held_line = false;
+            }
             match ch {
                 '(' => paren_depth += 1,
                 ')' => paren_depth = paren_depth.saturating_sub(1),
                 '\n' if paren_depth == 0 => {
                     let clause = &self.pending[clause_start..idx];
-                    if !crate::agent::verifier::has_incomplete_first_person_lead(clause) {
+                    held_line = crate::agent::verifier::has_incomplete_first_person_lead(clause);
+                    if !held_line {
                         let end = idx + 1;
                         last_end = Some(end);
                         clause_start = end;
@@ -3317,6 +3327,8 @@ mod refusal_prefix_tests {
                 .to_string(),
             content_sha256: "a".repeat(64),
             asset_ids: Vec::new(),
+            visible_evidence_sha256: None,
+            truncated: None,
         };
         let c2 = Citation {
             doc_id: "doc-2".to_string(),
@@ -3327,6 +3339,8 @@ mod refusal_prefix_tests {
             section_heading: "Verifikasi Rollback".to_string(),
             content_sha256: "b".repeat(64),
             asset_ids: Vec::new(),
+            visible_evidence_sha256: None,
+            truncated: None,
         };
         let confirm_items = super::build_follow_up_suggestions(
             &s,

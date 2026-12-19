@@ -1,434 +1,16 @@
-//! F3.3. Schema-per-test PostgreSQL with a controllable vector destination.
-use axum::{
-    extract::{Path, State},
-    Json,
-};
-use chrono::{DateTime, TimeZone, Utc};
-use serde_json::Value;
-use sop_core::{
-    AssetReviewStatus, CaptionStatus, ExtractedAsset, IngestResult, SopChunk, SopMetadata,
-    SopSegment, SourceType,
-};
-use sop_memory_rag::{
-    store::{inspect_payloads, DocumentVersionInspection},
-    ChunkPayload, SopMemoryError, SopMemoryErrorCode, SopVectorStore, UpsertOptions, UpsertReport,
-};
-use sqlx::{
-    postgres::{PgConnectOptions, PgPoolOptions},
-    AssertSqlSafe, PgPool,
-};
-use std::{
-    collections::HashMap,
-    num::NonZeroU32,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-};
-use tokio::sync::Notify;
+//! F3.3 and F6.2 consistency scans against isolated PostgreSQL schemas.
+#[path = "support/outbox_fixture.rs"]
+pub mod outbox_fixture;
+
+use chrono::Utc;
+use outbox_fixture::Fixture;
+use sop_memory_rag::{store::inspect_payloads, SopVectorStore};
+use std::{num::NonZeroU32, sync::atomic::Ordering, time::Duration};
 use triage_engine::{
-    api::{
-        handlers::{
-            admin::{archive_document, register_ingest},
-            feedback::{submit_session_feedback, SubmitFeedbackRequest},
-        },
-        ApiState,
-    },
     automation::service::{outbox_kinds, ConsistencySyncConfig},
-    db::InMemoryUserRepository,
-    memory::{IncidentSummarySyncInput, SqlxTemporalMemoryRepository, TemporalMemoryService},
-    state::VerdictKind,
-    AppState, AuthUser, ChainedAuditSink, DurableJobKind as Kind, DurableJobRecord,
-    IngestRegisterRequest, JwtConfig, JwtSigner, PostgresAuditStore, Principal, RateLimitConfig,
-    RateLimiter, RequireAdmin, Role, SqlxAssetRepository, SqlxDocumentRepository,
-    SqlxDurableJobRepository, SqlxFeedbackRepository, SqlxGapRepository, SqlxSessionRepository,
-    StaticRetriever, TriageError, TriageErrorCode, MIGRATOR,
+    DurableJobKind as Kind, TriageErrorCode,
 };
 use uuid::Uuid;
-
-#[derive(Default)]
-struct Destination {
-    points: Mutex<HashMap<String, Vec<ChunkPayload>>>,
-    visited: Mutex<Vec<String>>,
-    fail: AtomicBool,
-    pause: AtomicBool,
-    started: Notify,
-    resume: Notify,
-}
-
-#[async_trait::async_trait]
-impl SopVectorStore for Destination {
-    async fn ensure_collection(&self) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn health_check(&self) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn upsert_ingest_result(
-        &self,
-        _: &IngestResult,
-        _: UpsertOptions,
-    ) -> Result<UpsertReport, SopMemoryError> {
-        panic!("unexpected unversioned mutation")
-    }
-    async fn upsert_revision(
-        &self,
-        result: &IngestResult,
-        _: UpsertOptions,
-        seq: i64,
-    ) -> Result<UpsertReport, SopMemoryError> {
-        if self.fail.swap(false, Ordering::SeqCst) {
-            return Err(SopMemoryError::new(
-                SopMemoryErrorCode::QdrantUnavailable,
-                "injected",
-            ));
-        }
-        if self.pause.swap(false, Ordering::SeqCst) {
-            self.started.notify_one();
-            self.resume.notified().await;
-        }
-        let points = result
-            .chunks
-            .iter()
-            .map(|c| {
-                let mut v = serde_json::to_value(c).unwrap();
-                v["lexical_text"] = "".into();
-                v["ingest_run_id"] = "fixture".into();
-                v["strict_tokens"] = Value::Array(vec![]);
-                let mut p: ChunkPayload = serde_json::from_value(v).unwrap();
-                assert_eq!(p.revision_seq, 0);
-                p.revision_seq = seq;
-                p.content_sha256 = sop_core::sha256_text(&p.content);
-                p
-            })
-            .collect();
-        let old = self
-            .points
-            .lock()
-            .unwrap()
-            .insert(result.metadata.doc_id.clone(), points);
-        Ok(UpsertReport {
-            points_upserted: result.chunks.len(),
-            points_deactivated: old.map_or(0, |v| v.len() as u64),
-            points_pruned: 0,
-        })
-    }
-    async fn archive_document(&self, id: &str, _: DateTime<Utc>) -> Result<u64, SopMemoryError> {
-        Ok(self
-            .points
-            .lock()
-            .unwrap()
-            .remove(id)
-            .map_or(0, |v| v.len() as u64))
-    }
-    async fn active_version(&self, id: &str) -> Result<Option<NonZeroU32>, SopMemoryError> {
-        Ok(self
-            .points
-            .lock()
-            .unwrap()
-            .get(id)
-            .and_then(|v| v.iter().map(|p| p.doc_version).max()))
-    }
-    async fn inspect_document_versions(
-        &self,
-        id: &str,
-    ) -> Result<Vec<DocumentVersionInspection>, SopMemoryError> {
-        self.visited.lock().unwrap().push(id.into());
-        inspect_payloads(
-            self.points
-                .lock()
-                .unwrap()
-                .get(id)
-                .cloned()
-                .unwrap_or_default(),
-        )
-    }
-}
-
-struct Fixture {
-    pool: PgPool,
-    schema: String,
-    state: ApiState,
-    actor: Principal,
-    session: Uuid,
-    v: Arc<Destination>,
-    _root: tempfile::TempDir,
-}
-impl Fixture {
-    async fn new() -> Option<Self> {
-        let url = std::env::var("TRIAGE_TEST_DATABASE_URL").ok()?;
-        let schema = format!("f33_{}", Uuid::new_v4().simple());
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .connect_with(
-                url.parse::<PgConnectOptions>()
-                    .unwrap()
-                    .options([("search_path", schema.as_str())]),
-            )
-            .await
-            .unwrap();
-        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-            .execute(&pool)
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        let actor = Principal::new(Uuid::new_v4(), "fixture", Role::AdminSop, Uuid::new_v4());
-        let session = Uuid::new_v4();
-        sqlx::query("INSERT INTO users(user_id,username,password_hash,role) VALUES($1,'fixture','disabled','admin_sop')").bind(actor.user_id).execute(&pool).await.unwrap();
-        sqlx::query(
-            "INSERT INTO triage_sessions(session_id,user_id,stage) VALUES($1,$2,'INTERVIEW')",
-        )
-        .bind(session)
-        .bind(actor.user_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO triage_messages(message_id,session_id,turn_index,role,content) VALUES($1,$2,0,'assistant','fixture')").bind(Uuid::new_v4()).bind(session).execute(&pool).await.unwrap();
-        let audit = Arc::new(ChainedAuditSink::new(Arc::new(PostgresAuditStore::new(
-            pool.clone(),
-        ))));
-        let auth = AppState::new(
-            Arc::new(
-                JwtSigner::new(JwtConfig {
-                    secret: Uuid::new_v4().to_string().repeat(2),
-                    issuer: "fixture".into(),
-                    audience: "fixture".into(),
-                    access_token_ttl_secs: 900,
-                })
-                .unwrap(),
-            ),
-            Arc::new(InMemoryUserRepository::new(vec![])),
-            Arc::new(RateLimiter::new()),
-            RateLimitConfig::default(),
-            audit.clone(),
-        );
-        let root = tempfile::tempdir().unwrap();
-        let v = Arc::new(Destination::default());
-        let state = ApiState::new(auth, root.path().to_owned())
-            .with_dependencies(
-                Arc::new(SqlxDocumentRepository::new(pool.clone())),
-                Arc::new(SqlxAssetRepository::new(pool.clone())),
-                Arc::new(SqlxGapRepository::new(pool.clone())),
-            )
-            .with_sessions(Arc::new(SqlxSessionRepository::new(pool.clone())))
-            .with_feedback(Arc::new(SqlxFeedbackRepository::new(pool.clone())))
-            .with_jobs(Arc::new(SqlxDurableJobRepository::new(pool.clone())))
-            .with_temporal_memory(Arc::new(TemporalMemoryService::new(
-                Arc::new(SqlxTemporalMemoryRepository::new(pool.clone())),
-                audit,
-                None,
-            )))
-            .with_retrieval(Arc::new(StaticRetriever::default()), v.clone());
-        Some(Self {
-            pool,
-            schema,
-            state,
-            actor,
-            session,
-            v,
-            _root: root,
-        })
-    }
-    async fn close(self) {
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.pool)
-        .await
-        .unwrap();
-        self.pool.close().await;
-    }
-    async fn sql(&self, query: &'static str) {
-        sqlx::query(query).execute(&self.pool).await.unwrap();
-    }
-    async fn count(&self, query: &'static str) -> i64 {
-        sqlx::query_scalar(query)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap()
-    }
-    async fn register(&self, id: &str, version: u32) -> Result<Value, TriageError> {
-        let mut c = chunk(id, version);
-        c.content = "step one".into();
-        let mut other = c.clone();
-        other.chunk_id.push('b');
-        other.chunk_index = 1;
-        other.content = "step two".into();
-        let mut assets = vec![];
-        if id == "atomic" {
-            let file = self.state.assets_root.join("step1.png");
-            std::fs::write(file, b"fixture").unwrap();
-            assets.push(asset(id, version, "local://step1.png".into()));
-            c.content = ["step -storepass", "fixtureSensitive"].join(" ");
-        }
-        let ingest = IngestResult {
-            metadata: metadata(id, version),
-            chunks: vec![c, other],
-            assets,
-        };
-        let (status, Json(body)) = register_ingest(
-            State(self.state.clone()),
-            RequireAdmin(self.actor.clone()),
-            Default::default(),
-            Json(IngestRegisterRequest {
-                ingest,
-                allow_version_rollback: true,
-            }),
-        )
-        .await?;
-        assert_eq!(status, 201);
-        Ok(serde_json::to_value(body).unwrap())
-    }
-    async fn archive(&self, id: &str) -> Result<Value, TriageError> {
-        let Json(body) = archive_document(
-            State(self.state.clone()),
-            RequireAdmin(self.actor.clone()),
-            Default::default(),
-            Path(id.to_owned()),
-        )
-        .await?;
-        Ok(serde_json::to_value(body).unwrap())
-    }
-    async fn feedback(&self) -> Result<Uuid, TriageError> {
-        let body = SubmitFeedbackRequest {
-            turn_index: 0,
-            rating: "unhelpful".into(),
-            reason_code: None,
-            note: None,
-        };
-        Ok(submit_session_feedback(
-            State(self.state.clone()),
-            AuthUser(self.actor.clone()),
-            Path(self.session),
-            Default::default(),
-            Json(body),
-        )
-        .await?
-        .0
-        .feedback_id)
-    }
-    async fn claim(&self) -> DurableJobRecord {
-        self.state
-            .jobs
-            .claim_next("worker", &outbox_kinds(true, true), 60, Utc::now())
-            .await
-            .unwrap()
-            .unwrap()
-    }
-    async fn apply(&self, j: &DurableJobRecord) -> Result<bool, TriageError> {
-        self.state
-            .automation_service()
-            .execute_outbox(j, "worker")
-            .await
-    }
-    async fn complete(&self, j: &DurableJobRecord) {
-        assert!(self
-            .state
-            .jobs
-            .complete(j.job_id, "worker", j.attempts, Utc::now())
-            .await
-            .unwrap());
-    }
-    async fn drain(&self) {
-        self.sql(
-            "UPDATE durable_jobs SET run_after=now()-interval '1 minute' WHERE status='queued'",
-        )
-        .await;
-        while let Some(j) = self
-            .state
-            .jobs
-            .claim_next("worker", &outbox_kinds(true, true), 60, Utc::now())
-            .await
-            .unwrap()
-        {
-            assert!(self.apply(&j).await.unwrap());
-            self.complete(&j).await;
-        }
-    }
-    async fn incident(&self) {
-        let result = self
-            .state
-            .temporal_memory
-            .sync_incident_summary(IncidentSummarySyncInput {
-                session_id: self.session,
-                segment: SopSegment::Ebis,
-                verdict_kind: VerdictKind::NoSopMatch,
-                symptom: None,
-                component: Some("gateway".into()),
-                error_codes: vec!["ORA-00942".into()],
-                cited_docs: vec![],
-                reply_excerpt: "fixture".into(),
-                valid_at: Utc::now(),
-                actor_user_id: None,
-                request_id: None,
-            })
-            .await
-            .unwrap();
-        assert!(result.created_edges > 0);
-    }
-}
-fn metadata(doc_id: &str, version: u32) -> SopMetadata {
-    SopMetadata {
-        doc_id: doc_id.to_string(),
-        source_filename: "SOP Config HTTPS Ebis.docx".to_string(),
-        source_file_sha256: "0".repeat(64),
-        segment: SopSegment::Ebis,
-        source_type: SourceType::Sop,
-        doc_version: NonZeroU32::new(version).expect("non-zero"),
-        is_active: true,
-        valid_from: Utc
-            .with_ymd_and_hms(2026, 11, 30, 1, 0, 0)
-            .single()
-            .expect("timestamp"),
-        valid_until: None,
-        role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
-    }
-}
-
-fn chunk(doc_id: &str, version: u32) -> SopChunk {
-    SopChunk {
-        chunk_id: format!("{doc_id}-c0"),
-        chunk_index: 0,
-        doc_id: doc_id.to_string(),
-        source_filename: "SOP Config HTTPS Ebis.docx".to_string(),
-        source_file_sha256: "0".repeat(64),
-        segment: SopSegment::Ebis,
-        source_type: SourceType::Sop,
-        doc_version: NonZeroU32::new(version).expect("non-zero"),
-        is_active: true,
-        valid_from: Utc::now(),
-        valid_until: None,
-        role_acl: vec!["user_kantor".to_string()],
-        section_path: vec!["Konfigurasi".to_string()],
-        section_heading: "Konfigurasi HTTPS".to_string(),
-        content: "Langkah konfigurasi HTTPS Ebis.".to_string(),
-        has_code_or_cli: false,
-        oversized_atomic_split: false,
-        asset_ids: Vec::new(),
-        asset_captions: Vec::new(),
-        content_sha256: "a".repeat(64),
-        source_span: None,
-    }
-}
-
-fn asset(doc_id: &str, version: u32, storage_uri: String) -> ExtractedAsset {
-    ExtractedAsset {
-        asset_id: format!("{doc_id}:v{version}:img0"),
-        doc_id: doc_id.to_string(),
-        doc_version: NonZeroU32::new(version).expect("non-zero"),
-        filename: "step1.png".to_string(),
-        mime_type: "image/png".to_string(),
-        storage_uri,
-        caption: "halaman konfigurasi".to_string(),
-        caption_status: CaptionStatus::Ok,
-        review_status: AssetReviewStatus::PendingReview,
-        section_path: vec!["Konfigurasi".to_string()],
-        section_heading: "Konfigurasi".to_string(),
-        block_index: 0,
-        order_index: 0,
-    }
-}
 
 #[tokio::test]
 async fn pg_outbox_atomic_with_sop_and_feedback_mutations() {
@@ -723,6 +305,7 @@ async fn pg_consistency_sync_scans_over_200_with_dual_active_and_hash_parity() {
     let cfg = ConsistencySyncConfig {
         page_size: 50,
         max_pages_per_tick: 2,
+        ..Default::default()
     };
     assert_eq!(cfg.tick_budget(250), 10);
     assert_eq!(cfg.tick_budget(100_000), 200);
@@ -861,6 +444,172 @@ async fn pg_consistency_sync_scans_over_200_with_dual_active_and_hash_parity() {
         )
         .await,
         1
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn f6_consistency_sync_holds_zero_outer_pg_transaction_across_qdrant_scan_pages() {
+    let Some(f) = Fixture::with_pool_size(1).await else {
+        return;
+    };
+    f.sql("INSERT INTO sop_documents(doc_id,source_filename,segment,source_type,role_acl,active_version,latest_ingested_version,valid_from,is_archived)
+        SELECT i::text,'a','EBIS','sop','[]',1,1,now(),true FROM generate_series(1,3) i").await;
+    let cfg = ConsistencySyncConfig {
+        page_size: 1,
+        max_pages_per_tick: 3,
+        ..Default::default()
+    };
+    let service = f.state.automation_service();
+    f.v.pause_scan.store(true, Ordering::SeqCst);
+    let probe = async {
+        f.v.started.notified().await;
+        // Even the sole pool connection must be available during the vector RPC.
+        let conn = tokio::time::timeout(Duration::from_secs(3), f.pool.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        let first = cursor_snapshot(&f).await;
+        let busy = service.consistency_tick(cfg).await.unwrap();
+        assert!(busy.busy && busy.truncated && !busy.converged);
+        assert_eq!(first, cursor_snapshot(&f).await);
+        f.v.resume.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(service.consistency_tick(cfg), probe)
+    })
+    .await
+    .unwrap();
+    let outcome = result.unwrap();
+    assert!(outcome.converged && !outcome.busy);
+    assert_eq!(outcome.scanned_count, 3);
+    assert_eq!(
+        f.count("SELECT count(*) FROM automation_sync_cursors WHERE cursor_value IS NULL")
+            .await,
+        1
+    );
+    assert_eq!(
+        service
+            .consistency_tick(ConsistencySyncConfig {
+                lease_ttl_secs: 0,
+                ..cfg
+            })
+            .await
+            .unwrap_err()
+            .code,
+        TriageErrorCode::InvalidArgument
+    );
+    f.v.fail_scan.store(true, Ordering::SeqCst);
+    assert!(service.consistency_tick(cfg).await.is_err());
+    assert_eq!(f.count("SELECT count(*) FROM automation_sync_cursors WHERE cursor_value::jsonb->>'lease_token' IS NOT NULL").await,0);
+    assert!(service.consistency_tick(cfg).await.unwrap().converged);
+    f.close().await;
+}
+
+async fn cursor_snapshot(f: &Fixture) -> (Uuid, String, i64, i64, chrono::DateTime<Utc>) {
+    sqlx::query_as("SELECT cycle_id,cursor_value,scanned_count,drift_count,updated_at FROM automation_sync_cursors")
+        .fetch_one(&f.pool).await.unwrap()
+}
+
+async fn mutation_counts(f: &Fixture) -> (i64, i64, i64) {
+    sqlx::query_as("SELECT (SELECT count(*) FROM durable_jobs),(SELECT count(*) FROM audit_log),(SELECT count(*) FROM kanban_cards)")
+        .fetch_one(&f.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn f6_consistency_sync_concurrent_workers_fence_cursor_updates_without_pool_starvation() {
+    let Some(f) = Fixture::with_pool_size(3).await else {
+        return;
+    };
+    f.register("legacy", 1).await.unwrap();
+    f.drain().await;
+    f.sql("DELETE FROM sop_revision_outbox_payloads").await;
+    f.sql("UPDATE sop_documents SET content_sha256=NULL").await;
+    f.sql("DELETE FROM temporal_edges").await;
+    let baseline = mutation_counts(&f).await;
+    let cfg = ConsistencySyncConfig::default();
+    assert_eq!(cfg.lease_ttl_secs, 60);
+    let old = f.state.automation_service();
+    let destination = std::sync::Arc::new(outbox_fixture::Destination::default());
+    let new = f
+        .state
+        .clone()
+        .with_retrieval(
+            std::sync::Arc::new(triage_engine::StaticRetriever::default()),
+            destination.clone(),
+        )
+        .automation_service();
+    f.v.pause_scan.store(true, Ordering::SeqCst);
+    destination.pause_scan.store(true, Ordering::SeqCst);
+    let takeover = async {
+        f.v.started.notified().await;
+        let before = cursor_snapshot(&f).await;
+        assert!(new.consistency_tick(cfg).await.unwrap().busy);
+        assert_eq!(cursor_snapshot(&f).await, before);
+        f.sql("UPDATE automation_sync_cursors SET cursor_value=jsonb_set(cursor_value::jsonb,'{lease_expires_at}',to_jsonb(clock_timestamp()-interval '1 second'))::text").await;
+        new.consistency_tick(cfg).await
+    };
+    let verify = async {
+        destination.started.notified().await;
+        let current = cursor_snapshot(&f).await;
+        f.v.resume.notify_one();
+        current
+    };
+    let check_old = async {
+        let (failed, current) = tokio::join!(old.consistency_tick(cfg), verify);
+        assert_eq!(failed.unwrap_err().code, TriageErrorCode::StageConflict);
+        assert_eq!(cursor_snapshot(&f).await, current);
+        assert_eq!(mutation_counts(&f).await, baseline);
+        assert_eq!(
+            f.count("SELECT count(*) FROM sop_documents WHERE content_sha256 IS NULL")
+                .await,
+            1
+        );
+        // The rightful owner's RPC failure releases only its own token.
+        destination.fail_scan.store(true, Ordering::SeqCst);
+        destination.resume.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(takeover, check_old)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(f.count("SELECT count(*) FROM automation_sync_cursors WHERE cursor_value::jsonb->>'lease_token' IS NOT NULL").await,0);
+
+    // A14: the first fence succeeds. The audit lock stalls a staged hash
+    // backfill until DB time passes the deadline, without a takeover.
+    let (barrier, pid) = f.audit_barrier().await;
+    let wait_for_expiry = async {
+        f.blocked_on(pid).await;
+        let snapshot = cursor_snapshot(&f).await;
+        f.sql("SELECT pg_sleep(GREATEST(0,EXTRACT(epoch FROM ((cursor_value::jsonb->>'lease_expires_at')::timestamptz-clock_timestamp())))::float8) FROM automation_sync_cursors").await;
+        barrier.commit().await.unwrap();
+        snapshot
+    };
+    let (expired, snapshot) = tokio::join!(
+        old.consistency_tick(ConsistencySyncConfig {
+            lease_ttl_secs: 2,
+            ..cfg
+        }),
+        wait_for_expiry
+    );
+    assert_eq!(expired.unwrap_err().code, TriageErrorCode::StageConflict);
+    assert_eq!(snapshot, cursor_snapshot(&f).await);
+    assert_eq!(mutation_counts(&f).await, baseline);
+    assert_eq!(
+        f.count("SELECT count(*) FROM sop_documents WHERE content_sha256 IS NULL")
+            .await,
+        1
+    );
+    let recovered = old.consistency_tick(cfg).await.unwrap();
+    assert_eq!(recovered.unrepairable_drift_count, 1);
+    assert_eq!(f.count("SELECT count(*) FROM kanban_cards").await, 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM sop_documents WHERE content_sha256 IS NULL")
+            .await,
+        0
     );
     f.close().await;
 }

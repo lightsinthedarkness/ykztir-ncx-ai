@@ -10,7 +10,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use hermes_eval::{
     HermesPipeline, LlmSkillSynthesizer, LocalBranchPrSink, LocalJudgeConfig, LocalJudgeEvaluator,
-    LocalSynthesizerConfig, SkillProposalEngine, StaticTraceSource, TraceCandidate, TraceSampler,
+    LocalSynthesizerConfig, SkillProposalEngine, StaticTraceSource, TraceCandidate, TraceEvaluator,
+    TraceSampler,
 };
 use serde_json::json;
 use sop_core::SopSegment;
@@ -80,6 +81,7 @@ async fn full_loop2_pipeline_creates_isolated_branch_proposal_and_requires_bench
             had_post_confirm_correction: false,
             message_count: 3,
             transcript_excerpt: "user: HTTPS error\nassistant: restart OHS".to_string(),
+            judge_evidence: Vec::new(),
             created_at: Utc::now(),
         })
         .collect();
@@ -820,6 +822,10 @@ async fn postgres_hermes_full_cycle_idempotency_and_concurrency() {
                 advisory_only_ok: true,
                 failure_category: Some(FailureCategory::CitationGap),
                 reason: "synthetic citation gap".to_string(),
+                included_evidence_count: 0,
+                excluded_evidence_count: 0,
+                excerpt_evaluated: false,
+                visible_evidence_sha256_prefix: None,
             })
         }
     }
@@ -1215,6 +1221,10 @@ async fn postgres_hermes_concurrent_partitions_and_proposal_side_effects() {
                 advisory_only_ok: true,
                 failure_category: Some(FailureCategory::CitationGap),
                 reason: "synthetic partition citation gap".to_string(),
+                included_evidence_count: 0,
+                excluded_evidence_count: 0,
+                excerpt_evaluated: false,
+                visible_evidence_sha256_prefix: None,
             })
         }
     }
@@ -1910,6 +1920,10 @@ async fn postgres_hermes_synthesizer_evidence_identity_and_midnight_window() {
                 advisory_only_ok: true,
                 failure_category: Some(self.category),
                 reason: "synthetic P1B-C03 failure".into(),
+                included_evidence_count: 0,
+                excluded_evidence_count: 0,
+                excerpt_evaluated: false,
+                visible_evidence_sha256_prefix: None,
             })
         }
     }
@@ -2733,4 +2747,301 @@ fn h7_hermes_build_judge_evidence_supports_old_and_new_jsonb_and_records_truncat
     };
     assert_eq!(early_exit_trail.verifier_evidence.len(), 0);
     assert!(!early_exit_trail.has_generator_verifier_parity());
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 F6.3 / H7 (D5) + A15
+// ---------------------------------------------------------------------------
+
+fn f6_xml_decode(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn f6_extract_user_content(body_text: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(body_text).expect("request json");
+    value["messages"][1]["content"]
+        .as_str()
+        .expect("user content")
+        .to_string()
+}
+
+fn f6_extract_transcript_excerpt(user_content: &str) -> String {
+    let start_tag = "<transcript_excerpt>";
+    let end_tag = "</transcript_excerpt>";
+    let start = user_content
+        .rfind(start_tag)
+        .expect("transcript_excerpt open tag")
+        + start_tag.len();
+    let end = user_content[start..]
+        .find(end_tag)
+        .expect("transcript_excerpt close tag")
+        + start;
+    f6_xml_decode(&user_content[start..end])
+}
+
+#[tokio::test]
+async fn f6_h7_trace_candidate_retains_judge_evidence_matching_exact_evaluated_excerpt_hash() {
+    use hermes_eval::evaluator::JevScoreEvaluator;
+    use hermes_eval::source::postgres::{
+        build_bounded_excerpt_and_judge_evidence, MAX_HERMES_EXCERPT_CHARS,
+    };
+    use sop_core::{sha256_text, EvidenceExclusionReason, EvidenceStage, EvidenceTruncationReason};
+    use triage_engine::{JevClient, JevConfig};
+
+    let citations = json!([
+        {
+            "doc_id": "sop-ebis-1",
+            "chunk_id": "sop-ebis-1:v2:0",
+            "source_filename": "SOP_EBIS_1.docx",
+            "doc_version": 2,
+            "section_heading": "Prosedur <A> & B",
+            "content_sha256": "a".repeat(64),
+            "visible_evidence_sha256": "b".repeat(64),
+            "truncated": false
+        },
+        {
+            "doc_id": "sop-retail-2",
+            "chunk_id": "sop-retail-2:v7:1",
+            "source_filename": "SOP_RETAIL_2.docx",
+            "doc_version": 7,
+            "section_heading": "Langkah 2",
+            "content_sha256": "c".repeat(64),
+            "visible_evidence_sha256": "d".repeat(64),
+            "truncated": true
+        }
+    ]);
+    let long_messages =
+        "user: halo 🔐 <script>&amp;</script> langkah verifikasi gateway\n".repeat(60);
+    assert!(long_messages.chars().count() > 2_400);
+    let digest = json!({"summary": "Order Stuck EAI <digest> & ringkasan 🔐"}).to_string();
+    let (excerpt, judge_evidence) =
+        build_bounded_excerpt_and_judge_evidence(&long_messages, Some(&digest), &citations);
+    assert!(
+        excerpt.chars().count() <= MAX_HERMES_EXCERPT_CHARS,
+        "bounded excerpt must stay <= {MAX_HERMES_EXCERPT_CHARS} scalar chars"
+    );
+    assert!(excerpt.contains("[CITED_SOP_CONTEXT]"));
+    assert!(excerpt.contains("sop-ebis-1"));
+    assert!(excerpt.contains("sop-retail-2"));
+    assert_eq!(judge_evidence.len(), 2);
+    let excerpt_sha = sha256_text(&excerpt);
+    for record in &judge_evidence {
+        assert_eq!(record.stage, EvidenceStage::JudgeEvidence);
+        assert!(record.exclusion_reason.is_none());
+        assert_eq!(
+            record.visible_evidence_sha256.as_deref(),
+            Some(excerpt_sha.as_str())
+        );
+        let span = record.visible_span.expect("visible span");
+        assert_eq!(span.end_char, excerpt.chars().count());
+        assert_eq!(span.total_chars, excerpt.chars().count());
+    }
+    assert!(!judge_evidence[0].truncated);
+    assert!(
+        judge_evidence[1].truncated,
+        "hit truncated flag is preserved"
+    );
+    assert_eq!(
+        judge_evidence[1].truncation_reason,
+        Some(EvidenceTruncationReason::HermesExcerptCap)
+    );
+
+    // Overflow: long references beyond the reserved 800-char block are explicitly excluded.
+    let long_ref_citations: Vec<serde_json::Value> = (0..8)
+        .map(|idx| {
+            json!({
+                "doc_id": format!("sop-overflow-{idx}"),
+                "chunk_id": format!("sop-overflow-{idx}:v1:0"),
+                "source_filename": format!("SOP_Overflow_{idx}.docx"),
+                "doc_version": 1,
+                "section_heading": "Section panjang untuk menguji batas blok referensi",
+                "content_sha256": "e".repeat(64),
+                "visible_evidence_sha256": "f".repeat(64),
+                "truncated": false
+            })
+        })
+        .collect();
+    let (overflow_excerpt, overflow_evidence) = build_bounded_excerpt_and_judge_evidence(
+        "user: pendek",
+        None,
+        &serde_json::Value::Array(long_ref_citations),
+    );
+    assert!(overflow_excerpt.chars().count() <= MAX_HERMES_EXCERPT_CHARS);
+    assert!(overflow_evidence.iter().any(|record| {
+        record.exclusion_reason == Some(EvidenceExclusionReason::BudgetExceeded)
+            && record.visible_span.is_none()
+            && record.visible_evidence_sha256.is_none()
+            && record.truncated
+            && record.truncation_reason == Some(EvidenceTruncationReason::HermesExcerptCap)
+    }));
+    assert!(overflow_evidence
+        .iter()
+        .any(|record| record.exclusion_reason.is_none()));
+    let overflow_sha = sha256_text(&overflow_excerpt);
+    for record in overflow_evidence
+        .iter()
+        .filter(|record| record.exclusion_reason.is_none())
+    {
+        assert_eq!(
+            record.visible_evidence_sha256.as_deref(),
+            Some(overflow_sha.as_str())
+        );
+    }
+
+    // Zero hits: judge_evidence is empty while the excerpt is still bounded/scrubbed.
+    let (empty_excerpt, empty_evidence) =
+        build_bounded_excerpt_and_judge_evidence(&long_messages, None, &json!([]));
+    assert!(empty_evidence.is_empty());
+    assert!(empty_excerpt.chars().count() <= MAX_HERMES_EXCERPT_CHARS);
+    assert!(!empty_excerpt.contains("[CITED_SOP_CONTEXT]"));
+
+    // LocalJudgeEvaluator evaluates the exact same logical text (hash matches post-XML decode).
+    let judge_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"faithfulness_score\": 0.91, \"discipline_ok\": true, \"advisory_only_ok\": true, \"failure_category\": null, \"reason\": \"grounded\"}"
+                }
+            }]
+        })))
+        .mount(&judge_server)
+        .await;
+    let evaluator = LocalJudgeEvaluator::new(LocalJudgeConfig {
+        base_url: judge_server.uri(),
+        model: "local-judge".to_string(),
+        api_key: None,
+        http: OutboundClientConfig::default(),
+    })
+    .expect("evaluator");
+    let candidate = TraceCandidate {
+        session_id: Uuid::new_v4(),
+        segment: SopSegment::Ebis,
+        had_error: false,
+        had_gap: false,
+        had_refusal: false,
+        had_post_confirm_correction: false,
+        message_count: 6,
+        transcript_excerpt: excerpt.clone(),
+        judge_evidence: judge_evidence.clone(),
+        created_at: Utc::now(),
+    };
+    let verdict = evaluator.evaluate(&candidate).await.expect("evaluate");
+    assert!(verdict.excerpt_evaluated);
+    assert_eq!(verdict.included_evidence_count, 2);
+    assert_eq!(verdict.excluded_evidence_count, 0);
+    assert_eq!(
+        verdict.visible_evidence_sha256_prefix.as_deref(),
+        Some(&excerpt_sha[..12])
+    );
+    let requests = judge_server.received_requests().await.expect("requests");
+    let body_text = String::from_utf8_lossy(&requests[0].body).to_string();
+    assert!(
+        body_text.contains("&lt;script&gt;"),
+        "raw XML must be escaped in the request body"
+    );
+    let decoded = f6_extract_transcript_excerpt(&f6_extract_user_content(&body_text));
+    let decoded_sha = sha256_text(&decoded);
+    assert_eq!(
+        decoded_sha, excerpt_sha,
+        "decoded <transcript_excerpt> must hash to judge_evidence visible_evidence_sha256"
+    );
+    for record in &judge_evidence {
+        assert_eq!(
+            record.visible_evidence_sha256.as_deref(),
+            Some(decoded_sha.as_str())
+        );
+    }
+
+    // Jev E1 non-attribution: RedactedEvalSummary path never attributes local excerpt/evidence.
+    let jev_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "faithfulness_score": 0.88,
+            "discipline_ok": true,
+            "advisory_only_ok": true,
+            "reason": "jev ok"
+        })))
+        .mount(&jev_server)
+        .await;
+    let jev_client = JevClient::new(
+        JevConfig::new(jev_server.uri(), "test-key", true),
+        &OutboundClientConfig::default(),
+    )
+    .expect("jev client");
+    let jev_eval = JevScoreEvaluator::new(Some(jev_client), evaluator);
+    let jev_verdict = jev_eval.evaluate(&candidate).await.expect("jev verdict");
+    assert_eq!(jev_verdict.judge_provider, "jev_e1");
+    assert!(!jev_verdict.judge_fallback);
+    assert!(!jev_verdict.excerpt_evaluated);
+    assert_eq!(jev_verdict.included_evidence_count, 0);
+    assert_eq!(jev_verdict.excluded_evidence_count, 0);
+    assert!(jev_verdict.visible_evidence_sha256_prefix.is_none());
+    let jev_requests = jev_server.received_requests().await.expect("jev requests");
+    let jev_body = String::from_utf8_lossy(&jev_requests[0].body).to_string();
+    assert!(!jev_body.contains("transcript_excerpt"));
+    assert!(!jev_body.contains("halo 🔐"));
+}
+
+#[tokio::test]
+async fn f6_r6_a15_local_judge_xml_excerpt_preserves_exact_edge_whitespace_hash() {
+    use hermes_eval::source::postgres::MAX_HERMES_EXCERPT_CHARS;
+    use sop_core::{sha256_text, visible_slice_and_hash};
+
+    let judge_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"faithfulness_score\": 0.9, \"discipline_ok\": true, \"advisory_only_ok\": true, \"failure_category\": null, \"reason\": \"ok\"}"
+                }
+            }]
+        })))
+        .mount(&judge_server)
+        .await;
+    let evaluator = LocalJudgeEvaluator::new(LocalJudgeConfig {
+        base_url: judge_server.uri(),
+        model: "local-judge".to_string(),
+        api_key: None,
+        http: OutboundClientConfig::default(),
+    })
+    .expect("evaluator");
+
+    let edge_excerpt = "\n  leading <tag> & edge trailing \t\n";
+    let long_excerpt = "🔐".repeat(2_100);
+    for source in [edge_excerpt, long_excerpt.as_str()] {
+        let expected = visible_slice_and_hash(source, MAX_HERMES_EXCERPT_CHARS);
+        let candidate = TraceCandidate {
+            session_id: Uuid::new_v4(),
+            segment: SopSegment::Ebis,
+            had_error: false,
+            had_gap: false,
+            had_refusal: false,
+            had_post_confirm_correction: false,
+            message_count: 1,
+            transcript_excerpt: source.to_string(),
+            judge_evidence: Vec::new(),
+            created_at: Utc::now(),
+        };
+        let verdict = evaluator.evaluate(&candidate).await.expect("evaluate");
+        assert_eq!(
+            verdict.visible_evidence_sha256_prefix.as_deref(),
+            Some(&expected.visible_evidence_sha256[..12])
+        );
+        let requests = judge_server.received_requests().await.expect("requests");
+        let body_text = String::from_utf8_lossy(&requests[requests.len() - 1].body).to_string();
+        let content = f6_extract_user_content(&body_text);
+        assert!(content.contains("<transcript_excerpt>"));
+        let decoded = f6_extract_transcript_excerpt(&content);
+        assert_eq!(
+            decoded, expected.visible_text,
+            "A15: decoded excerpt must equal the exact logical text (no extra LF wrapper, edge whitespace preserved)"
+        );
+        assert_eq!(sha256_text(&decoded), expected.visible_evidence_sha256);
+    }
 }

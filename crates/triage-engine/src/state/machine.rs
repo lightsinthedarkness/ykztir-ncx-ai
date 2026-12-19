@@ -102,6 +102,10 @@ pub struct Citation {
     pub section_heading: String,
     pub content_sha256: String,
     pub asset_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_evidence_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }
 
 /// Proof that a SOP gap row already exists; the only way to build

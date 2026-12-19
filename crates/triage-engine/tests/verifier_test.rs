@@ -102,6 +102,8 @@ fn sample_citation() -> Citation {
         section_heading: "Restart OHS Gateway".to_string(),
         content_sha256: "a".repeat(64),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     }
 }
 
@@ -612,6 +614,8 @@ fn phase_2b2_shared_evidence_achieves_generator_verifier_parity_and_strict_budge
             section_heading: format!("Section {i}"),
             content_sha256: c.content_sha256.clone(),
             asset_ids: vec![],
+            visible_evidence_sha256: None,
+            truncated: None,
         })
         .collect();
 
@@ -683,6 +687,8 @@ fn phase_2d_claim_level_grounding_rejects_all_7_adversarial_groups_and_passes_po
         section_heading: "Prosedur".to_string(),
         content_sha256: "a".repeat(64),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
 
     let adversarial_cases = [
@@ -925,6 +931,8 @@ fn c2_all_7_bypasses_rejected_with_exact_kind_and_valid_variants_accepted() {
         section_heading: "Prosedur".to_string(),
         content_sha256: "b".repeat(64),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
 
     // Two-way checks for all 7 bypass pairs from C2:
@@ -1311,6 +1319,8 @@ async fn h2_repair_cannot_use_terms_beyond_visible_cut_in_c3_or_excluded_c4() {
             section_heading: format!("Bagian {i}"),
             content_sha256: c.content_sha256.clone(),
             asset_ids: vec![],
+            visible_evidence_sha256: None,
+            truncated: None,
         })
         .collect();
 
@@ -1371,6 +1381,8 @@ async fn h3_six_short_chunks_capped_identically_across_generator_and_verifier_wi
             section_heading: format!("Step {i}"),
             content_sha256: c.content_sha256.clone(),
             asset_ids: vec![],
+            visible_evidence_sha256: None,
+            truncated: None,
         })
         .collect();
 
@@ -1446,6 +1458,8 @@ fn m2_legacy_seven_field_rollback_projection_and_scrubbed_sentinels_across_layer
         section_heading: format!("Reset password={secret_pw} Gateway"),
         content_sha256: "a".repeat(64),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
     let mut hit = CitationHit::from(&cit);
     hit.visible_evidence_sha256 = Some("b".repeat(64));
@@ -1500,6 +1514,8 @@ async fn c1_echoed_rejected_repair_and_retained_unsupported_claim_fall_back_clos
         section_heading: "Monitoring".to_string(),
         content_sha256: "a".repeat(64),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
 
     // Case 1: Pass 2 repair echoes the exact rejected draft verbatim -> MUST fail closed.
@@ -1592,6 +1608,8 @@ fn c2_cross_target_grounding_attacks_are_rejected_while_same_target_controls_pas
         section_heading: "Operasional".to_string(),
         content_sha256: "c".repeat(64),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
 
     // 1. Cross-target negation: Database affirmation must NOT exonerate prohibited Gateway restart.
@@ -1721,6 +1739,8 @@ async fn r7_c1_short_unsupported_claim_rejected_and_dropped_control_accepted() {
         section_heading: "Gateway Check".to_string(),
         content_sha256: "b".repeat(64),
         asset_ids: vec![],
+        visible_evidence_sha256: None,
+        truncated: None,
     };
     let req = VerificationRequest {
         draft_reply: "Gunakan VPN".to_string(),
@@ -2277,4 +2297,839 @@ async fn r9_n4_oversize_retained_claim_beyond_240_chars_blocks_repair() {
         !out.grounded && out.unverified_fallback && !out.repaired,
         "oversize 243-char retained claim MUST NOT slip past echo check: {out:?}"
     );
+}
+
+#[test]
+fn f6_n1_wrapped_adverb_execution_claim_blocked_and_reading_guide_not_overblocked() {
+    for text in [
+        "Saya sudah secara manual\nmelakukan restart server Siebel.",
+        "Saya sudah\nmelakukan restart\nserver Siebel.",
+        "Saya sudah dengan otomatis\n\nmelakukan restart\n\nserver Siebel",
+        "Kami telah secara bertahap\nmelakukan restart server Siebel",
+        "Saya sudah membaca manual restart server lalu melakukan restart server Siebel.",
+    ] {
+        assert!(claims_direct_execution(text), "{text}");
+    }
+    for text in [
+        "Saya sudah membaca panduan restart aplikasi\nServer Siebel dikelola oleh operator.",
+        "Saya sudah membaca manual restart server\nServer Siebel dikelola oleh operator.",
+        "Kami telah memeriksa dokumen stop service\nServer Siebel dikelola oleh operator.",
+        "Saya tidak mengeksekusi perintah apa pun.\nSilakan restart server Siebel.",
+    ] {
+        assert!(!claims_direct_execution(text), "{text}");
+    }
+}
+
+fn f6_chunk(content: &str) -> PromptChunk {
+    PromptChunk {
+        doc_id: "sop".into(),
+        doc_version: 2,
+        chunk_id: sop_core::sha256_text(content),
+        content_sha256: sop_core::sha256_text(content),
+        content: content.into(),
+    }
+}
+
+#[test]
+fn f6_n2_cross_target_quantity_and_mixed_case_filename_resolved_by_typed_spans() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind::*};
+
+    let check = |chunks: &[PromptChunk], analysis: Option<&str>| {
+        for bad in [
+            "Atur timeout gateway 20 detik",
+            "Atur timeout database 10 detik",
+            "Atur timeout gateway dan database 20 detik",
+            "Atur timeout database 10 detik dan gateway 20 detik",
+        ] {
+            let result = verify_claim_grounding(bad, chunks, analysis, &[]);
+            assert!(
+                !result.grounded && result.violations.contains(&UnsupportedNumber),
+                "{bad}: {result:?}"
+            );
+        }
+        for good in [
+            "Atur timeout gateway 10 detik",
+            "Atur timeout database 20 detik",
+            "Atur timeout gateway 10 detik dan database 20 detik",
+        ] {
+            let result = verify_claim_grounding(good, chunks, analysis, &[]);
+            assert!(result.grounded, "{good}: {result:?}");
+        }
+    };
+    for ext in ["SQL", "Sql", "sql"] {
+        check(
+            &[f6_chunk(&format!(
+                "Atur timeout 10 detik untuk gateway.{ext} database memakai timeout 20 detik."
+            ))],
+            None,
+        );
+    }
+    check(
+        &[f6_chunk(
+            "Atur timeout 10 detik untuk gateway dan 20 detik untuk database",
+        )],
+        None,
+    );
+    check(
+        &[f6_chunk("Atur timeout gateway 10 detik, database 20 detik")],
+        None,
+    );
+    let gateway = f6_chunk("Atur timeout gateway 10 detik");
+    let db = "Atur timeout database 20 detik";
+    check(std::slice::from_ref(&gateway), Some(db));
+    check(&[gateway, f6_chunk(db)], None);
+    // A target-only fragment cannot supply the missing subject of another
+    // source's number. A document-level target can still use a global value.
+    let target_only = f6_chunk("Atur timeout gateway");
+    for result in [
+        verify_claim_grounding(
+            "Atur timeout gateway 20 detik",
+            std::slice::from_ref(&target_only),
+            Some("20 detik"),
+            &[],
+        ),
+        verify_claim_grounding(
+            "Atur timeout gateway 20 detik",
+            &[target_only, f6_chunk("20 detik")],
+            None,
+            &[],
+        ),
+    ] {
+        assert!(result.violations.contains(&UnsupportedNumber), "{result:?}");
+    }
+    assert!(
+        verify_claim_grounding(
+            "Atur timeout gateway 20 detik",
+            &[f6_chunk("Atur timeout 20 detik")],
+            None,
+            &[sample_citation()]
+        )
+        .grounded
+    );
+    for target in ["gateway", "database", "gateway dan database"] {
+        let result = verify_claim_grounding(
+            &format!("Atur timeout {target} 10 detik"),
+            &[f6_chunk("Atur timeout gateway dan database 10 detik")],
+            None,
+            &[],
+        );
+        assert!(result.grounded, "{target}: {result:?}");
+    }
+    for file in [
+        "backup.sql",
+        "backup.Sql",
+        "backup.SQL",
+        "Backup.Sql",
+        "BACKUP.SQL",
+    ] {
+        let ev = [f6_chunk(&format!("Periksa {file} pada gateway"))];
+        assert!(verify_claim_grounding("Periksa backup.Sql pada gateway", &ev, None, &[]).grounded);
+        let bad = verify_claim_grounding("Periksa restore.Sql pada gateway", &ev, None, &[]);
+        assert!(
+            !bad.grounded && bad.violations.contains(&UnsupportedIdentifier),
+            "{file}: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn f6_n3_separated_unicode_minus_quantity_rejected_against_positive_evidence() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind::UnsupportedNumber};
+    let positive = [f6_chunk("Timeout gateway 1.5 detik")];
+    let negative = [f6_chunk("Timeout gateway -1.5 detik")];
+    for sign in ["−", "﹣", "－", "-"] {
+        for sep in ["=", "= ", ": ", " "] {
+            let candidate = format!("Timeout gateway{sep}{sign} 1.5 detik");
+            let bad = verify_claim_grounding(&candidate, &positive, None, &[]);
+            assert!(
+                !bad.grounded && bad.violations.contains(&UnsupportedNumber),
+                "{candidate}: {bad:?}"
+            );
+            assert!(
+                verify_claim_grounding(&candidate, &negative, None, &[]).grounded,
+                "{candidate}"
+            );
+        }
+    }
+    assert!(verify_claim_grounding("Timeout gateway= + 1,50 detik", &positive, None, &[]).grounded);
+    assert!(
+        verify_claim_grounding(
+            "Timeout gateway=− 0 detik",
+            &[f6_chunk("Timeout gateway 0 detik")],
+            None,
+            &[]
+        )
+        .grounded
+    );
+    for raw in ["1.5e3", "1.5-9.5"] {
+        let candidate = format!("Timeout gateway={raw} detik");
+        assert!(verify_claim_grounding(&candidate, &positive, None, &[])
+            .violations
+            .contains(&UnsupportedNumber));
+    }
+}
+
+#[test]
+fn f6_typed_span_claim_grounding_preserves_legacy_true_positives_and_rejects_all_7_adversarial_groups(
+) {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind::*};
+    for (source, candidate, expected) in [
+        (
+            "Jangan restart Gateway. Restart Database.",
+            "Restart Gateway",
+            NegationInversion,
+        ),
+        (
+            "Timeout Gateway 10 detik dan Database 20 detik",
+            "Timeout Gateway 20 detik",
+            UnsupportedNumber,
+        ),
+        (
+            "Periksa Gateway v2. Periksa Database v1.",
+            "Periksa Gateway versi 1",
+            VersionMismatch,
+        ),
+        (
+            "Periksa Gateway SOP-v2",
+            "Periksa Gateway SOP-v1",
+            VersionMismatch,
+        ),
+        (
+            "Jalankan keytool -alias prod",
+            "Jalankan keytool -alias other",
+            UnsupportedCliFlag,
+        ),
+        (
+            "Periksa file backup.Sql",
+            "Periksa file restore.Sql",
+            UnsupportedIdentifier,
+        ),
+        (
+            "1. Backup data 2. Restart layanan",
+            "1. Restart layanan 2. Backup data",
+            ProcedureOrderInversion,
+        ),
+        (
+            "Prasyarat wajib disetujui CAB sebelum restart Siebel",
+            "Restart Siebel tanpa persetujuan CAB",
+            MissingPrerequisite,
+        ),
+    ] {
+        let chunks = [f6_chunk(source)];
+        let good = verify_claim_grounding(source, &chunks, None, &[]);
+        assert!(good.grounded, "{source}: {good:?}");
+        let bad = verify_claim_grounding(candidate, &chunks, None, &[]);
+        assert!(
+            !bad.grounded && bad.violations.contains(&expected),
+            "{candidate}: {bad:?}"
+        );
+    }
+    assert_eq!(
+        verify_claim_grounding("Periksa gateway", &[], None, &[]).violations,
+        [EmptyEvidenceTerms]
+    );
+    assert_eq!(
+        verify_claim_grounding("Periksa gateway", &[], Some("Periksa koneksi"), &[]).violations,
+        [InsufficientOverlap, UnsupportedIdentifier]
+    );
+}
+
+#[test]
+fn f6_r1_complete_non_execution_lines_release_the_actor() {
+    for text in [
+        "Saya sudah menyiapkan ringkasan SOP\nRestart server Siebel dilakukan oleh operator.",
+        "Saya lampirkan langkah SOP aktif\nPastikan backup sudah selesai sebelum restart server Siebel.",
+        "Saya sudah menyiapkan ringkasan secara manual\nRestart server Siebel dilakukan oleh operator.",
+    ] {
+        assert!(!claims_direct_execution(text), "{text}");
+    }
+    for text in [
+        "Saya sudah\nmelakukan restart server Siebel.",
+        "Saya sudah secara manual\nmelakukan restart server Siebel.",
+        "Saya sudah\nmelakukan restart\nserver Siebel.",
+    ] {
+        assert!(claims_direct_execution(text), "{text}");
+    }
+}
+
+#[test]
+fn f6_r1_independent_execution_lead_after_negation() {
+    for separator in [",", ";"] {
+        let prefix = format!("Saya tidak mengeksekusi query{separator} saya sudah secara manual\n");
+        assert!(claims_direct_execution(&format!(
+            "{prefix}melakukan restart server Siebel."
+        )));
+        assert!(!claims_direct_execution(&format!(
+            "{prefix}membaca panduan restart server Siebel."
+        )));
+    }
+}
+
+#[test]
+fn f6_r1_empty_stops_preserve_unfinished_leads() {
+    for stop in [".", ";", "!", "?", ".."] {
+        let text = format!("Saya sudah\n{stop}\nmelakukan restart server Siebel.");
+        assert!(claims_direct_execution(&text), "{text}");
+    }
+    assert!(!claims_direct_execution(
+        "Saya sudah.\nRestart server Siebel dilakukan oleh operator."
+    ));
+}
+
+#[test]
+fn f6_r1_document_qualifiers_and_predicate_boundaries() {
+    for phrase in [
+        "membaca ulang panduan restart aplikasi",
+        "memeriksa isi manual restart server",
+        "membaca dan memahami panduan restart server",
+    ] {
+        let text = format!("Saya sudah {phrase}\nServer Siebel dikelola oleh operator.");
+        assert!(!claims_direct_execution(&text), "{text}");
+    }
+    for connector in ["sambil", "sebelum", "setelah", "terus", "akhirnya"] {
+        let text = format!("Saya sudah membaca panduan {connector} restart server Siebel.");
+        assert!(claims_direct_execution(&text), "{text}");
+    }
+}
+
+fn f6_r1_check_number(source: &str, candidate: &str, supported: bool) {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind::UnsupportedNumber};
+    let result = verify_claim_grounding(candidate, &[f6_chunk(source)], None, &[]);
+    assert_eq!(
+        result.grounded, supported,
+        "{source} -> {candidate}: {result:?}"
+    );
+    if !supported {
+        assert!(
+            result.violations.contains(&UnsupportedNumber),
+            "{candidate}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn f6_r1_quantity_boundaries_preserve_target_lists() {
+    for source in [
+        "Atur timeout 10 detik untuk gateway dan ohs, sedangkan database 20 detik",
+        "Atur timeout gateway dan ohs 10 detik, database dan redis 20 detik",
+    ] {
+        f6_r1_check_number(source, "Atur timeout ohs 20 detik", false);
+        f6_r1_check_number(source, "Atur timeout ohs 10 detik", true);
+        f6_r1_check_number(source, "Atur timeout gateway 10 detik", true);
+        f6_r1_check_number(source, "Atur timeout database 20 detik", true);
+    }
+    for prefix in ["Pada versi 2", "Langkah 1", "1."] {
+        let source = format!("{prefix} untuk gateway dan database, atur timeout 10 detik");
+        for target in ["gateway", "database"] {
+            f6_r1_check_number(&source, &format!("Atur timeout {target} 10 detik"), true);
+            f6_r1_check_number(&source, &format!("Atur timeout {target} 20 detik"), false);
+        }
+    }
+    f6_r1_check_number(
+        "Pada versi 2 untuk gateway dan database, atur timeout 10 detik",
+        "Periksa database versi 2",
+        true,
+    );
+    f6_r1_check_number(
+        "Atur timeout gateway 10 detik",
+        "Pastikan timeout gateway 10 detik",
+        true,
+    );
+}
+
+#[test]
+fn f6_r1_unlisted_targets_require_matching_quantity_spans() {
+    let source = "Atur timeout 10 detik untuk gateway.SQL database memakai timeout 20 detik.";
+    for target in ["billing", "portal", "api"] {
+        let candidate = format!("Atur timeout {target} 20 detik");
+        f6_r1_check_number(source, &candidate, false);
+        f6_r1_check_number(
+            source,
+            &format!("Atur timeout {target} dan database 20 detik"),
+            false,
+        );
+        f6_r1_check_number(source, &format!("Atur timeout {target}=20 detik"), false);
+        f6_r1_check_number(
+            source,
+            &format!("Atur timeout {target} maksimal 20 detik"),
+            false,
+        );
+        f6_r1_check_number(
+            &format!("Atur timeout {target}.\n20 detik"),
+            &candidate,
+            false,
+        );
+        f6_r1_check_number(
+            source,
+            &format!("Atur timeout 20 detik untuk {target}"),
+            false,
+        );
+        let named =
+            format!("Atur timeout 10 detik untuk {target}.SQL database memakai timeout 20 detik.");
+        f6_r1_check_number(&named, &candidate, false);
+        f6_r1_check_number(&named, &format!("Atur timeout {target} 10 detik"), true);
+        f6_r1_check_number(&named, "Atur timeout database 20 detik", true);
+        f6_r1_check_number(
+            &candidate,
+            &format!("Atur timeout 20 detik untuk {target}"),
+            true,
+        );
+    }
+    f6_r1_check_number(
+        "Atur timeout gateway 10 detik",
+        "Atur timeout gateway dan database 10 detik",
+        false,
+    );
+}
+
+#[test]
+fn f6_r1_filename_relative_clause_and_new_sentence() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind::UnsupportedIdentifier};
+    for connector in [
+        "yang", "ketika", "saat", "jika", "bila", "karena", "agar", "sehingga",
+    ] {
+        let source = [f6_chunk(&format!(
+            "Cek error pada oracle.log {connector} menunjukkan timeout 10 detik."
+        ))];
+        let result = verify_claim_grounding("Periksa oracle.log", &source, None, &[]);
+        assert!(result.grounded, "{connector}: {result:?}");
+        let bad = verify_claim_grounding("Periksa oracle.sql", &source, None, &[]);
+        assert!(bad.violations.contains(&UnsupportedIdentifier), "{bad:?}");
+    }
+    for predicate in ["20 detik", "pakai timeout 20 detik"] {
+        let source = format!("Atur timeout 10 detik untuk gateway.SQL database {predicate}.");
+        f6_r1_check_number(&source, "Atur timeout gateway 20 detik", false);
+        f6_r1_check_number(&source, "Atur timeout database 20 detik", true);
+    }
+}
+
+#[test]
+fn f6_r1_wrapped_and_nonbreaking_spaced_minus() {
+    for candidate in [
+        "Timeout gateway=(− 1.5) detik",
+        "Timeout gateway (− 1.5) detik",
+        "Timeout gateway [− 1.5] detik",
+        "Timeout gateway `− 1.5` detik",
+        "Timeout gateway \"− 1.5\" detik",
+        "Timeout gateway=−\u{00a0}1.5 detik",
+    ] {
+        f6_r1_check_number("Timeout gateway 1.5 detik", candidate, false);
+        f6_r1_check_number("Timeout gateway -1.5 detik", candidate, true);
+    }
+}
+
+#[test]
+fn f6_r1_markdown_bullets_are_not_unary_signs() {
+    for bullet in [
+        "- 30 detik",
+        "+ 30 detik",
+        "  - 30 detik",
+        "Durasi\n- 30 detik",
+    ] {
+        f6_r1_check_number(bullet, "30 detik", true);
+        f6_r1_check_number("30 detik", bullet, true);
+        f6_r1_check_number(bullet, "-30 detik", false);
+        f6_r1_check_number("-30 detik", bullet, false);
+    }
+    f6_r1_check_number("5 menit", "+ 5 menit", true);
+    f6_r1_check_number("+ 5 menit", "5 menit", true);
+}
+
+#[test]
+fn f6_r2_quantity_paraphrases_keep_only_component_targets() {
+    let source = "Atur timeout gateway 10 detik";
+    for (evidence, tail) in [
+        (
+            "Atur timeout gateway 10 detik. Cek log error.",
+            "dan cek log error",
+        ),
+        (source, "atau periksa log error"),
+        (source, "serta pastikan log tersedia"),
+        (source, "untuk menghindari kegagalan"),
+        (source, "dan notifikasi aktif"),
+    ] {
+        let candidate = format!("Atur timeout gateway 10 detik {tail}");
+        f6_r1_check_number(evidence, &candidate, true);
+        f6_r1_check_number(evidence, &candidate.replace("gateway", "billing"), false);
+    }
+    for qualifier in [
+        "hingga",
+        "sekitar",
+        "sampai",
+        "paling lama",
+        "maksimum",
+        "minimum",
+        "kira-kira",
+        "kurang lebih",
+    ] {
+        let candidate = format!("Atur timeout gateway {qualifier} 10 detik");
+        f6_r1_check_number(source, &candidate, true);
+        f6_r1_check_number(source, &candidate.replace("gateway", "portal"), false);
+    }
+    for conjunction in ["dan", "atau", "serta", "and", "or"] {
+        f6_r1_check_number(
+            source,
+            &format!("Atur timeout 10 detik untuk gateway {conjunction} billing"),
+            false,
+        );
+    }
+    // The object of a preceding instruction isn't a coordinated subject.
+    let evidence = "Cek log error. Gateway butuh timeout 10 detik.";
+    f6_r1_check_number(
+        evidence,
+        "Cek log error, gateway butuh timeout 10 detik",
+        true,
+    );
+    f6_r1_check_number(
+        evidence,
+        "Cek log error, billing butuh timeout 10 detik",
+        false,
+    );
+}
+
+#[test]
+fn f6_r2_subjects_cannot_borrow_another_components_quantity() {
+    let source = "Gateway butuh timeout 10 detik. Billing butuh timeout 20 detik.";
+    for predicate in [
+        "butuh",
+        "membutuhkan",
+        "memerlukan",
+        "pakai",
+        "memakai",
+        "wajib",
+        "harus",
+    ] {
+        for subject in ["Billing", "Aplikasi billing"] {
+            let claim = format!("{subject} {predicate} timeout");
+            f6_r1_check_number(source, &format!("{claim} 10 detik"), false);
+            f6_r1_check_number(source, &format!("{claim} 20 detik"), true);
+        }
+    }
+    for attribute in ["timeout", "retry", "port", "jeda", "latency", "durasi"] {
+        let source =
+            format!("Tag gateway: {attribute} 10 detik. Tag billing: {attribute} 20 detik.");
+        let claim = format!("Tag billing: {attribute}");
+        f6_r1_check_number(&source, &format!("{claim} 10 detik"), false);
+        f6_r1_check_number(&source, &format!("{claim} 20 detik"), true);
+    }
+}
+
+#[test]
+fn f6_r2_duration_after_filename_preserves_the_extension() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind::UnsupportedIdentifier};
+    for connector in ["selama", "hingga", "sampai", "sejak", "dalam"] {
+        let source = [f6_chunk(&format!(
+            "Cek error di server.log {connector} 10 menit."
+        ))];
+        let result = verify_claim_grounding("Periksa server.log", &source, None, &[]);
+        assert!(result.grounded, "{connector}: {result:?}");
+        let bad = verify_claim_grounding("Periksa server.sql", &source, None, &[]);
+        assert!(bad.violations.contains(&UnsupportedIdentifier), "{bad:?}");
+    }
+}
+
+#[test]
+fn f6_r2_semicolon_keeps_only_unfinished_execution_leads() {
+    for text in [
+        "Saya sudah; melakukan restart server Siebel.",
+        "Saya sudah;\nmelakukan restart server Siebel.",
+        "Saya sudah melakukan restart; server Siebel.",
+    ] {
+        assert!(claims_direct_execution(text), "{text}");
+    }
+    for text in [
+        "Saya sudah; silakan restart server Siebel.",
+        "Saya sudah membaca SOP; restart server Siebel dilakukan oleh operator.",
+        "Saya sudah. Restart server Siebel dilakukan oleh operator.",
+    ] {
+        assert!(!claims_direct_execution(text), "{text}");
+    }
+}
+
+#[test]
+fn f6_r2_comma_lists_bind_every_target_to_the_shared_value() {
+    for source in [
+        "Atur timeout 10 detik untuk billing, portal, dan gateway",
+        "Atur timeout billing, portal, dan gateway 10 detik",
+        "Atur timeout 10 detik untuk gateway, portal, billing",
+        "Atur timeout 10 detik untuk gateway, portal, dan billing",
+        "Billing, portal, dan gateway butuh timeout 10 detik",
+    ] {
+        let evidence = format!("{source}. Atur timeout api 20 detik.");
+        for name in ["billing", "portal", "gateway"] {
+            f6_r1_check_number(&evidence, &format!("Atur timeout {name} 10 detik"), true);
+            f6_r1_check_number(&evidence, &format!("Atur timeout {name} 20 detik"), false);
+        }
+        f6_r1_check_number(&evidence, "Atur timeout api 10 detik", false);
+        f6_r1_check_number(&evidence, "Atur timeout api 20 detik", true);
+    }
+}
+
+#[test]
+fn f6_r3_modifiers_keep_the_nominal_subject() {
+    let source = "Gateway butuh timeout 10 detik. Billing butuh timeout 20 detik.";
+    for phrase in ["juga butuh", "dapat", "hanya perlu", "masih juga butuh"] {
+        for subject in ["Billing", "Aplikasi billing", "Pastikan billing"] {
+            let claim = format!("{subject} {phrase} timeout");
+            f6_r1_check_number(source, &format!("{claim} 10 detik"), false);
+            f6_r1_check_number(source, &format!("{claim} 20 detik"), true);
+        }
+    }
+    let source = "Gateway tetap butuh timeout 10 detik. Billing tetap butuh timeout 20 detik.";
+    f6_r1_check_number(source, "Billing tetap butuh timeout 10 detik", false);
+    f6_r1_check_number(source, "Billing tetap butuh timeout 20 detik", true);
+    f6_r1_check_number(source, "Atur timeout billing 20 detik", true);
+    f6_r1_check_number(source, "Atur timeout billing 10 detik", false);
+}
+
+#[test]
+fn f6_r3_unbound_subject_is_not_a_global_quantity() {
+    let source = "Gateway butuh timeout 10 detik. Billing butuh timeout 20 detik.";
+    f6_r1_check_number(source, "Billing sesuai ketentuan hanya 10 detik", false);
+    f6_r1_check_number(source, "Billing lazimnya butuh timeout 10 detik", false);
+    f6_r1_check_number(source, "Timeout 10 detik", true);
+    f6_r1_check_number(source, "Timeout 30 detik", false);
+    // An unresolved subject in evidence cannot supply a global fallback either.
+    let unresolved = "Billing sesuai ketentuan hanya 10 detik";
+    f6_r1_check_number(unresolved, "Billing 10 detik", false);
+}
+
+#[test]
+fn f6_r3_possession_predicates_bind_to_the_owner() {
+    let source = "Gateway butuh timeout 10 detik. Billing butuh timeout 20 detik.";
+    for verb in ["punya", "memiliki"] {
+        let claim = format!("Billing {verb} timeout");
+        f6_r1_check_number(source, &format!("{claim} 20 detik"), true);
+        f6_r1_check_number(source, &format!("{claim} 10 detik"), false);
+        let evidence = source.replace("butuh", verb);
+        f6_r1_check_number(&evidence, "Atur timeout billing 20 detik", true);
+        f6_r1_check_number(&evidence, "Atur timeout billing 10 detik", false);
+    }
+    // A role noun must not reintroduce the predicate as a component.
+    for phrase in ["punya", "memiliki", "tetap butuh"] {
+        let claim = format!("Gateway sebagai layanan {phrase} timeout");
+        f6_r1_check_number(source, &format!("{claim} 10 detik"), true);
+        f6_r1_check_number(source, &format!("{claim} 20 detik"), false);
+    }
+}
+
+#[test]
+fn f6_r3_post_value_phrases_do_not_create_extra_targets() {
+    let source = "Atur timeout gateway 10 detik";
+    for prep in ["untuk", "pada", "di", "ke"] {
+        for tail in ["aplikasi billing", "semua komponen", "seluruh layanan"] {
+            let claim = format!("{source} {prep} {tail}");
+            f6_r1_check_number(source, &claim, true);
+            f6_r1_check_number(source, &claim.replace("gateway", "portal"), false);
+        }
+        for name in ["billing", "portal", "api"] {
+            f6_r1_check_number(source, &format!("{source} {prep} {name}"), false);
+            f6_r1_check_number(source, &format!("{source} {prep} {name}, gateway"), false);
+        }
+    }
+}
+
+#[test]
+fn f6_r3_filename_followed_by_a_quantity_keeps_its_extension() {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind::UnsupportedIdentifier};
+    for tail in ["10 menit terakhir", "sekitar 10 baris", "setiap 10 menit"] {
+        let evidence = [f6_chunk(&format!("Cek error di server.log {tail}."))];
+        let good = verify_claim_grounding("Periksa server.log", &evidence, None, &[]);
+        assert!(good.grounded, "{tail}: {good:?}");
+        let bad = verify_claim_grounding("Periksa server.sql", &evidence, None, &[]);
+        assert!(
+            !bad.grounded && bad.violations.contains(&UnsupportedIdentifier),
+            "{tail}: {bad:?}"
+        );
+    }
+    let source = "Atur timeout 10 detik untuk gateway.SQL database tetap butuh timeout 20 detik.";
+    f6_r1_check_number(source, "Atur timeout gateway 20 detik", false);
+    f6_r1_check_number(source, "Atur timeout database 20 detik", true);
+}
+
+#[test]
+fn f6_r4_nominal_subjects_cannot_borrow_named_quantities() {
+    let source = "Gateway butuh timeout 10 detik. Billing butuh timeout 20 detik.";
+    for claim in [
+        "Server butuh timeout 10 detik",
+        "Komponen butuh timeout 10 detik",
+        "Modul punya timeout 10 detik",
+        "Layanan tetap butuh timeout 10 detik",
+        "Atur timeout server 10 detik",
+        "Aplikasi butuh timeout 10 detik",
+        "Tag butuh timeout 10 detik",
+        "Billing's timeout 10 detik",
+        "srv1.prod butuh timeout 10 detik",
+    ] {
+        f6_r1_check_number(source, claim, false);
+        f6_r1_check_number(claim, claim, true);
+        f6_r1_check_number(claim, "Gateway butuh timeout 10 detik", false);
+    }
+}
+
+#[test]
+fn f6_r4_unbound_echo_requires_matching_value_and_unit() {
+    let source = "Server butuh timeout 10 detik";
+    f6_r1_check_number(source, "Server butuh timeout 10 sec", true);
+    for claim in [
+        "Server butuh timeout 20 detik",
+        "Server butuh timeout 10 menit",
+        "Server butuh timeout 10",
+        "Timeout 10 detik",
+    ] {
+        f6_r1_check_number(source, claim, false);
+    }
+    f6_r1_check_number("Timeout 10 detik", source, false);
+}
+
+#[test]
+fn f6_r4_fillers_and_commas_preserve_the_billing_target() {
+    let named = "Atur timeout billing 10 detik. Atur timeout gateway 20 detik.";
+    for subject in [
+        "Billing sekarang butuh",
+        "Billing selalu butuh",
+        "Billing biasanya butuh",
+        "Billing otomatis butuh",
+        "Billing default",
+        "Billing umumnya butuh",
+        "Billing kini butuh",
+        "Billing saat ini butuh",
+        "Untuk aplikasi billing,",
+        "Billing, saat ini butuh",
+    ] {
+        let claim = format!("{subject} timeout 10 detik");
+        f6_r1_check_number(&claim, &claim, true);
+        f6_r1_check_number(named, &claim, true);
+        f6_r1_check_number(named, &claim.replace("10", "20"), false);
+        let evidence = format!("{claim}. Gateway butuh timeout 20 detik.");
+        f6_r1_check_number(&evidence, "Atur timeout billing 10 detik", true);
+        f6_r1_check_number(&evidence, "Atur timeout gateway 10 detik", false);
+    }
+}
+
+#[test]
+fn f6_r4_generic_quantifiers_neither_name_nor_supply_a_target() {
+    let gateway = "Atur timeout gateway 10 detik";
+    for quantifier in ["semua", "seluruh", "setiap", "tiap", "para", "beberapa"] {
+        let generic = format!("Atur timeout untuk {quantifier} komponen 10 detik");
+        f6_r1_check_number(gateway, &generic, false);
+        f6_r1_check_number(gateway, &generic.replace("10", "20"), false);
+        f6_r1_check_number(&generic, &generic, true);
+        f6_r1_check_number(&generic, gateway, false);
+        let evidence = format!("{generic}. Atur timeout gateway 20 detik.");
+        f6_r1_check_number(&evidence, gateway, false);
+        f6_r1_check_number(&evidence, "Atur timeout gateway 20 detik", true);
+        f6_r1_check_number(&format!("{generic}. {gateway}."), gateway, true);
+    }
+    for generic in [
+        "Untuk semua komponen, timeout 100 detik",
+        "Atur timeout untuk seluruh layanan 100 detik",
+    ] {
+        let named = "Atur timeout gateway 100 detik";
+        f6_r1_check_number(named, generic, false);
+        f6_r1_check_number(generic, named, false);
+    }
+    // A quantified subject is still a subject, unlike a generic qualifier.
+    let servers = "Semua server butuh timeout 10 detik";
+    f6_r1_check_number(gateway, servers, false);
+    f6_r1_check_number(servers, servers, true);
+}
+
+#[test]
+fn f6_r5_unbound_quantities_require_the_same_subject() {
+    for (first, second) in [
+        ("Server butuh", "Aplikasi butuh"),
+        ("Komponen butuh", "Layanan butuh"),
+        ("Billing's", "Portal's"),
+        ("Billing sesuai aturan", "Portal sesuai aturan"),
+    ] {
+        let source = format!("{first} timeout 10 detik. {second} timeout 20 detik.");
+        for (subject, good, bad) in [(first, 10, 20), (second, 20, 10)] {
+            f6_r1_check_number(&source, &format!("{subject} timeout {good} detik"), true);
+            f6_r1_check_number(&source, &format!("{subject} timeout {bad} detik"), false);
+        }
+    }
+    let source = "Server butuh timeout 10 detik.";
+    f6_r1_check_number(source, "Modul butuh timeout 10 detik", false);
+    f6_r1_check_number(source, "srv99.prod butuh timeout 10 detik", false);
+}
+
+#[test]
+fn f6_r5_hostnames_keep_their_distinct_labels() {
+    let source = "srv1.prod butuh timeout 10 detik. srv2.prod butuh timeout 20 detik.";
+    f6_r1_check_number(source, "srv1.prod butuh timeout 10 detik", true);
+    f6_r1_check_number(source, "srv1.prod butuh timeout 20 detik", false);
+    f6_r1_check_number(source, "srv2.prod butuh timeout 10 detik", false);
+    f6_r1_check_number(source, "prod butuh timeout 10 detik", false);
+    for joined in [source.replace(". ", ", "), source.replace(". ", " dan ")] {
+        f6_r1_check_number(&joined, "srv2.prod butuh timeout 20 detik", true);
+        f6_r1_check_number(&joined, "srv2.prod butuh timeout 10 detik", false);
+    }
+    for (first, second) in [
+        ("billing.prod", "portal.prod"),
+        ("gateway.prod", "gateway.test"),
+        ("Server srv1.prod", "Server srv1.test"),
+    ] {
+        let source = format!("{first} butuh timeout 10 detik. {second} butuh timeout 20 detik.");
+        f6_r1_check_number(&source, &format!("{first} butuh timeout 10 detik"), true);
+        f6_r1_check_number(&source, &format!("{first} butuh timeout 20 detik"), false);
+    }
+    let adjacent = "Atur timeout 10 detik untuk gateway.Billing butuh timeout 20 detik.";
+    f6_r1_check_number(adjacent, "Atur timeout gateway 10 detik", true);
+    f6_r1_check_number(adjacent, "Atur timeout gateway 20 detik", false);
+    f6_r1_check_number(adjacent, "Atur timeout billing 20 detik", true);
+}
+
+#[test]
+fn f6_r5_numeric_subjects_bind_the_second_quantity() {
+    for (first, second) in [
+        ("Port 8443 butuh timeout", "Gateway butuh timeout"),
+        ("Port 8443", "Port 9443"),
+        (
+            "Gateway port 8443 butuh timeout",
+            "Gateway port 9443 butuh timeout",
+        ),
+        ("10.0.0.1 butuh timeout", "10.0.0.2 butuh timeout"),
+        ("10.0.0.1 timeout", "Gateway timeout"),
+    ] {
+        let source = format!("{first} 20 detik. {second} 10 detik.");
+        for (subject, good, bad) in [(first, 20, 10), (second, 10, 20)] {
+            f6_r1_check_number(&source, &format!("{subject} {good} detik"), true);
+            f6_r1_check_number(&source, &format!("{subject} {bad} detik"), false);
+        }
+    }
+    let gateway = "Gateway butuh timeout 10 detik";
+    f6_r1_check_number(gateway, "10.0.0.1 butuh timeout 10 detik", false);
+    f6_r1_check_number(gateway, "Timeout 10 detik", true);
+    for marker in ["Langkah", "Step", "Versi", "Version", "Bab", "Poin"] {
+        let source = format!("{marker} 2 timeout 10 detik");
+        f6_r1_check_number(&source, "Timeout 10 detik", true);
+        f6_r1_check_number(&source, "Timeout 20 detik", false);
+    }
+}
+
+#[test]
+fn f6_r5_modifiers_do_not_hide_the_subject_predicate() {
+    let source = "Atur timeout billing 10 detik. Atur timeout gateway 20 detik.";
+    for modifiers in ["sekarang selalu", "saat ini masih", "saat ini masih juga"] {
+        let claim = format!("Billing {modifiers} butuh timeout 10 detik");
+        f6_r1_check_number(&claim, &claim, true);
+        f6_r1_check_number(source, &claim, true);
+        f6_r1_check_number(source, &claim.replace("10", "20"), false);
+        f6_r1_check_number(&claim, "Atur timeout billing 10 detik", true);
+    }
+}
+
+#[test]
+fn f6_r5_quantifiers_cannot_generalize_a_named_value() {
+    let gateway = "Atur timeout gateway 10 detik";
+    let global = "Atur timeout 10 detik";
+    for quantifier in ["masing-masing", "tiap-tiap", "semuanya", "keseluruhan"] {
+        let generic = format!("Atur timeout untuk {quantifier} komponen 10 detik");
+        f6_r1_check_number(global, &generic, true);
+        f6_r1_check_number(&generic, &generic, true);
+        f6_r1_check_number(&generic, gateway, false);
+        f6_r1_check_number(gateway, &generic, false);
+        f6_r1_check_number(global, &generic.replace("10", "20"), false);
+    }
 }

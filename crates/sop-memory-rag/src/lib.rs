@@ -26,6 +26,6 @@ pub use tokens::{
 };
 pub use transport::{
     ChunkPayload, CollectionSchemaInfo, PayloadIndexKind, PayloadIndexSpec, PayloadUpdate,
-    PointFilter, QdrantGrpcTransport, QdrantTransport, QueryLeg, ScoredChunkHit, StoredPoint,
-    DENSE_VECTOR_NAME,
+    PointFilter, QdrantGrpcTransport, QdrantTransport, QueryLeg, ScoredChunkHit, ScrollCursor,
+    ScrollPage, StoredPoint, DENSE_VECTOR_NAME,
 };

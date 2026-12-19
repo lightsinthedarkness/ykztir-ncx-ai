@@ -2155,6 +2155,13 @@ impl SqlxHermesRepository {
         Ok(())
     }
     pub async fn inspect_consistency(&self) -> ResultDb<usize> {
+        self.inspect_consistency_with_lease(None).await
+    }
+
+    pub(crate) async fn inspect_consistency_with_lease(
+        &self,
+        lease: Option<crate::automation::service::ConsistencyLease>,
+    ) -> ResultDb<usize> {
         let stuck:i64=sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM eval_runs WHERE status='running' AND lease_expires_at<=now())+
              (SELECT count(*) FROM skill_proposals WHERE submission_state IN ('reserved','submitting',
@@ -2208,6 +2215,10 @@ impl SqlxHermesRepository {
             }
             drift += 1;
             let mut tx = self.pool.begin().await.map_err(db_err)?;
+            let expires = match lease {
+                Some(lease) => Some(lease.fence(&mut tx).await?),
+                None => None,
+            };
             sqlx::query("UPDATE eval_runs SET provenance_synced_at=NULL WHERE run_id=$1")
                 .bind(id)
                 .execute(&mut *tx)
@@ -2215,7 +2226,11 @@ impl SqlxHermesRepository {
                 .map_err(db_err)?;
             let queued = enqueue_provenance(&mut tx, id, Utc::now()).await?;
             crate::automation::service::audit_repair(&mut tx, &queued).await?;
-            tx.commit().await.map_err(db_err)?;
+            if let Some(deadline) = expires {
+                crate::automation::service::commit_before_expiry(tx, deadline).await?;
+            } else {
+                tx.commit().await.map_err(db_err)?;
+            }
         }
         Ok(drift)
     }

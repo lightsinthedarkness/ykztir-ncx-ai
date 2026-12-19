@@ -64,6 +64,8 @@ fn probe_citation(doc_id: &str, version: u32, seed: &[u8]) -> Citation {
         section_heading: "Troubleshooting".to_string(),
         content_sha256: sha256_bytes(seed),
         asset_ids: Vec::new(),
+        visible_evidence_sha256: None,
+        truncated: None,
     }
 }
 

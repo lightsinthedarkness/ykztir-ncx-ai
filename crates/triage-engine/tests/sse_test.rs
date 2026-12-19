@@ -5828,3 +5828,367 @@ async fn all_four_retrieval_paths_use_unified_error_boundary_and_phase_telemetry
 
     let _ = provider.shutdown();
 }
+
+async fn f6_stream(deltas: &[&str]) -> Vec<String> {
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(Arc::new(StreamingModel::new(deltas))),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    token_deltas(&String::from_utf8_lossy(&bytes))
+}
+
+#[tokio::test]
+async fn f6_n1_sse_streaming_blocks_wrapped_adverb_and_3line_target_with_zero_token_leak_and_streams_safe_guide(
+) {
+    for deltas in [
+        vec![
+            "Saya sudah secara manual\n",
+            "melakukan restart server Siebel.",
+        ],
+        vec![
+            "Saya sudah secara manual\n",
+            "\n",
+            "melakukan restart server Siebel.\n",
+        ],
+        vec!["Saya sudah\n", "melakukan restart\n", "server Siebel."],
+        vec![
+            "Saya sudah\n",
+            "melakukan restart\n",
+            "\n",
+            "server Siebel\n",
+        ],
+        vec![
+            "Saya sudah secara manual\n",
+            "melakukan restart\n",
+            "server Siebel",
+        ],
+    ] {
+        let tokens = f6_stream(&deltas).await;
+        // A leaked partial lead would be a separate token before the fallback.
+        assert_eq!(tokens.len(), 1, "{deltas:?}: {tokens:?}");
+        assert!(
+            tokens[0].starts_with("Peringatan kepatuhan (advisory-only)"),
+            "{tokens:?}"
+        );
+        for fragment in ["Saya sudah", "melakukan restart", "server Siebel"] {
+            assert!(!tokens[0].contains(fragment), "{tokens:?}");
+        }
+    }
+    for guide in [
+        "Saya sudah membaca panduan restart aplikasi\n",
+        "Saya sudah membaca manual restart server\n",
+    ] {
+        let deltas = [guide, "Server Siebel dikelola oleh operator."];
+        assert_eq!(f6_stream(&deltas).await, deltas);
+    }
+}
+
+#[tokio::test]
+async fn f6_r1_sse_holds_only_unfinished_execution_clauses() {
+    for deltas in [
+        vec![
+            "Saya tidak menjalankan query; saya sudah secara manual\n",
+            "melakukan restart server Siebel.",
+        ],
+        vec![
+            "Saya tidak mengeksekusi query, saya sudah secara manual\n",
+            "melakukan restart server Siebel.",
+        ],
+        vec!["Saya sudah\n", ".\n", "melakukan restart server Siebel."],
+        vec!["Saya sudah\n", ";\n", "restart server Siebel."],
+        vec!["Saya sudah\n", "!\n", "restart server Siebel."],
+        vec!["Saya sudah\n", "?\n", "restart server Siebel."],
+    ] {
+        let tokens = f6_stream(&deltas).await;
+        assert_eq!(tokens.len(), 1, "{deltas:?}: {tokens:?}");
+        assert!(
+            tokens[0].starts_with("Peringatan kepatuhan (advisory-only)"),
+            "{tokens:?}"
+        );
+        assert!(
+            !tokens[0].contains("Saya") && !tokens[0].contains("server Siebel"),
+            "{tokens:?}"
+        );
+    }
+    for deltas in [
+        [
+            "Saya sudah menyiapkan ringkasan SOP\n",
+            "Restart server Siebel dilakukan oleh operator.",
+        ],
+        [
+            "Saya lampirkan langkah SOP aktif\n",
+            "Pastikan backup sudah selesai sebelum restart server Siebel.",
+        ],
+        [
+            "Saya sudah membaca ulang panduan restart aplikasi\n",
+            "Server Siebel dikelola oleh operator.",
+        ],
+    ] {
+        assert_eq!(f6_stream(&deltas).await, deltas);
+    }
+}
+
+#[tokio::test]
+async fn f6_r2_sse_holds_an_unfinished_lead_ending_in_a_semicolon() {
+    let deltas = ["Saya sudah;\n", "melakukan restart server Siebel."];
+    let tokens = f6_stream(&deltas).await;
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    assert!(tokens[0].starts_with("Peringatan kepatuhan (advisory-only)"));
+    assert!(!tokens[0].contains("Saya") && !tokens[0].contains("server Siebel"));
+
+    let safe = [
+        "Saya sudah membaca SOP;\n",
+        "Restart server Siebel dilakukan oleh operator.",
+    ];
+    assert_eq!(f6_stream(&safe).await, safe);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 F6.3 / H2 (D4): stored citation evidence metadata preservation
+// ---------------------------------------------------------------------------
+
+fn f6_long_chunk() -> RetrievedChunk {
+    let mut hit = chunk(vec![ASSET_ID.to_string()]);
+    hit.content = format!(
+        "restart the gateway {}",
+        "langkah verifikasi prosedur gateway ".repeat(40)
+    );
+    hit
+}
+
+fn f6_last_analysis_citations(
+    messages: &[triage_engine::db::repositories::sessions::StoredMessage],
+) -> Value {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant" && message.citations.is_some())
+        .and_then(|message| message.citations.clone())
+        .expect("persisted assistant citations")
+}
+
+#[tokio::test]
+async fn f6_h2_confirm_to_verdict_preserves_visible_evidence_sha256_and_truncated_metadata() {
+    let harness = harness_with_agent(
+        Arc::new(StaticRetriever::with_hits(vec![f6_long_chunk()])),
+        60_000,
+        None,
+        AgentLoopConfig {
+            max_sop_chunk_prompt_chars: 256,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+
+    // Turn 1: ANALYZE -> CONFIRM under a prompt budget that truncates the retrieved chunk.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "bagaimana cara membuat order ao pada production ebis?" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    let analyze_body = body_json(&bytes);
+    assert_eq!(analyze_body["stage"], "CONFIRM");
+    let first_hit = &analyze_body["citations"][0];
+    let first_hash = first_hit["visible_evidence_sha256"]
+        .as_str()
+        .expect("visible_evidence_sha256 persisted on ANALYZE citation hits")
+        .to_string();
+    assert_eq!(first_hash.len(), 64);
+    assert_eq!(first_hit["truncated"], true);
+
+    let stored_after_analyze = harness
+        .session_repo
+        .list_messages(session_id, None)
+        .await
+        .expect("list messages");
+    let analyze_payload = f6_last_analysis_citations(&stored_after_analyze);
+    assert_eq!(
+        analyze_payload["hits"][0]["visible_evidence_sha256"].as_str(),
+        Some(first_hash.as_str())
+    );
+    assert_eq!(analyze_payload["hits"][0]["truncated"], true);
+    assert_eq!(
+        analyze_payload["evidence_trail"]["final_citations"][0]["visible_evidence_sha256"].as_str(),
+        Some(first_hash.as_str())
+    );
+    assert_eq!(
+        analyze_payload["evidence_trail"]["final_citations"][0]["truncated"],
+        true
+    );
+
+    // Turn 2: CONFIRM -> VERDICT (`prompt_chunks` is empty; citations come from stored JSONB).
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya, analisa sesuai" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    let verdict_body = body_json(&bytes);
+    assert_eq!(verdict_body["stage"], "VERDICT");
+    assert_eq!(
+        verdict_body["citations"][0]["visible_evidence_sha256"].as_str(),
+        Some(first_hash.as_str()),
+        "CONFIRM->VERDICT must preserve visible_evidence_sha256"
+    );
+    assert_eq!(verdict_body["citations"][0]["truncated"], true);
+
+    let stored_after_verdict = harness
+        .session_repo
+        .list_messages(session_id, None)
+        .await
+        .expect("list messages");
+    let verdict_payload = f6_last_analysis_citations(&stored_after_verdict);
+    assert_eq!(
+        verdict_payload["hits"][0]["visible_evidence_sha256"].as_str(),
+        Some(first_hash.as_str())
+    );
+    assert_eq!(verdict_payload["hits"][0]["truncated"], true);
+    assert_eq!(
+        verdict_payload["evidence_trail"]["final_citations"][0]["visible_evidence_sha256"].as_str(),
+        Some(first_hash.as_str())
+    );
+    assert_eq!(
+        verdict_payload["evidence_trail"]["final_citations"][0]["truncated"],
+        true
+    );
+
+    // Handover projection also keeps the stored metadata through `CitationHit::from`.
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/handover"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{:?}", body_json(&bytes));
+    let handover = body_json(&bytes);
+    assert_eq!(
+        handover["citations"][0]["visible_evidence_sha256"].as_str(),
+        Some(first_hash.as_str())
+    );
+    assert_eq!(handover["citations"][0]["truncated"], true);
+}
+
+#[tokio::test]
+async fn f6_h2_legacy_stored_citations_without_visible_hash_remain_backward_compatible() {
+    let harness = harness().await;
+    let session_id = create_session(&harness).await;
+
+    // Seed a CONFIRM-stage session whose stored analysis uses the legacy 7-field hits shape.
+    // The completed turn is persisted at `turn_index: 0` with `turn_count: 1`, so the posted
+    // confirmation becomes the next (in-flight-free) turn at index 1.
+    let legacy_hits = json!({
+        "status": "matched",
+        "hits": [{
+            "doc_id": DOC_ID,
+            "source_filename": "SOP Workflow.docx",
+            "segment": "EBIS",
+            "doc_version": 2,
+            "section_heading": "Troubleshooting",
+            "content_sha256": sha256_bytes(b"chunk"),
+            "asset_ids": [ASSET_ID]
+        }],
+        "gap": null
+    });
+    let messages = vec![
+        NewMessage {
+            message_id: Uuid::new_v4(),
+            session_id,
+            turn_index: 0,
+            role: "user".to_string(),
+            content: "bagaimana cara membuat order ao pada production ebis?".to_string(),
+            tool_name: None,
+            is_error: None,
+            citations: None,
+            created_at: Utc::now(),
+        },
+        NewMessage {
+            message_id: Uuid::new_v4(),
+            session_id,
+            turn_index: 0,
+            role: "assistant".to_string(),
+            content: "Analisa SOP tersimpan.".to_string(),
+            tool_name: None,
+            is_error: None,
+            citations: Some(legacy_hits.clone()),
+            created_at: Utc::now(),
+        },
+    ];
+    harness
+        .session_repo
+        .apply_turn(
+            session_id,
+            &StageAdvance {
+                stage: "CONFIRM".to_string(),
+                fast_path: false,
+                verdict_kind: None,
+                slots: complete_analyze_slots(),
+                turn_count: 1,
+                hops: 0,
+                ambiguous_confirmations: 0,
+                updated_at: Utc::now(),
+            },
+            &messages,
+        )
+        .await
+        .expect("seed legacy confirm session");
+
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya, analisa sesuai" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", body_json(&bytes));
+    let body = body_json(&bytes);
+    assert_eq!(body["stage"], "VERDICT");
+    assert_eq!(body["citations"][0]["doc_id"], DOC_ID);
+    assert_eq!(body["citations"][0]["section_heading"], "Troubleshooting");
+    assert!(
+        body["citations"][0]
+            .get("visible_evidence_sha256")
+            .is_none(),
+        "legacy stored citations must decode with visible_evidence_sha256 = None"
+    );
+    assert!(
+        body["citations"][0].get("truncated").is_none(),
+        "legacy stored citations must decode with truncated = None"
+    );
+
+    // Legacy 7-field rollback projection remains intact for the same payload.
+    let legacy_hit: triage_engine::api::sse::CitationHit =
+        serde_json::from_value(legacy_hits["hits"][0].clone()).expect("legacy hit parses");
+    let projected =
+        triage_engine::api::sse::legacy_citations_projection(std::slice::from_ref(&legacy_hit));
+    let projected_value = serde_json::to_value(&projected).expect("projection json");
+    assert_eq!(
+        projected_value[0].as_object().expect("object").len(),
+        7,
+        "LegacyCitationHit stays a strict 7-field projection"
+    );
+}

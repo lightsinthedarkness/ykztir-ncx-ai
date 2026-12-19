@@ -87,6 +87,30 @@ pub struct StoredPoint {
     pub payload: ChunkPayload,
 }
 
+/// Opaque pagination cursor for [`QdrantTransport::scroll_chunks_page`].
+///
+/// The token is transport-owned and must be passed back verbatim; callers never
+/// inspect or construct its semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollCursor(String);
+
+impl ScrollCursor {
+    pub fn from_token(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    pub fn token(&self) -> &str {
+        &self.0
+    }
+}
+
+/// One bounded scroll page returned by [`QdrantTransport::scroll_chunks_page`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrollPage {
+    pub points: Vec<ChunkPayload>,
+    pub next_offset: Option<ScrollCursor>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PointFilter {
     pub doc_id: Option<String>,
@@ -195,6 +219,22 @@ pub trait QdrantTransport: Send + Sync {
         _limit: u32,
     ) -> Result<Vec<ChunkPayload>, SopMemoryError> {
         Ok(Vec::new())
+    }
+
+    /// H10b: Scroll ONE page of at most `page_limit` points matching `filter`, resuming from the
+    /// opaque `offset` cursor. The default bridges legacy `scroll_chunks` fakes as a single page.
+    async fn scroll_chunks_page(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+        page_limit: u32,
+        _offset: Option<ScrollCursor>,
+    ) -> Result<ScrollPage, SopMemoryError> {
+        let points = self.scroll_chunks(collection, filter, page_limit).await?;
+        Ok(ScrollPage {
+            points,
+            next_offset: None,
+        })
     }
 }
 
@@ -930,12 +970,94 @@ impl QdrantTransport for QdrantGrpcTransport {
         }
         Ok(out)
     }
+
+    async fn scroll_chunks_page(
+        &self,
+        collection: &str,
+        filter: &PointFilter,
+        page_limit: u32,
+        offset: Option<ScrollCursor>,
+    ) -> Result<ScrollPage, SopMemoryError> {
+        if page_limit == 0 {
+            return Ok(ScrollPage::default());
+        }
+        let mut builder = ScrollPointsBuilder::new(collection)
+            .filter(build_qdrant_filter(filter))
+            .limit(page_limit)
+            .with_payload(true);
+        if let Some(cursor) = offset {
+            let point_id = point_id_from_scroll_cursor(&cursor).ok_or_else(|| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::InvalidArgument,
+                    "invalid opaque scroll cursor token",
+                )
+            })?;
+            builder = builder.offset(point_id);
+        }
+        let resp = tokio::time::timeout(self.query_timeout, self.client.scroll(builder))
+            .await
+            .map_err(|_| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    "Qdrant scroll_chunks_page timed out",
+                )
+            })?
+            .map_err(|e| {
+                SopMemoryError::new(
+                    SopMemoryErrorCode::QdrantUnavailable,
+                    format!("Qdrant scroll_chunks_page failed: {e}"),
+                )
+            })?;
+        let mut points = Vec::with_capacity(resp.result.len());
+        for pt in resp.result {
+            points.push(qdrant_to_chunk_payload(pt.payload)?);
+        }
+        let next_offset = resp.next_page_offset.and_then(scroll_cursor_from_point_id);
+        Ok(ScrollPage {
+            points,
+            next_offset,
+        })
+    }
+}
+
+fn scroll_cursor_from_point_id(point_id: qdrant_client::qdrant::PointId) -> Option<ScrollCursor> {
+    use qdrant_client::qdrant::point_id::PointIdOptions;
+    let token = match point_id.point_id_options? {
+        PointIdOptions::Uuid(value) => format!("uuid:{value}"),
+        PointIdOptions::Num(value) => format!("num:{value}"),
+    };
+    Some(ScrollCursor::from_token(token))
+}
+
+fn point_id_from_scroll_cursor(cursor: &ScrollCursor) -> Option<qdrant_client::qdrant::PointId> {
+    use qdrant_client::qdrant::point_id::PointIdOptions;
+    use qdrant_client::qdrant::PointId;
+    let token = cursor.token();
+    if let Some(rest) = token.strip_prefix("uuid:") {
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(PointId {
+            point_id_options: Some(PointIdOptions::Uuid(rest.to_string())),
+        });
+    }
+    if let Some(rest) = token.strip_prefix("num:") {
+        return rest.parse::<u64>().ok().map(|value| PointId {
+            point_id_options: Some(PointIdOptions::Num(value)),
+        });
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use qdrant_client::qdrant::{DenseVector, NamedVectorsOutput, VectorOutput};
+
+    #[test]
+    fn empty_scroll_point_id_ends_pagination() {
+        assert!(scroll_cursor_from_point_id(Default::default()).is_none());
+    }
 
     fn sample_payload() -> ChunkPayload {
         ChunkPayload {

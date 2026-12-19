@@ -8,8 +8,8 @@
 
 use chrono::{DateTime, Utc};
 use sop_core::{
-    scrub_secrets, visible_slice_and_hash, EvidenceRecord, EvidenceStage, EvidenceTruncationReason,
-    SopSegment,
+    scrub_secrets, visible_slice_and_hash, EvidenceExclusionReason, EvidenceRecord, EvidenceStage,
+    EvidenceTruncationReason, SopSegment,
 };
 use sqlx::{PgPool, Row};
 use triage_engine::db::map_db_error;
@@ -20,7 +20,275 @@ use crate::sampler::TraceCandidate;
 use crate::source::TraceSource;
 
 pub const MAX_HERMES_EXCERPT_CHARS: usize = 2_000;
+/// Explicit reserved budget for the `[CITED_SOP_CONTEXT]` header + deduped reference lines
+/// so long conversation turns can never crowd out all SOP provenance (H7 / D5).
+pub const MAX_CITED_SOP_CONTEXT_CHARS: usize = 800;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CitedReference {
+    doc_id: String,
+    source_filename: String,
+    doc_version_label: String,
+    doc_version_u32: u32,
+    chunk_id: String,
+    section_heading: String,
+    content_sha256: String,
+    visible_evidence_sha256: String,
+    hit_truncated: bool,
+}
+
+fn json_trimmed_string(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> String {
+    match obj.get(key) {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn json_truncated_flag(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
+    match obj.get(key) {
+        Some(serde_json::Value::Bool(flag)) => *flag,
+        Some(serde_json::Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn parse_cited_references(citations_json: &serde_json::Value) -> Vec<CitedReference> {
+    let hits: &[serde_json::Value] = if let Some(arr) = citations_json.as_array() {
+        arr.as_slice()
+    } else if let Some(arr) = citations_json
+        .get("hits")
+        .and_then(serde_json::Value::as_array)
+    {
+        arr.as_slice()
+    } else {
+        &[]
+    };
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let Some(obj) = hit.as_object() else {
+            continue;
+        };
+        let doc_id = {
+            let raw = json_trimmed_string(obj, "doc_id");
+            if raw.is_empty() {
+                "unknown".to_string()
+            } else {
+                raw
+            }
+        };
+        let source_filename = {
+            let raw = json_trimmed_string(obj, "source_filename");
+            if raw.is_empty() {
+                "unknown".to_string()
+            } else {
+                raw
+            }
+        };
+        let version_raw = json_trimmed_string(obj, "doc_version");
+        let doc_version_label = if version_raw.is_empty() {
+            "?".to_string()
+        } else {
+            version_raw
+        };
+        let doc_version_u32 = doc_version_label
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(1);
+        let chunk_id = json_trimmed_string(obj, "chunk_id");
+        let section_heading = json_trimmed_string(obj, "section_heading");
+        let content_sha256 = json_trimmed_string(obj, "content_sha256");
+        let visible_evidence_sha256 = json_trimmed_string(obj, "visible_evidence_sha256");
+        let hit_truncated = json_truncated_flag(obj, "truncated");
+        let reference = CitedReference {
+            doc_id,
+            source_filename,
+            doc_version_label,
+            doc_version_u32,
+            chunk_id,
+            section_heading,
+            content_sha256,
+            visible_evidence_sha256,
+            hit_truncated,
+        };
+        // Deduplicate on the same normalized identity fields used by the SQL contract.
+        let duplicate = out.iter().any(|existing: &CitedReference| {
+            existing.doc_id == reference.doc_id
+                && existing.source_filename == reference.source_filename
+                && existing.doc_version_label == reference.doc_version_label
+                && existing.doc_version_u32 == reference.doc_version_u32
+                && existing.chunk_id == reference.chunk_id
+                && existing.section_heading == reference.section_heading
+                && existing.content_sha256 == reference.content_sha256
+                && existing.visible_evidence_sha256 == reference.visible_evidence_sha256
+                && existing.hit_truncated == reference.hit_truncated
+        });
+        if !duplicate {
+            out.push(reference);
+        }
+    }
+    out
+}
+
+fn take_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn reference_line(reference: &CitedReference) -> String {
+    let mut line = format!(
+        "{} | {} | v{}",
+        scrub_secrets(&reference.doc_id),
+        scrub_secrets(&reference.source_filename),
+        scrub_secrets(&reference.doc_version_label)
+    );
+    if !reference.chunk_id.is_empty() {
+        let chunk = take_chars(&scrub_secrets(&reference.chunk_id), 64);
+        line.push_str(&format!(" | chunk={chunk}"));
+    }
+    if !reference.section_heading.is_empty() {
+        let heading = take_chars(&scrub_secrets(&reference.section_heading), 120);
+        line.push_str(&format!(" | {heading}"));
+    }
+    if !reference.content_sha256.is_empty() {
+        let prefix = take_chars(&reference.content_sha256, 12);
+        line.push_str(&format!(" | sha256={prefix}"));
+    }
+    if !reference.visible_evidence_sha256.is_empty() {
+        let prefix = take_chars(&reference.visible_evidence_sha256, 12);
+        line.push_str(&format!(" | visible_sha256={prefix}"));
+    }
+    if reference.hit_truncated {
+        line.push_str(" | truncated=true");
+    }
+    line
+}
+
+/// H7/D5: Assembles ONE deterministic bounded excerpt (`<= MAX_HERMES_EXCERPT_CHARS` Unicode
+/// scalar chars) with explicit reserved space for `[CITED_SOP_CONTEXT]` references, then derives
+/// `judge_evidence` strictly from the references that actually made it into that excerpt.
+pub fn build_bounded_excerpt_and_judge_evidence(
+    messages_raw: &str,
+    digest_raw: Option<&str>,
+    citations_json: &serde_json::Value,
+) -> (String, Vec<EvidenceRecord>) {
+    let references = parse_cited_references(citations_json);
+
+    let ref_header = "\n[CITED_SOP_CONTEXT]\n";
+    let ref_cap = if references.is_empty() {
+        0
+    } else {
+        MAX_CITED_SOP_CONTEXT_CHARS.min(MAX_HERMES_EXCERPT_CHARS)
+    };
+    let mut ref_block = String::new();
+    let mut included = vec![false; references.len()];
+    if !references.is_empty() && ref_header.chars().count() <= ref_cap {
+        ref_block.push_str(ref_header);
+        let mut used_chars = ref_header.chars().count();
+        let mut has_line = false;
+        for (idx, reference) in references.iter().enumerate() {
+            let line = reference_line(reference);
+            let line_chars = line.chars().count();
+            let separator = usize::from(has_line);
+            if used_chars + separator + line_chars <= ref_cap {
+                if has_line {
+                    ref_block.push('\n');
+                }
+                ref_block.push_str(&line);
+                used_chars += separator + line_chars;
+                has_line = true;
+                included[idx] = true;
+            }
+        }
+        if !has_line {
+            ref_block.clear();
+        }
+    }
+
+    let ref_chars = ref_block.chars().count();
+    let remaining = MAX_HERMES_EXCERPT_CHARS.saturating_sub(ref_chars);
+    let scrubbed_messages = scrub_secrets(messages_raw);
+    let messages_chars = scrubbed_messages.chars().count();
+    let messages_part: String = if messages_chars > remaining {
+        scrubbed_messages.chars().take(remaining).collect()
+    } else {
+        scrubbed_messages
+    };
+    let used_chars = ref_chars + messages_part.chars().count();
+    let mut digest_part = String::new();
+    if let Some(raw_digest) = digest_raw {
+        let digest_header = "\n[SESSION_DIGEST]\n";
+        let header_chars = digest_header.chars().count();
+        let room = MAX_HERMES_EXCERPT_CHARS.saturating_sub(used_chars);
+        if room > header_chars {
+            let scrubbed_digest = scrub_secrets(raw_digest);
+            digest_part.push_str(digest_header);
+            digest_part.extend(scrubbed_digest.chars().take(room - header_chars));
+        }
+    }
+
+    let raw_excerpt = format!("{messages_part}{ref_block}{digest_part}");
+    // Canonical hash/span is defined over the scrubbed logical text AFTER assembly and BEFORE
+    // XML escaping (LocalJudgeEvaluator slices + hashes the identical scrubbed text).
+    let audit = visible_slice_and_hash(&raw_excerpt, MAX_HERMES_EXCERPT_CHARS);
+    let excerpt = audit.visible_text;
+
+    let mut judge_evidence = Vec::with_capacity(references.len());
+    for (idx, reference) in references.iter().enumerate() {
+        let doc_version = std::num::NonZeroU32::new(reference.doc_version_u32)
+            .unwrap_or(std::num::NonZeroU32::MIN);
+        let content_sha256 = if reference.content_sha256.is_empty() {
+            audit.content_sha256.clone()
+        } else {
+            reference.content_sha256.clone()
+        };
+        let source_filename = scrub_secrets(&reference.source_filename);
+        let section_heading = scrub_secrets(&reference.section_heading);
+        if included[idx] {
+            let truncated = audit.truncated || reference.hit_truncated;
+            judge_evidence.push(EvidenceRecord {
+                stage: EvidenceStage::JudgeEvidence,
+                doc_id: reference.doc_id.clone(),
+                doc_version,
+                chunk_id: reference.chunk_id.clone(),
+                content_sha256,
+                source_filename,
+                section_heading,
+                source_span: None,
+                visible_span: Some(audit.visible_span),
+                visible_evidence_sha256: Some(audit.visible_evidence_sha256.clone()),
+                truncated,
+                truncation_reason: if truncated {
+                    Some(EvidenceTruncationReason::HermesExcerptCap)
+                } else {
+                    None
+                },
+                exclusion_reason: None,
+            });
+        } else {
+            judge_evidence.push(EvidenceRecord {
+                stage: EvidenceStage::JudgeEvidence,
+                doc_id: reference.doc_id.clone(),
+                doc_version,
+                chunk_id: reference.chunk_id.clone(),
+                content_sha256,
+                source_filename,
+                section_heading,
+                source_span: None,
+                visible_span: None,
+                visible_evidence_sha256: None,
+                truncated: true,
+                truncation_reason: Some(EvidenceTruncationReason::HermesExcerptCap),
+                exclusion_reason: Some(EvidenceExclusionReason::BudgetExceeded),
+            });
+        }
+    }
+    (excerpt, judge_evidence)
+}
+
+/// Legacy/test compatibility helper. Production uses [`build_bounded_excerpt_and_judge_evidence`]
+/// to account for the excerpt budget before attributing evidence.
+///
 /// Builds `EvidenceStage::JudgeEvidence` records when Hermes reads a scrubbed session excerpt
 /// and its persisted JSONB citations payload (backward-compatible with both legacy JSONB array
 /// / 7-field hits and Phase 2B.1 `{status, hits, gap, evidence_trail}` payloads).
@@ -218,116 +486,118 @@ impl PostgresTraceSource {
                             ORDER BY turn_index DESC, role_order DESC, created_at DESC
                             LIMIT 8
                         ) m
-                    ), '') || COALESCE((
-                        SELECT E'\\n[CITED_SOP_CONTEXT]\\n' || left(
-                            string_agg(
-                                cited.ref_line,
-                                E'\\n'
-                                ORDER BY cited.latest_turn DESC,
-                                         cited.latest_created_at DESC,
-                                         cited.doc_id ASC,
-                                         cited.doc_version_num DESC,
-                                         cited.doc_version_label ASC,
-                                         cited.source_filename ASC,
-                                         cited.section_heading ASC,
-                                         cited.sha_prefix ASC
-                            ),
-                            800
-                        )
-                        FROM (
-                            SELECT
-                                dedup.doc_id,
-                                dedup.source_filename,
-                                dedup.doc_version_label,
-                                dedup.doc_version_num,
-                                dedup.section_heading,
-                                dedup.sha_prefix,
-                                dedup.latest_turn,
-                                dedup.latest_created_at,
-                                dedup.doc_id
-                                || ' | ' || dedup.source_filename
-                                || ' | v' || dedup.doc_version_label
-                                || CASE
-                                    WHEN dedup.chunk_id <> '' THEN
-                                        ' | chunk=' || left(dedup.chunk_id, 64)
-                                    ELSE ''
-                                END
-                                || CASE
-                                    WHEN dedup.section_heading <> '' THEN
-                                        ' | ' || left(dedup.section_heading, 120)
-                                    ELSE ''
-                                END
-                                || CASE
-                                    WHEN dedup.sha_prefix <> '' THEN
-                                        ' | sha256=' || dedup.sha_prefix
-                                    ELSE ''
-                                END
-                                || CASE
-                                    WHEN dedup.visible_sha_prefix <> '' THEN
-                                        ' | visible_sha256=' || dedup.visible_sha_prefix
-                                    ELSE ''
-                                END
-                                || CASE
-                                    WHEN dedup.hit_truncated THEN ' | truncated=true'
-                                    ELSE ''
-                                END AS ref_line
-                            FROM (
-                                SELECT
-                                    COALESCE(NULLIF(btrim(elem->>'doc_id'), ''), 'unknown') AS doc_id,
-                                    COALESCE(NULLIF(btrim(elem->>'source_filename'), ''), 'unknown') AS source_filename,
-                                    COALESCE(NULLIF(btrim(elem->>'doc_version'), ''), '?') AS doc_version_label,
-                                    CASE
-                                        WHEN btrim(COALESCE(elem->>'doc_version', '')) ~ '^[0-9]{1,18}$'
-                                            THEN btrim(elem->>'doc_version')::BIGINT
-                                        ELSE 0::BIGINT
-                                    END AS doc_version_num,
-                                    COALESCE(btrim(elem->>'chunk_id'), '') AS chunk_id,
-                                    COALESCE(btrim(elem->>'section_heading'), '') AS section_heading,
-                                    left(COALESCE(btrim(elem->>'content_sha256'), ''), 12) AS sha_prefix,
-                                    left(COALESCE(btrim(elem->>'visible_evidence_sha256'), ''), 12) AS visible_sha_prefix,
-                                    CASE
-                                        WHEN lower(COALESCE(btrim(elem->>'truncated'), '')) = 'true' THEN TRUE
-                                        ELSE FALSE
-                                    END AS hit_truncated,
-                                    MAX(mc.turn_index) AS latest_turn,
-                                    MAX(mc.created_at) AS latest_created_at
-                                FROM triage_messages mc
-                                CROSS JOIN LATERAL jsonb_array_elements(
-                                    CASE
-                                        WHEN jsonb_typeof(mc.citations) = 'array' THEN mc.citations
-                                        WHEN jsonb_typeof(mc.citations) = 'object'
-                                             AND jsonb_typeof(mc.citations->'hits') = 'array' THEN mc.citations->'hits'
-                                        ELSE '[]'::jsonb
-                                    END
-                                ) AS elem
-                                WHERE mc.session_id = s.session_id
-                                  AND mc.citations IS NOT NULL
-                                  AND jsonb_typeof(elem) = 'object'
-                                GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
-                            ) dedup
-                            ORDER BY dedup.latest_turn DESC,
-                                     dedup.latest_created_at DESC,
-                                     dedup.doc_id ASC,
-                                     dedup.doc_version_num DESC,
-                                     dedup.doc_version_label ASC,
-                                     dedup.source_filename ASC,
-                                     dedup.section_heading ASC,
-                                     dedup.sha_prefix ASC
-                            LIMIT 8
-                        ) cited
-                    ), '') || CASE
+                    ), '') AS messages_text,
+                    CASE
                         WHEN s.session_digest IS NOT NULL AND length(s.session_digest::text) > 2 THEN
-                            E'\\n[SESSION_DIGEST]\\n' || left(s.session_digest::text, 400)
-                        ELSE ''
-                    END AS transcript_excerpt,
+                            left(s.session_digest::text, 400)
+                        ELSE NULL
+                    END AS session_digest_text,
                     COALESCE((
-                        SELECT mc.citations
-                        FROM triage_messages mc
-                        WHERE mc.session_id = s.session_id
-                          AND mc.citations IS NOT NULL
-                        ORDER BY mc.turn_index DESC, mc.created_at DESC
-                        LIMIT 1
-                    ), '[]'::jsonb) AS latest_citations
+                        SELECT jsonb_agg(top.elem ORDER BY top.latest_turn DESC,
+                                                      top.latest_created DESC,
+                                                      top.doc_id ASC,
+                                                      top.doc_version_num DESC,
+                                                      top.doc_version_label ASC,
+                                                      top.source_filename ASC,
+                                                      top.section_heading ASC,
+                                                      top.sha_prefix ASC,
+                                                      top.chunk_id ASC,
+                                                      top.visible_sha_prefix ASC,
+                                                      top.hit_truncated ASC)
+                        FROM (
+                            SELECT ranked.elem,
+                                   ranked.latest_turn,
+                                   ranked.latest_created,
+                                   ranked.doc_id,
+                                   ranked.doc_version_num,
+                                   ranked.doc_version_label,
+                                   ranked.source_filename,
+                                   ranked.section_heading,
+                                   ranked.sha_prefix,
+                                   ranked.chunk_id,
+                                   ranked.visible_sha_prefix,
+                                   ranked.hit_truncated
+                            FROM (
+                                SELECT DISTINCT ON (
+                                    b.doc_id,
+                                    b.source_filename,
+                                    b.doc_version_label,
+                                    b.doc_version_num,
+                                    b.chunk_id,
+                                    b.section_heading,
+                                    b.sha_prefix,
+                                    b.visible_sha_prefix,
+                                    b.hit_truncated
+                                )
+                                       b.elem,
+                                       b.doc_id,
+                                       b.source_filename,
+                                       b.doc_version_label,
+                                       b.doc_version_num,
+                                       b.section_heading,
+                                       b.sha_prefix,
+                                       b.chunk_id,
+                                       b.visible_sha_prefix,
+                                       b.hit_truncated,
+                                       b.latest_turn,
+                                       b.latest_created
+                                FROM (
+                                    SELECT
+                                        COALESCE(NULLIF(btrim(elem->>'doc_id'), ''), 'unknown') AS doc_id,
+                                        COALESCE(NULLIF(btrim(elem->>'source_filename'), ''), 'unknown') AS source_filename,
+                                        COALESCE(NULLIF(btrim(elem->>'doc_version'), ''), '?') AS doc_version_label,
+                                        CASE
+                                            WHEN btrim(COALESCE(elem->>'doc_version', '')) ~ '^[0-9]{1,18}$'
+                                                THEN btrim(elem->>'doc_version')::BIGINT
+                                            ELSE 0::BIGINT
+                                        END AS doc_version_num,
+                                        COALESCE(btrim(elem->>'chunk_id'), '') AS chunk_id,
+                                        COALESCE(btrim(elem->>'section_heading'), '') AS section_heading,
+                                        left(COALESCE(btrim(elem->>'content_sha256'), ''), 12) AS sha_prefix,
+                                        left(COALESCE(btrim(elem->>'visible_evidence_sha256'), ''), 12) AS visible_sha_prefix,
+                                        (lower(COALESCE(btrim(elem->>'truncated'), '')) = 'true') AS hit_truncated,
+                                        elem,
+                                        mc.turn_index AS latest_turn,
+                                        mc.created_at AS latest_created
+                                    FROM triage_messages mc
+                                    CROSS JOIN LATERAL jsonb_array_elements(
+                                        CASE
+                                            WHEN jsonb_typeof(mc.citations) = 'array' THEN mc.citations
+                                            WHEN jsonb_typeof(mc.citations) = 'object'
+                                                 AND jsonb_typeof(mc.citations->'hits') = 'array' THEN mc.citations->'hits'
+                                            ELSE '[]'::jsonb
+                                        END
+                                    ) AS elem
+                                    WHERE mc.session_id = s.session_id
+                                      AND mc.citations IS NOT NULL
+                                      AND jsonb_typeof(elem) = 'object'
+                                ) b
+                                ORDER BY b.doc_id,
+                                         b.source_filename,
+                                         b.doc_version_label,
+                                         b.doc_version_num,
+                                         b.chunk_id,
+                                         b.section_heading,
+                                         b.sha_prefix,
+                                         b.visible_sha_prefix,
+                                         b.hit_truncated,
+                                         b.latest_turn DESC,
+                                         b.latest_created DESC
+                            ) ranked
+                            ORDER BY ranked.latest_turn DESC,
+                                     ranked.latest_created DESC,
+                                     ranked.doc_id ASC,
+                                     ranked.doc_version_num DESC,
+                                     ranked.doc_version_label ASC,
+                                     ranked.source_filename ASC,
+                                     ranked.section_heading ASC,
+                                     ranked.sha_prefix ASC,
+                                     ranked.chunk_id ASC,
+                                     ranked.visible_sha_prefix ASC,
+                                     ranked.hit_truncated ASC
+                            LIMIT 8
+                        ) top
+                    ), '[]'::jsonb) AS cited_hits
              FROM triage_sessions s
              WHERE s.session_id = ANY($5::uuid[])
                OR ($5 IS NULL AND s.created_at >= $1
@@ -371,23 +641,28 @@ impl PostgresTraceSource {
             let message_count_i64: i64 = row
                 .try_get("message_count")
                 .map_err(|e| map_db_error("read message_count", e))?;
-            let excerpt: String = row
-                .try_get("transcript_excerpt")
-                .map_err(|e| map_db_error("read transcript_excerpt", e))?;
-            let latest_citations: serde_json::Value = row
-                .try_get("latest_citations")
+            let messages_text: String = row
+                .try_get("messages_text")
+                .map_err(|e| map_db_error("read messages_text", e))?;
+            let session_digest_text: Option<String> = row
+                .try_get("session_digest_text")
+                .map_err(|e| map_db_error("read session_digest_text", e))?;
+            let cited_hits: serde_json::Value = row
+                .try_get("cited_hits")
                 .unwrap_or_else(|_| serde_json::json!([]));
-            let scrubbed_excerpt = scrub_secrets(&excerpt);
-            // H7: Record JudgeEvidence metadata & hash at actual scrubbed excerpt read time.
-            let judge_evidence = build_judge_evidence_from_citations(
-                &latest_citations,
-                &scrubbed_excerpt,
-                MAX_HERMES_EXCERPT_CHARS,
+            let (excerpt, judge_evidence) = build_bounded_excerpt_and_judge_evidence(
+                &messages_text,
+                session_digest_text.as_deref(),
+                &cited_hits,
             );
             tracing::debug!(
                 session_id = %session_id,
                 judge_evidence_count = judge_evidence.len(),
                 truncated_count = judge_evidence.iter().filter(|r| r.truncated).count(),
+                excluded_count = judge_evidence
+                    .iter()
+                    .filter(|r| r.exclusion_reason.is_some())
+                    .count(),
                 "recorded hermes judge_evidence for sampled trace candidate"
             );
 
@@ -399,10 +674,29 @@ impl PostgresTraceSource {
                 had_refusal,
                 had_post_confirm_correction,
                 message_count: usize::try_from(message_count_i64.max(0)).unwrap_or(0),
-                transcript_excerpt: scrubbed_excerpt,
+                transcript_excerpt: excerpt,
+                judge_evidence,
                 created_at,
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_reference_leaves_full_message_budget() {
+        let messages = "x".repeat(MAX_HERMES_EXCERPT_CHARS);
+        let hits = serde_json::json!([{"doc_id": "d".repeat(MAX_CITED_SOP_CONTEXT_CHARS)}]);
+        let (excerpt, evidence) = build_bounded_excerpt_and_judge_evidence(&messages, None, &hits);
+        assert_eq!(excerpt, messages);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].exclusion_reason,
+            Some(EvidenceExclusionReason::BudgetExceeded)
+        );
     }
 }

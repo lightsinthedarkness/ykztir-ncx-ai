@@ -597,6 +597,8 @@ async fn stage_guidance_grounds_each_triage_stage_and_forbids_raw_xml_echo() {
                 section_heading: "Prosedur".to_string(),
                 content_sha256: "a".repeat(64),
                 asset_ids: Vec::new(),
+                visible_evidence_sha256: None,
+                truncated: None,
             });
         }
         engine.run_turn(&input).await.expect("turn");

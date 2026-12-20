@@ -255,4 +255,28 @@ describe("AutomationPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Jalankan Draft Laporan Periodik" }));
     expect((await screen.findByRole("alert")).textContent).toContain("DEPENDENCY_UNAVAILABLE");
   });
+
+  it("makes the scrollable table wrappers focusable, named regions", async () => {
+    render(<AutomationPage />);
+    await screen.findByText("1 SOP berumur >= 180 hari");
+
+    expect(screen.getAllByRole("region", { name: /Otomasi Pengetahuan Non-DB/ })).toHaveLength(1);
+    expect(
+      screen.getAllByRole("region", { name: /Episode Memori Bi-Temporal Terbaru/ }),
+    ).toHaveLength(1);
+
+    const automationRegion = screen.getByRole("region", {
+      name: "Tabel riwayat otomasi non-DB (dapat digulir)",
+    });
+    expect(automationRegion.tagName).toBe("DIV");
+    expect(automationRegion.tabIndex).toBe(0);
+    expect(automationRegion.querySelector("table")).not.toBeNull();
+
+    const episodeRegion = screen.getByRole("region", {
+      name: "Tabel episode provenance bi-temporal (dapat digulir)",
+    });
+    expect(episodeRegion.tagName).toBe("DIV");
+    expect(episodeRegion.tabIndex).toBe(0);
+    expect(episodeRegion.querySelector("table")).not.toBeNull();
+  });
 });

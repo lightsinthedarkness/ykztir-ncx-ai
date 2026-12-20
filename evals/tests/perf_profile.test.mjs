@@ -136,11 +136,11 @@ test("p2_13_perf_profile_mock_reports_cold_warm_c1_c2_c4_percentiles_and_429_cou
         (m) => m.cache_mode === cacheMode && m.concurrency === concurrency
       );
       assert.ok(cell, `missing cell ${cacheMode} C=${concurrency}`);
-      const totalOutcomes =
-        cell.outcomes.ok_200_complete +
-        cell.outcomes.rate_limited_429 +
-        cell.outcomes.timeout_504_or_turn_timeout +
-        cell.outcomes.sse_error_or_partial;
+      assert.deepEqual(Object.keys(cell.outcomes).sort(), [
+        "http_401", "ok_200_complete", "rate_limited_429", "refresh_failed",
+        "sse_error_or_partial", "timeout_504_or_turn_timeout"
+      ]);
+      const totalOutcomes = Object.values(cell.outcomes).reduce((a, b) => a + b, 0);
       assert.equal(
         cell.requests_attempted,
         totalOutcomes,

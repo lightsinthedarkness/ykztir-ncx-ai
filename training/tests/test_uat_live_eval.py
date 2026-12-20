@@ -7,6 +7,8 @@ import json
 import pathlib
 from typing import Any, Dict, List, Optional, Tuple
 
+import pytest
+
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parents[2] / "infra" / "scripts" / "uat-live-eval.py"
 
@@ -1036,3 +1038,115 @@ def test_run_eval_detects_partial_stream_and_db_sse_divergence():
         "turn2_db_sse_content_mismatch"
     )
     assert diverged_report["summary"]["failed"] == 1
+
+
+@pytest.mark.parametrize("expiry", [
+    {"expires_in": 1}, {"expires_at": 1700000000},
+    {"expires_at": 1700000000000}, {"expires_at": "2023-11-14T22:13:20Z"},
+])
+def test_proactive_refresh_preserves_omitted_refresh_token(expiry, monkeypatch):
+    monkeypatch.setattr(MOD.time, "time", lambda: 1700000000)
+    calls = []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append((url.split("/")[-1], headers.get("Authorization"), json.loads(body or "{}")))
+        if url.endswith("/login"):
+            data = dict(expiry, access_token="old", refresh_token="keep")
+            return MOD.HttpResponse(200, {}, json.dumps(data).encode())
+        if url.endswith("/refresh"):
+            return MOD.HttpResponse(200, {}, b'{"access_token":"new"}')
+        return MOD.HttpResponse(204, {}, b"")
+
+    client = MOD.TriageEvalClient("http://mock.local", request_fn=transport)
+    auth = client.login("admin", "dummy")
+    assert client.close_session(auth, "s") == 204
+    client.logout(auth)
+    assert calls[1:] == [
+        ("refresh", None, {"refresh_token": "keep"}),
+        ("close", "Bearer new", {}),
+        ("logout", "Bearer new", {"refresh_token": "keep"}),
+    ]
+
+
+@pytest.mark.parametrize("retry_status", [200, 401])
+def test_sse_retries_only_once_with_rotated_credentials(retry_status):
+    calls = []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append((method, url, headers, body))
+        if url.endswith("/login"):
+            return MOD.HttpResponse(200, {}, b'{"access_token":"a","refresh_token":"r"}')
+        if url.endswith("/refresh"):
+            return MOD.HttpResponse(200, {}, b'{"access_token":"b","refresh_token":"s"}')
+        return MOD.HttpResponse(401 if len(calls) == 2 else retry_status, {}, b"")
+
+    client = MOD.TriageEvalClient("http://mock.local", request_fn=transport)
+    auth = client.login("admin", "dummy")
+    assert client.send_sse_message(auth, "session", "hello")[0] == retry_status
+    _, first, refresh, retry = calls
+    assert refresh[:2] == ("POST", "http://mock.local/api/v1/auth/refresh")
+    assert json.loads(refresh[3]) == {"refresh_token": "r"}
+    assert retry[:2] == first[:2] and retry[3] == first[3]
+    assert first[2]["Authorization"] == "Bearer a"
+    assert retry[2]["Authorization"] == "Bearer b"
+    assert retry[2]["Accept"] == "text/event-stream"
+
+
+@pytest.mark.parametrize("status", [200, 400, 401, 500, None])
+def test_refresh_in_cli_is_bounded_and_secret_free(status, monkeypatch, tmp_path, capsys):
+    original, _ = _make_mock_transport()
+    refreshes = []
+    logouts = []
+
+    def transport(method, url, headers, body, timeout):
+        bearer = headers.get("Authorization")
+        if url.endswith("/audit/verify") and bearer == "Bearer tok-admin-secret":
+            return MOD.HttpResponse(401, {}, b"")
+        if url.endswith("/refresh"):
+            refreshes.append(json.loads(body))
+            if status is None:
+                raise OSError("ref-admin-secret tok-admin-secret")
+            return MOD.HttpResponse(status, {}, b'{"access_token":"rotated-access","refresh_token":"rotated-refresh"}')
+        if url.endswith("/logout"):
+            logouts.append((bearer, json.loads(body)))
+        return original(method, url, headers, body, timeout)
+
+    monkeypatch.setenv("UAT_ADMIN_USERNAME", "admin_uat")
+    monkeypatch.setenv("UAT_ADMIN_PASSWORD", "dummy")
+    monkeypatch.delenv("UAT_USER_USERNAME", raising=False)
+    monkeypatch.delenv("UAT_USER_PASSWORD", raising=False)
+    monkeypatch.setattr(MOD, "default_http_request", transport)
+    out = tmp_path / "report.json"
+    rc = MOD.main(["--base-url", "http://mock.local", "--output", str(out)])
+    captured = capsys.readouterr()
+    raw = out.read_text(encoding="utf-8")
+    for secret in ("ref-admin-secret", "tok-admin-secret", "rotated-access", "rotated-refresh"):
+        assert secret not in raw + captured.out + captured.err
+    assert refreshes == [{"refresh_token": "ref-admin-secret"}]
+    audit = next(c for c in json.loads(raw)["checks"] if c["name"] == "audit_verify")
+    if status == 200:
+        assert rc == 0 and audit["status"] == "pass"
+        assert logouts == [("Bearer rotated-access", {"refresh_token": "rotated-refresh"})]
+    else:
+        assert rc == 1 and audit["status"] == "fail"
+        assert audit["details"]["http_status"] == 401
+
+
+def test_logout_rebuilds_body_after_401_and_swallows_retry_error():
+    calls = []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append((url.split("/")[-1], headers.get("Authorization"), json.loads(body)))
+        if url.endswith("/refresh"):
+            return MOD.HttpResponse(200, {}, b'{"access_token":"next","refresh_token":"rotated"}')
+        if len(calls) == 1:
+            return MOD.HttpResponse(401, {}, b"")
+        raise OSError("offline")
+
+    client = MOD.TriageEvalClient("http://mock.local", request_fn=transport)
+    client.logout(MOD.AuthState("old", "original", None))
+    assert calls == [
+        ("logout", "Bearer old", {"refresh_token": "original"}),
+        ("refresh", None, {"refresh_token": "original"}),
+        ("logout", "Bearer next", {"refresh_token": "rotated"}),
+    ]

@@ -254,7 +254,13 @@ export function AutomationPage() {
           </button>
         </div>
 
-        <div className={adminStyles.tableWrap}>
+        {/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- scrollable table wrapper must be keyboard-reachable (axe scrollable-region-focusable) */}
+        <div
+          className={adminStyles.tableWrap}
+          tabIndex={0}
+          role="region"
+          aria-label="Tabel riwayat otomasi non-DB (dapat digulir)"
+        >
           <table className={adminStyles.table}>
             <thead>
               <tr>
@@ -286,6 +292,7 @@ export function AutomationPage() {
             </tbody>
           </table>
         </div>
+        {/* eslint-enable jsx-a11y/no-noninteractive-tabindex */}
       </section>
 
       <section className={styles.section} aria-label="Antrean Persetujuan Otomasi">
@@ -428,7 +435,13 @@ export function AutomationPage() {
 
       <section className={styles.section} aria-label="Episode Memori Bi-Temporal Terbaru">
         <h2 className={styles.sectionTitle}>Episode Provenance Terbaru (F7)</h2>
-        <div className={adminStyles.tableWrap}>
+        {/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- scrollable table wrapper must be keyboard-reachable (axe scrollable-region-focusable) */}
+        <div
+          className={adminStyles.tableWrap}
+          tabIndex={0}
+          role="region"
+          aria-label="Tabel episode provenance bi-temporal (dapat digulir)"
+        >
           <table className={adminStyles.table}>
             <thead>
               <tr>
@@ -458,6 +471,7 @@ export function AutomationPage() {
             </tbody>
           </table>
         </div>
+        {/* eslint-enable jsx-a11y/no-noninteractive-tabindex */}
       </section>
     </div>
   );

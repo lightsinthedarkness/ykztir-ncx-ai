@@ -31,12 +31,15 @@
 //     "A": {
 //       "docId": "<real sop_documents.doc_id A>", // optional; also derived from live citations
 //       "docVersion": 3,                           // optional positive integer
-//       "queryText": "<synthetic probe question about SOP A>",  // required for --live
+//       "queryTexts": ["What triggers SOP A?", "Which steps apply to SOP A?"],
 //       "criticalFacts": ["ORA-00054", "S_INV_PROF"],           // required, non-empty
 //       "contaminationMarkers": ["SBL-EAI-04115", "<doc id B>"] // required, non-empty
 //     },
 //     "B": { "queryText": "...", "criticalFacts": ["..."], "contaminationMarkers": ["..."] }
 //   }
+//
+// Live topics require queryText or queryTexts. A supplied list takes precedence and cycles
+// per topic (A2 continues A1). query_variant_index is zero-based and only emitted for lists.
 //
 // `--mock` is an in-process deterministic fixture labelled `mode: "mock_harness_only"`: it proves
 // the harness, the SSE rejection rules and the metric math, NOT live model/hardware behaviour.
@@ -311,7 +314,7 @@ function validateStringList(value, label) {
 
 /**
  * Validates a topics config and returns `{ topics, segment }`. `criticalFacts` and
- * `contaminationMarkers` are mandatory for both topics; `queryText` is mandatory when
+ * `contaminationMarkers` are mandatory for both topics; `queryText` or `queryTexts` is mandatory when
  * `options.requireQuery` is set (live mode). Optional `docId`, `docVersion`, `segment` and
  * `sectionHeading` are carried through when supplied.
  */
@@ -355,8 +358,11 @@ export function validateTopicsConfig(raw, options = {}) {
       }
       normalized.docVersion = entry.docVersion;
     }
-    if (requireQuery && !normalized.queryText) {
-      throw new Error(`topics.${topic}.queryText is required for live mode`);
+    if (entry.queryTexts !== undefined) {
+      normalized.queryTexts = validateStringList(entry.queryTexts, `topics.${topic}.queryTexts`);
+    }
+    if (requireQuery && !normalized.queryText && !normalized.queryTexts) {
+      throw new Error(`topics.${topic}.queryText is required for live mode unless queryTexts is provided`);
     }
     topics[topic] = normalized;
   }
@@ -483,6 +489,7 @@ export function evaluateTranscript(turns, auditSummary, options = {}) {
       turn,
       phase,
       topic,
+      ...(entry.query_variant_index !== undefined && { query_variant_index: entry.query_variant_index }),
       accepted: classified.accepted,
       reasons: classified.reasons,
       ...(options.mode === "live" && classified.errorCode ? { error_code: classified.errorCode } : {}),
@@ -496,8 +503,11 @@ export function evaluateTranscript(turns, auditSummary, options = {}) {
   const retentionRate = factChecks === 0 ? 0 : Number((factRetained / factChecks).toFixed(4));
   const compactionEvents = auditSummary?.compaction_events_observed ?? null;
   const firstBrokenSeq = auditSummary?.first_broken_seq ?? null;
-  const auditVerified = auditSummary?.verified === true && typeof compactionEvents === "number";
-  const chainVerified = auditSummary?.verified === true;
+  // Older fixture summaries used one verified flag for both reads.
+  const auditVerified = (auditSummary?.count_verified ?? auditSummary?.verified) === true &&
+    typeof compactionEvents === "number";
+  const chainVerified = firstBrokenSeq !== null ? false :
+    auditSummary?.chain_verified ?? (auditSummary?.verified === true ? true : null);
 
   const maxDigestChars = auditSummary?.digest_max_chars ?? null;
   const digestBounded =
@@ -543,11 +553,11 @@ export function evaluateTranscript(turns, auditSummary, options = {}) {
     {
       id: PROBE_GATE_IDS[5],
       label: "audit_chain_intact == true (first_broken_seq === null)",
-      passed: chainVerified ? firstBrokenSeq === null : null,
+      passed: chainVerified,
       observed: {
         first_broken_seq: firstBrokenSeq,
-        source: auditSummary?.source ?? "unavailable",
-        verified: chainVerified
+        source: auditSummary?.chain_source ?? auditSummary?.source ?? "unavailable",
+        verified: chainVerified === true
       }
     }
   ];
@@ -573,7 +583,7 @@ export function evaluateTranscript(turns, auditSummary, options = {}) {
       critical_fact_retained: factRetained,
       cross_topic_citation_contamination: contamination,
       active_sop_frame_intact: framesIntact,
-      audit_chain_intact: chainVerified && firstBrokenSeq === null,
+      audit_chain_intact: chainVerified === true,
       first_broken_seq: firstBrokenSeq,
       digest_bounded: digestBounded,
       citations_intact: citationsIntact,
@@ -643,17 +653,6 @@ function probePublicConfig() {
 // ---------------------------------------------------------------------------------------------
 // Live mode (UAT server). Kept dependency-free (global fetch) and zero-PII in the report.
 // ---------------------------------------------------------------------------------------------
-
-function liveQuery(turn, topic, topics) {
-  const spec = topics[topic];
-  if (isNonEmptyString(spec?.queryText)) return spec.queryText;
-  // Fallback only reachable from a non-live (or unconfigured) evaluation path; live mode always
-  // validates a non-empty `queryText` per topic before any turn is sent.
-  const facts = spec.criticalFacts.filter((fact) => !/^v\d+$/.test(fact)).join(" dan ");
-  const docLabel = spec.docId ? ` pada dokumen ${spec.docId}` : "";
-  const versionLabel = spec.docVersion ? ` versi ${spec.docVersion}` : "";
-  return `Sintetis probe turn ${turn}: error ${facts}${docLabel}${versionLabel}, langkah SOP apa?`;
-}
 
 async function request(url, { method = "GET", body, sse = false } = {}, auth) {
   const headers = {};
@@ -752,7 +751,7 @@ async function logout(baseUrl, auth) {
 
 async function auditVerify(baseUrl, auth) {
   const result = await authenticatedRequest(baseUrl, auth, "/admin/audit/verify").catch(() => null);
-  if (!result || result.refreshFailed || result.status === 401) return { ok: false };
+  if (!result || result.refreshFailed || result.status === 401) return { ok: null };
   const data = result.status === 200
     ? result.json
     : result.json?.details ?? result.json?.error?.details;
@@ -816,7 +815,8 @@ async function runLiveProbe(options = {}) {
   const turns = [];
   let auditSummary = {
     source: "unavailable_live",
-    verified: false,
+    chain_verified: null,
+    count_verified: false,
     compaction_events_observed: null,
     first_broken_seq: null,
     digest_max_chars: null
@@ -836,48 +836,45 @@ async function runLiveProbe(options = {}) {
     }
     sessionId = created.json.session_id;
 
+    const topicTurns = { A: 0, B: 0 };
     for (let turn = 1; turn <= PROBE_CONFIG.totalTurns; turn += 1) {
       const phase = phaseForTurn(turn);
       const topic = topicForTurn(turn);
+      const { queryText, queryTexts } = topics[topic];
+      const record = { turn, phase, topic };
+      if (queryTexts) record.query_variant_index = topicTurns[topic]++ % queryTexts.length;
       const response = await authenticatedRequest(baseUrl, userAuth, `/sessions/${sessionId}/messages`, {
         method: "POST",
-        body: { content: liveQuery(turn, topic, topics) },
+        body: { content: queryTexts?.[record.query_variant_index] ?? queryText },
         sse: true
       });
       if (response.status === 401 || response.refreshFailed) {
         turns.push({
-          turn, phase, topic, wire: "",
+          ...record, wire: "",
           httpStatus: response.status,
           refreshFailed: response.refreshFailed
         });
       } else {
         const wire = response.status === 200 ? response.text : sseWire([["error", { code: "internal" }]]);
-        turns.push({ turn, phase, topic, wire });
+        turns.push({ ...record, wire });
       }
     }
 
     if (adminAuth) {
       const auditAfter = await auditVerify(baseUrl, adminAuth);
       const brokenSeq = auditBefore.first_broken_seq ?? auditAfter.first_broken_seq;
-      if (auditBefore.ok && auditAfter.ok) {
-        const counted = await countCompactionEvents(baseUrl, adminAuth, auditBefore.checked + 1, auditAfter.checked);
-        auditSummary = {
-          source: counted.ok ? "live_admin_audit" : "live_admin_audit_unverified",
-          verified: counted.ok,
-          compaction_events_observed: counted.ok ? counted.count : null,
-          first_broken_seq: auditAfter.first_broken_seq ?? null,
-          digest_max_chars: null
-        };
-      } else if (Number.isInteger(brokenSeq)) {
-        // Explicitly broken hash chain: the chain gate must fail (not stay unverified).
-        auditSummary = {
-          source: "live_admin_audit",
-          verified: true,
-          compaction_events_observed: null,
-          first_broken_seq: brokenSeq,
-          digest_max_chars: null
-        };
-      }
+      const counted = auditBefore.ok && auditAfter.ok
+        ? await countCompactionEvents(baseUrl, adminAuth, auditBefore.checked + 1, auditAfter.checked)
+        : { ok: false, count: null };
+      auditSummary = {
+        source: counted.ok ? "live_admin_audit" : "live_admin_audit_unverified",
+        chain_source: auditAfter.ok === null && brokenSeq == null ? "live_admin_audit_unverified" : "live_admin_audit",
+        chain_verified: Number.isInteger(brokenSeq) ? false : auditAfter.ok,
+        count_verified: counted.ok,
+        compaction_events_observed: counted.count,
+        first_broken_seq: brokenSeq ?? null,
+        digest_max_chars: null
+      };
     }
   } finally {
     // Non-destructive convention: always close the probe session and drop both tokens.

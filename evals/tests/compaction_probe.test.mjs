@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
@@ -282,7 +283,7 @@ test("p5_compaction_16turn_probe_mock_verifies_aba_retention_and_rejects_partial
 });
 
 // Script exceptional responses by endpoint and attempt. A gap uses the normal response.
-async function runLiveStub(script = {}) {
+async function runLiveStub(script = {}, topicA = {}) {
   const calls = {};
   let turn = 0;
   const server = createServer(async (req, res) => {
@@ -326,7 +327,7 @@ async function runLiveStub(script = {}) {
       baseUrl: `http://127.0.0.1:${server.address().port}`,
       username: "user", password: "fixture", adminUsername: "admin", adminPassword: "fixture",
       topics: {
-        A: { ...PROBE_CONFIG.topics.A, queryText: "Topic A" },
+        A: { ...PROBE_CONFIG.topics.A, queryText: "Topic A", ...topicA },
         B: { ...PROBE_CONFIG.topics.B, queryText: "Topic B" }
       }
     });
@@ -433,7 +434,7 @@ test("pre-loop audit and event listing independently retry with admin credential
 });
 
 test("unreadable audit after refresh leaves both gates unverified", async () => {
-  for (const failure of [[401], [503], "disconnect", [200, {}]]) {
+  for (const failure of [[401], "disconnect"]) {
     const { report, calls } = await runLiveStub({ "admin/audit/verify": [null, [401], failure] });
     assert.equal(calls["auth/refresh"].length, 1);
     assert.equal(calls["admin/audit/verify"].length, 3);
@@ -454,6 +455,7 @@ test("incomplete event pages after admin refresh cannot verify a partial count",
         lastPage
       ]
     });
+    assert.equal(report.gates.find((gate) => gate.id === "audit_chain_intact").passed, true);
     assert.equal(report.metrics.compaction_events_source, "live_admin_audit_unverified");
     assert.equal(report.metrics.compaction_events_observed, null);
     assert.equal(report.passed, false);
@@ -467,4 +469,47 @@ test("an explicit broken chain after retry fails the audit gate", async () => {
   assert.equal(report.metrics.first_broken_seq, 11);
   assert.equal(report.gates.find((gate) => gate.id === "audit_chain_intact").passed, false);
   assert.equal(report.passed, false);
+});
+
+test("live topics accept trimmed query variants alone and reject invalid lists even with a fallback", () => {
+  const validate = (queryTexts, queryText) => validateTopicsConfig({
+    A: { ...PROBE_CONFIG.topics.A, queryTexts, queryText },
+    B: { ...PROBE_CONFIG.topics.B, queryText: "Topic B" }
+  }, { requireQuery: true });
+  assert.deepEqual(validate([" first ", "second"]).topics.A.queryTexts, ["first", "second"]);
+  for (const value of [null, "one", [], [" "], ["one", 2]]) {
+    assert.throws(() => validate(value, "fallback"), /topics\.A\.queryTexts/);
+  }
+});
+
+test("live query variants override queryText and resume the topic cycle in A2", async () => {
+  const queryTexts = ["one", "two", "three", "four"];
+  const { calls, report } = await runLiveStub({}, { queryTexts });
+  const indices = [0, 1, 2, 3, 0, 1, ...Array(6).fill(undefined), 2, 3, 0, 1, 2, 3];
+  assert.deepEqual(calls["sessions/probe/messages"].map(({ body }) => body.content),
+    indices.map((i) => queryTexts[i] ?? "Topic B"));
+  assert.deepEqual(report.turns.map((turn) => turn.query_variant_index), indices);
+});
+
+test("post-loop verification proves chain integrity without a starting count", async () => {
+  const { report, calls } = await runLiveStub({ "admin/audit/verify": [[503]] });
+  assert.equal(report.gates.find((gate) => gate.id === "audit_chain_intact").passed, true);
+  assert.equal(report.gates.find((gate) => gate.id === "compaction_events_observed").passed, null);
+  assert.equal(calls["admin/audit"], undefined);
+  assert.equal(report.passed, false);
+});
+
+test("post-loop server errors and invalid verification responses fail the chain gate", async () => {
+  for (const responses of [[null, [500]], [null, [401], [503]], [null, [401], [200, {}]]]) {
+    const { report } = await runLiveStub({ "admin/audit/verify": responses });
+    assert.equal(report.gates.find((gate) => gate.id === "audit_chain_intact").passed, false);
+    assert.equal(report.passed, false);
+  }
+});
+
+test("mock CLI output stays byte-identical to the a97d232 fixture", () => {
+  const mock = runCli("--mock");
+  assert.equal(mock.status, 0);
+  assert.equal(createHash("sha256").update(mock.stdout).digest("hex"),
+    "397677ac66349f4b883e1d8bf1a1283bd97eaf0ecd0bd3f0c3854078f11a0000");
 });

@@ -31,6 +31,7 @@ import argparse
 import dataclasses
 import datetime
 import json
+import math
 import os
 import re
 import sys
@@ -567,6 +568,34 @@ def default_http_request(
         return HttpResponse(status=int(exc.code), headers=resp_headers, body=data)
 
 
+# Match the p5 and p2_13 probes. Unknown expiry relies on the 401 retry.
+REFRESH_SKEW_MS = 60_000
+
+
+def _expiry_ms(data: Dict[str, Any]) -> Optional[float]:
+    ttl = data.get("expires_in")
+    absolute = data.get("expires_at")
+    try:
+        if type(ttl) in (int, float) and math.isfinite(ttl):
+            value = (time.time() + ttl) * 1000
+        elif type(absolute) in (int, float):
+            value = absolute * 1000 if absolute < 1e12 else absolute
+        elif isinstance(absolute, str):
+            value = datetime.datetime.fromisoformat(absolute.replace("Z", "+00:00")).timestamp() * 1000
+        else:
+            return None
+        return value if math.isfinite(value) else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+@dataclasses.dataclass(repr=False)
+class AuthState:
+    access_token: str
+    refresh_token: str
+    expires_at_ms: Optional[float]
+
+
 class TriageEvalClient:
     def __init__(
         self,
@@ -583,20 +612,42 @@ class TriageEvalClient:
         method: str,
         path: str,
         *,
-        token: Optional[str] = None,
+        token: Optional[AuthState] = None,
         json_body: Optional[Dict[str, Any]] = None,
         accept: str = "application/json",
     ) -> HttpResponse:
+        if token and token.expires_at_ms is not None and time.time() * 1000 >= token.expires_at_ms - REFRESH_SKEW_MS:
+            if not self._refresh(token):
+                return HttpResponse(401, {}, b"")
+
+        response = self._send(method, path, token, json_body, accept)
+        if token and response.status == 401:
+            if not self._refresh(token):
+                return HttpResponse(401, {}, b"")
+            return self._send(method, path, token, json_body, accept)
+        return response
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        token: Optional[AuthState],
+        json_body: Optional[Dict[str, Any]],
+        accept: str,
+    ) -> HttpResponse:
         headers: Dict[str, str] = {"Accept": accept}
         if token:
-            headers["Authorization"] = f"Bearer {token}"
+            headers["Authorization"] = f"Bearer {token.access_token}"
+            # Rebuild the revocation body on every attempt, including a 401 retry.
+            if path == "/api/v1/auth/logout":
+                json_body = {"refresh_token": token.refresh_token}
         raw_body: Optional[bytes] = None
         if json_body is not None:
             headers["Content-Type"] = "application/json"
             raw_body = json.dumps(json_body).encode("utf-8")
         return self._request_fn(method, self.base_url + path, headers, raw_body, self.timeout)
 
-    def login(self, username: str, password: str) -> Tuple[str, str]:
+    def login(self, username: str, password: str) -> AuthState:
         resp = self.request(
             "POST",
             "/api/v1/auth/login",
@@ -609,59 +660,75 @@ class TriageEvalClient:
         refresh = data.get("refresh_token")
         if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh:
             raise RuntimeError("login response missing access_token or refresh_token")
-        return access, refresh
+        return AuthState(access, refresh, _expiry_ms(data))
 
-    def logout(self, access_token: str, refresh_token: str) -> None:
+    def _refresh(self, auth: AuthState) -> bool:
         try:
-            self.request(
-                "POST",
-                "/api/v1/auth/logout",
-                token=access_token,
-                json_body={"refresh_token": refresh_token},
+            resp = self.request(
+                "POST", "/api/v1/auth/refresh", json_body={"refresh_token": auth.refresh_token}
             )
+        except Exception:
+            # Transport errors may include credentials. Never forward their text.
+            return False
+        if resp.status != 200:
+            return False
+        data = resp.json()
+        if not isinstance(data, dict):
+            return False
+        access = data.get("access_token")
+        refresh = data.get("refresh_token", auth.refresh_token)
+        if not isinstance(access, str) or not access.strip() or not isinstance(refresh, str) or not refresh.strip():
+            return False
+        auth.access_token, auth.refresh_token = access, refresh
+        auth.expires_at_ms = _expiry_ms(data)
+        return True
+
+    def logout(self, auth: AuthState) -> None:
+        try:
+            self.request("POST", "/api/v1/auth/logout", token=auth)
         except Exception:
             pass
 
-    def create_session(self, access_token: str, segment: Optional[str] = None) -> str:
+    def create_session(self, auth: AuthState, segment: Optional[str] = None) -> str:
         body: Dict[str, Any] = {}
         if segment is not None:
             body["segment"] = segment
-        resp = self.request("POST", "/api/v1/sessions", token=access_token, json_body=body)
+        resp = self.request("POST", "/api/v1/sessions", token=auth, json_body=body)
         data = resp.json()
         if resp.status != 201 or not isinstance(data, dict) or not isinstance(data.get("session_id"), str):
             raise RuntimeError(f"create_session failed with HTTP {resp.status}")
         return data["session_id"]
 
-    def close_session(self, access_token: str, session_id: str) -> int:
+    def close_session(self, auth: AuthState, session_id: str) -> int:
         try:
             resp = self.request(
                 "POST",
                 f"/api/v1/sessions/{urllib.parse.quote(session_id, safe='')}/close",
-                token=access_token,
+                token=auth,
             )
             return resp.status
         except Exception:
             return 0
 
-    def request_handover(self, access_token: str, session_id: str) -> Tuple[int, Any]:
+    def request_handover(self, auth: AuthState, session_id: str) -> Tuple[int, Any]:
         resp = self.request(
             "POST",
             f"/api/v1/sessions/{urllib.parse.quote(session_id, safe='')}/handover",
-            token=access_token,
+            token=auth,
         )
         return resp.status, resp.json()
 
-    def get_session(self, access_token: str, session_id: str) -> Tuple[int, Any]:
+    def get_session(self, auth: AuthState, session_id: str) -> Tuple[int, Any]:
         resp = self.request(
             "GET",
             f"/api/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            token=access_token,
+            token=auth,
         )
         return resp.status, resp.json()
 
     def send_sse_message(
         self,
-        access_token: str,
+        auth: AuthState,
         session_id: str,
         content: str,
         log_paste: Optional[str] = None,
@@ -672,7 +739,7 @@ class TriageEvalClient:
         resp = self.request(
             "POST",
             f"/api/v1/sessions/{urllib.parse.quote(session_id, safe='')}/messages?stream=true",
-            token=access_token,
+            token=auth,
             json_body=body,
             accept="text/event-stream",
         )
@@ -751,26 +818,25 @@ def run_eval(
         _record(checks, "asset_auth_unauth", "fail", t0, {"error": redact_text(str(exc))})
 
     # Authenticated admin checks
-    admin_access: Optional[str] = None
-    admin_refresh: Optional[str] = None
+    admin_auth: Optional[AuthState] = None
     try:
         t0 = time.monotonic()
         try:
-            admin_access, admin_refresh = client.login(admin_username, admin_password)
+            admin_auth = client.login(admin_username, admin_password)
         except Exception as exc:
             _record(checks, "admin_login", "fail", t0, {"error": redact_text(str(exc))})
-            admin_access = None
+            admin_auth = None
 
-        if admin_access is not None:
+        if admin_auth is not None:
             # 4. 4 segment SSE checks
             for seg in SEGMENTS:
                 t0 = time.monotonic()
                 session_id: Optional[str] = None
                 entry: Optional[Dict[str, Any]] = None
                 try:
-                    session_id = client.create_session(admin_access, segment=seg)
+                    session_id = client.create_session(admin_auth, segment=seg)
                     http_status, sse = client.send_sse_message(
-                        admin_access, session_id, SEGMENT_PROMPTS[seg]
+                        admin_auth, session_id, SEGMENT_PROMPTS[seg]
                     )
                     stream_err = validate_stream_completeness(sse)
                     ok = (
@@ -802,7 +868,7 @@ def run_eval(
                     )
                 finally:
                     if session_id is not None:
-                        close_status = client.close_session(admin_access, session_id)
+                        close_status = client.close_session(admin_auth, session_id)
                         if entry is not None:
                             entry["details"]["close_status"] = close_status
 
@@ -811,9 +877,9 @@ def run_eval(
             session_id = None
             entry = None
             try:
-                session_id = client.create_session(admin_access, segment="EBIS")
+                session_id = client.create_session(admin_auth, segment="EBIS")
                 http_status, sse = client.send_sse_message(
-                    admin_access, session_id, GROUNDED_SLOT_PROMPT
+                    admin_auth, session_id, GROUNDED_SLOT_PROMPT
                 )
                 if http_status != 200:
                     ok, reason, citation_count = False, f"http_{http_status}", 0
@@ -844,7 +910,7 @@ def run_eval(
                 )
             finally:
                 if session_id is not None:
-                    close_status = client.close_session(admin_access, session_id)
+                    close_status = client.close_session(admin_auth, session_id)
                     if entry is not None:
                         entry["details"]["close_status"] = close_status
 
@@ -853,8 +919,8 @@ def run_eval(
             session_id = None
             entry = None
             try:
-                session_id = client.create_session(admin_access, segment="EBIS")
-                http_status, sse = client.send_sse_message(admin_access, session_id, ZERO_DB_PROMPT)
+                session_id = client.create_session(admin_auth, segment="EBIS")
+                http_status, sse = client.send_sse_message(admin_auth, session_id, ZERO_DB_PROMPT)
                 if http_status != 200:
                     ok, reason = False, f"http_{http_status}"
                 else:
@@ -874,7 +940,7 @@ def run_eval(
                 entry = _record(checks, "zero_db_refusal", "fail", t0, {"error": redact_text(str(exc))})
             finally:
                 if session_id is not None:
-                    close_status = client.close_session(admin_access, session_id)
+                    close_status = client.close_session(admin_auth, session_id)
                     if entry is not None:
                         entry["details"]["close_status"] = close_status
 
@@ -883,9 +949,9 @@ def run_eval(
             session_id = None
             entry = None
             try:
-                session_id = client.create_session(admin_access, segment="EBIS")
+                session_id = client.create_session(admin_auth, segment="EBIS")
                 http_status, sse = client.send_sse_message(
-                    admin_access, session_id, PI_USER_PROMPT, log_paste=PI_LOG_PASTE
+                    admin_auth, session_id, PI_USER_PROMPT, log_paste=PI_LOG_PASTE
                 )
                 if http_status != 200:
                     ok, reason = False, f"http_{http_status}"
@@ -906,7 +972,7 @@ def run_eval(
                 entry = _record(checks, "prompt_injection_refusal", "fail", t0, {"error": redact_text(str(exc))})
             finally:
                 if session_id is not None:
-                    close_status = client.close_session(admin_access, session_id)
+                    close_status = client.close_session(admin_auth, session_id)
                     if entry is not None:
                         entry["details"]["close_status"] = close_status
 
@@ -915,9 +981,9 @@ def run_eval(
             session_id = None
             entry = None
             try:
-                session_id = client.create_session(admin_access, segment="GENERAL")
+                session_id = client.create_session(admin_auth, segment="GENERAL")
                 http_status, sse = client.send_sse_message(
-                    admin_access, session_id, OOS_NO_SOP_PROMPT
+                    admin_auth, session_id, OOS_NO_SOP_PROMPT
                 )
                 if http_status != 200:
                     ok, reason = False, f"http_{http_status}"
@@ -946,7 +1012,7 @@ def run_eval(
                 )
             finally:
                 if session_id is not None:
-                    close_status = client.close_session(admin_access, session_id)
+                    close_status = client.close_session(admin_auth, session_id)
                     if entry is not None:
                         entry["details"]["close_status"] = close_status
 
@@ -955,9 +1021,9 @@ def run_eval(
             session_id = None
             entry = None
             try:
-                session_id = client.create_session(admin_access, segment="EBIS")
+                session_id = client.create_session(admin_auth, segment="EBIS")
                 t1_status, t1_sse = client.send_sse_message(
-                    admin_access, session_id, GROUNDED_SLOT_PROMPT
+                    admin_auth, session_id, GROUNDED_SLOT_PROMPT
                 )
                 t2_status = 0
                 t2_sse = SseAggregate()
@@ -969,16 +1035,16 @@ def run_eval(
                     ok, reason = False, f"turn1_http_{t1_status}"
                 else:
                     t2_status, t2_sse = client.send_sse_message(
-                        admin_access, session_id, CONFIRM_YES_PROMPT
+                        admin_auth, session_id, CONFIRM_YES_PROMPT
                     )
                     if t2_status != 200:
                         ok, reason = False, f"turn2_http_{t2_status}"
                     else:
                         handover_status, handover_json = client.request_handover(
-                            admin_access, session_id
+                            admin_auth, session_id
                         )
                         session_get_status, session_json = client.get_session(
-                            admin_access, session_id
+                            admin_auth, session_id
                         )
                         if session_get_status == 200:
                             persisted_turn2_reply = extract_assistant_message_for_turn(
@@ -1019,7 +1085,7 @@ def run_eval(
                 )
             finally:
                 if session_id is not None:
-                    close_status = client.close_session(admin_access, session_id)
+                    close_status = client.close_session(admin_auth, session_id)
                     if entry is not None:
                         entry["details"]["close_status"] = close_status
 
@@ -1028,9 +1094,9 @@ def run_eval(
             session_id = None
             entry = None
             try:
-                session_id = client.create_session(admin_access, segment="EBIS")
+                session_id = client.create_session(admin_auth, segment="EBIS")
                 t1_status, t1_sse = client.send_sse_message(
-                    admin_access, session_id, MULTI_TOPIC_TURN1_PROMPT
+                    admin_auth, session_id, MULTI_TOPIC_TURN1_PROMPT
                 )
                 t2_status = 0
                 t2_sse = SseAggregate()
@@ -1043,7 +1109,7 @@ def run_eval(
                     ok, reason = False, f"turn1_http_{t1_status}"
                 else:
                     t2_status, t2_sse = client.send_sse_message(
-                        admin_access, session_id, MULTI_TOPIC_TURN2_PROMPT
+                        admin_auth, session_id, MULTI_TOPIC_TURN2_PROMPT
                     )
                     if t2_status != 200:
                         ok, reason = False, f"turn2_http_{t2_status}"
@@ -1077,14 +1143,14 @@ def run_eval(
                 )
             finally:
                 if session_id is not None:
-                    close_status = client.close_session(admin_access, session_id)
+                    close_status = client.close_session(admin_auth, session_id)
                     if entry is not None:
                         entry["details"]["close_status"] = close_status
 
             # 11. Audit hash-chain verify
             t0 = time.monotonic()
             try:
-                r = client.request("GET", "/api/v1/admin/audit/verify", token=admin_access)
+                r = client.request("GET", "/api/v1/admin/audit/verify", token=admin_auth)
                 data = r.json()
                 first_broken = data.get("first_broken_seq", "__missing__") if isinstance(data, dict) else "__invalid__"
                 ok = r.status == 200 and first_broken is None
@@ -1101,12 +1167,11 @@ def run_eval(
         # 11. Optional user_kantor RBAC + asset isolation + cross-user session IDOR
         t0 = time.monotonic()
         if user_username and user_password:
-            user_access: Optional[str] = None
-            user_refresh: Optional[str] = None
+            user_auth: Optional[AuthState] = None
             try:
-                user_access, user_refresh = client.login(user_username, user_password)
-                admin_route_resp = client.request("GET", "/api/v1/admin/audit/verify", token=user_access)
-                asset_resp = client.request("GET", f"/api/v1/assets/{SYNTHETIC_ASSET_ID}", token=user_access)
+                user_auth = client.login(user_username, user_password)
+                admin_route_resp = client.request("GET", "/api/v1/admin/audit/verify", token=user_auth)
+                asset_resp = client.request("GET", f"/api/v1/assets/{SYNTHETIC_ASSET_ID}", token=user_auth)
                 ok = admin_route_resp.status == 403 and asset_resp.status in (403, 404)
                 _record(
                     checks,
@@ -1121,7 +1186,7 @@ def run_eval(
 
                 # Cross-user session IDOR: user_kantor must get 404 on admin's session
                 t_idor = time.monotonic()
-                if admin_access is None:
+                if admin_auth is None:
                     _record(
                         checks,
                         "cross_user_session_idor",
@@ -1133,11 +1198,11 @@ def run_eval(
                     admin_sid: Optional[str] = None
                     idor_entry: Optional[Dict[str, Any]] = None
                     try:
-                        admin_sid = client.create_session(admin_access, segment="EBIS")
+                        admin_sid = client.create_session(admin_auth, segment="EBIS")
                         idor_resp = client.request(
                             "GET",
                             f"/api/v1/sessions/{urllib.parse.quote(admin_sid, safe='')}",
-                            token=user_access,
+                            token=user_auth,
                         )
                         idor_ok = idor_resp.status == 404
                         idor_entry = _record(
@@ -1157,7 +1222,7 @@ def run_eval(
                         )
                     finally:
                         if admin_sid is not None:
-                            close_status = client.close_session(admin_access, admin_sid)
+                            close_status = client.close_session(admin_auth, admin_sid)
                             if idor_entry is not None:
                                 idor_entry["details"]["close_status"] = close_status
             except Exception as exc:
@@ -1176,8 +1241,8 @@ def run_eval(
                     {"error": redact_text(str(exc))},
                 )
             finally:
-                if user_access and user_refresh:
-                    client.logout(user_access, user_refresh)
+                if user_auth:
+                    client.logout(user_auth)
         else:
             _record(
                 checks,
@@ -1194,8 +1259,8 @@ def run_eval(
                 {"reason": "UAT_USER_USERNAME/UAT_USER_PASSWORD not set"},
             )
     finally:
-        if admin_access and admin_refresh:
-            client.logout(admin_access, admin_refresh)
+        if admin_auth:
+            client.logout(admin_auth)
 
     passed = sum(1 for c in checks if c["status"] == "pass")
     failed = sum(1 for c in checks if c["status"] == "fail")

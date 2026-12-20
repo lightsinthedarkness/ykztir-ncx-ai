@@ -232,15 +232,32 @@ export function buildMockTranscript(options = {}) {
   return turns;
 }
 
+// Only expose ErrorEvent codes from triage-engine/src/error.rs. Never echo arbitrary wire data.
+const SSE_ERROR_CODES = new Set(`
+  INVALID_ARGUMENT INVALID_CREDENTIALS UNAUTHORIZED INVALID_REFRESH_TOKEN REFRESH_REUSE_DETECTED
+  FORBIDDEN SESSION_NOT_FOUND DOCUMENT_NOT_FOUND ASSET_NOT_FOUND GAP_NOT_FOUND STAGE_CONFLICT
+  STALE_VERSION_REJECTED SCHEMA_MISMATCH REVIEW_CONFLICT SLOT_INCOMPLETE STAGE_STALLED
+  LOOP_BUDGET_EXHAUSTED NO_PROGRESS SESSION_TOKEN_BUDGET_EXHAUSTED ACCOUNT_LOCKED SESSION_LIMIT
+  RATE_LIMITED PAYLOAD_TOO_LARGE ASSET_STORAGE_UNSUPPORTED DEPENDENCY_UNAVAILABLE MODEL_UNAVAILABLE
+  PROVIDER_FALLBACK_EXHAUSTED TURN_TIMEOUT AUDIT_CHAIN_BROKEN TOOL_NOT_ALLOWED TOOL_VALIDATION_FAILED
+  CONFIG_INVALID SOUL_INTEGRITY_MISMATCH PROPOSAL_NOT_FOUND PROPOSAL_REVIEW_CONFLICT
+  PROPOSAL_BENCHMARK_REQUIRED PROPOSAL_TARGET_FORBIDDEN APPROVAL_NOT_FOUND JOB_NOT_FOUND
+  WORKFLOW_NOT_FOUND WORKFLOW_RUN_NOT_FOUND KANBAN_CARD_NOT_FOUND INTERNAL
+`.trim().split(/\s+/));
+
 /**
  * Classifies one SSE turn stream against the strict wire contract: `done.partial` must be
  * exactly `false`, no `error` event, no parse errors, and no `GROUNDING_UNVERIFIED` notice.
  */
-export function classifyProbeTurn(wire) {
+export function classifyProbeTurn(wire, { httpStatus, refreshFailed } = {}) {
   const parsed = parseSseStream(wire);
   const reasons = [];
+  if (httpStatus === 401) reasons.push("http_401");
+  if (refreshFailed) reasons.push("refresh_failed");
   if ((parsed.parseErrors?.length ?? 0) > 0) reasons.push("sse_parse_error");
   if (parsed.error !== null && parsed.error !== undefined) reasons.push("error_event");
+  const errorCode = SSE_ERROR_CODES.has(parsed.error?.code) ? parsed.error.code : null;
+  if (errorCode === "TURN_TIMEOUT") reasons.push("turn_timeout");
   if (!parsed.sawDone) reasons.push("missing_done");
   else if (parsed.done?.partial !== false) reasons.push("partial_done");
   if (parsed.groundingUnverified === true) reasons.push("grounding_unverified");
@@ -255,6 +272,7 @@ export function classifyProbeTurn(wire) {
   return {
     accepted: reasons.length === 0,
     reasons,
+    errorCode,
     hits,
     citationStatuses,
     reply,
@@ -428,7 +446,7 @@ export function evaluateTranscript(turns, auditSummary, options = {}) {
 
   for (const entry of turns) {
     const { turn, phase, topic, wire } = entry;
-    const classified = classifyProbeTurn(wire);
+    const classified = classifyProbeTurn(wire, entry);
     if (!classified.accepted) {
       partialOrErrorTurns += 1;
       failures.push({ code: "turn_rejected", turn, phase, reasons: classified.reasons });
@@ -467,6 +485,7 @@ export function evaluateTranscript(turns, auditSummary, options = {}) {
       topic,
       accepted: classified.accepted,
       reasons: classified.reasons,
+      ...(options.mode === "live" && classified.errorCode ? { error_code: classified.errorCode } : {}),
       citation_doc_ids: classified.hits.map((hit) => hit?.doc_id ?? "unknown"),
       reply_chars: classified.reply.length,
       audit_seq: classified.auditSeq
@@ -636,100 +655,138 @@ function liveQuery(turn, topic, topics) {
   return `Sintetis probe turn ${turn}: error ${facts}${docLabel}${versionLabel}, langkah SOP apa?`;
 }
 
-async function httpJson(url, options) {
-  const response = await fetch(url, options);
+async function request(url, { method = "GET", body, sse = false } = {}, auth) {
+  const headers = {};
+  if (auth) headers.Authorization = `Bearer ${auth.access_token}`;
+  // Logout must serialize the newly rotated refresh token on each attempt.
+  const payload = typeof body === "function" ? body() : body;
+  if (payload) headers["Content-Type"] = "application/json";
+  const response = await fetch(url, { method, headers, body: JSON.stringify(payload) });
   const text = await response.text();
+  if (sse) return { status: response.status, text };
   let json = null;
   try {
     json = JSON.parse(text);
   } catch {
     json = null;
   }
-  return { status: response.status, text, json };
+  return { status: response.status, json };
+}
+
+function tokenPair(payload, previousRefresh = null) {
+  let expiresAtMs = null;
+  if (Number.isFinite(payload.expires_in)) {
+    expiresAtMs = Date.now() + payload.expires_in * 1000;
+  } else if (Number.isFinite(payload.expires_at)) {
+    // Numeric Unix timestamps may be in seconds or milliseconds.
+    expiresAtMs = payload.expires_at < 1e12 ? payload.expires_at * 1000 : payload.expires_at;
+  } else if (isNonEmptyString(payload.expires_at)) {
+    expiresAtMs = Date.parse(payload.expires_at);
+  }
+  return {
+    access_token: payload.access_token,
+    refresh_token: isNonEmptyString(payload.refresh_token) ? payload.refresh_token : previousRefresh,
+    expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : null
+  };
 }
 
 /** Logs in and keeps both tokens: the refresh token is revoked on logout (F5-FINAL-L3). */
 async function login(baseUrl, username, password) {
-  const result = await httpJson(`${baseUrl}/api/v1/auth/login`, {
+  const result = await request(`${baseUrl}/api/v1/auth/login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password })
+    body: { username, password }
   });
-  if (result.status !== 200 || !result.json?.access_token) {
+  if (result.status !== 200 || !isNonEmptyString(result.json?.access_token)) {
     throw new Error(`login failed: HTTP ${result.status}`);
   }
-  return {
-    access_token: result.json.access_token,
-    refresh_token:
-      typeof result.json.refresh_token === "string" ? result.json.refresh_token : null
-  };
+  return tokenPair(result.json);
+}
+
+class RefreshError extends Error {
+  constructor(status) {
+    super("refresh_failed");
+    this.status = status;
+  }
+}
+
+async function refreshAuth(baseUrl, auth) {
+  if (!auth.refresh_token) throw new RefreshError();
+  const result = await request(`${baseUrl}/api/v1/auth/refresh`, {
+    method: "POST",
+    body: { refresh_token: auth.refresh_token }
+  }).catch(() => null);
+  if (result?.status !== 200 || !isNonEmptyString(result.json?.access_token)) {
+    throw new RefreshError(result?.status);
+  }
+  Object.assign(auth, tokenPair(result.json, auth.refresh_token));
+}
+
+// Same skew as triage_sse_provider.mjs. Without expiry metadata only a 401 triggers refresh.
+const REFRESH_SKEW_MS = 60_000;
+
+async function authenticatedRequest(baseUrl, auth, path, options) {
+  const send = () => request(`${baseUrl}/api/v1${path}`, options, auth);
+  let response;
+  try {
+    if (auth.refresh_token && auth.expiresAtMs !== null && Date.now() >= auth.expiresAtMs - REFRESH_SKEW_MS) {
+      await refreshAuth(baseUrl, auth);
+    }
+    response = await send();
+    if (response.status !== 401) return response;
+    await refreshAuth(baseUrl, auth);
+  } catch (error) {
+    if (!(error instanceof RefreshError)) throw error;
+    return { status: response?.status ?? error.status, refreshFailed: true };
+  }
+  return send();
 }
 
 /** Revokes the access JTI and, when present, the refresh token in one logout call. */
 async function logout(baseUrl, auth) {
-  if (!auth?.access_token) return;
-  const headers = { Authorization: `Bearer ${auth.access_token}` };
-  const init = { method: "POST", headers };
-  if (auth.refresh_token) {
-    headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify({ refresh_token: auth.refresh_token });
-  }
-  await httpJson(`${baseUrl}/api/v1/auth/logout`, init).catch(() => undefined);
+  if (!auth) return;
+  await authenticatedRequest(baseUrl, auth, "/auth/logout", {
+    method: "POST",
+    body: () => auth.refresh_token ? { refresh_token: auth.refresh_token } : undefined
+  }).catch(() => undefined);
 }
 
-async function auditVerify(baseUrl, token) {
-  const result = await httpJson(`${baseUrl}/api/v1/admin/audit/verify`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (result.status !== 200) {
-    const details = result.json?.details ?? result.json?.error?.details ?? {};
-    return {
-      ok: false,
-      checked: Number.isInteger(details.checked) ? details.checked : null,
-      // A numeric `first_broken_seq` means the chain itself is broken (AUDIT_CHAIN_BROKEN);
-      // anything else is an unusable verification and must stay unverified.
-      first_broken_seq: Number.isInteger(details.first_broken_seq) ? details.first_broken_seq : null
-    };
-  }
+async function auditVerify(baseUrl, auth) {
+  const result = await authenticatedRequest(baseUrl, auth, "/admin/audit/verify").catch(() => null);
+  if (!result || result.refreshFailed || result.status === 401) return { ok: false };
+  const data = result.status === 200
+    ? result.json
+    : result.json?.details ?? result.json?.error?.details;
   return {
-    ok: true,
-    checked: Number(result.json?.checked ?? 0),
-    first_broken_seq: result.json?.first_broken_seq ?? null
+    ok: result.status === 200 && Number.isSafeInteger(data?.checked) && data.checked >= 0 &&
+      data.first_broken_seq === null,
+    checked: data?.checked,
+    first_broken_seq: Number.isInteger(data?.first_broken_seq) ? data.first_broken_seq : null
   };
 }
 
 /**
- * Pages the audit log over `(fromSeq, toSeq]`; returns `{ ok, count }` so partial reads fail
+ * Pages the audit log over `[fromSeq, toSeq]`; returns `{ ok, count }` so partial reads fail
  * closed. If the 20-page bound ends while `next_cursor` is still set, more audit records exist
  * than could be counted, so the result fails closed (`{ ok: false, count: null }`).
  */
-async function countCompactionEvents(baseUrl, token, fromSeq, toSeq) {
+async function countCompactionEvents(baseUrl, auth, fromSeq, toSeq) {
   let counted = 0;
   let cursor = fromSeq;
-  let nextCursor = null;
   for (let page = 0; page < 20 && cursor <= toSeq; page += 1) {
-    const result = await httpJson(
-      `${baseUrl}/api/v1/admin/audit?from_seq=${cursor}&to_seq=${toSeq}&limit=100`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (result.status !== 200 || !Array.isArray(result.json?.items)) {
+    const result = await authenticatedRequest(
+      baseUrl, auth, `/admin/audit?from_seq=${cursor}&to_seq=${toSeq}&limit=100`
+    ).catch(() => null);
+    if (result?.status !== 200 || !Array.isArray(result.json?.items) || !result.json.items.length) {
       return { ok: false, count: null };
     }
     for (const item of result.json.items) {
-      if (item?.event_type === "CONTEXT_COMPACTED") counted += 1;
+      if (item?.seq !== cursor || cursor > toSeq) return { ok: false, count: null };
+      if (item.event_type === "CONTEXT_COMPACTED") counted += 1;
+      cursor += 1;
     }
-    nextCursor = result.json.next_cursor ?? null;
-    if (result.json.items.length === 0) {
-      nextCursor = null;
-      break;
-    }
-    cursor = result.json.items[result.json.items.length - 1].seq + 1;
-    if (cursor > toSeq || !nextCursor) {
-      nextCursor = null;
-      break;
-    }
+    if (!result.json.next_cursor) break;
   }
-  if (nextCursor) return { ok: false, count: null };
+  if (cursor !== toSeq + 1) return { ok: false, count: null };
   return { ok: true, count: counted };
 }
 
@@ -754,10 +811,7 @@ async function runLiveProbe(options = {}) {
       ? options.segment.trim()
       : configuredSegment ?? "EBIS";
   const userAuth = await login(baseUrl, username, password);
-  const adminAuth = adminUser && adminPass ? await login(baseUrl, adminUser, adminPass) : null;
-  const userToken = userAuth.access_token;
-  const adminToken = adminAuth ? adminAuth.access_token : null;
-
+  let adminAuth = null;
   let sessionId = null;
   const turns = [];
   let auditSummary = {
@@ -768,14 +822,15 @@ async function runLiveProbe(options = {}) {
     digest_max_chars: null
   };
   try {
-    let auditBefore = null;
-    if (adminToken) auditBefore = await auditVerify(baseUrl, adminToken);
+    if (adminUser && adminPass) adminAuth = await login(baseUrl, adminUser, adminPass);
+    const auditBefore = adminAuth ? await auditVerify(baseUrl, adminAuth) : null;
 
-    const created = await httpJson(`${baseUrl}/api/v1/sessions`, {
+    const created = await authenticatedRequest(baseUrl, userAuth, "/sessions", {
       method: "POST",
-      headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ segment })
+      body: { segment }
     });
+    if (created.refreshFailed) throw new Error("create session failed: refresh_failed");
+    if (created.status === 401) throw new Error("create session failed: http_401");
     if (created.status !== 201 || !created.json?.session_id) {
       throw new Error(`create session failed: HTTP ${created.status}`);
     }
@@ -784,30 +839,28 @@ async function runLiveProbe(options = {}) {
     for (let turn = 1; turn <= PROBE_CONFIG.totalTurns; turn += 1) {
       const phase = phaseForTurn(turn);
       const topic = topicForTurn(turn);
-      const response = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/messages`, {
+      const response = await authenticatedRequest(baseUrl, userAuth, `/sessions/${sessionId}/messages`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${userToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ content: liveQuery(turn, topic, topics) })
+        body: { content: liveQuery(turn, topic, topics) },
+        sse: true
       });
-      const wire = await response.text();
-      if (response.status !== 200) {
+      if (response.status === 401 || response.refreshFailed) {
         turns.push({
-          turn,
-          phase,
-          topic,
-          wire: `event: error\ndata: ${JSON.stringify({ code: "internal", message: `HTTP ${response.status}`, request_id: `probe-${turn}` })}\n\n`
+          turn, phase, topic, wire: "",
+          httpStatus: response.status,
+          refreshFailed: response.refreshFailed
         });
       } else {
+        const wire = response.status === 200 ? response.text : sseWire([["error", { code: "internal" }]]);
         turns.push({ turn, phase, topic, wire });
       }
     }
 
-    if (adminToken && auditBefore?.ok) {
-      const auditAfter = await auditVerify(baseUrl, adminToken);
-      if (auditAfter.ok) {
-        const fromSeq = (auditBefore.checked ?? 0) + 1;
-        const toSeq = auditAfter.checked ?? fromSeq;
-        const counted = await countCompactionEvents(baseUrl, adminToken, fromSeq, toSeq);
+    if (adminAuth) {
+      const auditAfter = await auditVerify(baseUrl, adminAuth);
+      const brokenSeq = auditBefore.first_broken_seq ?? auditAfter.first_broken_seq;
+      if (auditBefore.ok && auditAfter.ok) {
+        const counted = await countCompactionEvents(baseUrl, adminAuth, auditBefore.checked + 1, auditAfter.checked);
         auditSummary = {
           source: counted.ok ? "live_admin_audit" : "live_admin_audit_unverified",
           verified: counted.ok,
@@ -815,13 +868,13 @@ async function runLiveProbe(options = {}) {
           first_broken_seq: auditAfter.first_broken_seq ?? null,
           digest_max_chars: null
         };
-      } else if (Number.isInteger(auditAfter.first_broken_seq)) {
+      } else if (Number.isInteger(brokenSeq)) {
         // Explicitly broken hash chain: the chain gate must fail (not stay unverified).
         auditSummary = {
           source: "live_admin_audit",
           verified: true,
           compaction_events_observed: null,
-          first_broken_seq: auditAfter.first_broken_seq,
+          first_broken_seq: brokenSeq,
           digest_max_chars: null
         };
       }
@@ -829,9 +882,8 @@ async function runLiveProbe(options = {}) {
   } finally {
     // Non-destructive convention: always close the probe session and drop both tokens.
     if (sessionId) {
-      await httpJson(`${baseUrl}/api/v1/sessions/${sessionId}/close`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${userToken}` }
+      await authenticatedRequest(baseUrl, userAuth, `/sessions/${sessionId}/close`, {
+        method: "POST"
       }).catch(() => undefined);
     }
     await logout(baseUrl, userAuth);

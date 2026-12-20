@@ -2,6 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -277,4 +279,192 @@ test("p5_compaction_16turn_probe_mock_verifies_aba_retention_and_rejects_partial
   const mockWithTopics = runCli("--mock", "--topics-file", "topics.json");
   assert.equal(mockWithTopics.status, 1);
   assert.match(mockWithTopics.stderr, /only valid with --live/);
+});
+
+// Script exceptional responses by endpoint and attempt. A gap uses the normal response.
+async function runLiveStub(script = {}) {
+  const calls = {};
+  let turn = 0;
+  const server = createServer(async (req, res) => {
+    const path = req.url.split("?")[0].replace(/^\/api\/v1\//, "");
+    const requests = (calls[path] ??= []);
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : null;
+    requests.push({ method: req.method, auth: req.headers.authorization, body });
+    const override = script[path]?.[requests.length - 1];
+    if (override === "disconnect") return res.destroy();
+    const send = (status, data = {}) => {
+      res.writeHead(status);
+      res.end(typeof data === "string" ? data : JSON.stringify(data));
+    };
+    if (override) return send(...override);
+    switch (path) {
+      case "auth/login":
+        return send(200, { access_token: body.username, refresh_token: body.username + "-r" });
+      case "auth/refresh":
+        return send(200, { access_token: body.refresh_token, refresh_token: body.refresh_token + "-r" });
+      case "sessions":
+        return send(201, { session_id: "probe" });
+      case "sessions/probe/messages":
+        return send(200, buildMockTurnWire(++turn));
+      case "admin/audit/verify":
+        return send(200, { checked: turn ? 11 : 10, first_broken_seq: null });
+      case "admin/audit":
+        return send(200, { items: [{ seq: 11, event_type: "CONTEXT_COMPACTED" }] });
+      case "sessions/probe/close":
+      case "auth/logout":
+        return send(204);
+      default:
+        return send(404);
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const report = await runCompactionProbe({
+      baseUrl: `http://127.0.0.1:${server.address().port}`,
+      username: "user", password: "fixture", adminUsername: "admin", adminPassword: "fixture",
+      topics: {
+        A: { ...PROBE_CONFIG.topics.A, queryText: "Topic A" },
+        B: { ...PROBE_CONFIG.topics.B, queryText: "Topic B" }
+      }
+    });
+    return { report, calls };
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("live probe retries create, message, close and logout with the latest user pair", async () => {
+  const { report, calls } = await runLiveStub({
+    sessions: [[401]],
+    "sessions/probe/messages": [[401]],
+    "sessions/probe/close": [[401]],
+    "auth/logout": [[401]]
+  });
+  assert.equal(report.passed, true);
+  assert.equal(report.metrics.turns_completed, 18);
+  assert.equal(calls["auth/login"].length, 2);
+  assert.deepEqual(calls["auth/refresh"].map(({ method, body }) => [method, body.refresh_token]), [
+    ["POST", "user-r"], ["POST", "user-r-r"], ["POST", "user-r-r-r"], ["POST", "user-r-r-r-r"]
+  ]);
+  assert.equal(calls.sessions[1].auth, "Bearer user-r");
+  const messages = calls["sessions/probe/messages"];
+  assert.equal(messages.length, 19);
+  assert.deepEqual(messages[1].body, messages[0].body);
+  assert.equal(messages[1].auth, "Bearer user-r-r");
+  assert.equal(calls["sessions/probe/close"][1].auth, "Bearer user-r-r-r");
+  assert.deepEqual(calls["auth/logout"][1], {
+    method: "POST", auth: "Bearer user-r-r-r-r", body: { refresh_token: "user-r-r-r-r-r" }
+  });
+  assert.equal(calls["auth/logout"][2].auth, "Bearer admin");
+  assert.doesNotMatch(JSON.stringify(report), /user-r|admin-r|fixture|bearer|access_token|refresh_token/i);
+});
+
+test("live probe refreshes from response expiry and retains an omitted refresh token", async () => {
+  const { calls, report } = await runLiveStub({
+    "auth/login": [[200, { access_token: "initial", refresh_token: "user-r", expires_in: 1 }]],
+    "auth/refresh": [
+      [200, { access_token: "short", expires_at: new Date(0).toISOString() }],
+      [200, { access_token: "current" }]
+    ]
+  });
+  assert.equal(report.passed, true);
+  assert.equal(calls.sessions[0].auth, "Bearer short");
+  assert.equal(calls["sessions/probe/messages"][0].auth, "Bearer current");
+  assert.equal(calls["auth/refresh"].length, 2);
+  assert.equal(calls["auth/logout"][0].body.refresh_token, "user-r");
+});
+
+test("failed refresh and a second 401 reject the turn without an SSE error or another retry", async () => {
+  for (const failedRefresh of [true, false]) {
+    const { report, calls } = await runLiveStub({
+      "sessions/probe/messages": failedRefresh ? [[401]] : [[401], [401]],
+      "auth/refresh": failedRefresh ? [[400]] : []
+    });
+    const first = report.turns[0];
+    assert.equal(report.passed, false);
+    assert.equal(first.accepted, false);
+    assert.ok(first.reasons.includes("http_401"));
+    assert.equal(first.reasons.includes("refresh_failed"), failedRefresh);
+    assert.ok(!first.reasons.includes("error_event"));
+    assert.equal(calls["auth/refresh"].length, 1);
+    assert.equal(calls["sessions/probe/messages"].length, failedRefresh ? 18 : 19);
+  }
+});
+
+test("live SSE timeout retains the upstream code and never copies arbitrary error data", async () => {
+  const wire = (code) => `event: error\ndata: ${JSON.stringify({ code, message: "private" })}\n\n`;
+  const { report, calls } = await runLiveStub({
+    "sessions/probe/messages": [
+      [200, wire("TURN_TIMEOUT")], [200, wire("MODEL_UNAVAILABLE")], [200, wire("private@example.org")]
+    ]
+  });
+  const [timeout, other] = report.turns;
+  assert.equal(report.passed, false);
+  assert.equal(timeout.accepted, false);
+  assert.deepEqual(timeout.reasons, ["error_event", "turn_timeout", "missing_done"]);
+  assert.equal(timeout.error_code, "TURN_TIMEOUT");
+  assert.deepEqual(other.reasons, ["error_event", "missing_done"]);
+  assert.equal(other.error_code, "MODEL_UNAVAILABLE");
+  assert.equal(calls["auth/refresh"], undefined);
+  assert.doesNotMatch(JSON.stringify(report), /private/);
+});
+
+test("post-loop audit refresh recovers the chain and compaction count", async () => {
+  const { report, calls } = await runLiveStub({ "admin/audit/verify": [null, [401]] });
+  assert.equal(report.metrics.compaction_events_source, "live_admin_audit");
+  assert.equal(report.gates.find((gate) => gate.id === "audit_chain_intact").passed, true);
+  assert.equal(report.passed, true);
+  assert.equal(calls["admin/audit/verify"][2].auth, "Bearer admin-r");
+  assert.equal(calls["admin/audit"][0].auth, "Bearer admin-r");
+  assert.equal(calls["auth/logout"][1].body.refresh_token, "admin-r-r");
+});
+
+test("pre-loop audit and event listing independently retry with admin credentials", async () => {
+  const { report, calls } = await runLiveStub({
+    "admin/audit/verify": [[401]], "admin/audit": [[401]]
+  });
+  assert.equal(report.passed, true);
+  assert.equal(calls["admin/audit/verify"][1].auth, "Bearer admin-r");
+  assert.equal(calls["admin/audit"][1].auth, "Bearer admin-r-r");
+  assert.equal(calls["sessions/probe/close"][0].auth, "Bearer user");
+});
+
+test("unreadable audit after refresh leaves both gates unverified", async () => {
+  for (const failure of [[401], [503], "disconnect", [200, {}]]) {
+    const { report, calls } = await runLiveStub({ "admin/audit/verify": [null, [401], failure] });
+    assert.equal(calls["auth/refresh"].length, 1);
+    assert.equal(calls["admin/audit/verify"].length, 3);
+    assert.equal(report.passed, false);
+    for (const id of ["compaction_events_observed", "audit_chain_intact"]) {
+      assert.equal(report.gates.find((gate) => gate.id === id).passed, null);
+    }
+  }
+});
+
+test("incomplete event pages after admin refresh cannot verify a partial count", async () => {
+  for (const lastPage of [[503], [200, { items: [], next_cursor: "12" }]]) {
+    const { report } = await runLiveStub({
+      "admin/audit/verify": [null, [200, { checked: 12, first_broken_seq: null }]],
+      "admin/audit": [
+        [200, { items: [{ seq: 11, event_type: "CONTEXT_COMPACTED" }], next_cursor: "12" }],
+        [401],
+        lastPage
+      ]
+    });
+    assert.equal(report.metrics.compaction_events_source, "live_admin_audit_unverified");
+    assert.equal(report.metrics.compaction_events_observed, null);
+    assert.equal(report.passed, false);
+  }
+});
+
+test("an explicit broken chain after retry fails the audit gate", async () => {
+  const { report } = await runLiveStub({
+    "admin/audit/verify": [null, [401], [500, { error: { details: { first_broken_seq: 11 } } }]]
+  });
+  assert.equal(report.metrics.first_broken_seq, 11);
+  assert.equal(report.gates.find((gate) => gate.id === "audit_chain_intact").passed, false);
+  assert.equal(report.passed, false);
 });

@@ -340,7 +340,9 @@ async function runMockProfile(mockOptions = {}) {
         ok_200_complete: 0,
         rate_limited_429: 0,
         timeout_504_or_turn_timeout: 0,
-        sse_error_or_partial: 0
+        sse_error_or_partial: 0,
+        http_401: 0,
+        refresh_failed: 0
       };
       const metricSamples = Object.fromEntries(CLIENT_METRICS.map((metric) => [metric, []]));
       let preVerifyTokenLeaks = 0;
@@ -562,6 +564,87 @@ export function parseServerLog(text) {
   return samples;
 }
 
+// Only expose ErrorEvent codes from triage-engine/src/error.rs. Never echo arbitrary wire data.
+const SSE_ERROR_CODES = new Set(`
+  INVALID_ARGUMENT INVALID_CREDENTIALS UNAUTHORIZED INVALID_REFRESH_TOKEN REFRESH_REUSE_DETECTED
+  FORBIDDEN SESSION_NOT_FOUND DOCUMENT_NOT_FOUND ASSET_NOT_FOUND GAP_NOT_FOUND STAGE_CONFLICT
+  STALE_VERSION_REJECTED SCHEMA_MISMATCH REVIEW_CONFLICT SLOT_INCOMPLETE STAGE_STALLED
+  LOOP_BUDGET_EXHAUSTED NO_PROGRESS SESSION_TOKEN_BUDGET_EXHAUSTED ACCOUNT_LOCKED SESSION_LIMIT
+  RATE_LIMITED PAYLOAD_TOO_LARGE ASSET_STORAGE_UNSUPPORTED DEPENDENCY_UNAVAILABLE MODEL_UNAVAILABLE
+  PROVIDER_FALLBACK_EXHAUSTED TURN_TIMEOUT AUDIT_CHAIN_BROKEN TOOL_NOT_ALLOWED TOOL_VALIDATION_FAILED
+  CONFIG_INVALID SOUL_INTEGRITY_MISMATCH PROPOSAL_NOT_FOUND PROPOSAL_REVIEW_CONFLICT
+  PROPOSAL_BENCHMARK_REQUIRED PROPOSAL_TARGET_FORBIDDEN APPROVAL_NOT_FOUND JOB_NOT_FOUND
+  WORKFLOW_NOT_FOUND WORKFLOW_RUN_NOT_FOUND KANBAN_CARD_NOT_FOUND INTERNAL
+`.trim().split(/\s+/));
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function tokenPair(payload, previousRefresh = null) {
+  let expiresAtMs = null;
+  if (Number.isFinite(payload.expires_in)) {
+    expiresAtMs = Date.now() + payload.expires_in * 1000;
+  } else if (Number.isFinite(payload.expires_at)) {
+    // Numeric Unix timestamps may be in seconds or milliseconds.
+    expiresAtMs = payload.expires_at < 1e12 ? payload.expires_at * 1000 : payload.expires_at;
+  } else if (isNonEmptyString(payload.expires_at)) {
+    expiresAtMs = Date.parse(payload.expires_at);
+  }
+  return {
+    access_token: payload.access_token,
+    refresh_token: isNonEmptyString(payload.refresh_token) ? payload.refresh_token : previousRefresh,
+    expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : null
+  };
+}
+
+/** Logs in and keeps both tokens: the refresh token is revoked on logout (F5-FINAL-L3). */
+
+// Match the compaction probe's expiry margin. Slots sharing a user must never
+// submit the same rotating refresh token concurrently.
+const REFRESH_SKEW_MS = 60_000;
+class AuthError extends Error {}
+
+async function refreshAuth(baseUrl, auth) {
+  if (!auth.refresh_token) throw new AuthError("refresh_failed");
+  const response = await fetch(baseUrl + "/api/v1/auth/refresh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ refresh_token: auth.refresh_token })
+  }).catch(() => null);
+  const body = await response?.json().catch(() => null);
+  if (!response?.ok || !isNonEmptyString(body?.access_token)) {
+    throw new AuthError("refresh_failed");
+  }
+  Object.assign(auth, tokenPair(body, auth.refresh_token));
+}
+
+async function authenticatedPost(baseUrl, auth, path, body, stream = false) {
+  const refresh = () => auth.pending ??= refreshAuth(baseUrl, auth).finally(() => {
+    auth.pending = null;
+  });
+  if (auth.pending) await auth.pending;
+  else if (auth.refresh_token && auth.expiresAtMs !== null && Date.now() >= auth.expiresAtMs - REFRESH_SKEW_MS) {
+    await refresh();
+  }
+  for (let attempt = 0; ; attempt++) {
+    const token = auth.access_token;
+    const headers = { Authorization: "Bearer " + token };
+    if (stream) headers.Accept = "text/event-stream";
+    // Logout must rebuild its body after rotation.
+    const payload = typeof body === "function" ? body() : body;
+    if (payload) headers["Content-Type"] = "application/json";
+    const response = await fetch(baseUrl + "/api/v1" + path, {
+      method: "POST", headers, body: JSON.stringify(payload)
+    });
+    if (response.status !== 401) return response;
+    await response.body?.cancel();
+    if (attempt === 1) throw new AuthError("http_401");
+    // A sibling slot may have refreshed while this request was in flight.
+    if (auth.access_token === token) await refresh();
+  }
+}
+
 async function runLiveProfile(options = {}) {
   const baseUrl = (process.env.E2E_BASE_URL || "").replace(/\/+$/, "");
   if (!baseUrl) {
@@ -602,12 +685,8 @@ async function runLiveProfile(options = {}) {
     if (!response.ok || !body?.access_token) {
       throw new Error(`login failed with HTTP ${response.status}`);
     }
-    auths.push({
-      access_token: body.access_token,
-      refresh_token: typeof body.refresh_token === "string" ? body.refresh_token : null
-    });
+    auths.push(tokenPair(body));
   }
-  const tokens = auths.map((auth) => auth.access_token);
 
   const matrix = [];
   for (const cacheMode of CACHE_MODES) {
@@ -616,54 +695,54 @@ async function runLiveProfile(options = {}) {
         ok_200_complete: 0,
         rate_limited_429: 0,
         timeout_504_or_turn_timeout: 0,
-        sse_error_or_partial: 0
+        sse_error_or_partial: 0,
+        http_401: 0,
+        refresh_failed: 0
       };
       const metricSamples = Object.fromEntries(CLIENT_METRICS.map((metric) => [metric, []]));
       let preVerifyTokenLeaks = 0;
       let statusProtocolMismatches = 0;
       const usersUsed = new Set();
 
+      const requests = [];
       const runOne = async (slot) => {
-        const userIndex = slot % tokens.length;
+        const userIndex = slot % auths.length;
         const query = buildWaveQuery(PERF_QUERIES[slot % PERF_QUERIES.length], concurrency, slot);
-        const token = tokens[userIndex];
+        const auth = auths[userIndex];
         usersUsed.add(userIndex);
-        const authHeaders = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+        const record = { slot, outcome: "sse_error_or_partial" };
+        requests[slot] = record;
         let sessionId = null;
         try {
-          const created = await fetch(`${baseUrl}/api/v1/sessions`, {
-            method: "POST",
-            headers: authHeaders,
-            body: JSON.stringify({ segment: query.segment })
-          });
+          const created = await authenticatedPost(baseUrl, auth, "/sessions", { segment: query.segment });
+          if (created.status === 504) {
+            record.outcome = "timeout_504_or_turn_timeout";
+            return;
+          }
           if (created.status === 429) {
-            outcomes.rate_limited_429 += 1;
+            record.outcome = "rate_limited_429";
             return;
           }
           const createdBody = await created.json().catch(() => null);
           sessionId = createdBody?.session_id ?? null;
           if (created.status !== 201 || !sessionId) {
-            outcomes.sse_error_or_partial += 1;
             return;
           }
           // `cold_cache` uses a per-(concurrency, slot) variant so earlier waves never pre-warm
           // later waves; `warm_cache` repeats the exact same variant immediately after.
           const started = performance.now();
-          const response = await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/messages?stream=true`, {
-            method: "POST",
-            headers: { ...authHeaders, Accept: "text/event-stream" },
-            body: JSON.stringify({ content: query.content })
-          });
+          const response = await authenticatedPost(
+            baseUrl, auth, `/sessions/${sessionId}/messages?stream=true`, { content: query.content }, true
+          );
           if (response.status === 429) {
-            outcomes.rate_limited_429 += 1;
+            record.outcome = "rate_limited_429";
             return;
           }
           if (response.status === 504) {
-            outcomes.timeout_504_or_turn_timeout += 1;
+            record.outcome = "timeout_504_or_turn_timeout";
             return;
           }
           if (!response.ok || !response.body) {
-            outcomes.sse_error_or_partial += 1;
             return;
           }
           let citationsAt = null;
@@ -693,9 +772,9 @@ async function runLiveProfile(options = {}) {
               }
             }
           });
-          const outcome = classifySseTurnOutcome(parsed);
-          outcomes[outcome] += 1;
-          if (outcome !== "ok_200_complete") {
+          if (SSE_ERROR_CODES.has(parsed.error?.code)) record.error_code = parsed.error.code;
+          record.outcome = classifySseTurnOutcome(parsed);
+          if (record.outcome !== "ok_200_complete") {
             return;
           }
           if (verifyingAt !== null && firstTokenAt !== null && firstTokenAt < verifyingAt) {
@@ -713,14 +792,16 @@ async function runLiveProfile(options = {}) {
           pushIf("time_to_phase_verifying_ms", verifyingAt);
           pushIf("first_visible_text_ms", firstTokenAt);
           pushIf("e2e_ms", e2e);
-        } catch {
-          outcomes.sse_error_or_partial += 1;
+        } catch (error) {
+          if (error instanceof AuthError) record.outcome = error.message;
         } finally {
+          outcomes[record.outcome] += 1;
           if (sessionId !== null) {
-            await fetch(`${baseUrl}/api/v1/sessions/${sessionId}/close`, {
-              method: "POST",
-              headers: authHeaders
-            }).catch(() => undefined);
+            try {
+              await authenticatedPost(baseUrl, auth, `/sessions/${sessionId}/close`);
+            } catch (error) {
+              if (error instanceof AuthError) record.close_error = error.message;
+            }
           }
         }
       };
@@ -738,6 +819,7 @@ async function runLiveProfile(options = {}) {
         distinct_users_used: usersUsed.size,
         requests_attempted: concurrency,
         outcomes,
+        requests,
         client_timings_ms: Object.fromEntries(
           CLIENT_METRICS.map((metric) => [metric, summarize(metricSamples[metric])])
         ),
@@ -750,13 +832,13 @@ async function runLiveProfile(options = {}) {
   }
 
   for (const auth of auths) {
-    const headers = { Authorization: `Bearer ${auth.access_token}` };
-    const init = { method: "POST", headers };
-    if (auth.refresh_token) {
-      headers["Content-Type"] = "application/json";
-      init.body = JSON.stringify({ refresh_token: auth.refresh_token });
+    try {
+      await authenticatedPost(baseUrl, auth, "/auth/logout", () =>
+        auth.refresh_token ? { refresh_token: auth.refresh_token } : undefined
+      );
+    } catch (error) {
+      if (error instanceof AuthError) warnings.push("logout: " + error.message);
     }
-    await fetch(`${baseUrl}/api/v1/auth/logout`, init).catch(() => undefined);
   }
 
   return {

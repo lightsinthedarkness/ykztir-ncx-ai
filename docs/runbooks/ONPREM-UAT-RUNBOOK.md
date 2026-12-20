@@ -10,7 +10,7 @@
 
 Rujuk spesifikasi kapasitas penuh di [infra/HARDWARE-SIZING.md](../../infra/HARDWARE-SIZING.md). Komponen inti pada host intranet Linux (Ubuntu 24.04 LTS / RHEL 9):
 
-- **PostgreSQL 16** (pin digest SHA-256 pada [infra/docker-compose.onprem.yml](../../infra/docker-compose.onprem.yml), bind `127.0.0.1:5432`) — menyimpan auth, sesi, audit hash-chain, bi-temporal memory (`0008`), automation approvals (`0009`), user feedback (`0010`), durable job queue (`0011`), indeks operasional (`0012`–`0013`), serta visual workflows & unified Kanban board (`0014`).
+- **PostgreSQL 16** (pin digest SHA-256 pada [infra/docker-compose.onprem.yml](../../infra/docker-compose.onprem.yml), bind `127.0.0.1:5432`) — menyimpan auth, sesi, audit hash-chain, bi-temporal memory (`0008`), automation approvals (`0009`), user feedback (`0010`), durable job queue (`0011`), indeks operasional (`0012`–`0013`), serta visual workflows & unified Kanban board (`0014`), kolaborasi Kanban card (`0015`), digest sesi & budget token (`0016`), dan keandalan otonom durable job (`0017`).
 - **Opsi Container Runtime (Dev vs Server UAT/Prod):**
   - *Server UAT / Produksi Linux:* Gunakan **Docker Engine CE** atau **Podman** rootless (dukungan penuh NVIDIA Container Toolkit jika LLM memakai container GPU dan tanpa fitur tunnel keluar).
   - *Workstation Developer Lokal (macOS / Windows WSL2 / Linux Dev non-GPU):* Dapat memakai **[`libracoder/kiri`](https://github.com/libracoder/kiri)** (`Apache-2.0`, Rust) sebagai pengganti ringan Docker Desktop (`docker context use kiri` lalu `docker compose -f infra/docker-compose.onprem.yml up -d`). *Catatan:* Kiri belum mendukung `--gpus` / NVIDIA GPU, sehingga tidak dipakai untuk container GPU di server UAT/produksi.
@@ -130,10 +130,10 @@ jq -Rn --arg k "${QDRANT_API_KEY}" '"header = " + ("api-key: " + $k | tojson)' |
 
 ### 3.1b Jalankan Migrasi Skema & Provision Role Least-Privilege `triage_app` (`ADR-002` §5)
 
-Jalankan migrasi `0001`–`0014` sekali menggunakan role owner `triage`, lalu buat role non-superuser `triage_app` (hak `UPDATE`/`DELETE`/`TRUNCATE` pada `audit_log` dicabut penuh) untuk digunakan oleh seluruh daemon runtime:
+Jalankan migrasi `0001`–`0017` sekali menggunakan role owner `triage`, lalu buat role non-superuser `triage_app` (hak `UPDATE`/`DELETE`/`TRUNCATE` pada `audit_log` dicabut penuh) untuk digunakan oleh seluruh daemon runtime:
 
 ```bash
-# 1. Jalankan migrasi skema (0001..0014) sebagai owner role `triage`
+# 1. Jalankan migrasi skema (0001..0017) sebagai owner role `triage`
 read -r -s -p "POSTGRES_PASSWORD (owner triage): " PG_OWNER_PW; echo
 TRIAGE_DATABASE_URL="postgres://${POSTGRES_USER:-triage}:${PG_OWNER_PW}@127.0.0.1:5432/${POSTGRES_DB:-ykztir_triage}" \
   /opt/ykztir-ncx-ai/bin/triage-api --migrate-only
@@ -183,6 +183,12 @@ Edit `/etc/ykztir-ncx-ai/triage.env`, `/etc/ykztir-ncx-ai/automation.env`, dan `
 - Untuk profil **CPU-Only `llama-server`** (`Qwen3-1.7B-Q8_0.gguf` dengan `--n-predict 640`), set `TRIAGE_MAX_COMPLETION_TOKENS=640`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000`, dan `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`.
 - Override ambang kosinus (`TRIAGE_MIN_DENSE_COSINE` default `0.55`, `TRIAGE_MIN_LEXICAL_FLOOR_COSINE` default `0.45`) terikat *fail-closed* dengan Qdrant + BGE-M3 (`triage-api` menolak startup bila diset tanpa retrieval stack aktif). Untuk model Track B `bge-m3-mo-ncx-onnx-int8` (`DenseCls1Output`), set `TRIAGE_MIN_DENSE_COSINE=0.41` dan `TRIAGE_MIN_LEXICAL_FLOOR_COSINE=0.33`.
 
+> **Catatan operasional UAT 2 vCPU (build `dab1795`):** unit `ykztir-llamacpp` berjalan dengan
+> `--cache-reuse 0 --no-cache-prompt` karena slot prompt-cache reuse memicu mode degenerate `0.13` tok/s.
+> Dengan prompt caching dimatikan, setiap turn membayar prefill penuh (`29`-`32` tok/s; prompt `2.2`-`2.6k`
+> token makan `80`-`90` s) dan `TRIAGE_WALL_CLOCK_MS` dibatasi `180000` oleh validasi konfigurasi service,
+> sehingga prompt di atas ~`3k` token timeout. Rollback: `/root/ykztir-llamacpp.service.orig-20261220`.
+
 ### 3.3 Instalasi Unit `systemd` (Template — Hanya Aktifkan di Host UAT)
 
 ```bash
@@ -195,7 +201,7 @@ sudo systemctl enable --now ykztir-triage-api.service
 sudo systemctl status ykztir-triage-api.service --no-pager
 ```
 
-*(Saat startup pertama dengan `TRIAGE_SKIP_MIGRATIONS=true`, `triage-api` memverifikasi bahwa seluruh migrasi `0001`–`0014` sudah diterapkan oleh §3.1b dan membootstrap koleksi Qdrant `sop_chunks_v1` secara idempoten.)*
+*(Saat startup pertama dengan `TRIAGE_SKIP_MIGRATIONS=true`, `triage-api` memverifikasi bahwa seluruh migrasi `0001`–`0017` sudah diterapkan oleh §3.1b dan membootstrap koleksi Qdrant `sop_chunks_v1` secara idempoten.)*
 
 ### 3.3b Reverse Proxy TLS Intranet (Nginx — Wajib untuk SSE & Upload 16 MiB)
 

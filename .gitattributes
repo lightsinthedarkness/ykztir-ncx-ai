@@ -41,6 +41,8 @@ verify/*.tsv text eol=lf
 *.onnx binary
 evals/holdout_dataset/** text eol=lf
 training/tests/** text eol=lf
+training/colab/*.ipynb text eol=lf
+training/data/manifest.json text eol=lf
 
 # Phase 5 (P2-14 / D9 / Audit A6): explicit LF rules for every file touched by F5.1-F5.6.
 # Existing CRLF files are normalized to LF the next time they are edited/added.

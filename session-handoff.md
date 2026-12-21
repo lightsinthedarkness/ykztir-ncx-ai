@@ -1,6 +1,13 @@
 # Session Handoff — `ykztir-ncx-ai`
 
-- **Last Updated** 2026-12-20 (Asia/Jakarta)
+- **Last Updated** 2026-12-21 (Asia/Jakarta)
+- **Current Objective** — Verifikasi perbaikan PII, batas bukti RAFT, penyaringan SQL/CLI, dan pin Colab ke `2db5fc863a34a53fc1c62eb6e128fc98c41d4738`.
+- **Files** — `crates/sop-core`, `training/`, `verify/`, `.gitattributes`. Hasil pengujian tercatat di `progress.md` dan `feature_list.json`.
+- **Blockers** — Windows tidak memiliki `link.exe`. Gate Rust berjalan di VM. T-09 mengukur isi prompt GRPO hingga 3331 karakter train dan 3325 val sebelum chat template. Verifikasi token Qwen3 dan eksekusi GPU masih tertunda. Tidak ada deployment atau perubahan persetujuan UAT.
+- **Recommended Next Step** — Validasi panjang prompt dengan tokenizer Qwen3 yang dipilih sebelum melatih model di Colab. Tinjau kebutuhan korpus terpisah dan lakukan validasi domain bersama Owner.
+
+## Riwayat sebelum verifikasi dataset
+
 - **Current Objective** — Koordinator sedang menguji ulang baseline UAT dari deployment 2026-12-13 dengan build `dab1795` di `lightvela-vm-new` (`100.125.114.51`, khusus UAT). Laporan akan disimpan di ruang kerja koordinator di luar repositori.
 - **Catatan tailnet** — Menurut koordinator, alamat UAT lama kini milik `vm-6-48-ubuntu` (`/readyz` HTTP 503).
 - **Phase 0–6B** — Seluruh perubahan sudah di-commit dan di-push ke `origin/main` pada `dab1795381c5e2de90b055088b00a6511282f909` (parent `9cdbc6d`). Working tree bersih setelah push, sebelum sinkronisasi dokumentasi ini.

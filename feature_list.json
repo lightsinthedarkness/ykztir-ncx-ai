@@ -2,6 +2,12 @@
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
   "active_phase": "Phase 6B — Backlog Hardening (F6.5 round 2 APPROVED, awaiting Owner commit approval)",
+  "uat_training_followup": {
+    "date": "2026-12-21",
+    "fix_commit": "2db5fc863a34a53fc1c62eb6e128fc98c41d4738",
+    "verification": "Perbaikan 2db5fc8 berbasis main 59a2884. python training/stage1_dataset_builder.py dan python training/raft_dataset_builder.py exit 0. SFT/GRPO 82 train dan 18 val, RAFT 117 train dan 34 val, overlap dan kebocoran 0. Pemeriksaan terpisah menemukan semua 255 langkah bernomor di sumber yang terlihat pada 90 contoh dengan oracle. Tiga builder Colab exit 0, ketiga notebook memakai 2db5fc8, 23 sel kode lolos ast.parse. pytest training/tests -q menghasilkan 68 passed, 22 subtests passed in 20.28s, exit 0. node evals/scripts/check_holdout_isolation.mjs menghasilkan overlap=0. lightvela-vm, CARGO_BUILD_JOBS=1, PostgreSQL sementara. cargo fmt --all -- --check dan cargo clippy -p sop-core --all-targets -- -D warnings serta cargo clippy --workspace --all-targets -- -D warnings exit 0. cargo test -p sop-core 18 passed. cargo test --workspace -- --test-threads=1 menghasilkan 814 passed, 0 failed, 0 ignored. secret_scrubber 7, input_scrub 4, asset_review_gate 3, zero_db_policy 3, jev_redaction 7 lulus. cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 menghasilkan 85.62% lines, exit 0. Gitleaks git dan --no-git exit 0, 100x verify status 2/2 holds. Windows init.ps1 exit 101 karena link.exe tidak tersedia.",
+    "remaining": "T-09 mengukur isi prompt GRPO hingga 3331 karakter train dan 3325 val sebelum chat template. Verifikasi token Qwen3 dan eksekusi GPU masih tertunda. Tidak ada deployment atau perubahan persetujuan UAT."
+  },
   "last_audit": {
     "reviewed_at": "2026-12-14T22:14:57+07:00",
     "base_commit": "cd0b493",

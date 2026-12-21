@@ -106,7 +106,7 @@ subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps"
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *deps_pkgs])
 
 # T-13: Pin to exact commit SHA for reproducible Colab runs
-PINNED_REF = "f0eaee40c138ec15353b0d599291d3c7b430f816"
+PINNED_REF = "2db5fc863a34a53fc1c62eb6e128fc98c41d4738"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():
@@ -467,7 +467,7 @@ Lanjutkan dengan menjalankan golden SOP Q&A evaluation suite (`evals/golden-sop-
 def write_notebook(out_path: Path) -> dict[str, Any]:
     nb = build_raft_notebook()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(nb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(nb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     return nb
 
 

@@ -100,7 +100,7 @@ if USE_VLLM:
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
 
 # T-13: Pin to exact commit SHA for reproducible Colab runs
-PINNED_REF = "f0eaee40c138ec15353b0d599291d3c7b430f816"
+PINNED_REF = "2db5fc863a34a53fc1c62eb6e128fc98c41d4738"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():
@@ -365,7 +365,7 @@ def main() -> int:
     out_path = REPO_ROOT / "training" / "colab" / "stage2_unsloth_sft_grpo_qwen3.ipynb"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     nb = build_notebook()
-    out_path.write_text(json.dumps(nb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(nb, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     print(f"Wrote {out_path} ({len(nb['cells'])} cells)")
     return 0
 

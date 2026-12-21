@@ -84,7 +84,7 @@ print(f"GPU Terdeteksi: {gpu_name} ({vram_gb} GB VRAM)")
 BASE_MODEL = "BAAI/bge-m3"
 USE_FP16 = True
 MAX_QUERY_LEN = 128
-MAX_PASSAGE_LEN = 384
+MAX_PASSAGE_LEN = 1024  # T-12: aligned with Rust embedder.rs default max_length=1024
 TRAIN_GROUP_SIZE = 4  # 1 pos + 3 hard negs (aman di T4 16 GB)
 PER_DEVICE_BATCH_SIZE = 2 if vram_gb < 22.0 else 4
 GRAD_ACCUM_STEPS = 4 if vram_gb < 22.0 else 2
@@ -113,8 +113,8 @@ pkgs = [
 ]
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
 
-# Set PINNED_REF ke SHA commit/tag spesifik sebelum training produksi
-PINNED_REF = "main"
+# T-13: Pin to exact commit SHA for reproducible Colab runs
+PINNED_REF = "f0eaee40c138ec15353b0d599291d3c7b430f816"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():
@@ -248,7 +248,8 @@ cmd = [
     "--train_group_size", str(TRAIN_GROUP_SIZE),
     "--negatives_cross_device", "False",
     "--logging_steps", "5",
-    "--save_strategy", "no",
+    "--save_strategy", "epoch",
+    "--save_total_limit", "2",
     "--gradient_checkpointing", "True",
     "--unified_finetuning", "False",
     "--use_self_distill", "False",
@@ -281,7 +282,8 @@ if proc.returncode != 0 or not (OUTPUT_DIR / "config.json").exists():
         learning_rate=LEARNING_RATE,
         fp16=USE_FP16,
         logging_steps=5,
-        save_strategy="no",
+        save_strategy="epoch",
+        save_total_limit=2,
         report_to=[],
     )
     trainer = SentenceTransformerTrainer(model=st_model, args=args, train_dataset=train_ds, loss=loss)

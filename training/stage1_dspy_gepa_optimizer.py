@@ -238,6 +238,11 @@ def run_offline_benchmark(data_path: Path, skills_dir: Path, report_path: Path) 
     skill_audit = audit_segment_skills(skills_dir)
     report = {
         "mode": "offline-eval",
+        "is_live_llm_score": False,
+        "evaluation_note": (
+            "T-13: Evaluates rule-based reference completions against reward functions "
+            "(smoke test only — NOT a live LLM benchmark score)."
+        ),
         "eval_examples": len(rows),
         "avg_normalized_score": round(sum(positive_scores) / n, 4),
         "min_normalized_score": round(min(positive_scores) if positive_scores else 0.0, 4),

@@ -238,6 +238,18 @@ def select_sop_snippet(
     return f"[SOP_AKTIF doc={source_doc} version=v{ver}]\n{safe_snippet}", text
 
 
+def _strip_think_block(text: str) -> str:
+    """Remove `<think>...</think>` blocks from prior assistant turns to match runtime history."""
+    return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S | re.I).strip()
+
+
+_RAW_CLI_LINE_RE = re.compile(
+    r"^(?:keytool|srvrmgr|sqlplus|curl|ssh|scp|select|insert|update|delete|drop|alter|grant|revoke)\b",
+    re.I,
+)
+_ROLLBACK_HEADING_RE = re.compile(r"^#{1,4}\s*(?:rollback|pemulihan|backout)\b", re.I)
+
+
 def _extract_relevant_sop_lines(
     raw_sop_body: str,
     query: str,
@@ -245,32 +257,49 @@ def _extract_relevant_sop_lines(
     must_not_contain: list[str],
     max_lines: int = 3,
 ) -> list[str]:
-    """Extract grounded procedural sentences from the active SOP fixture (never bare keyword dumps)."""
+    """
+    Extract grounded procedural sentences from the active SOP fixture (never bare keyword dumps).
+    Preserves original document line order after top-k scoring (prevents Step-Order Inversion, T-01),
+    stops before Rollback sections, and excludes raw CLI/SQL command lines from prose bullets.
+    """
     if not raw_sop_body:
         return []
     q_tokens = {t for t in re.findall(r"[a-z0-9_.-]+", query.lower()) if len(t) >= 4}
     req_tokens = [t.lower() for t in must_contain if t]
     forb = [f.lower() for f in must_not_contain if f]
 
-    scored: list[tuple[int, str]] = []
-    for raw_ln in raw_sop_body.splitlines():
-        ln = raw_ln.strip().lstrip("-*0123456789. ").strip()
-        if len(ln) < 25 or ln.startswith("#") or ln.startswith("```"):
+    scored: list[tuple[int, int, str]] = []
+    in_code_fence = False
+    for idx, raw_ln in enumerate(raw_sop_body.splitlines()):
+        stripped = raw_ln.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
+        if _ROLLBACK_HEADING_RE.match(stripped):
+            break
+        ln = stripped.lstrip("-*0123456789. ").strip()
+        if len(ln) < 25 or ln.startswith("#") or _RAW_CLI_LINE_RE.match(ln):
             continue
         low = ln.lower()
         if any(f in low for f in forb):
             continue
         score = sum(3 for r in req_tokens if r in low) + sum(1 for q in q_tokens if q in low)
         if score > 0:
-            scored.append((score, escape_untrusted_delimiters(ln)))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    picked: list[str] = []
-    for _, ln in scored:
-        if ln not in picked:
-            picked.append(ln)
-        if len(picked) >= max_lines:
+            scored.append((idx, score, escape_untrusted_delimiters(ln)))
+    scored.sort(key=lambda x: (-x[1], x[0]))
+    top: list[tuple[int, str]] = []
+    seen_lines: set[str] = set()
+    for idx, _, ln in scored:
+        if ln not in seen_lines:
+            seen_lines.add(ln)
+            top.append((idx, ln))
+        if len(top) >= max_lines:
             break
-    return picked
+    # Restore original document order so multi-step procedures are never inverted.
+    top.sort(key=lambda x: x[0])
+    return [ln for _, ln in top]
 
 
 def synthesize_cognitive_response(
@@ -537,7 +566,7 @@ def build_datasets(repo_root: Path, out_dir: Path) -> dict[str, Any]:
                 prev.get("expected_doc_version"),
             )
             messages.append({"role": "user", "content": escape_untrusted_delimiters(str(prev["user"]))})
-            prev_reply = synthesize_cognitive_response(case, prev, prev_snip, prev_raw)
+            prev_reply = _strip_think_block(synthesize_cognitive_response(case, prev, prev_snip, prev_raw))
             messages.append({"role": "assistant", "content": prev_reply})
 
         user_prompt_with_sop = (
@@ -651,6 +680,12 @@ def build_datasets(repo_root: Path, out_dir: Path) -> dict[str, Any]:
         "teacher_min_score": min_teacher,
         "privacy_leaks": 0,
         "colab_safe": True,
+        "prior_turns_think_stripped": True,
+        "golden_eval_source_included": True,
+        "golden_eval_source_warning": (
+            "T-04: evals/golden_dataset/cases.yaml is included in Stage 1/2 synthetic splits; "
+            "use the separate human-validated blind evaluation suite for unbiased release gating."
+        ),
     }
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",

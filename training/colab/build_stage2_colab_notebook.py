@@ -99,8 +99,8 @@ if USE_VLLM:
     pkgs.append("vllm>=0.8.0,<1.0.0")
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
 
-# Set PINNED_REF ke SHA commit/tag spesifik sebelum produksi jika diperlukan
-PINNED_REF = "main"
+# T-13: Pin to exact commit SHA for reproducible Colab runs
+PINNED_REF = "f0eaee40c138ec15353b0d599291d3c7b430f816"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():
@@ -177,6 +177,7 @@ print("Model & LoRA adapter siap untuk Fase 2A (SFT).")
 import json
 from datasets import Dataset
 from trl import SFTConfig, SFTTrainer
+from unsloth.chat_templates import train_on_responses_only
 
 def load_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -213,6 +214,13 @@ sft_trainer = SFTTrainer(
     ),
 )
 
+# T-07: Mask system + user (<sop_chunk>) tokens so loss ONLY trains assistant responses!
+sft_trainer = train_on_responses_only(
+    sft_trainer,
+    instruction_part="<|im_start|>user\\n",
+    response_part="<|im_start|>assistant\\n",
+)
+
 sft_stats = sft_trainer.train()
 print("Fase 2A (SFT) selesai:", sft_stats.metrics)
 """
@@ -244,6 +252,7 @@ grpo_config = GRPOConfig(
     max_completion_length=MAX_COMPLETION_LEN,
     max_steps=90,              # Run 2: 90 steps di T4 (~40m) dengan bobot reward Zero-DB 2.5x
     reward_weights=[1.0, 1.5, 1.2, 2.5, 1.0],
+    beta=0.02,                 # T-06: explicit KL penalty so reference policy drift stays bounded
     logging_steps=5,
     save_steps=45,
     fp16=not torch.cuda.is_bf16_supported(),
@@ -289,7 +298,8 @@ for row in val_rows:
         enable_thinking=True,
     )
     inputs = tokenizer(prompt_text, return_tensors="pt").to("cuda")
-    out_ids = model.generate(**inputs, max_new_tokens=MAX_COMPLETION_LEN, temperature=0.2, do_sample=True)
+    # T-10: Deterministic greedy decoding for reproducible held-out evaluation
+    out_ids = model.generate(**inputs, max_new_tokens=MAX_COMPLETION_LEN, do_sample=False)
     # Pertahankan tag <think>...</think> Qwen3 tanpa menghapusnya lewat skip_special_tokens=True
     gen_raw = tokenizer.decode(out_ids[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=False)
     for stop_tok in ("<|im_end|>", "<|endoftext|>", tokenizer.eos_token or ""):

@@ -35,5 +35,8 @@
   "teacher_avg_score": 1.0,
   "teacher_min_score": 1.0,
   "privacy_leaks": 0,
-  "colab_safe": true
+  "colab_safe": true,
+  "prior_turns_think_stripped": true,
+  "golden_eval_source_included": true,
+  "golden_eval_source_warning": "T-04: evals/golden_dataset/cases.yaml is included in Stage 1/2 synthetic splits; use the separate human-validated blind evaluation suite for unbiased release gating."
 }

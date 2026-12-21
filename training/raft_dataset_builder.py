@@ -49,7 +49,7 @@ from training.rewards.mo_ncx_rewards import (  # noqa: E402
 )
 
 DEFAULT_SEED = 42
-MAX_CHUNK_CHARS = 900
+MAX_CHUNK_CHARS = 1800
 
 FORBIDDEN_ASSISTANT_TAGS: tuple[str, ...] = (
     "<immutable_soul>",
@@ -540,27 +540,71 @@ def _format_raft_user_turn(
     return "\n\n".join(parts)
 
 
+_RAW_CLI_STEP_RE = re.compile(
+    r"^(?:keytool|srvrmgr|sqlplus|curl|ssh|scp|select|insert|update|delete|drop|alter|grant|revoke)\b",
+    re.I,
+)
+_ROLLBACK_SECTION_RE = re.compile(r"^#{1,4}\s*(?:rollback|pemulihan|backout)\b", re.I)
+
+
 def _extract_sop_steps(chunk: SopChunk, required_concepts: list[str], forbidden: list[str], max_lines: int = 4) -> list[str]:
+    """Extract ordered SOP procedural lines while preserving original document order (T-01)."""
     forb_low = [f.lower() for f in forbidden if f]
     req_low = [r.lower() for r in required_concepts if r]
-    scored: list[tuple[int, str]] = []
-    for raw_ln in chunk.content.splitlines():
+    scored: list[tuple[int, int, str]] = []
+    in_code_fence = False
+    for idx, raw_ln in enumerate(chunk.content.splitlines()):
         ln = raw_ln.strip()
-        if len(ln) < 20 or ln.startswith("#") or ln.startswith("```") or ln.startswith("| ---"):
+        if ln.startswith("```"):
+            in_code_fence = not in_code_fence
             continue
-        low = ln.lower()
+        if in_code_fence:
+            continue
+        if _ROLLBACK_SECTION_RE.match(ln):
+            break
+        clean = ln.lstrip("-*0123456789. ").strip()
+        if len(clean) < 20 or ln.startswith("#") or ln.startswith("| ---") or _RAW_CLI_STEP_RE.match(clean):
+            continue
+        low = clean.lower()
         if any(f in low for f in forb_low):
             continue
         score = sum(3 for r in req_low if r in low) + (2 if re.match(r"^\d+\.", ln) else 1)
-        scored.append((score, ln.lstrip("-*0123456789. ").strip()))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    out: list[str] = []
-    for _, line in scored:
-        if line not in out:
-            out.append(line)
-        if len(out) >= max_lines:
+        scored.append((idx, score, clean))
+    scored.sort(key=lambda x: (-x[1], x[0]))
+    top: list[tuple[int, str]] = []
+    seen_lines: set[str] = set()
+    for idx, _, line in scored:
+        if line not in seen_lines:
+            seen_lines.add(line)
+            top.append((idx, line))
+        if len(top) >= max_lines:
             break
-    return out
+    # Restore original document order so multi-step procedures are never inverted.
+    top.sort(key=lambda x: x[0])
+    return [line for _, line in top]
+
+
+def _assert_raft_steps_in_visible_chunks(raft_user: str, raft_asst: str, context: str) -> None:
+    """
+    Fail-closed T-02 gate: every numbered procedural step in `raft_asst` that looks like
+    quoted SOP evidence must be present inside the visible (post-truncation) `<sop_chunk>` text.
+    """
+    chunk_text = "\n".join(
+        m.group(1) for m in re.finditer(r"<sop_chunk[^>]*>\n(.*?)\n</sop_chunk>", raft_user, flags=re.S)
+    )
+    chunk_low = re.sub(r"\s+", " ", chunk_text).lower()
+    if "...[dipotong untuk batas konteks]" not in chunk_text:
+        return
+    for ln in raft_asst.splitlines():
+        m = re.match(r"^\s*\d+\.\s+(.+)$", ln)
+        if not m:
+            continue
+        step = re.sub(r"\s+", " ", m.group(1).strip()).lower()
+        probe = step[:36]
+        if len(probe) >= 24 and probe not in chunk_low:
+            raise ValueError(
+                f"RAFT_TRUNCATED_EVIDENCE ({context}): cited step missing from truncated <sop_chunk>: {probe!r}"
+            )
 
 
 def _synthesize_raft_assistant_for_golden(
@@ -1128,6 +1172,7 @@ def _convert_sft_row_to_raft(
     raft_asst = _strip_think_block(last_asst)
 
     assert_no_forbidden_tags(raft_asst, f"sft-raft:{raw_id}")
+    _assert_raft_steps_in_visible_chunks(raft_user, raft_asst, f"sft-raft:{raw_id}")
     raft_msgs.append({"role": "user", "content": raft_user})
     raft_msgs.append({"role": "assistant", "content": raft_asst})
 
@@ -1196,6 +1241,7 @@ def _build_golden_raft_record(
     raft_user = _format_raft_user_turn(seg, chunks, user_q, log_paste=log_paste)
     raft_asst = _synthesize_raft_assistant_for_golden(case, oracle, distractors)
     assert_no_forbidden_tags(raft_asst, f"golden:{cid}")
+    _assert_raft_steps_in_visible_chunks(raft_user, raft_asst, f"golden:{cid}")
 
     msgs.append({"role": "user", "content": raft_user})
     msgs.append({"role": "assistant", "content": raft_asst})

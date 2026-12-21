@@ -105,8 +105,8 @@ deps_pkgs = [
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", *unsloth_pkgs])
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *deps_pkgs])
 
-# Set PINNED_REF ke SHA commit/tag spesifik sebelum training produksi
-PINNED_REF = "main"
+# T-13: Pin to exact commit SHA for reproducible Colab runs
+PINNED_REF = "f0eaee40c138ec15353b0d599291d3c7b430f816"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():

@@ -31,6 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from training.sop_procedure import RAW_CLI_RE, ROLLBACK_HEADING_RE  # noqa: E402
 from training.rewards.mo_ncx_rewards import (  # noqa: E402
     assert_zero_leak,
     escape_untrusted_delimiters,
@@ -220,6 +221,8 @@ def select_sop_snippet(
 ) -> tuple[str, str]:
     """
     Return (framed_snippet_for_prompt, raw_sop_body).
+    T-09: max_chars caps only this snippet. Prior turns, system text and chat
+    framing still count toward the Qwen3 prompt budget in Stage 2.
     Never silently relabels an archived v1 fixture as v2 when an explicit version is requested.
     """
     if not source_doc:
@@ -241,13 +244,6 @@ def select_sop_snippet(
 def _strip_think_block(text: str) -> str:
     """Remove `<think>...</think>` blocks from prior assistant turns to match runtime history."""
     return re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S | re.I).strip()
-
-
-_RAW_CLI_LINE_RE = re.compile(
-    r"^(?:keytool|srvrmgr|sqlplus|curl|ssh|scp|select|insert|update|delete|drop|alter|grant|revoke)\b",
-    re.I,
-)
-_ROLLBACK_HEADING_RE = re.compile(r"^#{1,4}\s*(?:rollback|pemulihan|backout)\b", re.I)
 
 
 def _extract_relevant_sop_lines(
@@ -277,10 +273,10 @@ def _extract_relevant_sop_lines(
             continue
         if in_code_fence:
             continue
-        if _ROLLBACK_HEADING_RE.match(stripped):
+        if ROLLBACK_HEADING_RE.match(stripped):
             break
         ln = stripped.lstrip("-*0123456789. ").strip()
-        if len(ln) < 25 or ln.startswith("#") or _RAW_CLI_LINE_RE.match(ln):
+        if len(ln) < 25 or ln.startswith("#") or RAW_CLI_RE.match(ln):
             continue
         low = ln.lower()
         if any(f in low for f in forb):
@@ -667,6 +663,15 @@ def build_datasets(repo_root: Path, out_dir: Path) -> dict[str, Any]:
         "sft_val_count": len(sft_val),
         "grpo_train_count": len(grpo_train),
         "grpo_val_count": len(grpo_val),
+        "grpo_max_prompt_content_chars": {
+            split: max((sum(len(msg["content"]) for msg in row["prompt"]) for row in rows), default=0)
+            for split, rows in (("train", grpo_train), ("val", grpo_val))
+        },
+        "grpo_budget_note": (
+            "T-09: Character counts exclude chat framing. Before training, tokenize both splits "
+            "with the selected Qwen3 chat template and check each prompt against MAX_PROMPT_LEN "
+            "(MAX_SEQ_LEN minus MAX_COMPLETION_LEN). Token fit is unverified."
+        ),
         "dspy_train_count": len(dspy_train),
         "dspy_eval_count": len(dspy_eval),
         "train_val_overlap": 0,
@@ -688,6 +693,7 @@ def build_datasets(repo_root: Path, out_dir: Path) -> dict[str, Any]:
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     return manifest
 

@@ -30,14 +30,52 @@ from training.colab.build_raft_qwen3_1_7b_colab import (  # noqa: E402
 )
 from training.raft_dataset_builder import (  # noqa: E402
     FORBIDDEN_ASSISTANT_TAGS,
+    SopChunk,
+    _assert_raft_steps_in_visible_chunks,
+    _extract_sop_steps,
     assert_no_forbidden_tags,
     build_raft_datasets,
+    frame_sop_chunk,
     scrub_raft_text,
 )
+from training.stage1_dataset_builder import _extract_relevant_sop_lines  # noqa: E402
 from training.rewards.mo_ncx_rewards import (  # noqa: E402
     assert_zero_leak,
     find_privacy_leaks,
 )
+
+
+def test_procedures_keep_prose_but_stop_at_rollback_and_filter_commands() -> None:
+    prose = "Update status tiket setelah verifikasi selesai."
+    body = "\n".join([
+        "1. " + prose,
+        "2. select status from demo_orders where id = 42",
+        "3. `CuRL -I https://example.internal/status`",
+        "4. SSH user@example.internal status",
+        "###### Pemulihan",
+        "5. Kembalikan status tiket sebelum verifikasi.",
+    ])
+    chunk = SopChunk("demo.md", "c1", 1, "GENERAL", (), body)
+    assert _extract_sop_steps(chunk, ["status"], []) == [prose]
+    assert _extract_relevant_sop_lines(body, "status", [], []) == [prose]
+
+
+def test_raft_requires_full_step_in_named_visible_oracle() -> None:
+    step = "Periksa status tiket pada halaman verifikasi terlebih dahulu."
+    oracle = SopChunk("a&b.md", "c1", 1, "GENERAL", (), step)
+    other = SopChunk("other.md", "c2", 1, "GENERAL", (), step)
+    answer = "1. " + step
+    distractor = frame_sop_chunk(other)
+    with pytest.raises(ValueError, match="RAFT_TRUNCATED_EVIDENCE"):
+        _assert_raft_steps_in_visible_chunks(distractor, answer, "missing", oracle.doc_id)
+    with pytest.raises(ValueError, match="RAFT_TRUNCATED_EVIDENCE"):
+        _assert_raft_steps_in_visible_chunks(
+            frame_sop_chunk(oracle, max_chars=40) + "\n" + distractor, answer, "cut", oracle.doc_id
+        )
+    visible = frame_sop_chunk(oracle)
+    with pytest.raises(ValueError, match="RAFT_TRUNCATED_EVIDENCE"):
+        _assert_raft_steps_in_visible_chunks(visible, "1. Langkah keliru", "short", oracle.doc_id)
+    _assert_raft_steps_in_visible_chunks(visible, answer.upper().replace(" ", "  "), "ok", oracle.doc_id)
 
 
 def _read_jsonl(path: Path) -> list[dict]:

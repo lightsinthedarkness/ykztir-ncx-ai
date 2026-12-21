@@ -42,6 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from training.sop_procedure import RAW_CLI_RE, ROLLBACK_HEADING_RE  # noqa: E402
 from training.rewards.mo_ncx_rewards import (  # noqa: E402
     assert_zero_leak,
     escape_untrusted_delimiters,
@@ -540,13 +541,6 @@ def _format_raft_user_turn(
     return "\n\n".join(parts)
 
 
-_RAW_CLI_STEP_RE = re.compile(
-    r"^(?:keytool|srvrmgr|sqlplus|curl|ssh|scp|select|insert|update|delete|drop|alter|grant|revoke)\b",
-    re.I,
-)
-_ROLLBACK_SECTION_RE = re.compile(r"^#{1,4}\s*(?:rollback|pemulihan|backout)\b", re.I)
-
-
 def _extract_sop_steps(chunk: SopChunk, required_concepts: list[str], forbidden: list[str], max_lines: int = 4) -> list[str]:
     """Extract ordered SOP procedural lines while preserving original document order (T-01)."""
     forb_low = [f.lower() for f in forbidden if f]
@@ -560,10 +554,10 @@ def _extract_sop_steps(chunk: SopChunk, required_concepts: list[str], forbidden:
             continue
         if in_code_fence:
             continue
-        if _ROLLBACK_SECTION_RE.match(ln):
+        if ROLLBACK_HEADING_RE.match(ln):
             break
         clean = ln.lstrip("-*0123456789. ").strip()
-        if len(clean) < 20 or ln.startswith("#") or ln.startswith("| ---") or _RAW_CLI_STEP_RE.match(clean):
+        if len(clean) < 20 or ln.startswith("#") or ln.startswith("| ---") or RAW_CLI_RE.match(clean):
             continue
         low = clean.lower()
         if any(f in low for f in forb_low):
@@ -584,26 +578,32 @@ def _extract_sop_steps(chunk: SopChunk, required_concepts: list[str], forbidden:
     return [line for _, line in top]
 
 
-def _assert_raft_steps_in_visible_chunks(raft_user: str, raft_asst: str, context: str) -> None:
+def _assert_raft_steps_in_visible_chunks(
+    raft_user: str,
+    raft_asst: str,
+    context: str,
+    oracle_doc_id: str | None,
+) -> None:
     """
-    Fail-closed T-02 gate: every numbered procedural step in `raft_asst` that looks like
-    quoted SOP evidence must be present inside the visible (post-truncation) `<sop_chunk>` text.
+    Fail-closed T-02 gate: when an oracle chunk is present, every numbered procedural step
+    in `raft_asst` must appear in full (normalized whitespace, case-insensitive) inside the
+    visible `<sop_chunk>` text so truncated or mid-sentence-cut evidence never passes.
     """
-    chunk_text = "\n".join(
-        m.group(1) for m in re.finditer(r"<sop_chunk[^>]*>\n(.*?)\n</sop_chunk>", raft_user, flags=re.S)
-    )
-    chunk_low = re.sub(r"\s+", " ", chunk_text).lower()
-    if "...[dipotong untuk batas konteks]" not in chunk_text:
+    if oracle_doc_id is None:
         return
+    doc_id = re.escape(_escape_attr(oracle_doc_id))
+    pattern = rf'<sop_chunk\s+doc_id="{doc_id}"[^>]*>\n(.*?)\n</sop_chunk>'
+    visible = [re.sub(r"\s+", " ", body).casefold() for body in re.findall(pattern, raft_user, re.S)]
+    if not visible:
+        raise ValueError(f"RAFT_TRUNCATED_EVIDENCE ({context}): missing visible oracle <sop_chunk>")
     for ln in raft_asst.splitlines():
         m = re.match(r"^\s*\d+\.\s+(.+)$", ln)
         if not m:
             continue
-        step = re.sub(r"\s+", " ", m.group(1).strip()).lower()
-        probe = step[:36]
-        if len(probe) >= 24 and probe not in chunk_low:
+        step = re.sub(r"\s+", " ", m.group(1).strip()).casefold()
+        if not any(step in body for body in visible):
             raise ValueError(
-                f"RAFT_TRUNCATED_EVIDENCE ({context}): cited step missing from truncated <sop_chunk>: {probe!r}"
+                f"RAFT_TRUNCATED_EVIDENCE ({context}): cited step missing from visible oracle <sop_chunk>: {step[:48]!r}"
             )
 
 
@@ -1172,7 +1172,7 @@ def _convert_sft_row_to_raft(
     raft_asst = _strip_think_block(last_asst)
 
     assert_no_forbidden_tags(raft_asst, f"sft-raft:{raw_id}")
-    _assert_raft_steps_in_visible_chunks(raft_user, raft_asst, f"sft-raft:{raw_id}")
+    _assert_raft_steps_in_visible_chunks(raft_user, raft_asst, f"sft-raft:{raw_id}", oracle_doc_id=oracle_doc_id)
     raft_msgs.append({"role": "user", "content": raft_user})
     raft_msgs.append({"role": "assistant", "content": raft_asst})
 
@@ -1241,7 +1241,12 @@ def _build_golden_raft_record(
     raft_user = _format_raft_user_turn(seg, chunks, user_q, log_paste=log_paste)
     raft_asst = _synthesize_raft_assistant_for_golden(case, oracle, distractors)
     assert_no_forbidden_tags(raft_asst, f"golden:{cid}")
-    _assert_raft_steps_in_visible_chunks(raft_user, raft_asst, f"golden:{cid}")
+    _assert_raft_steps_in_visible_chunks(
+        raft_user,
+        raft_asst,
+        f"golden:{cid}",
+        oracle_doc_id=oracle.doc_id if oracle else None,
+    )
 
     msgs.append({"role": "user", "content": raft_user})
     msgs.append({"role": "assistant", "content": raft_asst})

@@ -41,3 +41,5 @@ ts	id	event	commit	hash	note	result
 2026-12-19T12:25:06Z	zero-db-and-ssh-policy	run	9cdbc6d	8ce9cfe69cf38fad	exit 0, 0.1 s	holds
 2026-12-19T12:35:14Z	zero-db-and-ssh-policy	run	no-commit	8ce9cfe69cf38fad	exit 0, 0.1 s	holds
 2026-12-19T12:35:17Z	zero-db-and-ssh-policy	sync	no-commit	8ce9cfe69cf38fad	Reviewed F6.1/F6.2 working-tree changes; zero-db/ssh check still passes exit 0, and the Cargo.lock serde_json line is only the pre-existing sop-core dev-dep lock sync (0 new crates, 0 Cargo.toml change).	holds
+2026-12-21T09:38:40Z	sop-doc-id-bounds-and-collision	run	59a2884	77f6177bf4d057a2	exit 0, 0.2 s	holds
+2026-12-21T09:38:41Z	sop-doc-id-bounds-and-collision	sync	59a2884	77f6177bf4d057a2	Reviewed quoted NIK and phone separators in scrubber.rs. Existing required markers and make_doc_id are unchanged. VM sop-core passed 18 tests.	holds

@@ -241,3 +241,41 @@ fn indonesian_pii_scrubber_redacts_nik_phone_email_without_false_positives() {
         "PII scrubber must be idempotent"
     );
 }
+
+#[test]
+fn indonesian_pii_scrubber_handles_json_nik_formatted_phone_and_domain_spoof() {
+    let raw = concat!(
+        r#"{"nik": "3171012345678901", 'ktp': '3273019876543210'}"#,
+        "\n",
+        "NIK 3374011122334455\n",
+        "Hubungi +62 812-3456-7890 atau 0812-9876-5432 atau WA/085711223344\n",
+        "Spoof: attacker@example.internal.corp.id\n",
+    );
+    let clean = scrub_secrets(raw);
+    for leaked in [
+        "3171012345678901",
+        "3273019876543210",
+        "3374011122334455",
+        "+62 812-3456-7890",
+        "0812-9876-5432",
+        "085711223344",
+        "attacker@example.internal.corp.id",
+    ] {
+        assert!(
+            !clean.contains(leaked),
+            "leaked PII '{leaked}' in:\n{clean}"
+        );
+    }
+    assert!(clean.contains(r#"{"nik": "<REDACTED_NIK>", 'ktp': '<REDACTED_NIK>'}"#));
+    assert!(
+        clean.contains("Hubungi <REDACTED_PHONE> atau <REDACTED_PHONE> atau WA/<REDACTED_PHONE>")
+    );
+    assert!(clean.contains("Spoof: <REDACTED_EMAIL>"));
+    assert_eq!(scrub_secrets(&clean), clean);
+}
+
+#[test]
+fn indonesian_phone_does_not_merge_lines_or_consume_short_ids() {
+    let raw = "Order: 081234567\nBatch: 0812\n3456\n7890";
+    assert_eq!(scrub_secrets(raw), raw);
+}

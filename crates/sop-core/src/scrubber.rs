@@ -91,13 +91,16 @@ fn rules() -> Option<&'static ScrubberRules> {
                     r#"(?i)((?:[a-z0-9_.-]*)(?:password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|auth_?token|private_?key|passphrase)\s*=\s*)([^\s"';&]+)"#,
                 )
                 .ok()?,
-                // Indonesian NIK (16 digits) strictly anchored to NIK/KTP context to avoid false positives on hashes/order IDs.
+                // Indonesian NIK (16 digits) strictly anchored to NIK/KTP context (including quoted JSON/YAML)
+                // to avoid false positives on hashes/order IDs.
                 id_nik: Regex::new(
-                    r"(?i)(\b(?:no\.?\s*)?(?:nik|ktp)\s*[:=]\s*|\b(?:no\.?\s*)?(?:nik|ktp)\s+)(\d{16})\b",
+                    r#"(?i)(["']?\b(?:no\.?\s*|nomor\s+)?(?:nik|ktp)["']?\s*(?:[:=]\s*["']?|\s+["']?))(\d{16})\b"#,
                 )
                 .ok()?,
-                // Indonesian mobile phone numbers (+628..., 628..., 08...) bounded so order numbers/timestamps are untouched.
-                id_phone: Regex::new(r#"(^|[\s:=(,"'])((?:\+62|62|0)8\d{8,12})\b"#).ok()?,
+                // Indonesian mobile phone numbers (+628..., 628..., 08..., with optional spaces/hyphens)
+                // bounded so order numbers/timestamps are untouched.
+                id_phone: Regex::new(r#"(^|[\s:=(,"'/])((?:\+62|62|0)[ -]?8\d{2,3}[ -]?\d{3,4}[ -]?\d{3,5})\b"#)
+                    .ok()?,
                 // Customer/personal email addresses (skips synthetic example.internal placeholder).
                 email: Regex::new(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b").ok()?,
             })

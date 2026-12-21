@@ -201,6 +201,11 @@ class TestStage1DatasetAndDspyGepa(unittest.TestCase):
             self.assertEqual(m1["train_val_overlap"], 0)
             self.assertTrue(m1["colab_safe"])
             self.assertEqual(m1["teacher_min_score"], 1.0)
+            for split, name in (("train", "mo_ncx_grpo_train.jsonl"), ("val", "mo_ncx_grpo_val.jsonl")):
+                prompts = [json.loads(line)["prompt"] for line in (out / name).read_text(encoding="utf-8").splitlines()]
+                longest = max(len("".join(msg["content"] for msg in prompt)) for prompt in prompts)
+                self.assertEqual(m1["grpo_max_prompt_content_chars"][split], longest)
+            self.assertIn("MAX_PROMPT_LEN", m1["grpo_budget_note"])
 
             # Verify strict train/val disjointness across GRPO & DSPy (including train-only safety augmentation)
             grpo_train_ids = {json.loads(l)["id"] for l in (out / "mo_ncx_grpo_train.jsonl").read_text(encoding="utf-8").splitlines()}

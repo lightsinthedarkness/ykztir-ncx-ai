@@ -5,6 +5,11 @@
   "sft_val_count": 18,
   "grpo_train_count": 82,
   "grpo_val_count": 18,
+  "grpo_max_prompt_content_chars": {
+    "train": 3331,
+    "val": 3325
+  },
+  "grpo_budget_note": "T-09: Character counts exclude chat framing. Before training, tokenize both splits with the selected Qwen3 chat template and check each prompt against MAX_PROMPT_LEN (MAX_SEQ_LEN minus MAX_COMPLETION_LEN). Token fit is unverified.",
   "dspy_train_count": 82,
   "dspy_eval_count": 18,
   "train_val_overlap": 0,

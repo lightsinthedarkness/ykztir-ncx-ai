@@ -2,6 +2,9 @@ use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
 pub const REDACTED_SECRET: &str = "<REDACTED_SECRET>";
+pub const REDACTED_NIK: &str = "<REDACTED_NIK>";
+pub const REDACTED_PHONE: &str = "<REDACTED_PHONE>";
+pub const REDACTED_EMAIL: &str = "<REDACTED_EMAIL>";
 
 struct ScrubberRules {
     pem: Regex,
@@ -18,6 +21,9 @@ struct ScrubberRules {
     oracle_conn: Regex,
     colon_secret: Regex,
     kv_plain: Regex,
+    id_nik: Regex,
+    id_phone: Regex,
+    email: Regex,
 }
 
 fn rules() -> Option<&'static ScrubberRules> {
@@ -85,6 +91,15 @@ fn rules() -> Option<&'static ScrubberRules> {
                     r#"(?i)((?:[a-z0-9_.-]*)(?:password|passwd|pwd|secret|api_?key|access_?token|refresh_?token|auth_?token|private_?key|passphrase)\s*=\s*)([^\s"';&]+)"#,
                 )
                 .ok()?,
+                // Indonesian NIK (16 digits) strictly anchored to NIK/KTP context to avoid false positives on hashes/order IDs.
+                id_nik: Regex::new(
+                    r"(?i)(\b(?:no\.?\s*)?(?:nik|ktp)\s*[:=]\s*|\b(?:no\.?\s*)?(?:nik|ktp)\s+)(\d{16})\b",
+                )
+                .ok()?,
+                // Indonesian mobile phone numbers (+628..., 628..., 08...) bounded so order numbers/timestamps are untouched.
+                id_phone: Regex::new(r#"(^|[\s:=(,"'])((?:\+62|62|0)8\d{8,12})\b"#).ok()?,
+                // Customer/personal email addresses (skips synthetic example.internal placeholder).
+                email: Regex::new(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b").ok()?,
             })
         })
         .as_ref()
@@ -278,13 +293,39 @@ pub fn scrub_secrets(input: &str) -> String {
         })
         .into_owned();
 
-    r.kv_plain
+    let s = r
+        .kv_plain
         .replace_all(&s, |caps: &Captures<'_>| {
             let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
             if val == REDACTED_SECRET {
                 caps[0].to_string()
             } else {
                 format!("{}{REDACTED_SECRET}", &caps[1])
+            }
+        })
+        .into_owned();
+
+    let s = r
+        .id_nik
+        .replace_all(&s, |caps: &Captures<'_>| {
+            format!("{}{REDACTED_NIK}", &caps[1])
+        })
+        .into_owned();
+
+    let s = r
+        .id_phone
+        .replace_all(&s, |caps: &Captures<'_>| {
+            format!("{}{REDACTED_PHONE}", &caps[1])
+        })
+        .into_owned();
+
+    r.email
+        .replace_all(&s, |caps: &Captures<'_>| {
+            let domain = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            if domain.eq_ignore_ascii_case("example.internal") {
+                caps[0].to_string()
+            } else {
+                REDACTED_EMAIL.to_string()
             }
         })
         .into_owned()

@@ -200,3 +200,44 @@ fn f14_scrubber_redacts_equals_delimited_non_password_secrets_without_mangling_b
     assert!(clean.contains("token_count=42"));
     assert_eq!(scrub_secrets(&clean), clean, "scrubber must be idempotent");
 }
+
+#[test]
+fn indonesian_pii_scrubber_redacts_nik_phone_email_without_false_positives() {
+    let raw = concat!(
+        "NIK: 3171012345678901\n",
+        "No. KTP=3273019876543210\n",
+        "Kontak pelanggan: +6281234567890 / 081298765432 / 6285711223344\n",
+        "Email: budi.santoso@pelanggan-synth.id\n",
+        "Placeholder: user@example.internal\n",
+        "Order ID: 1-2345678901234567\n",
+        "SHA prefix: 9876543210123456\n",
+    );
+    let clean = scrub_secrets(raw);
+    for leaked in [
+        "3171012345678901",
+        "3273019876543210",
+        "+6281234567890",
+        "081298765432",
+        "6285711223344",
+        "budi.santoso@pelanggan-synth.id",
+    ] {
+        assert!(
+            !clean.contains(leaked),
+            "leaked PII '{leaked}' in:\n{clean}"
+        );
+    }
+    assert!(clean.contains("NIK: <REDACTED_NIK>"));
+    assert!(clean.contains("No. KTP=<REDACTED_NIK>"));
+    assert!(clean.contains("<REDACTED_PHONE>"));
+    assert!(clean.contains("Email: <REDACTED_EMAIL>"));
+    // Non-PII controls must remain intact
+    assert!(clean.contains("user@example.internal"));
+    assert!(clean.contains("Order ID: 1-2345678901234567"));
+    assert!(clean.contains("SHA prefix: 9876543210123456"));
+    // Idempotency
+    assert_eq!(
+        scrub_secrets(&clean),
+        clean,
+        "PII scrubber must be idempotent"
+    );
+}

@@ -13,7 +13,7 @@ pub use models::{
     AssetReviewStatus, BlockType, CaptionStatus, ExtractedAsset, IngestResult, ParsedBlock,
     ParsedDocument, ParsedImage, SopChunk, SopMetadata, SopSegment, SourceType,
 };
-pub use scrubber::{scrub_secrets, REDACTED_SECRET};
+pub use scrubber::{scrub_secrets, REDACTED_EMAIL, REDACTED_NIK, REDACTED_PHONE, REDACTED_SECRET};
 
 use sha2::{Digest, Sha256};
 use std::fmt::Write;

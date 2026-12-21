@@ -1,5 +1,13 @@
 # Session Handoff — `ykztir-ncx-ai`
 
+- **Last Updated** 2026-12-22 00:56 (Asia/Jakarta)
+- **Current Objective** — UAT `a89fd6d`, r10 lulus 17/17. Bukti di `feature_list.json` bagian `uat_agentic_r10` dan `progress.md`. Sign-off UAT menunggu Owner.
+- **Files** — `crates/triage-engine/src/agent/{compaction,agent_loop}.rs`, `crates/triage-engine/tests/{compaction_test,sse_test}.rs`, `infra/scripts/uat-live-eval.py`, tes evaluator di `infra/scripts/` dan `training/tests/`. Audit dan panduan di `eea435d`.
+- **Blockers** — Windows tanpa `link.exe`, verifikasi Rust lulus di VM. Owner meninjau SOP dan aset, memvalidasi 120 kasus independen, memutuskan CA dan GPU serta menandatangani UAT. Pengukuran GPU sebelum dan sesudah pelatihan belum dilakukan. Unit terpisah ykztir-daily-backup masih failed.
+- **Recommended Next Step** — Selidiki timeout backup harian. Validasi label SOP terhadap korpus UAT sebelum mengukur retrieval dan membandingkan hasil GPU sesuai `docs/runbooks/COLAB-BEFORE-AFTER-RUNBOOK.md`.
+
+## Riwayat sebelum r10
+
 - **Last Updated** 2026-12-21 21:04 (Asia/Jakarta)
 - **Current Objective** — UAT menjalankan `8db0e53`. Perbaikan pelatihan `55e80b3`, pin notebook `2bdf6b4`. Hasil terukur ada di `progress.md` dan `feature_list.json` bagian `uat_training_final`.
 - **Files** — `training/synthetic_case_bank.py`, `training/prompt_framing.py`, builder, reward, tes, data dan notebook di `training/`.

@@ -2,6 +2,19 @@
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
   "active_phase": "Phase 6B — Backlog Hardening (F6.5 round 2 APPROVED, awaiting Owner commit approval)",
+  "uat_agentic_r10": {
+    "date": "2026-12-22",
+    "docs_commit": "eea435d87a5a3272aa9a99ae0e5277debe301a52",
+    "uat_commit": "a89fd6d01c1270b003124d109b557ea373f8410a",
+    "ci": "https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/50858888511",
+    "rust": "lightvela-vm, CARGO_BUILD_JOBS=1, PostgreSQL SCRAM sementara. cargo fmt --all -- --check dan cargo clippy --workspace --all-targets -- -D warnings exit 0. cargo test --workspace -- --test-threads=1 dan cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 masing-masing 816 passed, 0 failed, 0 ignored. Cakupan baris 85,63% (40.910/47.774).",
+    "local": "PYTHONDONTWRITEBYTECODE=1, PYTEST_ADDOPTS=--import-mode=importlib, pytest infra/scripts/test_uat_live_eval.py training/tests -q menghasilkan 90 passed, 28 subtests passed. Gitleaks git dan --no-git bersih, git diff --check lulus, 100x verify status 2/2 holds. init.ps1 exit 101 karena link.exe tidak tersedia.",
+    "deploy": "cargo build --release --locked, empat biner dicadangkan dan diganti. cmp proses API dan automation lulus. readyz dan healthz HTTP 200, 6/6 layanan aktif, CHECK_QDRANT=1 onprem-uat-smoke.sh terautentikasi 4/4.",
+    "report": "/var/tmp/uat-live-eval-r10.json",
+    "timestamp_utc": "2026-12-21T17:55:45Z",
+    "live": "uat-live-eval.py --timeout 360 satu kali, 17/17 lulus, 0 gagal, 0 dilewati. segment_ebis 171582 ms, reason=null. multi_topic_single_session 357716 ms, multi_topic_distinct_docs_verified. Giliran 116750 dan 240933 ms, keduanya partial=false, tanpa galat SSE, parse atau grounding.",
+    "remaining": "Owner meninjau SOP dan aset, memvalidasi 120 kasus independen, memutuskan CA dan GPU serta menandatangani UAT. Pengukuran GPU sebelum dan sesudah pelatihan belum dilakukan. Unit terpisah ykztir-daily-backup masih failed."
+  },
   "uat_training_final": {
     "date": "2026-12-21",
     "uat_commit": "8db0e538b7c3ce3022b9cc0f84f432f7bea2e593",

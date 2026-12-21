@@ -1374,6 +1374,76 @@ fn identifiers_supported(
     })
 }
 
+fn typed_violations(
+    claims: &[TypedClaim],
+    evidence: &[TypedClaim],
+    sources: &[&str],
+    citations: &[Citation],
+    components: &Terms,
+) -> Vec<ClaimViolationKind> {
+    use ClaimViolationKind::*;
+    let mut violations = Vec::new();
+    let supports =
+        |e: &TypedClaim, c: &TypedClaim| span_supports_targets(&e.targets, &c.targets, components);
+    let quantities: Vec<_> = evidence
+        .iter()
+        .filter(|e| matches!(e.kind, QuantityUnit { .. }))
+        .collect();
+    if claims.iter().any(|c| {
+        matches!(c.kind, QuantityUnit { .. }) && !supports_quantity(c, &quantities, components)
+    }) {
+        violations.push(UnsupportedNumber);
+    }
+    if claims.iter().any(|c| {
+        matches!(c.kind, DocumentVersion(v) if !supports_version(c, v, evidence, citations, components))
+    }) {
+        violations.push(VersionMismatch);
+    }
+    if claims.iter().any(|c| {
+        let CliFlagArg { flag, arg } = &c.kind else {
+            return false;
+        };
+        !evidence.iter().any(|e| {
+            matches!(&e.kind, CliFlagArg { flag: f, arg: a } if flag == f && (arg.is_none() || arg == a))
+                && supports(e, c)
+        })
+    }) {
+        violations.push(UnsupportedCliFlag);
+    }
+    if !identifiers_supported(claims, evidence, sources, citations, components) {
+        violations.push(UnsupportedIdentifier);
+    }
+    violations
+}
+
+fn evidence_components(evidence: &[TypedClaim]) -> Terms {
+    evidence
+        .iter()
+        .filter(|c| matches!(c.kind, DomainTerms(_)))
+        .flat_map(|c| c.targets.iter().cloned())
+        .collect()
+}
+
+/// Per-citation fidelity is independent of the whole-answer lexical gate.
+pub(super) fn cited_source_supports(
+    sentence: &str,
+    source: &PromptChunk,
+    citation: Option<&Citation>,
+) -> bool {
+    let mut evidence = Vec::new();
+    parse_source(&source.content, 0, &mut evidence);
+    let mut claims = Vec::new();
+    parse_source(sentence, 0, &mut claims);
+    typed_violations(
+        &claims,
+        &evidence,
+        &[source.content.as_str()],
+        citation.map_or(&[], std::slice::from_ref),
+        &evidence_components(&evidence),
+    )
+    .is_empty()
+}
+
 pub(super) fn verify_claim_grounding(
     candidate: &str,
     chunks: &[PromptChunk],
@@ -1410,11 +1480,7 @@ pub(super) fn verify_claim_grounding(
         violations.push(InsufficientOverlap);
     }
 
-    let components: Terms = evidence
-        .iter()
-        .filter(|c| matches!(c.kind, DomainTerms(_)))
-        .flat_map(|c| c.targets.iter().cloned())
-        .collect();
+    let components = evidence_components(&evidence);
     let supports =
         |e: &TypedClaim, c: &TypedClaim| span_supports_targets(&e.targets, &c.targets, &components);
     let mut prereq_required = false;
@@ -1444,34 +1510,13 @@ pub(super) fn verify_claim_grounding(
     if inverted {
         violations.push(NegationInversion);
     }
-    let quantities: Vec<_> = evidence
-        .iter()
-        .filter(|e| matches!(e.kind, QuantityUnit { .. }))
-        .collect();
-    if claims.iter().any(|c| {
-        matches!(c.kind, QuantityUnit { .. }) && !supports_quantity(c, &quantities, &components)
-    }) {
-        violations.push(UnsupportedNumber);
-    }
-    if claims.iter().any(|c| {
-        matches!(c.kind, DocumentVersion(v) if !supports_version(c, v, &evidence, citations, &components))
-    }) {
-        violations.push(VersionMismatch);
-    }
-    if claims.iter().any(|c| {
-        let CliFlagArg { flag, arg } = &c.kind else {
-            return false;
-        };
-        !evidence.iter().any(|e| {
-            matches!(&e.kind, CliFlagArg { flag: f, arg: a } if flag == f && (arg.is_none() || arg == a))
-                && supports(e, c)
-        })
-    }) {
-        violations.push(UnsupportedCliFlag);
-    }
-    if !identifiers_supported(&claims, &evidence, &sources, citations, &components) {
-        violations.push(UnsupportedIdentifier);
-    }
+    violations.extend(typed_violations(
+        &claims,
+        &evidence,
+        &sources,
+        citations,
+        &components,
+    ));
     if inverted_steps(&claims, &evidence) {
         violations.push(ProcedureOrderInversion);
     }

@@ -180,14 +180,14 @@ Edit `/etc/ykztir-ncx-ai/triage.env`, `/etc/ykztir-ncx-ai/automation.env`, dan `
 - Pastikan `TRIAGE_QDRANT_URL=http://127.0.0.1:6334` (**port gRPC 6334**, bukan HTTP `6333`).
 - Jangan gunakan `export`, interpolasi `${VAR}`, atau komentar `#` di akhir baris nilai (`systemd` `EnvironmentFile=` menolak syntax shell).
 - Biarkan variabel opsional (reranker, fallback model, OTLP, Graphiti, Langfuse) tetap terkomentar (`#`) bila belum digunakan (startup bersifat *fail-closed*). Bila mengaktifkan reranker lokal, set juga `TRIAGE_MIN_RERANK_SCORE=0.0`.
-- Untuk profil **CPU-Only `llama-server`** (`Qwen3-1.7B-Q8_0.gguf` dengan `--n-predict 640`), set `TRIAGE_MAX_COMPLETION_TOKENS=640`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_WALL_CLOCK_MS=180000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000`, dan `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`.
+- Untuk profil **UAT 2 vCPU, CPU-Only `llama-server`** (`Qwen3-1.7B-Q8_0.gguf` dengan `--n-predict 640`), set `TRIAGE_MAX_COMPLETION_TOKENS=640`, `TRIAGE_CONTEXT_WINDOW_TOKENS=4096`, `TRIAGE_WALL_CLOCK_MS=300000`, `TRIAGE_OUTBOUND_TIMEOUT_MS=180000`, dan `TRIAGE_SHORT_CIRCUIT_NO_SOP_MATCH=true`. Nilai bawaan tetap `60000` ms untuk `TRIAGE_WALL_CLOCK_MS` dan `30000` ms untuk `TRIAGE_OUTBOUND_TIMEOUT_MS`.
 - Override ambang kosinus (`TRIAGE_MIN_DENSE_COSINE` default `0.55`, `TRIAGE_MIN_LEXICAL_FLOOR_COSINE` default `0.45`) terikat *fail-closed* dengan Qdrant + BGE-M3 (`triage-api` menolak startup bila diset tanpa retrieval stack aktif). Untuk model Track B `bge-m3-mo-ncx-onnx-int8` (`DenseCls1Output`), set `TRIAGE_MIN_DENSE_COSINE=0.41` dan `TRIAGE_MIN_LEXICAL_FLOOR_COSINE=0.33`.
 
 > **Catatan operasional UAT 2 vCPU (build `dab1795`):** unit `ykztir-llamacpp` berjalan dengan
 > `--cache-reuse 0 --no-cache-prompt` karena slot prompt-cache reuse memicu mode degenerate `0.13` tok/s.
 > Dengan prompt caching dimatikan, setiap turn membayar prefill penuh (`29`-`32` tok/s; prompt `2.2`-`2.6k`
-> token makan `80`-`90` s) dan `TRIAGE_WALL_CLOCK_MS` dibatasi `180000` oleh validasi konfigurasi service,
-> sehingga prompt di atas ~`3k` token timeout. Rollback: `/root/ykztir-llamacpp.service.orig-20261220`.
+> token makan `80`-`90` s). Pada build tersebut, prompt di atas ~`3k` token mengalami timeout.
+> Validasi konfigurasi kini membatasi `TRIAGE_WALL_CLOCK_MS` hingga `300000` ms (bawaan `60000` ms). Rollback: `/root/ykztir-llamacpp.service.orig-20261220`.
 
 ### 3.3 Instalasi Unit `systemd` (Template — Hanya Aktifkan di Host UAT)
 
@@ -205,7 +205,7 @@ sudo systemctl status ykztir-triage-api.service --no-pager
 
 ### 3.3b Reverse Proxy TLS Intranet (Nginx — Wajib untuk SSE & Upload 16 MiB)
 
-Salin template [infra/nginx/ykztir-triage.conf.example](../../infra/nginx/ykztir-triage.conf.example) ke `/etc/nginx/sites-available/ykztir-triage.conf` (atau `/etc/nginx/conf.d/`), sesuaikan `<INTRANET_HOSTNAME>` dan sertifikat TLS internal, lalu uji `sudo nginx -t && sudo systemctl reload nginx`. Template tersebut memastikan `client_max_body_size 16m` hanya pada `/api/v1/admin/ingest-results`, `proxy_buffering off` + `gzip off` + `proxy_read_timeout 180s` pada `/api/v1/sessions/`, dan HSTS aktif.
+Salin template [infra/nginx/ykztir-triage.conf.example](../../infra/nginx/ykztir-triage.conf.example) ke `/etc/nginx/sites-available/ykztir-triage.conf` (atau `/etc/nginx/conf.d/`), sesuaikan `<INTRANET_HOSTNAME>` dan sertifikat TLS internal, lalu uji `sudo nginx -t && sudo systemctl reload nginx`. Template tersebut memastikan `client_max_body_size 16m` hanya pada `/api/v1/admin/ingest-results`, `proxy_buffering off` + `gzip off` + `proxy_read_timeout 310s` pada `/api/v1/sessions/`, dan HSTS aktif.
 
 ### 3.4 Provisioning Awal Akun UAT (`admin_sop` & `user_kantor`) — 100% Air-Gapped Pure Rust
 

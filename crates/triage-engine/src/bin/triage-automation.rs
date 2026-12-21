@@ -201,7 +201,7 @@ async fn run(cli: Cli) -> Result<(), TriageError> {
             let parsed = trimmed.parse::<u64>().map_err(|_| {
                 TriageError::new(
                     TriageErrorCode::ConfigInvalid,
-                    "TRIAGE_OUTBOUND_TIMEOUT_MS must be an integer in 1000..=180000",
+                    "TRIAGE_OUTBOUND_TIMEOUT_MS must be an integer in 1000..=300000",
                 )
             })?;
             outbound_cfg.timeout_ms = parsed;

@@ -273,6 +273,46 @@ async fn harness() -> Harness {
     .await
 }
 
+#[tokio::test]
+async fn one_retrieval_hit_produces_one_exact_chunk_and_citation() {
+    let harness = harness().await;
+    let principal = triage_engine::Principal::new(
+        harness.engineer_id,
+        "engineer",
+        Role::UserKantor,
+        Uuid::new_v4(),
+    );
+    let turn = harness
+        .state
+        .retrieval_service()
+        .for_turn(triage_engine::retrieval::TurnQuery {
+            principal: &principal,
+            query: "restart gateway",
+            segment: Some(SopSegment::Ebis),
+            source_type: None,
+            include_inactive: false,
+            top_k: 1,
+            session_id: None,
+            now: Utc::now(),
+        })
+        .await
+        .expect("retrieval");
+    let [source] = turn.prompt_chunks.as_slice() else {
+        panic!("expected exactly one chunk")
+    };
+    let [citation] = turn.citations.as_slice() else {
+        panic!("expected exactly one citation")
+    };
+    assert_eq!(source.doc_id, DOC_ID);
+    assert_eq!(source.chunk_id, "chunk-1");
+    assert_eq!(source.doc_version, 2);
+    assert_eq!(source.content_sha256, sha256_bytes(b"chunk"));
+    assert_eq!(citation.doc_id, source.doc_id);
+    assert_eq!(citation.chunk_id.as_deref(), Some(source.chunk_id.as_str()));
+    assert_eq!(citation.doc_version.get(), source.doc_version);
+    assert_eq!(citation.content_sha256, source.content_sha256);
+}
+
 async fn send(
     app: &axum::Router,
     method: &str,
@@ -1840,7 +1880,7 @@ fn complete_analyze_slots() -> Value {
 /// chunk text inside a sop_chunk frame and the persisted prior turns of the session.
 #[tokio::test]
 async fn model_prompt_carries_grounded_sop_chunks_and_prior_turns() {
-    let model = TranscriptModel::new(&["Model reply one", "Model reply two"]);
+    let model = TranscriptModel::new(&["Model reply one [E1]", "Model reply two"]);
     let harness = harness_with(
         Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
             ASSET_ID.to_string()
@@ -1884,10 +1924,11 @@ async fn model_prompt_carries_grounded_sop_chunks_and_prior_turns() {
         "prior turn must be replayed on CONFIRM: {confirm_prompt}"
     );
     assert!(
-        confirm_prompt.contains("<sop_chunk doc_id=\"ebis-doc-sse\""),
+        confirm_prompt.contains("<sop_chunk ref=\"E1\">"),
         "SOP chunk frame is missing from the prompt: {confirm_prompt}"
     );
-    assert!(confirm_prompt.contains("chunk_id=\"chunk-1\""));
+    assert!(!confirm_prompt.contains("chunk_id="));
+    assert!(!confirm_prompt.contains("ebis-doc-sse"));
     assert!(
         confirm_prompt.contains("restart the gateway"),
         "retrieved SOP text must reach the model: {confirm_prompt}"
@@ -1895,6 +1936,9 @@ async fn model_prompt_carries_grounded_sop_chunks_and_prior_turns() {
 
     // Call 2 (VERDICT): must replay persisted prior turns including the model's CONFIRM reply.
     let verdict_transcript = &transcripts[1];
+    assert!(verdict_transcript.iter().any(|(_, text)| text
+        .contains("Model reply one [ebis-doc-sse v2 #chunk-1]")
+        && !text.contains("[E1]")));
     assert!(
         verdict_transcript.len() >= 4,
         "prior turns must be replayed to the model: {verdict_transcript:?}"
@@ -5214,6 +5258,208 @@ async fn r9_n1_streaming_sink_holds_multiwrap_and_blank_line_leads_without_overb
 }
 
 #[tokio::test]
+async fn empty_retrieval_cannot_publish_tag_split_or_encoded_references() {
+    for deltas in [
+        ["Menurut SOP: \"Atur timeout gateway 20 detik [E", "9].\""],
+        [
+            "Atur timeout gateway 20 detik https://example.invalid/?ref=manual[",
+            "E9].",
+        ],
+        ["Set timeout gateway 20 detik ref=E<turn_", "guidance>9."],
+        ["Set timeout gateway 20 detik doc_id=E<turn_", "guidance>1."],
+        ["Set timeout gateway 20 detik [E<sop_", "chunk>1]."],
+        ["Set timeout gateway 20 detik [&", "#69;9]."],
+        ["Atur timeout gateway 20 detik [ghost ", "v1 #c9]."],
+        ["Atur timeout gateway 20 detik [ghost&#3", "2;v1 #c9]."],
+    ] {
+        let harness = harness_with(
+            Arc::new(StaticRetriever::default()),
+            60_000,
+            Some(Arc::new(StreamingModel::new(&deltas))),
+        )
+        .await;
+        let session_id = create_session(&harness).await;
+        let (status, _, bytes) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+            Some(&harness.engineer_token),
+            Some(json!({"content": "workflow tidak bisa dibuka di production EBIS, ORA-00942"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = String::from_utf8(bytes).expect("sse");
+        assert!(
+            body.contains(triage_engine::GROUNDING_UNVERIFIED_CODE),
+            "{body}"
+        );
+        let answer = token_deltas(&body).concat();
+        assert!(answer.contains("advisory-only"), "{answer}");
+        assert!(!answer.contains("20 detik") && !answer.contains("&#69;"));
+        assert!(!answer.contains("ghost") && !answer.contains("&#32;"));
+        let messages = harness
+            .session_repo
+            .list_messages(session_id, None)
+            .await
+            .expect("messages");
+        assert_eq!(
+            messages
+                .iter()
+                .find(|m| m.role == "assistant")
+                .expect("assistant")
+                .content,
+            answer
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_source_on_next_line_returns_only_unverified_advisory() {
+    for deltas in [
+        &["Atur timeout gateway 20 detik.\n[E", "1]"][..],
+        &["Atur timeout gateway 20 detik [E<so", "p_chunk", ">1]."],
+        &["Atur timeout gateway 20 detik [E<turn_", "guidance>9]."],
+        &["Baik.\n[E1]: Atur timeout gateway\n", "20 detik."],
+        &[
+            "Atur timeout gateway 20 detik (lihat https://example.invalid/",
+            "?ref=manual) [E1].",
+        ],
+        &["Set timeout gateway 20 detik ref=E", "<turn_guidance>9."],
+        &["Set timeout gateway 20 detik ref=", "E1."],
+        &["Set timeout gateway 20 detik doc_id=E<turn_", "guidance>2."],
+        &[
+            "Set timeout gateway 20 detik [E<th",
+            "ink>hidden</think>2].",
+        ],
+        &["Set timeout gateway 20 detik [&", "#69;9]."],
+        &[
+            "Atur timeout gateway 20 detik [ebis-doc-sse ",
+            "v2 #chunk-1].",
+        ],
+        &[
+            "Atur timeout gateway 20 detik [ebis&#45;doc-sse&#x2",
+            "0;v2 #chunk-1].",
+        ],
+        &["Atur timeout gateway 20 detik [ghost ", "v1 #c9]."],
+        &["Atur timeout gateway 20 detik [ghost&#3", "2;v1 #c9]."],
+    ] {
+        assert_rejected_stream_and_storage(deltas).await;
+    }
+}
+
+#[tokio::test]
+async fn quoted_instructions_only_stream_and_store_verified_full_labels() {
+    for tail in ["E1].\"", "E9].\"", "ebis-doc-sse v2 #chunk-1].\""] {
+        assert_rejected_stream_and_storage(&[
+            "Menurut SOP: \"Atur timeout gateway 20 detik [",
+            tail,
+        ])
+        .await;
+    }
+    assert_rejected_stream_and_storage(&[
+        "Atur timeout gateway 20 detik https://example.invalid/?ref=manual[",
+        "E9].",
+    ])
+    .await;
+
+    let (harness, session_id, _, body) =
+        timeout_stream(&["Menurut SOP: \"Atur timeout gateway 20 detik [E", "2].\""]).await;
+    let expected = r#"Menurut SOP: "Atur timeout gateway 20 detik [ebis-doc-sse v2 #chunk-2].""#;
+    assert_eq!(token_deltas(&body).concat(), expected);
+    assert!(!body.contains("[E2]"));
+    let stored = harness
+        .session_repo
+        .list_messages(session_id, None)
+        .await
+        .expect("messages");
+    assert_eq!(
+        stored
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant")
+            .content,
+        expected
+    );
+}
+
+async fn timeout_stream(deltas: &[&str]) -> (Harness, Uuid, [RetrievedChunk; 2], String) {
+    let mut first = chunk(vec![]);
+    first.content = "Atur timeout gateway 10 detik".into();
+    first.content_sha256 = sha256_bytes(first.content.as_bytes());
+    let mut second = first.clone();
+    second.chunk_index = 1;
+    second.chunk_id = "chunk-2".into();
+    second.content = "Atur timeout gateway 20 detik".into();
+    second.content_sha256 = sha256_bytes(second.content.as_bytes());
+    let sources = [first, second];
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(sources.to_vec())),
+        60_000,
+        Some(Arc::new(StreamingModel::new(deltas))),
+    )
+    .await;
+    let session_id = create_session(&harness).await;
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error di prod ebis ORA-00942" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8(bytes).expect("sse");
+    assert!(event_names(&body).contains(&"done"));
+    assert!(!event_names(&body).contains(&"error"));
+    assert!(parse_sse_event_data(&body, "status")
+        .iter()
+        .any(|event| event["phase"] == "drafting_answer"));
+    (harness, session_id, sources, body)
+}
+
+async fn assert_rejected_stream_and_storage(deltas: &[&str]) {
+    let (harness, session_id, sources, body) = timeout_stream(deltas).await;
+    assert!(body.contains(triage_engine::GROUNDING_UNVERIFIED_CODE));
+    assert!(!body.contains("20 detik"));
+    let answer = token_deltas(&body).concat();
+    assert!(answer.contains("advisory-only"));
+    assert!(!answer.contains("[E"));
+    assert!(!answer.contains("ref=E") && !answer.contains("&#69;"));
+    assert!(!answer.contains("ghost") && !answer.contains("&#x20;") && !answer.contains("&#32;"));
+    let stored = harness
+        .session_repo
+        .list_messages(session_id, None)
+        .await
+        .expect("messages");
+    assert_eq!(
+        stored
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant")
+            .content,
+        answer
+    );
+    let persisted = f6_last_analysis_citations(&stored);
+    let hits = persisted["hits"].as_array().expect("citations");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        parse_sse_event_data(&body, "citations")[0]["hits"],
+        persisted["hits"]
+    );
+    for (hit, source) in hits.iter().zip(sources) {
+        assert_eq!(hit["doc_id"], source.doc_id);
+        assert_eq!(hit["doc_version"], source.doc_version.get());
+        assert_eq!(hit["chunk_id"], source.chunk_id);
+        assert_eq!(hit["content_sha256"], source.content_sha256);
+    }
+    assert!(harness.audit.events().await.iter().any(|event| {
+        event.kind == AuditEventKind::GroundingVerified
+            && event.detail["grounded"] == false
+            && event.detail["unverified_fallback"] == true
+    }));
+}
+
+#[tokio::test]
 async fn sse_emits_phase_status_events_in_order_without_exposing_unverified_draft() {
     use std::time::Duration;
     use triage_engine::agent::{GroundingVerifier, VerificationOutcome, VerificationRequest};
@@ -5226,9 +5472,23 @@ async fn sse_emits_phase_status_events_in_order_without_exposing_unverified_draf
     impl GroundingVerifier for ReplacingVerifier {
         async fn verify(
             &self,
-            _req: &VerificationRequest,
+            req: &VerificationRequest,
             _remaining_turn_budget: Duration,
         ) -> VerificationOutcome {
+            assert_eq!(req.chunks.len(), 1);
+            let source = &req.chunks[0];
+            assert_eq!(source.doc_id, DOC_ID);
+            assert_eq!(source.chunk_id, "chunk-1");
+            assert_eq!(source.doc_version, 2);
+            assert_eq!(source.content_sha256, sha256_bytes(b"chunk"));
+            assert_eq!(source.content, "restart the gateway");
+            assert_eq!(req.citations.len(), 1);
+            assert_eq!(req.citations[0].doc_id, source.doc_id);
+            assert_eq!(req.citations[0].chunk_id.as_deref(), Some("chunk-1"));
+            assert_eq!(req.citations[0].doc_version.get(), source.doc_version);
+            assert_eq!(req.citations[0].content_sha256, source.content_sha256);
+            assert!(req.draft_reply.contains("[ebis-doc-sse v2 #chunk-1]"));
+            assert!(!req.draft_reply.contains("[E1]"));
             VerificationOutcome {
                 final_reply: self.verified_reply.clone(),
                 grounded: true,
@@ -5242,9 +5502,16 @@ async fn sse_emits_phase_status_events_in_order_without_exposing_unverified_draf
         }
     }
 
-    let draft_sentinel = "UNVERIFIED_DRAFT_SENTINEL_MUST_NOT_STREAM";
+    // No underscores: an underscored token is a TechnicalIdentifier claim, which the
+    // cycle-2 H1 check_sources now rejects deterministically before the verifier (so the
+    // verifying_grounding phase would never run). This test targets the grounded path.
+    let draft_sentinel = "UNVERIFIEDDRAFTSENTINELMUSTNOTSTREAM";
     let verified_reply = "Panduan terverifikasi sesuai SOP aktif: restart gateway secara manual.";
-    let model = Arc::new(StreamingModel::new(&[draft_sentinel, " detail tambahan."]));
+    let model = Arc::new(StreamingModel::new(&[
+        draft_sentinel,
+        " detail tambahan [E",
+        "1].",
+    ]));
     let mut harness = harness_with(
         Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
             ASSET_ID.to_string()

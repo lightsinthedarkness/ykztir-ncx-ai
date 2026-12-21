@@ -17,6 +17,7 @@ use sop_core::{
     EvidenceTruncationReason,
 };
 
+use crate::agent::agent_loop::TurnReferences;
 use crate::agent::provider::{CompletionRequest, ResponseFormat, TriageModelClient};
 use crate::agent::think_filter::strip_think_blocks;
 use crate::agent::PromptChunk;
@@ -90,7 +91,19 @@ pub fn verify_claim_grounding(
     confirmed_analysis: Option<&str>,
     citations: &[Citation],
 ) -> ClaimGroundingResult {
-    super::claim_grounding::verify_claim_grounding(candidate, chunks, confirmed_analysis, citations)
+    let references = TurnReferences { chunks, citations };
+    let Ok(resolved) = references.resolve(candidate) else {
+        return ClaimGroundingResult {
+            grounded: false,
+            violations: vec![ClaimViolationKind::UnsupportedIdentifier],
+        };
+    };
+    super::claim_grounding::verify_claim_grounding(
+        &resolved.claims,
+        chunks,
+        confirmed_analysis,
+        citations,
+    )
 }
 
 const VERIFIER_CRITIC_SYSTEM_PROMPT: &str = "\
@@ -143,6 +156,26 @@ pub struct VerificationOutcome {
     /// Metadata-only `EvidenceRecord`s actually rendered into the verifier prompt (empty when
     /// verification short-circuited before rendering evidence).
     pub verifier_evidence: Vec<EvidenceRecord>,
+}
+
+impl VerificationOutcome {
+    pub(super) fn unsupported_reference(
+        citations: &[Citation],
+        zero_db_blocked: bool,
+        duration_ms: u64,
+        verifier_evidence: Vec<EvidenceRecord>,
+    ) -> Self {
+        Self {
+            final_reply: deterministic_advisory_fallback(citations),
+            grounded: false,
+            repaired: false,
+            zero_db_blocked,
+            unverified_fallback: true,
+            unsupported_count: 1,
+            duration_ms,
+            verifier_evidence,
+        }
+    }
 }
 
 #[async_trait]
@@ -573,6 +606,25 @@ impl GroundingVerifier for LlmGroundingVerifier {
             self.max_total_chars,
             self.max_chunks,
         );
+        let references = TurnReferences {
+            chunks: &visible_chunks,
+            citations: if visible_chunks.is_empty() && !req.chunks.is_empty() {
+                &[]
+            } else {
+                &req.citations
+            },
+        };
+        let Ok(resolved) = references.resolve(&scrubbed_draft) else {
+            return VerificationOutcome::unsupported_reference(
+                &req.citations,
+                deterministic_zero_db,
+                elapsed_ms(),
+                verifier_evidence,
+            );
+        };
+        let scrubbed_draft = resolved.text;
+        let deterministic_zero_db =
+            deterministic_zero_db || claims_direct_execution(&scrubbed_draft);
         let segments = split_into_scalar_segments(&scrubbed_draft, MAX_VERIFIER_DRAFT_CHARS);
 
         let mut all_grounded = true;
@@ -727,9 +779,10 @@ impl GroundingVerifier for LlmGroundingVerifier {
 
         let repaired_text =
             match tokio::time::timeout(repair_timeout, self.model.complete(repair_req)).await {
-                Ok(Ok(response)) => strip_think_blocks(&response.content)
+                Ok(Ok(response)) => super::agent_loop::strip_reply_thoughts(&response.content)
                     .ok()
-                    .map(|text| scrub_secrets(text.trim()))
+                    .filter(|(_, split_label)| !split_label)
+                    .map(|(text, _)| scrub_secrets(text.trim()))
                     .filter(|text| !text.is_empty()),
                 Ok(Err(_)) | Err(_) => None,
             };
@@ -740,7 +793,8 @@ impl GroundingVerifier for LlmGroundingVerifier {
             .map(|a| truncate_chars(&scrub_secrets(a), MAX_VERIFIER_ANALYSIS_CHARS))
             .filter(|a| !a.trim().is_empty());
 
-        if let Some(repaired) = repaired_text {
+        if let Some(resolved) = repaired_text.and_then(|text| references.resolve(&text).ok()) {
+            let repaired = resolved.text;
             // C1: Reject Pass 2 outputs that merely echo the rejected draft/segment or still
             // retain any Pass 1 `unsupported_claims`, and pass ONLY visible chunks + visible
             // analysis (bounded identically to `render_evidence_blocks`) into claim grounding.
@@ -752,8 +806,8 @@ impl GroundingVerifier for LlmGroundingVerifier {
                     &unsupported_claims,
                 )
             {
-                let claim_check = verify_claim_grounding(
-                    &repaired,
+                let claim_check = super::claim_grounding::verify_claim_grounding(
+                    &resolved.claims,
                     &visible_chunks,
                     visible_analysis.as_deref(),
                     &req.citations,

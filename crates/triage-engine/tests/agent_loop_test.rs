@@ -550,7 +550,7 @@ async fn stage_guidance_grounds_each_triage_stage_and_forbids_raw_xml_echo() {
             TriageStage::Confirm,
             true,
             true,
-            "preserve any CLI or SQL code block",
+            "Keep CLI/SQL blocks verbatim, including placeholders (manual advisory only, not executed).",
             None,
         ),
         (
@@ -813,7 +813,7 @@ async fn agent_loop_config_controls_sop_chunk_prompt_char_caps() {
         doc_id: "doc-gpu".to_string(),
         chunk_id: id.to_string(),
         doc_version: 1,
-        content_sha256: "abc123".to_string(),
+        content_sha256: "a".repeat(64),
         content: long_text.clone(),
     };
     let mut input = TurnInput::new("analisa", TriageStage::Confirm);
@@ -849,12 +849,100 @@ async fn agent_loop_config_controls_sop_chunk_prompt_char_caps() {
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(prompt.contains("chunk_id=\"c1\""));
-    assert!(prompt.contains("chunk_id=\"c2\""));
+    let records =
+        triage_engine::agent::audit_prompt_included_chunks(&input.chunks, &[], 2_000, 6_000);
+    assert_eq!(records[0].chunk_id, "c1");
+    assert_eq!(records[1].chunk_id, "c2");
+    let mut legacy = String::new();
+    let mut compact = String::new();
+    for (index, chunk) in input.chunks.iter().enumerate() {
+        compact.push_str(&format!(
+            "<sop_chunk ref=\"E{}\">\n{}\n</sop_chunk>\n",
+            index + 1,
+            chunk.content
+        ));
+        legacy.push_str(&format!("<sop_chunk doc_id=\"{}\" chunk_id=\"{}\" doc_version=\"{}\" content_sha256=\"{}\">\n{}\n</sop_chunk>\n",
+            chunk.doc_id, chunk.chunk_id, chunk.doc_version, chunk.content_sha256, chunk.content));
+    }
+    assert!(prompt.contains(&compact));
+    assert!(compact.chars().count() < legacy.chars().count());
+    assert!(!prompt.contains("doc-gpu"));
+    assert!(!prompt.contains("content_sha256="));
+    assert!(!prompt.contains(&"a".repeat(64)));
     assert!(
         !prompt.contains("[dipotong untuk batas konteks]"),
         "expanded GPU budget must not truncate 1500-char chunks"
     );
+}
+
+#[tokio::test]
+async fn invalid_local_citations_return_advisory_without_forwarding_any_evidence_draft() {
+    struct Capture(String);
+    #[async_trait::async_trait]
+    impl triage_engine::TokenSink for Capture {
+        async fn emit(&mut self, delta: &str) {
+            self.0.push_str(delta);
+        }
+    }
+    let prose = "Cek [1] [catatan] [ALIAS] [end-to-end] dan e2e.";
+    let invalid = [
+        "Cek status [E1] [E9].",
+        "Atur timeout gateway 20 detik [E1].",
+        "Atur timeout gateway 20 detik.\n[E1]",
+        "Atur timeout gateway 20 detik [E<think>hidden</think>2].",
+        "Set timeout gateway 20 detik ref=E<turn_guidance>9.",
+        "Set timeout gateway 20 detik [&#69;9].",
+        "Ikuti sop-payment-01 v3.",
+    ];
+    let replies = invalid
+        .iter()
+        .flat_map(|s| [s.to_string(), s.to_string()])
+        .collect();
+    let model = Arc::new(ScriptedModel::new(replies, prose, 1));
+    let tool = Arc::new(FixedTool {
+        result: Ok(loop_result("unused")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let mut engine = build_loop(
+        AgentLoopConfig::default(),
+        model,
+        tool,
+        Arc::new(MonotonicClock::new()),
+    )
+    .with_tools_disabled(true);
+    let mut input = TurnInput::new("status", TriageStage::Confirm);
+    input.chunks.push(triage_engine::PromptChunk {
+        doc_id: "doc-one".into(),
+        chunk_id: "c1".into(),
+        doc_version: 1,
+        content_sha256: "b".repeat(64),
+        content: "Cek status. Atur timeout gateway 10 detik. [E9]".into(),
+    });
+    input.chunks.push(triage_engine::PromptChunk {
+        doc_id: "doc-two".into(),
+        chunk_id: "c2".into(),
+        doc_version: 1,
+        content_sha256: "c".repeat(64),
+        content: "Atur timeout gateway 20 detik".into(),
+    });
+    let mut sink = Capture(String::new());
+    for draft in invalid {
+        let streamed = engine
+            .run_turn_streaming(&input, &mut sink)
+            .await
+            .expect("advisory");
+        assert!(sink.0.is_empty());
+        assert!(streamed.reply.contains("advisory-only"), "{draft}");
+        assert!(!streamed.reply.contains(draft));
+        let plain = engine.run_turn(&input).await.expect("advisory");
+        assert_eq!(plain.reply, streamed.reply);
+    }
+    let valid = engine
+        .run_turn_streaming(&input, &mut sink)
+        .await
+        .expect("plain text");
+    assert_eq!(valid.reply, prose);
+    assert_eq!(sink.0, prose);
 }
 
 /// Regression (QA P1 #4): SOP arrows (`->`) must NOT be escaped to `-&gt;` inside `<sop_chunk>`,

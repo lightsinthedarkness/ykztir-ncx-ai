@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{TriageError, TriageErrorCode};
 
 pub const MIN_OUTBOUND_TIMEOUT_MS: u64 = 1_000;
-pub const MAX_OUTBOUND_TIMEOUT_MS: u64 = 180_000;
+pub const MAX_OUTBOUND_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_OUTBOUND_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_USER_AGENT: &str = "ykztir-triage-engine/0.1";
 pub const MAX_USER_AGENT_LEN: usize = 200;
@@ -329,6 +329,24 @@ pub fn build_pinned_https_client(
 mod pinned_tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn outbound_timeout_bounds_and_default() {
+        assert_eq!(DEFAULT_OUTBOUND_TIMEOUT_MS, 30_000);
+        assert_eq!(OutboundClientConfig::default().timeout_ms, 30_000);
+        for (timeout_ms, valid) in [
+            (999, false),
+            (1_000, true),
+            (300_000, true),
+            (300_001, false),
+        ] {
+            let cfg = OutboundClientConfig {
+                timeout_ms,
+                ..Default::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), valid, "{timeout_ms}");
+        }
+    }
 
     #[test]
     fn allowed_private_ip_blocks_public_imds_and_unspecified() {

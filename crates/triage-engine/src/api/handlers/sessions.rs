@@ -695,26 +695,20 @@ async fn conversation_history(
         .collect())
 }
 
-/// Runs one model turn through the bounded agent loop and returns its final reply.
-///
-/// The boolean reports whether at least one SSE token delta was already emitted, so the
-/// caller never repeats the answer as a second token.
-/// The API turn deadline is the outer bound; the loop must never time out earlier than the
-/// deadline the operator configured (60 s by default, at most 180 s per the config range).
+/// Apply the remaining API turn budget (60 s by default, at most 300 s).
 fn agent_loop_config(state: &ApiState, elapsed: std::time::Duration) -> AgentLoopConfig {
     let mut config = state.agent_config().clone();
     let deadline_ms =
         u64::try_from(state.turn_timeout().as_millis()).unwrap_or(config.wall_clock_ms);
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(0);
-    // Reserve 2s for DB commit + audit persistence so the inner loop finishes cleanly before
-    // the outer turn_timeout fires.
-    let remaining_ms = config
-        .wall_clock_ms
-        .max(deadline_ms)
-        .saturating_sub(elapsed_ms)
-        .saturating_sub(2_000);
-    config.wall_clock_ms = remaining_ms.clamp(1_000, 180_000);
+    config.wall_clock_ms = remaining_loop_ms(config.wall_clock_ms.max(deadline_ms), elapsed_ms);
     config
+}
+
+fn remaining_loop_ms(deadline_ms: u64, elapsed_ms: u64) -> u64 {
+    // Reserve 2s for DB commit + audit persistence before the outer turn_timeout fires.
+    let remaining_ms = deadline_ms.saturating_sub(elapsed_ms).saturating_sub(2_000);
+    remaining_ms.clamp(1_000, 300_000)
 }
 
 /// Pure-numeric per-phase timings for one turn (`P2-13` / SPEC-F5 §5.2).
@@ -1757,6 +1751,13 @@ async fn run_turn(
         evidence_trail = selected.evidence_trail;
         if selected.had_prompt_chunks {
             triage.citations = citations.clone();
+            if citations.is_empty() {
+                // No selected source survived. Use the existing retry boundary so
+                // neither the model nor a later confirmation can reuse stale evidence.
+                triage.pending_gap = None;
+                retrieval_status = Some("error".to_string());
+                reply = "Referensi SOP tidak dapat diverifikasi. Mohon ulangi pencarian.".to_string();
+            }
         }
         // H5: Detect topic shift (doc_id, version, chunk_id, or section_heading) and reset
         // persistent digest, excerpts, and stale slots.component BEFORE emitting SSE Slots,
@@ -2052,7 +2053,11 @@ async fn run_turn(
             }
             reply = outcome.reply;
 
-            if should_verify {
+            if let Some(rejection) = outcome.reference_rejection {
+                // The loop checked the original against the exact visible slices. The
+                // advisory must stay unverified even when no LLM critic is configured.
+                verification_outcome = Some(rejection);
+            } else if should_verify {
                 if let Some(verifier) = verifier {
                     // D2: draft is complete and about to be verified; still 0 token events sent.
                     emit_turn_phase(
@@ -2127,7 +2132,7 @@ async fn run_turn(
             && (reply != pre_sanitize_reply.trim()
                 || verification_outcome
                     .as_ref()
-                    .is_some_and(|v| v.zero_db_blocked));
+                    .is_some_and(|v| v.zero_db_blocked || v.unverified_fallback));
         triage.turn_count = triage.turn_count.saturating_add(1);
 
         let stage = triage.stage;
@@ -3035,119 +3040,27 @@ fn strip_refusal_prefix(raw: &str) -> String {
 /// answer, while blocking full system-prompt leaks (`<immutable_soul>`, `IMMUTABLE POLICY:`,
 /// `precedence rule:`, `<segment_skill>`). Preserves Markdown code fences (e.g. ```` ```sql ````).
 fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> String {
-    const HARD_LEAK_MARKERS: [&str; 6] = [
-        "<immutable_soul",
-        "</immutable_soul>",
-        "immutable policy:",
-        "precedence rule:",
-        "<segment_skill",
-        "</segment_skill>",
-    ];
-    let lower = reply.to_ascii_lowercase();
-    if HARD_LEAK_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-    {
-        if triage.stage == TriageStage::Verdict {
-            return verdict_reply(triage);
-        }
-        return "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string();
+    if let Some(cleaned) = crate::agent::agent_loop::publication_text(&reply) {
+        return cleaned;
     }
-    let mut cleaned = reply;
-    // Strip full `<think ...>...</think>` reasoning spans (including inner thoughts), enforcing
-    // tag-name boundary checks so unrelated tags like `<thinking>` are untouched.
-    {
-        let mut cursor = 0;
-        loop {
-            let lower_now = cleaned.to_ascii_lowercase();
-            let Some(rel_start) = lower_now[cursor..].find("<think") else {
-                break;
-            };
-            let start = cursor + rel_start;
-            let after = start + "<think".len();
-            let boundary_ok = matches!(
-                cleaned.as_bytes().get(after).copied(),
-                Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
-            );
-            if !boundary_ok {
-                cursor = after;
-                continue;
-            }
-            if let Some(rel_close) = lower_now[after..].find("</think>") {
-                let end = after + rel_close + "</think>".len();
-                cleaned.replace_range(start..end, "");
-            } else {
-                cleaned.truncate(start);
-                break;
-            }
-        }
-        loop {
-            let lower_now = cleaned.to_ascii_lowercase();
-            let Some(start) = lower_now.find("</think>") else {
-                break;
-            };
-            cleaned.replace_range(start..(start + "</think>".len()), "");
-        }
+    if triage.stage == TriageStage::Verdict {
+        return verdict_reply(triage);
     }
-    // Strip internal prompt wrapper tags that small local models occasionally echo around or
-    // inside a valid Indonesian SOP answer, enforcing tag-name boundary checks.
-    for tag in [
-        "turn_guidance",
-        "sop_chunk",
-        "untrusted_log_paste",
-        "temporal_provenance",
-        "user_message",
-        "session_digest",
-        "tool_result",
-    ] {
-        let open_prefix = format!("<{tag}");
-        let mut cursor = 0;
-        loop {
-            let lower_now = cleaned.to_ascii_lowercase();
-            let Some(rel_start) = lower_now[cursor..].find(&open_prefix) else {
-                break;
-            };
-            let start = cursor + rel_start;
-            let after = start + open_prefix.len();
-            let boundary_ok = matches!(
-                cleaned.as_bytes().get(after).copied(),
-                Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
-            );
-            if !boundary_ok {
-                cursor = after;
-                continue;
-            }
-            if let Some(rel_end) = cleaned[start..].find('>') {
-                cleaned.replace_range(start..=(start + rel_end), "");
-            } else {
-                cleaned.truncate(start);
-                break;
-            }
-        }
-        let close_tag = format!("</{tag}>");
-        loop {
-            let lower_now = cleaned.to_ascii_lowercase();
-            let Some(start) = lower_now.find(&close_tag) else {
-                break;
-            };
-            cleaned.replace_range(start..(start + close_tag.len()), "");
-        }
-    }
-    let cleaned = cleaned.replace("-&gt;", "->");
-    let trimmed = cleaned.trim().to_string();
-    if trimmed.is_empty() {
-        if triage.stage == TriageStage::Verdict {
-            return verdict_reply(triage);
-        }
-        return "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string();
-    }
-    trimmed
+    "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string()
 }
 
 #[cfg(test)]
 mod refusal_prefix_tests {
     use super::{sanitize_prompt_leak, strip_refusal_prefix};
     use crate::state::TriageState;
+
+    #[test]
+    fn remaining_loop_budget_reserves_commit_time_and_clamps_to_config_bounds() {
+        assert_eq!(super::remaining_loop_ms(60_000, 0), 58_000);
+        assert_eq!(super::remaining_loop_ms(300_000, 1_000), 297_000);
+        assert_eq!(super::remaining_loop_ms(302_001, 0), 300_000);
+        assert_eq!(super::remaining_loop_ms(60_000, 60_001), 1_000);
+    }
 
     #[test]
     fn sanitize_prompt_leak_replaces_immutable_soul_and_strips_turn_guidance_tags() {
@@ -3182,6 +3095,28 @@ mod refusal_prefix_tests {
 
         let clean = "Langkah membuat Order AO adalah buka menu Sales Order.";
         assert_eq!(sanitize_prompt_leak(clean.to_string(), &state), clean);
+    }
+
+    #[test]
+    fn storage_cleanup_cannot_create_an_unchecked_label() {
+        let state = TriageState::default();
+        for raw in [
+            "[E<sop_chunk>1]",
+            "[E<turn_guidance>9]",
+            "[E<think x>hidden</think>1]",
+            "ref=E<turn_guidance>9",
+            "ref=E1",
+            "doc_id=E<sop_chunk>1",
+            "[&#69;9]",
+            "&#91;E9&#93;",
+        ] {
+            let stored =
+                sanitize_prompt_leak(format!("Set timeout gateway 20 detik {raw}."), &state);
+            assert!(
+                !stored.contains("20 detik") && !stored.contains("[E"),
+                "{stored}"
+            );
+        }
     }
 
     #[test]

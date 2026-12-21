@@ -84,9 +84,9 @@ server {
         proxy_cache off;
         gzip off;
         chunked_transfer_encoding on;
-        # Must exceed max TRIAGE_WALL_CLOCK_MS (180s) plus margin.
-        proxy_read_timeout 210s;
-        proxy_send_timeout 210s;
+        # Must exceed max TRIAGE_WALL_CLOCK_MS (300s) plus margin.
+        proxy_read_timeout 310s;
+        proxy_send_timeout 310s;
     }
 
     # General API, health endpoints, and same-origin OpenDesign portal (`/app`).

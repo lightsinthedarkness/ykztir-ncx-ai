@@ -1,12 +1,13 @@
 //! Stored-analysis reconstruction, topic identity, and single-pass turn evidence selection
 //! extracted from `handlers::sessions` (`P2-15` / SPEC-F5 `D4`).
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use serde_json::Value;
 use sop_core::{
-    scrub_secrets, EvidenceRecord, EvidenceStage, EvidenceTruncationReason, SopSegment,
-    TurnEvidenceTrail,
+    scrub_secrets, EvidenceExclusionReason, EvidenceRecord, EvidenceStage,
+    EvidenceTruncationReason, SopSegment, TurnEvidenceTrail,
 };
 use uuid::Uuid;
 
@@ -220,6 +221,30 @@ pub(crate) fn select_turn_evidence(
         };
     }
 
+    // Remove ambiguous bindings before slicing. Otherwise a discarded source
+    // can consume the budget and change the visible span on the next pass.
+    let mut counts = HashMap::new();
+    for chunk in &prompt_chunks {
+        *counts.entry(chunk.chunk_id.clone()).or_insert(0usize) += 1;
+    }
+    let mut rejected = Vec::new();
+    let (prompt_chunks, matched): (Vec<_>, Vec<_>) = prompt_chunks
+        .into_iter()
+        .filter_map(|chunk| {
+            if counts.get(&chunk.chunk_id) != Some(&1) {
+                rejected.push((chunk, EvidenceExclusionReason::DuplicateChunk));
+                return None;
+            }
+            let mut candidates = citations.iter().filter(|c| chunk.matches_citation(c));
+            match (candidates.next(), candidates.next()) {
+                (Some(citation), None) => Some((chunk, citation)),
+                _ => {
+                    rejected.push((chunk, EvidenceExclusionReason::CitationFiltered));
+                    None
+                }
+            }
+        })
+        .unzip();
     let (included_slices, excluded_indices) = select_shared_evidence_slices(
         &prompt_chunks,
         cfg.max_sop_chunk_prompt_chars,
@@ -231,14 +256,15 @@ pub(crate) fn select_turn_evidence(
     let mut hits = Vec::with_capacity(included_slices.len());
     let mut selected_prompt_chunks = Vec::with_capacity(included_slices.len());
     let mut selected_citations = Vec::with_capacity(included_slices.len());
-    let mut prompt_records = Vec::with_capacity(prompt_chunks.len());
+    let mut prompt_records = Vec::with_capacity(prompt_chunks.len() + rejected.len());
     let mut final_citation_records = Vec::with_capacity(included_slices.len());
 
     for slice in &included_slices {
         let chunk = &prompt_chunks[slice.chunk_index];
+        let cit = matched[slice.chunk_index];
         selected_prompt_chunks.push(chunk.clone());
         let (doc_version, source_filename, section_heading) =
-            resolve_citation_metadata(chunk, &citations);
+            resolve_citation_metadata(chunk, std::slice::from_ref(cit));
         let scrubbed_full = scrub_secrets(&chunk.content);
         let (visible_span, _core_sha, span_truncated) =
             sop_core::visible_slice_audit_for_existing(&scrubbed_full, &slice.visible_core);
@@ -273,37 +299,15 @@ pub(crate) fn select_turn_evidence(
             truncation_reason: slice.truncation_reason,
             exclusion_reason: None,
         });
-        if let Some(cit) = citations
-            .iter()
-            .find(|c| c.chunk_id.as_deref() == Some(chunk.chunk_id.as_str()))
-            .or_else(|| {
-                let mut legacy = citations.iter().filter(|c| {
-                    c.chunk_id.is_none()
-                        && c.doc_id == chunk.doc_id
-                        && c.doc_version.get() == chunk.doc_version
-                });
-                let first = legacy.next();
-                if legacy.next().is_none() {
-                    first
-                } else {
-                    None
-                }
-            })
-        {
-            let mut selected = cit.clone();
-            selected.visible_evidence_sha256 = Some(slice.visible_evidence_sha256.clone());
-            selected.truncated = Some(truncated);
-            selected_citations.push(selected.clone());
-            let mut hit = CitationHit::from(&selected);
-            hit.visible_evidence_sha256 = Some(slice.visible_evidence_sha256.clone());
-            hit.truncated = Some(truncated);
-            hits.push(hit);
-        }
+        let mut selected = cit.clone();
+        selected.visible_evidence_sha256 = Some(slice.visible_evidence_sha256.clone());
+        selected.truncated = Some(truncated);
+        hits.push(CitationHit::from(&selected));
+        selected_citations.push(selected);
     }
-    for (idx, reason) in excluded_indices {
-        let chunk = &prompt_chunks[idx];
+    let mut exclude = |chunk: &PromptChunk, reason, metadata: &[Citation]| {
         let (doc_version, source_filename, section_heading) =
-            resolve_citation_metadata(chunk, &citations);
+            resolve_citation_metadata(chunk, metadata);
         prompt_records.push(EvidenceRecord {
             stage: EvidenceStage::PromptIncludedChunks,
             doc_id: chunk.doc_id.clone(),
@@ -319,6 +323,16 @@ pub(crate) fn select_turn_evidence(
             truncation_reason: None,
             exclusion_reason: Some(reason),
         });
+    };
+    for (idx, reason) in excluded_indices {
+        exclude(
+            &prompt_chunks[idx],
+            reason,
+            std::slice::from_ref(matched[idx]),
+        );
+    }
+    for (chunk, reason) in &rejected {
+        exclude(chunk, *reason, &[]);
     }
     evidence_trail.prompt_included_chunks = prompt_records;
     evidence_trail.final_citations = final_citation_records;
@@ -329,5 +343,96 @@ pub(crate) fn select_turn_evidence(
         citations: selected_citations,
         evidence_trail,
         had_prompt_chunks: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmatched_or_ambiguous_sources_are_excluded_before_budgeting() {
+        let source = PromptChunk {
+            doc_id: "gateway".into(),
+            chunk_id: "valid".into(),
+            doc_version: 1,
+            content_sha256: "a".repeat(64),
+            content: "Atur timeout gateway 10 detik.".into(),
+        };
+        let citation = Citation {
+            doc_id: source.doc_id.clone(),
+            chunk_id: Some(source.chunk_id.clone()),
+            doc_version: NonZeroU32::MIN,
+            content_sha256: source.content_sha256.clone(),
+            source_filename: "gateway.pdf".into(),
+            section_heading: "Timeout".into(),
+            segment: SopSegment::Ebis,
+            asset_ids: vec![],
+            visible_evidence_sha256: None,
+            truncated: None,
+        };
+        let unmatched = PromptChunk {
+            chunk_id: "invalid".into(),
+            content: "x".repeat(3000),
+            ..source.clone()
+        };
+        let cfg = AgentLoopConfig {
+            max_sop_total_prompt_chars: 500,
+            ..Default::default()
+        };
+        let selected = select_turn_evidence(
+            vec![unmatched, source.clone()],
+            vec![citation.clone()],
+            TurnEvidenceTrail::default(),
+            &cfg,
+        );
+        assert_eq!(selected.prompt_chunks.len(), 1);
+        assert_eq!(selected.prompt_chunks[0].chunk_id, "valid");
+        assert_eq!(selected.hits.len(), 1);
+        assert_eq!(selected.citations.len(), 1);
+        assert_eq!(selected.evidence_trail.final_citations.len(), 1);
+        assert!(selected
+            .evidence_trail
+            .prompt_included_chunks
+            .iter()
+            .any(|record| record.chunk_id == "invalid"
+                && record.visible_span.is_none()
+                && record.exclusion_reason == Some(EvidenceExclusionReason::CitationFiltered)));
+
+        let mut wrong_hash = citation.clone();
+        wrong_hash.content_sha256 = "b".repeat(64);
+        for (chunks, citations, reason) in [
+            (
+                vec![source.clone()],
+                vec![wrong_hash],
+                EvidenceExclusionReason::CitationFiltered,
+            ),
+            (
+                vec![source.clone()],
+                vec![citation.clone(), citation.clone()],
+                EvidenceExclusionReason::CitationFiltered,
+            ),
+            (
+                vec![source.clone(), source],
+                vec![citation],
+                EvidenceExclusionReason::DuplicateChunk,
+            ),
+        ] {
+            let count = chunks.len();
+            let selected =
+                select_turn_evidence(chunks, citations, TurnEvidenceTrail::default(), &cfg);
+            assert!(selected.had_prompt_chunks);
+            assert!(
+                selected.hits.is_empty()
+                    && selected.prompt_chunks.is_empty()
+                    && selected.citations.is_empty()
+            );
+            assert!(selected.evidence_trail.final_citations.is_empty());
+            let records = selected.evidence_trail.prompt_included_chunks;
+            assert_eq!(records.len(), count);
+            assert!(records
+                .iter()
+                .all(|record| record.exclusion_reason == Some(reason)));
+        }
     }
 }

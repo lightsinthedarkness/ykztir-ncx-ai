@@ -124,9 +124,9 @@ impl AgentLoopConfig {
         if !(1..=8).contains(&self.max_steps_per_turn) {
             return Err(invalid_config("max_steps_per_turn must be within 1..=8"));
         }
-        if !(1_000..=180_000).contains(&self.wall_clock_ms) {
+        if !(1_000..=300_000).contains(&self.wall_clock_ms) {
             return Err(invalid_config(
-                "wall_clock_ms must be within 1_000..=180_000",
+                "wall_clock_ms must be within 1_000..=300_000",
             ));
         }
         if !(1_024..=262_144).contains(&self.max_session_tokens) {
@@ -917,5 +917,27 @@ impl AutomationConfig {
         )?;
         self.graphiti.validate()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod agent_timeout_tests {
+    use super::AgentLoopConfig;
+
+    #[test]
+    fn wall_clock_bounds_and_default() {
+        assert_eq!(AgentLoopConfig::default().wall_clock_ms, 60_000);
+        for (wall_clock_ms, valid) in [
+            (999, false),
+            (1_000, true),
+            (300_000, true),
+            (300_001, false),
+        ] {
+            let cfg = AgentLoopConfig {
+                wall_clock_ms,
+                ..Default::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), valid, "{wall_clock_ms}");
+        }
     }
 }

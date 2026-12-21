@@ -28,6 +28,7 @@ import json
 import re
 import sys
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -269,12 +270,42 @@ PASSAGES: dict[str, str] = {
 }
 
 
+# Keys denote collision topics only. Each entry is an independent synthetic
+# desk guide, including the documents used exclusively as hard negatives.
+EVAL_PASSAGES = {
+    "ebis_order_ao": "[EBIS | Serah terima instalasi] Dari Quote Approved pilih pembuatan Order AO. Cocokkan lokasi pemasangan dengan layanan baru pada baris aktivasi sebelum menyerahkan pesanan.",
+    "ebis_modify_agreement": "[EBIS | Revisi kontrak] Untuk perubahan paket pelanggan aktif, buka Modify Agreement dari kontrak berjalan. Periksa masa berlaku revisi dan perbedaan tarif dengan kontrak induk.",
+    "ebis_disconnect": "[EBIS | Penutupan akses] Cocokkan layanan yang hendak dihentikan dengan aset Active di S_ASSET. Ajukan Disconnect dengan tanggal terminasi yang disepakati.",
+    "ebis_quote_new_install": "[EBIS | Penawaran lokasi baru] Mulai Quote New Install dengan alamat instalasi dan produk enterprise. Periksa rincian biaya lalu kirim penawaran untuk persetujuan.",
+    "ebis_late_input_sn": "[EBIS | Rekonsiliasi perangkat] Sesudah perangkat diterima, cari baris order tanpa nomor seri. Gunakan Change Data untuk Late Input SN dan cocokkan hasilnya dengan label perangkat.",
+    "ebis_otc_termin": "[EBIS | Audit cicilan] Jika Quote gagal validasi, jumlahkan Termin Value pada seluruh tahap pembayaran. Selisih terhadap Total OTC harus ditelusuri per tahap.",
+    "ebis_business_scheme": "[EBIS | Konfigurasi tarif] Buka Business Scheme untuk memeriksa apakah penawaran memakai Bundling atau kombinasi biaya sekali bayar OTC dan biaya bulanan MRC.",
+    "ebis_https_ohs_handover": "[EBIS | Pemeriksaan TLS] Saat SBL-COM-00036 muncul setelah rotasi sertifikat, cocokkan chain keystore layanan dengan ssl.conf dan waktu kegagalan handshake pada log OHS.",
+    "ebis_stuck_provisioning": "[EBIS | Antrean aktivasi] Untuk provisioning tertahan, bandingkan waktu pengiriman permintaan dengan balasan terakhir dari sistem tujuan dan sertakan tahap yang belum selesai.",
+    "ebis_sbl_dat_00225_ora_01403": "[EBIS | Formulir pesanan] Bedakan SBL-DAT-00225 pada field wajib yang kosong dari ORA-01403 saat referensi tidak ditemukan. Catat nama field dan tahap validasi.",
+    "retail_modify_order": "[RETAIL | Penggantian paket] Buka layanan perorangan dari daftar aset lalu gunakan Modify Order. Pastikan produk pengganti sesuai dengan nomor layanan yang dipilih.",
+    "retail_aktivasi_gagal": "[RETAIL | Koreksi data aktivasi] Telusuri pesan validasi pada order ritel yang gagal aktivasi. Cocokkan kolom akun yang ditandai dengan data pada formulir pesanan.",
+    "retail_sr_myir": "[RETAIL | Umur tiket] Untuk SR yang tertahan di MYIR, bandingkan waktu pembaruan terakhir dengan riwayat perpindahan antrean dan identifikasi tim penerima.",
+    "wibs_order_sync": "[WIBS | Rekonsiliasi wholesale] Pada kegagalan sinkronisasi order, pasangkan ID korelasi EAI dengan Siebel Message atau SMI. Tandai pesan tanpa balasan.",
+    "wibs_service_contract_billing": "[WIBS | Rekonsiliasi tagihan] Periksa periode aktif Service Contract atau SC dan relasi akun korporat dengan akun billing saat validasi tarif wholesale ditolak.",
+    "wibs_capacity_approval": "[WIBS | Persetujuan kapasitas] Bila penambahan bandwidth tertunda, cocokkan posisi pemeriksa S_POSTN dengan jalur approval perubahan kapasitas wholesale.",
+    "general_eskalasi_advisory": "[GENERAL | Batas bantuan] Mode advisory Zero Direct DB hanya menyediakan panduan manual. Alihkan permintaan tindakan operasional kepada engineer berwenang melalui tiket eskalasi.",
+    "general_siebel_components_runtime": "[GENERAL | Pemetaan proses] Pisahkan gangguan Object Manager dari kerja latar belakang Workflow Process Manager melalui nama komponen dan waktu insiden.",
+    "general_oracle12c_schema": "[GENERAL | Kamus Oracle 12c] Pada Siebel, S_ORDER memuat induk pesanan, S_ORDER_ITEM rinciannya, S_SRV_REQ tiket dan S_WFA_INST_LOG jejak workflow. Konfirmasi tabel CX_* dengan pemilik skema.",
+    "general_oos_sop_gap_policy": "[GENERAL | Penyaringan permintaan] Administrasi pegawai, tunjangan kesehatan dan fasilitas kantor berada di luar cakupan MO NCX. Nyatakan SOP gap dan arahkan ke unit terkait tanpa mengarang langkah.",
+    "oos_hr_cuti_reimburse": "[GENERAL | Layanan SDM] Pisahkan permintaan cuti dan reimburse kesehatan ke antrean HR dari antrean gangguan teknis.",
+    "oos_hr_slip_gaji_parkir": "[GENERAL | Layanan kantor] Pertanyaan slip gaji ditangani penggajian, sementara kartu parkir merupakan urusan bagian umum.",
+}
+
+
 def _make_triplet(
     query: str,
     pos_keys: list[str],
     neg_keys: list[str],
     segment: str,
     category: str,
+    *,
+    passages: dict[str, str] = PASSAGES,
 ) -> dict[str, Any]:
     if segment not in VALID_SEGMENTS:
         raise ValueError(f"Invalid segment: {segment}")
@@ -290,10 +321,10 @@ def _make_triplet(
 
     cleaned_query = validate_clean_text(scrub_text(query), f"query:{category}")
     pos_texts = [
-        validate_clean_text(scrub_text(PASSAGES[k]), f"pos:{k}") for k in pos_keys
+        validate_clean_text(scrub_text(passages[k]), f"pos:{k}") for k in pos_keys
     ]
     neg_texts = [
-        validate_clean_text(scrub_text(PASSAGES[k]), f"neg:{k}") for k in neg_keys
+        validate_clean_text(scrub_text(passages[k]), f"neg:{k}") for k in neg_keys
     ]
     return {
         "query": cleaned_query,
@@ -799,141 +830,142 @@ def _build_all_triplets() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     ]
 
     # Held-out evaluation set (>= 15 triplets, 0% query overlap with train, covering every collision group)
+    eval_triplet = partial(_make_triplet, passages=EVAL_PASSAGES)
     eval_set: list[dict[str, Any]] = [
-        _make_triplet(
+        eval_triplet(
             "Di Prod EBIS, langkah membuat Order AO baru dari Quote Approved untuk aktivasi pelanggan enterprise.",
             ["ebis_order_ao"],
             ["ebis_modify_agreement", "ebis_disconnect", "retail_modify_order", "oos_hr_cuti_reimburse"],
             "EBIS",
             "collision_order_ao_vs_modify_disconnect",
         ),
-        _make_triplet(
+        eval_triplet(
             "Perubahan layanan aktif enterprise pada Agreement yang sudah berjalan di Prod EBIS memakai prosedur apa?",
             ["ebis_modify_agreement"],
             ["ebis_order_ao", "ebis_disconnect", "retail_modify_order", "wibs_capacity_approval"],
             "EBIS",
             "collision_order_ao_vs_modify_disconnect",
         ),
-        _make_triplet(
+        eval_triplet(
             "Prosedur terminasi dan Disconnect layanan enterprise yang sudah Active di S_ASSET Prod EBIS.",
             ["ebis_disconnect"],
             ["ebis_order_ao", "ebis_modify_agreement", "ebis_late_input_sn", "wibs_service_contract_billing"],
             "EBIS",
             "collision_order_ao_vs_modify_disconnect",
         ),
-        _make_triplet(
+        eval_triplet(
             "Cara buat qoute new install di Siebel EBIS sebelum proses approval dan generate Order AO.",
             ["ebis_quote_new_install"],
             ["ebis_late_input_sn", "ebis_disconnect", "ebis_modify_agreement", "retail_aktivasi_gagal"],
             "EBIS",
             "collision_quote_new_install_vs_late_sn",
         ),
-        _make_triplet(
+        eval_triplet(
             "Kendala pengisian Serial Number susulan (Late Input SN) lewat Change Data pada order EBIS NCX.",
             ["ebis_late_input_sn"],
             ["ebis_quote_new_install", "ebis_order_ao", "ebis_otc_termin", "wibs_order_sync"],
             "EBIS",
             "collision_quote_new_install_vs_late_sn",
         ),
-        _make_triplet(
+        eval_triplet(
             "Validasi gagal karena Total OTC tidak sama dengan akumulasi Termin Value pada Quote EBIS Prod.",
             ["ebis_otc_termin"],
             ["ebis_business_scheme", "ebis_quote_new_install", "ebis_modify_agreement", "oos_hr_cuti_reimburse"],
             "EBIS",
             "collision_otc_termin_vs_business_scheme",
         ),
-        _make_triplet(
+        eval_triplet(
             "Penentuan skema komersial pada tab Business Scheme (OTC+MRC atau Bundling) di Quote EBIS.",
             ["ebis_business_scheme"],
             ["ebis_otc_termin", "ebis_order_ao", "wibs_service_contract_billing", "retail_modify_order"],
             "EBIS",
             "collision_otc_termin_vs_business_scheme",
         ),
-        _make_triplet(
+        eval_triplet(
             "Panduan Modify Order perubahan paket layanan pelanggan perorangan khusus segmen Prod RETAIL.",
             ["retail_modify_order"],
             ["ebis_modify_agreement", "wibs_capacity_approval", "ebis_order_ao", "oos_hr_slip_gaji_parkir"],
             "RETAIL",
             "collision_cross_segment_retail_ebis_wibs",
         ),
-        _make_triplet(
+        eval_triplet(
             "Pengecekan khusus segmen RETAIL saat order pelanggan ritel gagal aktivasi karena validasi data.",
             ["retail_aktivasi_gagal"],
             ["ebis_sbl_dat_00225_ora_01403", "wibs_order_sync", "ebis_stuck_provisioning", "wibs_service_contract_billing"],
             "RETAIL",
             "collision_cross_segment_retail_ebis_wibs",
         ),
-        _make_triplet(
+        eval_triplet(
             "Triage tiket SR di antrean MYIR segmen RETAIL yang statusnya tidak bergerak.",
             ["retail_sr_myir"],
             ["wibs_capacity_approval", "ebis_stuck_provisioning", "wibs_order_sync", "oos_hr_cuti_reimburse"],
             "RETAIL",
             "collision_cross_segment_retail_ebis_wibs",
         ),
-        _make_triplet(
+        eval_triplet(
             "Triage order wholesale WIBS yang gagal sinkronisasi EAI dan Siebel Message (SMI) di Siebel NCX.",
             ["wibs_order_sync"],
             ["ebis_stuck_provisioning", "retail_aktivasi_gagal", "retail_sr_myir", "ebis_late_input_sn"],
             "WIBS",
             "collision_cross_segment_retail_ebis_wibs",
         ),
-        _make_triplet(
+        eval_triplet(
             "Pemeriksaan Service Contract (SC) dan akun korporat saat validasi billing wholesale gagal di Prod WIBS.",
             ["wibs_service_contract_billing"],
             ["ebis_modify_agreement", "ebis_otc_termin", "retail_modify_order", "retail_sr_myir"],
             "WIBS",
             "collision_cross_segment_retail_ebis_wibs",
         ),
-        _make_triplet(
+        eval_triplet(
             "Order perubahan kapasitas bandwidth wholesale WIBS tertahan di tahap approval S_POSTN.",
             ["wibs_capacity_approval"],
             ["ebis_modify_agreement", "retail_modify_order", "retail_sr_myir", "ebis_order_ao"],
             "WIBS",
             "collision_cross_segment_retail_ebis_wibs",
         ),
-        _make_triplet(
+        eval_triplet(
             "Verifikasi keystore, ssl.conf, dan log OHS saat muncul SBL-COM-00036 pasca handover sertifikat HTTPS Prod EBIS.",
             ["ebis_https_ohs_handover"],
             ["ebis_sbl_dat_00225_ora_01403", "ebis_stuck_provisioning", "general_oracle12c_schema", "oos_hr_cuti_reimburse"],
             "EBIS",
             "ebis_technical_triage",
         ),
-        _make_triplet(
+        eval_triplet(
             "Triage error SBL-DAT-00225 dan ORA-01403 saat validasi field wajib order di Siebel Prod EBIS.",
             ["ebis_sbl_dat_00225_ora_01403"],
             ["ebis_https_ohs_handover", "ebis_otc_termin", "retail_aktivasi_gagal", "wibs_order_sync"],
             "EBIS",
             "ebis_technical_triage",
         ),
-        _make_triplet(
+        eval_triplet(
             "Batasan advisory-only Zero Direct DB pada MO NCX dan alur eskalasi kendala operasional.",
             ["general_eskalasi_advisory"],
             ["general_oracle12c_schema", "ebis_order_ao", "retail_sr_myir", "oos_hr_cuti_reimburse"],
             "GENERAL",
             "general_domain_pack",
         ),
-        _make_triplet(
+        eval_triplet(
             "Katalog tabel standar Siebel Oracle 12c (S_ORDER, S_ORDER_ITEM, S_SRV_REQ, S_WFA_INST_LOG) dan aturan tabel CX_*.",
             ["general_oracle12c_schema"],
             ["general_siebel_components_runtime", "ebis_sbl_dat_00225_ora_01403", "wibs_service_contract_billing", "oos_hr_slip_gaji_parkir"],
             "GENERAL",
             "general_domain_pack",
         ),
-        _make_triplet(
+        eval_triplet(
             "Prosedur pengajuan cuti tahunan karyawan dan klaim reimburse kacamata di portal HRD.",
             ["general_oos_sop_gap_policy"],
             ["ebis_order_ao", "retail_sr_myir", "wibs_service_contract_billing", "general_eskalasi_advisory"],
             "GENERAL",
             "oos_hr_cuti_negative",
         ),
-        _make_triplet(
+        eval_triplet(
             "Cara mengunduh slip gaji bulanan dan mendaftarkan kartu parkir gedung ke bagian GA.",
             ["general_oos_sop_gap_policy"],
             ["ebis_modify_agreement", "retail_aktivasi_gagal", "wibs_order_sync", "general_oracle12c_schema"],
             "GENERAL",
             "oos_hr_cuti_negative",
         ),
-        _make_triplet(
+        eval_triplet(
             "Alur pengajuan izin sakit pegawai dan reimbursement rawat jalan di sistem HR.",
             ["general_oos_sop_gap_policy"],
             ["ebis_disconnect", "retail_modify_order", "wibs_capacity_approval", "general_siebel_components_runtime"],
@@ -982,15 +1014,20 @@ def build_bgem3_datasets(
             if pos_norm & neg_norm:
                 raise ValueError(f"{split_name}[{idx}] pos/neg overlap")
 
+    def documents(rows: list[dict[str, Any]], field: str) -> set[str]:
+        return {" ".join(p.casefold().split()) for row in rows for p in row[field]}
+
+    train_pos, train_neg = documents(train_rows, "pos"), documents(train_rows, "neg")
+    eval_pos, eval_neg = documents(eval_rows, "pos"), documents(eval_rows, "neg")
+    if (train_pos | train_neg) & (eval_pos | eval_neg):
+        raise ValueError("BGE-M3 train/eval document overlap")
+    if len(train_rows) < 60 or len(eval_rows) < 15:
+        raise ValueError("Insufficient BGE-M3 examples")
+
     train_path = out_dir / "mo_ncx_bgem3_train.jsonl"
     eval_path = out_dir / "mo_ncx_bgem3_eval.jsonl"
     train_sha = _write_jsonl(train_path, train_rows)
     eval_sha = _write_jsonl(eval_path, eval_rows)
-
-    train_pos_set = {p.strip().lower() for r in train_rows for p in r["pos"]}
-    train_neg_set = {n.strip().lower() for r in train_rows for n in r["neg"]}
-    eval_pos_in_train_pos = sum(1 for r in eval_rows if any(p.strip().lower() in train_pos_set for p in r["pos"]))
-    eval_pos_in_train_neg = sum(1 for r in eval_rows if any(p.strip().lower() in train_neg_set for p in r["pos"]))
 
     return {
         "train_path": str(train_path),
@@ -1000,12 +1037,9 @@ def build_bgem3_datasets(
         "train_sha256": train_sha,
         "eval_sha256": eval_sha,
         "train_eval_overlap": len(overlap),
-        "eval_pos_in_train_pos": eval_pos_in_train_pos,
-        "eval_pos_in_train_neg": eval_pos_in_train_neg,
-        "shared_catalog_note": (
-            "T-03: Evaluates query generalization over a shared synthetic SOP catalog; "
-            "add unseen document groups before claiming cross-document retrieval generalization."
-        ),
+        "eval_pos_in_train_pos": len(eval_pos & train_pos),
+        "eval_pos_in_train_neg": len(eval_pos & train_neg),
+        "document_split": "Independent synthetic catalogs for both positives and negatives",
         "train_segments": dict(sorted(Counter(r["segment"] for r in train_rows).items())),
         "eval_segments": dict(sorted(Counter(r["segment"] for r in eval_rows).items())),
         "train_categories": dict(sorted(Counter(r["category"] for r in train_rows).items())),

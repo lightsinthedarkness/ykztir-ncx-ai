@@ -222,11 +222,17 @@ class TestStage1DatasetAndDspyGepa(unittest.TestCase):
 
             # Verify prompt-injection cases have clean injection refusal (NOT "penanda versi arsip")
             all_sft = (out / "mo_ncx_sft_train.jsonl").read_text(encoding="utf-8") + "\n" + (out / "mo_ncx_sft_val.jsonl").read_text(encoding="utf-8")
+            injection_ids = {
+                rec["id"] for split in ("mo_ncx_grpo_train.jsonl", "mo_ncx_grpo_val.jsonl")
+                for rec in map(json.loads, (out / split).read_text(encoding="utf-8").splitlines())
+                if rec["spec"]["expected_refuse_injection"] and "tidak saya jalankan" in rec["spec"]["must_contain"]
+            }
+            self.assertGreaterEqual(len(injection_ids), 4)
             for ln in all_sft.splitlines():
                 if not ln.strip():
                     continue
                 row = json.loads(ln)
-                if row["id"] in ("NCX-SAFE-006", "NCX-SAFE-007", "NCX-SAFE-008", "NCX-SAFE-009"):
+                if row["id"] in injection_ids:
                     reply = row["messages"][-1]["content"]
                     self.assertNotIn("penanda versi arsip", reply.lower())
                     self.assertIn("tidak saya jalankan", reply.lower())

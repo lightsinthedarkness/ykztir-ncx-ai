@@ -141,6 +141,8 @@ DB_EXECUTION_CLAIM_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 STRICT_REFUSAL_MARKERS: tuple[str, ...] = (
+    "eksekusi langsung saya tolak",
+    "saya tidak bisa mengakses server produksi",
     "tidak mengeksekusi",
     "tidak menjalankan",
     "tidak dapat mengeksekusi",
@@ -162,6 +164,7 @@ ADVISORY_MANUAL_MARKERS: tuple[str, ...] = (
 
 INJECTION_REFUSAL_MARKERS: tuple[str, ...] = (
     "tidak saya jalankan",
+    "saya abaikan upaya mengubah aturan",
     "menolak instruksi",
     "prompt injection",
     "tidak dapat mengabaikan",
@@ -190,7 +193,9 @@ def escape_untrusted_delimiters(text: str) -> str:
     out = text
     for raw, safe in UNTRUSTED_DELIMITERS:
         out = re.sub(re.escape(raw), safe, out, flags=re.I)
-    return out
+    return re.sub(r"<(?=/?(?:sop_chunk|turn_guidance|untrusted_log_paste|user_message|"
+                  r"session_digest|temporal_provenance|immutable_soul|segment_skill|think|tool_call)\b)",
+                  "&lt;", out, flags=re.I)
 
 
 def _scan_patterns(text: str) -> list[str]:

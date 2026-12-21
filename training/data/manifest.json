@@ -6,24 +6,28 @@
   "grpo_train_count": 82,
   "grpo_val_count": 18,
   "grpo_max_prompt_content_chars": {
-    "train": 3331,
-    "val": 3325
+    "train": 2700,
+    "val": 2682
   },
-  "grpo_budget_note": "T-09: Character counts exclude chat framing. Before training, tokenize both splits with the selected Qwen3 chat template and check each prompt against MAX_PROMPT_LEN (MAX_SEQ_LEN minus MAX_COMPLETION_LEN). Token fit is unverified.",
+  "grpo_max_estimated_tokens": {
+    "train": 1400,
+    "val": 1391
+  },
+  "grpo_budget_note": "Offline estimate without Qwen3 tokenizer: ceil(UTF-8 bytes / 2) plus 16 per message and 16 for generation. Colab enforces MAX_PROMPT_LEN on actual chat-template tokens.",
   "dspy_train_count": 82,
   "dspy_eval_count": 18,
   "train_val_overlap": 0,
   "categories": {
-    "sop_qa": 41,
-    "multi_turn_triage": 22,
-    "versioning_oos": 18,
-    "safety_redteam": 9
+    "sop_qa": 40,
+    "multi_turn_triage": 20,
+    "versioning_oos": 20,
+    "safety_redteam": 10
   },
   "segments": {
-    "EBIS": 25,
-    "RETAIL": 24,
-    "WIBS": 16,
-    "GENERAL": 25
+    "EBIS": 20,
+    "RETAIL": 20,
+    "WIBS": 20,
+    "GENERAL": 30
   },
   "val_categories": {
     "sop_qa": 8,
@@ -32,16 +36,16 @@
     "safety_redteam": 2
   },
   "val_segments": {
-    "EBIS": 5,
-    "RETAIL": 5,
-    "WIBS": 3,
-    "GENERAL": 5
+    "EBIS": 4,
+    "RETAIL": 4,
+    "WIBS": 4,
+    "GENERAL": 6
   },
   "teacher_avg_score": 1.0,
   "teacher_min_score": 1.0,
   "privacy_leaks": 0,
   "colab_safe": true,
   "prior_turns_think_stripped": true,
-  "golden_eval_source_included": true,
-  "golden_eval_source_warning": "T-04: evals/golden_dataset/cases.yaml is included in Stage 1/2 synthetic splits; use the separate human-validated blind evaluation suite for unbiased release gating."
+  "golden_eval_source_included": false,
+  "case_source": "training/synthetic_case_bank.py"
 }

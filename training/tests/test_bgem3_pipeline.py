@@ -44,6 +44,7 @@ def test_dataset_builder_deterministic_and_counts(tmp_path: Path) -> None:
     assert s1["train_count"] >= 60
     assert s1["eval_count"] >= 15
     assert s1["train_eval_overlap"] == 0
+    assert s1["eval_pos_in_train_pos"] == s1["eval_pos_in_train_neg"] == 0
     assert s1["privacy_leaks"] == 0
     assert s1["train_sha256"] == s2["train_sha256"]
     assert s1["eval_sha256"] == s2["eval_sha256"]
@@ -58,6 +59,10 @@ def test_generated_jsonl_schema_and_zero_pos_neg_overlap() -> None:
 
     train_queries = {r["query"].strip().lower() for r in train_rows}
     eval_queries = {r["query"].strip().lower() for r in eval_rows}
+    def documents(rows):
+        return {" ".join(p.casefold().split()) for r in rows for p in r["pos"] + r["neg"]}
+
+    assert documents(train_rows).isdisjoint(documents(eval_rows))
     assert train_queries.isdisjoint(eval_queries), "Train and eval queries must not overlap"
 
     expected_keys = {"query", "pos", "neg", "segment", "category"}
@@ -80,7 +85,11 @@ def test_generated_jsonl_schema_and_zero_pos_neg_overlap() -> None:
 
 
 def test_required_hard_negative_collision_pairs_present() -> None:
-    all_rows = _load_jsonl(TRAIN_PATH) + _load_jsonl(EVAL_PATH)
+    for path in (TRAIN_PATH, EVAL_PATH):
+        _assert_collision_pairs(_load_jsonl(path))
+
+
+def _assert_collision_pairs(all_rows: list[dict]) -> None:
 
     # 1. Order AO vs Modify Agreement / Disconnect
     order_ao_rows = [

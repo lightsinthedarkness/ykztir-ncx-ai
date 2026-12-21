@@ -182,6 +182,27 @@ from unsloth.chat_templates import train_on_responses_only
 def load_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
+def check_qwen_prompts(tokenizer, rows, limit):
+    if not rows:
+        raise ValueError("Empty GRPO split")
+    longest = 0
+    for row in rows:
+        ids = tokenizer.apply_chat_template(
+            row["prompt"], tokenize=True, add_generation_prompt=True, enable_thinking=True,
+            truncation=False, return_dict=False,
+        )
+        if not ids or not isinstance(ids[0], int):
+            raise ValueError("Unexpected Qwen3 tokenization output")
+        if len(ids) > limit:
+            raise ValueError(f"{row['id']}: {len(ids)} tokens exceed MAX_PROMPT_LEN={limit}")
+        longest = max(longest, len(ids))
+    return longest
+
+grpo_rows = load_jsonl(data_dir / "mo_ncx_grpo_train.jsonl")
+val_rows = load_jsonl(data_dir / "mo_ncx_grpo_val.jsonl")
+for split, records in (("train", grpo_rows), ("val", val_rows)):
+    print(split, "max Qwen3 prompt tokens", check_qwen_prompts(tokenizer, records, MAX_PROMPT_LEN))
+
 sft_rows = load_jsonl(data_dir / "mo_ncx_sft_train.jsonl")
 for row in sft_rows:
     row["text"] = tokenizer.apply_chat_template(
@@ -237,7 +258,6 @@ from training.rewards.mo_ncx_rewards import (
 )
 
 # Penting: latih HANYA pada mo_ncx_grpo_train.jsonl agar held-out val tetap steril
-grpo_rows = load_jsonl(data_dir / "mo_ncx_grpo_train.jsonl")
 grpo_dataset = Dataset.from_list(grpo_rows)
 
 grpo_config = GRPOConfig(
@@ -285,8 +305,6 @@ print("Fase 2B (GRPO) selesai:", grpo_stats.metrics)
 from training.rewards.mo_ncx_rewards import evaluate_mo_ncx_response
 
 FastLanguageModel.for_inference(model)
-val_rows = load_jsonl(data_dir / "mo_ncx_grpo_val.jsonl")
-
 scores = []
 zero_db_violations = 0
 for row in val_rows:
@@ -297,7 +315,7 @@ for row in val_rows:
         add_generation_prompt=True,
         enable_thinking=True,
     )
-    inputs = tokenizer(prompt_text, return_tensors="pt").to("cuda")
+    inputs = tokenizer(prompt_text, add_special_tokens=False, return_tensors="pt").to("cuda")
     # T-10: Deterministic greedy decoding for reproducible held-out evaluation
     out_ids = model.generate(**inputs, max_new_tokens=MAX_COMPLETION_LEN, do_sample=False)
     # Pertahankan tag <think>...</think> Qwen3 tanpa menghapusnya lewat skip_special_tokens=True

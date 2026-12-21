@@ -2,6 +2,17 @@
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
   "active_phase": "Phase 6B — Backlog Hardening (F6.5 round 2 APPROVED, awaiting Owner commit approval)",
+  "uat_training_final": {
+    "date": "2026-12-21",
+    "uat_commit": "8db0e538b7c3ce3022b9cc0f84f432f7bea2e593",
+    "training_commit": "55e80b355e8e75e0e7d9d6f9da2197f9727e5103",
+    "pin_commit": "2bdf6b4f0c8f7932427721909d40748dc7e9a1e5",
+    "uat": "UAT 8db0e53. Build --release --locked, CARGO_BUILD_JOBS=1 dan CARGO_INCREMENTAL=0, 4 biner terpasang. Kedua proses sesuai dengan hasil build. GET /readyz dan /healthz HTTP 200, 6/6 unit aktif, CHECK_QDRANT=1 onprem-uat-smoke.sh dengan autentikasi 4/4 lulus, sop_assets 2 approved dan 2908 pending_review.",
+    "training": "T-03/04/05/08/09 di 55e80b3. Builder Stage 1, BGE-M3, RAFT dan ekspor Agent Lightning menghasilkan 11 JSONL. BGE-M3 66/20, eval_pos_in_train_pos=0, eval_pos_in_train_neg=0. SFT, GRPO dan DSPy masing-masing 82/18, ANALYZE 6/2, RAFT 118/33, 82 rollout. Tiga notebook dikunci pada 55e80b3 oleh 2bdf6b4. Regenerasi identik per byte, 23 sel kode lolos ast.parse.",
+    "verification": "pytest training/tests -q menghasilkan 75 passed, 22 subtests passed. node evals/scripts/check_holdout_isolation.mjs menghasilkan overlap=0. Tokenizer lokal unsloth/Qwen3-4B dan Qwen3-8B melalui Transformers 4.57.6, maksimum GRPO train/val 954/947 token setelah chat template. Gitleaks git dan --no-git bersih, git diff --check lulus, 100x verify status 2/2 holds.",
+    "rust": "lightvela-vm, satu job, PostgreSQL sementara dengan SCRAM. cargo fmt --all -- --check dan cargo clippy --workspace --all-targets -- -D warnings exit 0. cargo test --workspace -- --test-threads=1 menghasilkan 814 passed, 0 failed, 0 ignored. Filter secret_scrubber, input_scrub, asset_review_gate, zero_db_policy, jev_redaction lulus 7/4/3/3/7. cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 menghasilkan 85,62% baris. Windows init.ps1 exit 101 karena link.exe tidak tersedia.",
+    "remaining": "GPU rerun: ready, unverified. Kurasi SOP dan aset, validasi 120 kasus independen, persetujuan UAT, CA dan keputusan GPU tetap pada Owner. Unit terpisah ykztir-daily-backup sudah berstatus timeout sebelum deployment dan masih gagal saat pemeriksaan akhir."
+  },
   "uat_training_followup": {
     "date": "2026-12-21",
     "fix_commit": "2db5fc863a34a53fc1c62eb6e128fc98c41d4738",

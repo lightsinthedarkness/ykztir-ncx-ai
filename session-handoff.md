@@ -1,5 +1,13 @@
 # Session Handoff — `ykztir-ncx-ai`
 
+- **Last Updated** 2026-12-21 21:04 (Asia/Jakarta)
+- **Current Objective** — UAT menjalankan `8db0e53`. Perbaikan pelatihan `55e80b3`, pin notebook `2bdf6b4`. Hasil terukur ada di `progress.md` dan `feature_list.json` bagian `uat_training_final`.
+- **Files** — `training/synthetic_case_bank.py`, `training/prompt_framing.py`, builder, reward, tes, data dan notebook di `training/`.
+- **Blockers** — Windows tanpa `link.exe`. Gate Rust lulus di VM. GPU rerun: ready, unverified. Kurasi SOP dan aset, validasi 120 kasus independen, persetujuan UAT, CA dan keputusan GPU tetap pada Owner. Unit terpisah ykztir-daily-backup sudah berstatus timeout sebelum deployment dan masih gagal saat pemeriksaan akhir.
+- **Recommended Next Step** — Selidiki timeout backup harian. Jalankan ketiga notebook pada GPU dan bandingkan metrik sebelum dan sesudah pelatihan. Persetujuan produksi belum diberikan dalam sesi ini.
+
+## Riwayat sebelum redeploy 8db0e53
+
 - **Last Updated** 2026-12-21 (Asia/Jakarta)
 - **Current Objective** — Verifikasi perbaikan PII, batas bukti RAFT, penyaringan SQL/CLI, dan pin Colab ke `2db5fc863a34a53fc1c62eb6e128fc98c41d4738`.
 - **Files** — `crates/sop-core`, `training/`, `verify/`, `.gitattributes`. Hasil pengujian tercatat di `progress.md` dan `feature_list.json`.

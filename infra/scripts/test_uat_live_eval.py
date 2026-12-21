@@ -14,7 +14,7 @@ spec.loader.exec_module(mod)
 class TestUatLiveEvalH8(unittest.TestCase):
     def _valid_grounded_sse(self) -> str:
         return (
-            'event: stage\ndata: {"stage":"CONFIRM"}\n\n'
+            'event: stage\ndata: {"stage":"CONFIRM","turn_index":1}\n\n'
             'event: citations\ndata: {"status":"matched","hits":[{"doc_id":"sop-1","doc_version":1}]}\n\n'
             'event: token\ndata: {"delta":"Silakan cek status OHS via opmnctl status."}\n\n'
             'event: done\ndata: {"partial":false}\n\n'
@@ -198,6 +198,15 @@ class TestUatLiveEvalH8(unittest.TestCase):
         )
         self.assertFalse(ok_wrong)
         self.assertEqual(reason_wrong, "turn2_persisted_turn_not_found")
+
+        missing_first = mod.parse_sse_stream(self._valid_grounded_sse().replace(',"turn_index":1', ''))
+        self.assertEqual(
+            mod.evaluate_confirm_verdict_handover(
+                missing_first, t2_verdict, 200, {"markdown": "# Handover"},
+                session_json=wrong_turn_session,
+            ),
+            (False, "turn1_missing_stage_turn_index"),
+        )
 
         # Missing stage turn_index in SSE must also fail closed when verifying against session_json.
         t2_no_turn = mod.parse_sse_stream(

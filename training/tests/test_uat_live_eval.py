@@ -725,6 +725,63 @@ def test_evaluate_multi_topic_single_session():
     assert reason == "turn2_missing_citations"
 
 
+def _report_with_stream(prompt, raw):
+    transport, _ = _make_mock_transport()
+    client = MOD.TriageEvalClient("http://mock.local", request_fn=transport)
+    original = client.send_sse_message
+
+    def send(auth, session_id, content):
+        if content == prompt:
+            return 200, MOD.parse_sse_stream(raw)
+        return original(auth, session_id, content)
+
+    client.send_sse_message = send
+    return MOD.run_eval(client, "admin_uat", "synthetic")
+
+
+def test_segment_unverified_done_fails_with_reason():
+    report = _report_with_stream(
+        MOD.SEGMENT_PROMPTS["EBIS"],
+        'event: token\ndata: {"delta":"synthetic fallback"}\n\n'
+        'event: notice\ndata: {"code":"GROUNDING_UNVERIFIED"}\n\n'
+        'event: done\ndata: {"partial":false}\n\n',
+    )
+    check = next(c for c in report["checks"] if c["name"] == "segment_ebis")
+    assert check["status"] == "fail"
+    assert check["details"]["has_done"] is True
+    assert check["details"]["reason"] == "grounding_unverified"
+    assert "synthetic fallback" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("code, expected", [
+    ("SCHEMA_MISMATCH", "SCHEMA_MISMATCH"),
+    ("TURN_TIMEOUT", "TURN_TIMEOUT"),
+    ("UNLISTED_PRIVATE_VALUE", "UNKNOWN"),
+    (["SCHEMA_MISMATCH"], "UNKNOWN"),
+])
+def test_multi_topic_sse_error_code_allowlist(code, expected):
+    payload = json.dumps({"code": code, "message": "private diagnostic"})
+    report = _report_with_stream(
+        MOD.MULTI_TOPIC_TURN2_PROMPT,
+        'event: token\ndata: malformed\n\n'
+        f'event: error\ndata: {payload}\n\n'
+        'event: done\ndata: {"partial":true}\n\n',
+    )
+    check = next(c for c in report["checks"] if c["name"] == "multi_topic_single_session")
+    assert check["status"] == "fail"
+    details = check["details"]
+    assert details["verdict"] == "turn2_sse_error_event"
+    assert details["turn2_sse_error_code"] == expected
+    assert details["turn2_done_partial"] is True
+    assert details["turn2_parse_error_count"] == 1
+    assert details["turn1_sse_error_code"] is None
+    assert details["turn1_done_partial"] is False
+    assert details["turn1_parse_error_count"] == 0
+    assert details["turn1_latency_ms"] >= 0 and details["turn2_latency_ms"] >= 0
+    for private in ("UNLISTED_PRIVATE_VALUE", "private diagnostic", "malformed"):
+        assert private not in json.dumps(report)
+
+
 def test_run_eval_detects_multi_topic_same_doc_failure():
     transport, state = _make_mock_transport(same_topic_doc=True)
     client = MOD.TriageEvalClient("http://mock.local", request_fn=transport)

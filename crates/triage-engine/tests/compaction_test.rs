@@ -70,6 +70,50 @@ fn long_turn(index: u32, role: TurnRole) -> ConversationTurn {
 }
 
 #[tokio::test]
+async fn active_frame_survives_beyond_recent_tail_or_fails_explicitly() {
+    let compactor = ContextCompactor::new(config(), Arc::new(InMemoryAuditSink::new()));
+    let mut turns = vec![
+        long_turn(1, TurnRole::Assistant),
+        turn(
+            2,
+            TurnRole::User,
+            format!("<sop_chunk id='B'>{}</sop_chunk>", "b".repeat(1800)),
+        ),
+    ];
+    for index in 3..=10 {
+        turns.push(long_turn(
+            index,
+            if index % 2 == 0 {
+                TurnRole::Tool
+            } else {
+                TurnRole::Assistant
+            },
+        ));
+    }
+    let slots = slots();
+    let input = CompactionInput {
+        turns: &turns,
+        slots: &slots,
+        stage: TriageStage::Analyze,
+        citations: &[],
+    };
+    let outcome = compactor
+        .compact_with_overhead(input, 600)
+        .await
+        .expect("fits after trimming");
+    assert!(outcome.turns.contains(&turns[1]));
+    assert!(outcome.estimated_tokens_after < 2048);
+    let error = compactor
+        .compact_with_overhead(input, 1700)
+        .await
+        .expect_err("frame cannot fit");
+    assert_eq!(
+        error.code,
+        triage_engine::TriageErrorCode::LoopBudgetExhausted
+    );
+}
+
+#[tokio::test]
 async fn compaction_keeps_recent_turns_and_guards_session_state() {
     let audit = Arc::new(InMemoryAuditSink::new());
     let compactor = ContextCompactor::new(config(), audit.clone());

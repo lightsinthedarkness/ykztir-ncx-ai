@@ -15,7 +15,7 @@ use sop_core::scrub_secrets;
 use crate::agent::tokenizer::{HeuristicTokenCounter, TokenCounter};
 use crate::audit::{AuditEvent, AuditEventKind, AuditSink};
 use crate::config::AgentLoopConfig;
-use crate::error::TriageError;
+use crate::error::{TriageError, TriageErrorCode};
 use crate::state::{Citation, TriageSlots, TriageStage};
 
 /// Longest excerpt of one folded turn kept in the digest.
@@ -208,10 +208,81 @@ fn excerpt(content: &str) -> String {
     out
 }
 
-/// A turn is the active SOP frame when it is the newest turn and carries a `<sop_chunk `
-/// payload: trimming it mid-frame would unbalance the XML the model is reading.
-fn is_active_sop_turn(idx: usize, total: usize, turn: &ConversationTurn) -> bool {
-    idx + 1 == total && turn.content.contains("<sop_chunk ")
+/// A tool call and its result can follow the user who supplied the current evidence.
+/// Never promote an older SOP frame when the latest user has no evidence.
+fn active_sop_index(turns: &[ConversationTurn]) -> Option<usize> {
+    turns
+        .iter()
+        .rposition(|turn| turn.role == TurnRole::User)
+        .filter(|&idx| turns[idx].content.contains("<sop_chunk "))
+}
+
+fn trim_unbound_turns(
+    turns: &mut [ConversationTurn],
+    active: Option<usize>,
+    max_chars: usize,
+) -> bool {
+    let mut trimmed = false;
+    for (idx, turn) in turns.iter_mut().enumerate() {
+        if Some(idx) != active && turn.content.chars().count() > max_chars {
+            turn.content = truncate_for_budget(&turn.content, max_chars);
+            trimmed = true;
+        }
+    }
+    trimmed
+}
+
+/// Recount with the configured tokenizer. Char-based trimming alone cannot guarantee fit.
+fn fit_active_frame(
+    turns: &mut [ConversationTurn],
+    active: Option<usize>,
+    counter: &dyn TokenCounter,
+    overhead: usize,
+    window: usize,
+) -> Result<usize, TriageError> {
+    let cost = |turns: &[ConversationTurn]| {
+        turns
+            .iter()
+            .map(|t| turn_tokens(t, counter))
+            .sum::<usize>()
+            .saturating_add(overhead)
+    };
+    let mut total = cost(turns);
+    if total < window || turns.is_empty() {
+        return Ok(total);
+    }
+    // Divide only the space left after reserving the whole active user frame.
+    let reserved = active.map_or(0, |idx| turn_tokens(&turns[idx], counter));
+    let remaining = window.saturating_sub(overhead.saturating_add(reserved));
+    let others = turns
+        .len()
+        .saturating_sub(usize::from(active.is_some()))
+        .max(1);
+    let max_chars = (remaining / others).saturating_mul(3).max(160);
+    if trim_unbound_turns(turns, active, max_chars) {
+        total = cost(turns);
+    }
+    if active.is_none() || total < window {
+        return Ok(total);
+    }
+    // Clear tool payloads before giving up on the turn. Keep receipt identity intact.
+    for turn in turns.iter_mut().filter(|t| t.role == TurnRole::Tool) {
+        let stub = stub_for(turn);
+        let saved = counter
+            .count_tokens(&turn.content)
+            .saturating_sub(counter.count_tokens(&stub));
+        if saved > 0 {
+            turn.content = stub;
+            total -= saved;
+            if total < window {
+                return Ok(total);
+            }
+        }
+    }
+    Err(TriageError::new(
+        TriageErrorCode::LoopBudgetExhausted,
+        "active SOP evidence exceeds the remaining context window",
+    ))
 }
 
 /// Middle-truncates `content` to `limit` chars (head + marker + tail) so the head and tail
@@ -293,10 +364,15 @@ impl ContextCompactor {
                 estimated_tokens_after: before,
             });
         }
-        // Active-SOP protection below requires at least one kept recent turn (the newest turn
-        // carries the live `<sop_chunk>` frame); clamp a misconfigured `0` to `1`.
+        let active = active_sop_index(input.turns);
+        let hard_window = self.config.context_window_tokens as usize;
+        // Even a long sequence of tools must never fold the active user into the digest.
         let keep = (self.config.keep_recent_turns as usize).max(1);
-        let split = input.turns.len().saturating_sub(keep);
+        let split = input
+            .turns
+            .len()
+            .saturating_sub(keep)
+            .min(active.unwrap_or(input.turns.len()));
         if split == 0 {
             // Even with <= keep_recent_turns, trim oversized turn bodies if the prompt would
             // exceed the compaction budget (e.g. large log paste on Turn 1 or Turn 2).
@@ -304,29 +380,9 @@ impl ContextCompactor {
             let turn_count = input.turns.len().max(1);
             let per_turn_tokens = (target_turns_budget / turn_count).max(64);
             let max_chars = per_turn_tokens.saturating_mul(3);
-            let mut trimmed_any = false;
-            let mut turns: Vec<ConversationTurn> = Vec::with_capacity(input.turns.len());
-            for (idx, turn) in input.turns.iter().enumerate() {
-                let active_sop = is_active_sop_turn(idx, input.turns.len(), turn);
-                let char_len = turn.content.chars().count();
-                // Avoid bisecting the active turn's `<sop_chunk>` XML frames unless it is
-                // dramatically over budget (>2x per-turn char budget); trim prior turns first.
-                let effective_limit = if active_sop {
-                    max_chars.saturating_mul(2)
-                } else {
-                    max_chars
-                };
-                if char_len > effective_limit && max_chars > 64 {
-                    trimmed_any = true;
-                    turns.push(ConversationTurn {
-                        content: truncate_for_budget(&turn.content, effective_limit),
-                        ..turn.clone()
-                    });
-                } else {
-                    turns.push(turn.clone());
-                }
-            }
-            if !trimmed_any {
+            let mut turns = input.turns.to_vec();
+            let trimmed = trim_unbound_turns(&mut turns, active, max_chars);
+            if !trimmed && (active.is_none() || before < hard_window) {
                 return Ok(CompactionOutcome {
                     compacted: false,
                     digest: None,
@@ -338,16 +394,11 @@ impl ContextCompactor {
                     estimated_tokens_after: before,
                 });
             }
-            let after = turns
-                .iter()
-                .map(|t| turn_tokens(t, counter))
-                .sum::<usize>()
-                .saturating_add(overhead_tokens);
             let digest = SessionDigest {
-                bullets: vec![format!(
-                    "oversized turn content trimmed to fit context window ({before} -> {after} est. tokens)"
-                )],
+                bullets: vec!["oversized turn content trimmed to fit context window".to_string()],
             };
+            let overhead = overhead_tokens.saturating_add(digest_tokens(&digest, counter));
+            let after = fit_active_frame(&mut turns, active, counter, overhead, hard_window)?;
             self.audit
                 .append(
                     AuditEvent::new(
@@ -422,53 +473,17 @@ impl ContextCompactor {
         let digest = SessionDigest { bullets };
         turns.extend_from_slice(recent);
         let digest_cost = digest_tokens(&digest, counter);
-        let mut after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
-            + digest_cost
-            + overhead_tokens;
-        // P0-5: When called with real prompt/completion overhead (`compact_with_overhead`),
-        // trim oversized recent turn bodies if they would still overflow `context_window_tokens`.
-        // Risk C2: the active `<sop_chunk>` frame is protected exactly like the `split == 0`
-        // branch — historical turns are trimmed first, and the active SOP turn is only touched
-        // (at twice the per-turn budget) when trimming history alone cannot fit the hard window.
-        let hard_window = usize::try_from(self.config.context_window_tokens).unwrap_or(usize::MAX);
-        if overhead_tokens > 0 && after >= hard_window && !turns.is_empty() {
-            let total_turns = turns.len();
-            let active_sop_idx = turns
+        let overhead = overhead_tokens.saturating_add(digest_cost);
+        let active = active_sop_index(&turns);
+        let after = if overhead_tokens > 0 || active.is_some() {
+            fit_active_frame(&mut turns, active, counter, overhead, hard_window)?
+        } else {
+            turns
                 .iter()
-                .enumerate()
-                .find(|&(idx, turn)| is_active_sop_turn(idx, total_turns, turn))
-                .map(|(idx, _)| idx);
-            let budget_for_turns = hard_window
-                .saturating_sub(overhead_tokens.saturating_add(digest_cost))
-                .max(64);
-            let per_turn_tokens = (budget_for_turns / turns.len()).max(32);
-            let max_chars = per_turn_tokens.saturating_mul(3).max(160);
-            for (idx, turn) in turns.iter_mut().enumerate() {
-                if Some(idx) == active_sop_idx || max_chars <= 64 {
-                    continue;
-                }
-                if turn.content.chars().count() > max_chars {
-                    let trimmed = truncate_for_budget(&turn.content, max_chars);
-                    turn.content = trimmed;
-                }
-            }
-            after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
-                + digest_cost
-                + overhead_tokens;
-            if let Some(idx) = active_sop_idx {
-                let active_limit = max_chars.saturating_mul(2);
-                if after >= hard_window
-                    && max_chars > 64
-                    && turns[idx].content.chars().count() > active_limit
-                {
-                    let trimmed = truncate_for_budget(&turns[idx].content, active_limit);
-                    turns[idx].content = trimmed;
-                    after = turns.iter().map(|t| turn_tokens(t, counter)).sum::<usize>()
-                        + digest_cost
-                        + overhead_tokens;
-                }
-            }
-        }
+                .map(|t| turn_tokens(t, counter))
+                .sum::<usize>()
+                .saturating_add(overhead)
+        };
 
         self.audit
             .append(

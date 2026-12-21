@@ -3164,6 +3164,105 @@ impl SopRetriever for SequentialDocRetriever {
     }
 }
 
+#[tokio::test]
+async fn topic_switch_preserves_active_frame_after_sop_search() {
+    let mut a = chunk(vec![]);
+    a.doc_id = "doc-quote-agreement".into();
+    a.content = "TOPIC-A-SENTINEL".into();
+    let mut b = chunk(vec![]);
+    b.doc_id = "doc-disconnect-do".into();
+    b.content = format!("{}END-B", "Periksa Disconnect Order. ".repeat(48));
+    let mut lookup = b.clone();
+    lookup.section_heading = "Disconnect Order ".repeat(250);
+    let retriever = Arc::new(SequentialDocRetriever {
+        hits_by_call: Arc::new(std::sync::Mutex::new(VecDeque::from([a, b, lookup]))),
+        queries: Default::default(),
+    });
+    let answer = "Buka Asset lalu periksa Disconnect Order.";
+    let model = Arc::new(TranscriptModel::new(&[
+        "Periksa Quote dan Agreement.",
+        r#"{"name":"sop_search","arguments":{"query":"Disconnect Order","top_k":1}}"#,
+        answer,
+    ]));
+    let harness = harness_with_agent(
+        retriever,
+        60_000,
+        Some(model.clone()),
+        AgentLoopConfig {
+            context_window_tokens: 5_120,
+            compaction_ratio: 0.5,
+            ..AgentLoopConfig::default()
+        },
+    )
+    .await;
+    let id = create_session(&harness).await;
+    let path = format!("/api/v1/sessions/{id}/messages");
+    let (status, _, first) = send(
+        &harness.app,
+        "POST",
+        &format!("{path}?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({"content":"di prod ebis bagaimana cara buat quote dan agreement?"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body_json(&first)["citations"][0]["doc_id"],
+        "doc-quote-agreement"
+    );
+    let (status, _, bytes) = send(
+        &harness.app,
+        "POST",
+        &path,
+        Some(&harness.engineer_token),
+        Some(json!({"content":"bukan itu, maksud saya cara disconnect (DO) di prod ebis"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = harness.audit.events().await;
+    let receipt = events
+        .iter()
+        .position(|event| {
+            event.kind == AuditEventKind::ToolReceipt && event.detail["tool_name"] == "sop_search"
+        })
+        .expect("sop_search receipt");
+    assert!(events[receipt + 1..]
+        .iter()
+        .any(|event| event.kind == AuditEventKind::ContextCompacted));
+    let stream = String::from_utf8(bytes).expect("SSE");
+    assert!(parse_sse_event_data(&stream, "error").is_empty());
+    let done = parse_sse_event_data(&stream, "done");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["partial"], false);
+    assert!(stream.contains(answer));
+    let messages = harness
+        .session_repo
+        .list_messages(id, None)
+        .await
+        .expect("messages");
+    let replies: Vec<_> = messages.iter().filter(|m| m.role == "assistant").collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[1].content, answer);
+    let prompts = model.transcripts.lock().expect("transcripts");
+    assert_eq!(prompts.len(), 3);
+    let mut frames = Vec::new();
+    for prompt in &prompts[1..] {
+        assert!(prompt
+            .iter()
+            .all(|(_, text)| !text.contains("TOPIC-A-SENTINEL")
+                && !text.contains("Quote dan Agreement")
+                && !text.contains("doc-quote-agreement")));
+        let (_, user) = prompt
+            .iter()
+            .find(|(role, _)| role == "user")
+            .expect("user");
+        let (frame, _) = user.split_once("</user_message>").expect("complete frame");
+        assert!(frame.contains("END-B"));
+        frames.push(frame);
+    }
+    assert!(frames[0] == frames[1]);
+}
+
 /// Regression (QA P0 #2): Negative correction with a new topic in CONFIRM ("bukan itu, maksud
 /// saya cara disconnect (DO)...") must immediately retrieve the new topic (no empty ANALYZE
 /// short-circuit) and drop stale Turn 1 assistant prose when the retrieved doc_id shifts.
@@ -3869,7 +3968,8 @@ async fn session_digest_persists_across_http_turns_and_is_replayed_to_model() {
         60_000,
         Some(model),
         AgentLoopConfig {
-            context_window_tokens: 2_048,
+            // Reserve 2,048 tokens for completion and still trigger compaction at 50%.
+            context_window_tokens: 4_096,
             compaction_ratio: 0.5,
             keep_recent_turns: 6,
             max_session_tokens: 32_768,
@@ -5078,7 +5178,8 @@ async fn r8_d6_h5_digest_a_cleared_across_retrieval_error_on_topic_b() {
         60_000,
         Some(model),
         AgentLoopConfig {
-            context_window_tokens: 2_048,
+            // Reserve 2,048 tokens for completion and still trigger compaction at 50%.
+            context_window_tokens: 4_096,
             compaction_ratio: 0.5,
             keep_recent_turns: 6,
             max_session_tokens: 32_768,

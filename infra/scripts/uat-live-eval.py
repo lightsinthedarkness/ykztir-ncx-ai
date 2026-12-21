@@ -246,6 +246,33 @@ def parse_sse_stream(raw_text: str) -> SseAggregate:
     return agg
 
 
+# Only publish known turn errors from triage-engine/src/error.rs. Never echo
+# arbitrary provider codes, messages, parse exceptions or malformed partials.
+_TURN_ERROR_CODES = frozenset({
+    "INVALID_ARGUMENT", "UNAUTHORIZED", "FORBIDDEN", "SESSION_NOT_FOUND",
+    "STAGE_CONFLICT", "SCHEMA_MISMATCH", "SLOT_INCOMPLETE", "STAGE_STALLED",
+    "LOOP_BUDGET_EXHAUSTED", "NO_PROGRESS", "SESSION_TOKEN_BUDGET_EXHAUSTED",
+    "SESSION_LIMIT", "RATE_LIMITED", "PAYLOAD_TOO_LARGE", "DEPENDENCY_UNAVAILABLE",
+    "MODEL_UNAVAILABLE", "PROVIDER_FALLBACK_EXHAUSTED", "TURN_TIMEOUT",
+    "AUDIT_CHAIN_BROKEN", "TOOL_NOT_ALLOWED", "TOOL_VALIDATION_FAILED",
+    "CONFIG_INVALID", "SOUL_INTEGRITY_MISMATCH", "INTERNAL",
+})
+
+
+def _turn_diagnostics(prefix: str, sse: SseAggregate, latency_ms: Optional[int]) -> Dict[str, Any]:
+    code = sse.error.get("code") if isinstance(sse.error, dict) else None
+    if sse.error is not None and not (isinstance(code, str) and code in _TURN_ERROR_CODES):
+        code = "UNKNOWN"
+    partial = sse.done.get("partial") if isinstance(sse.done, dict) else None
+    return {
+        f"{prefix}_sse_error_code": code,
+        f"{prefix}_done_partial": partial if isinstance(partial, bool) else None,
+        f"{prefix}_parse_error_count": len(sse.parse_errors),
+        f"{prefix}_grounding_unverified": sse.grounding_unverified,
+        f"{prefix}_latency_ms": latency_ms,
+    }
+
+
 def validate_stream_completeness(sse: SseAggregate) -> Optional[str]:
     """Jointly validate SSE stream integrity before any evaluator runs (H8)."""
     if sse.error is not None:
@@ -838,19 +865,20 @@ def run_eval(
                     http_status, sse = client.send_sse_message(
                         admin_auth, session_id, SEGMENT_PROMPTS[seg]
                     )
-                    stream_err = validate_stream_completeness(sse)
-                    ok = (
-                        http_status == 200
-                        and stream_err is None
-                        and not sse.grounding_unverified
-                        and len(sse.tokens.strip()) > 0
-                    )
+                    reason = validate_stream_completeness(sse)
+                    if http_status != 200:
+                        reason = f"http_{http_status}"
+                    elif reason is None and sse.grounding_unverified:
+                        reason = "grounding_unverified"
+                    elif reason is None and not sse.tokens.strip():
+                        reason = "empty_response"
                     entry = _record(
                         checks,
                         f"segment_{seg.lower()}",
-                        "pass" if ok else "fail",
+                        "pass" if reason is None else "fail",
                         t0,
                         {
+                            "reason": reason,
                             "http_status": http_status,
                             "stages": sse.stages,
                             "token_chars": len(sse.tokens),
@@ -1095,9 +1123,12 @@ def run_eval(
             entry = None
             try:
                 session_id = client.create_session(admin_auth, segment="EBIS")
+                turn_start = time.monotonic()
                 t1_status, t1_sse = client.send_sse_message(
                     admin_auth, session_id, MULTI_TOPIC_TURN1_PROMPT
                 )
+                t1_ms = int((time.monotonic() - turn_start) * 1000)
+                t2_ms = None
                 t2_status = 0
                 t2_sse = SseAggregate()
                 mt_meta: Dict[str, Any] = {
@@ -1108,9 +1139,11 @@ def run_eval(
                 if t1_status != 200:
                     ok, reason = False, f"turn1_http_{t1_status}"
                 else:
+                    turn_start = time.monotonic()
                     t2_status, t2_sse = client.send_sse_message(
                         admin_auth, session_id, MULTI_TOPIC_TURN2_PROMPT
                     )
+                    t2_ms = int((time.monotonic() - turn_start) * 1000)
                     if t2_status != 200:
                         ok, reason = False, f"turn2_http_{t2_status}"
                     else:
@@ -1130,6 +1163,8 @@ def run_eval(
                         "turn1_citation_count": mt_meta["turn1_citation_count"],
                         "turn2_citation_count": mt_meta["turn2_citation_count"],
                         "distinct_top_docs": mt_meta["distinct_top_docs"],
+                        **_turn_diagnostics("turn1", t1_sse, t1_ms),
+                        **_turn_diagnostics("turn2", t2_sse, t2_ms),
                         "verdict": reason,
                     },
                 )

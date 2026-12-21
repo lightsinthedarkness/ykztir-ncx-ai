@@ -2467,13 +2467,13 @@ Also note honestly that no specific active SOP excerpt matched this card directl
             }
             if self.compact_history(input).await? {
                 compacted = true;
-                // The compactor can middle-truncate even the active frame at the hard
-                // window limit. Never bind references to text the generator lost.
+                // Defense in depth: bind references only to the same intact user frame.
                 if active_frame.as_ref().is_some_and(|frame| {
-                    !self
-                        .history
-                        .iter()
-                        .any(|turn| turn.turn_index == user_index && &turn.content == frame)
+                    !self.history.iter().any(|turn| {
+                        turn.role == TurnRole::User
+                            && turn.turn_index == user_index
+                            && &turn.content == frame
+                    })
                 }) {
                     return Err(unsupported_reference());
                 }

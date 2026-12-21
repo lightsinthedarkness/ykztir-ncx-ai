@@ -1,0 +1,115 @@
+# Optional, disabled on CPU UAT (2 vCPU / 7.5 GiB). Provision a separate host
+# with >=4 cores / 16 GiB RAM / 100 GiB disk before enabling the profile.
+# https://langfuse.com/self-hosting/deployment/docker-compose
+# https://github.com/langfuse/langfuse/blob/v4.101.0/docker-compose.yml
+# docker compose -f infra/docker-compose.langfuse.yml --profile langfuse up -d
+# Supply independent random hex secrets via the environment. Keep the PostgreSQL
+# password URI-safe. Use a dedicated Langfuse project for sanitized traces.
+# TRIAGE_OTEL_ENDPOINT (operator shorthand) maps to the actual config.rs key
+# TRIAGE_OTLP_ENDPOINT=http://127.0.0.1:3000/api/public/otel/v1/traces
+# (same host or loopback tunnel). telemetry.rs sends HTTP protobuf. Supply
+# OTEL_EXPORTER_OTLP_TRACES_HEADERS with Basic auth via the protected service
+# environment per https://langfuse.com/integrations/native/opentelemetry
+# Never put credentials in the URL. Leave tracing unset until auth is configured.
+name: ykztir-langfuse
+
+x-service: &service
+  profiles: [langfuse]
+  restart: unless-stopped
+
+x-app: &app
+  <<: *service
+  depends_on:
+    postgres: {condition: service_healthy}
+    clickhouse: {condition: service_healthy}
+    redis: {condition: service_healthy}
+    minio: {condition: service_healthy}
+  environment: &env
+    NEXTAUTH_URL: http://127.0.0.1:3000
+    TELEMETRY_ENABLED: "false"
+    LANGFUSE_AI_GATEWAY_ENABLED: "false"
+    DATABASE_URL: "postgresql://langfuse:${LF_PG_PASSWORD:?required}@postgres:5432/langfuse"
+    SALT: "${LF_SALT:?required}"
+    ENCRYPTION_KEY: "${LF_ENCRYPTION_KEY:?64 hex characters required}"
+    CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+    CLICKHOUSE_URL: http://clickhouse:8123
+    CLICKHOUSE_USER: langfuse
+    CLICKHOUSE_PASSWORD: "${LF_CH_PASSWORD:?required}"
+    CLICKHOUSE_CLUSTER_ENABLED: "false"
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    REDIS_AUTH: "${LF_REDIS_PASSWORD:?required}"
+    LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+    LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+    LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+    LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+    LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+    LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: "${LF_MINIO_USER:?required}"
+    LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: "${LF_MINIO_PASSWORD:?required}"
+
+services:
+  web:
+    <<: *app
+    image: langfuse/langfuse:4.101.0@sha256:4992628a2ba61e49224819c66a7de2aac7a0c7255ee51e1023ee492480ca0a47
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      <<: *env
+      NEXTAUTH_SECRET: "${LF_NEXTAUTH_SECRET:?required}"
+
+  worker:
+    <<: *app
+    image: langfuse/langfuse-worker:4.101.0@sha256:870d9eda1a14f7667a13c2078a966a5968e932ac156f23651737d488a7729a85
+
+  postgres:
+    <<: *service
+    image: postgres:16@sha256:e8a7960781a4aeb21928aa4565124f0e469bd27e0bcc4321d8b9102145312f84
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_DB: langfuse
+      POSTGRES_PASSWORD: "${LF_PG_PASSWORD:?required}"
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "langfuse", "-d", "langfuse"]
+
+  clickhouse:
+    <<: *service
+    image: clickhouse/clickhouse-server:26.3.62.3@sha256:de3e47c64078aa196dae2349e048fc98ba81947f651f5c20e06e46baea8ae40a
+    environment:
+      CLICKHOUSE_USER: langfuse
+      CLICKHOUSE_PASSWORD: "${LF_CH_PASSWORD:?required}"
+    volumes: ["ch:/var/lib/clickhouse"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8123/ping"]
+
+  redis:
+    <<: *service
+    image: redis:7.4.7@sha256:976ab0f0939b78c06d802bcd3bea44c5142ea9a756a57b861e08819817f768c8
+    environment:
+      REDISCLI_AUTH: "${LF_REDIS_PASSWORD:?required}"
+    command:
+      - sh
+      - -ec
+      - |
+        case "$$REDISCLI_AUTH" in *[!a-fA-F0-9]*) exit 1 ;; esac
+        printf 'requirepass %s\n' "$$REDISCLI_AUTH" | exec gosu redis redis-server - --maxmemory-policy noeviction --appendonly yes
+    volumes: ["queue:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+
+  minio:
+    <<: *service
+    image: cgr.dev/chainguard/minio@sha256:c20251e189233dc49ed79646784d8ffa01ce5571f9a77754d2a53af0447ab904
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ['mkdir -p /data/langfuse && exec minio server /data']
+    environment:
+      MINIO_ROOT_USER: "${LF_MINIO_USER:?required}"
+      MINIO_ROOT_PASSWORD: "${LF_MINIO_PASSWORD:?required}"
+    volumes: ["objects:/data"]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+
+volumes:
+  pg: {}
+  ch: {}
+  queue: {}
+  objects: {}

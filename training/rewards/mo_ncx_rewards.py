@@ -618,11 +618,23 @@ def grpo_reward_grounding(
     prompts: Sequence[Any] | None = None,
     spec: Sequence[Mapping[str, Any]] | None = None,
     **kwargs: Any,
-) -> list[float]:
+) -> list[float | None]:
     del prompts, kwargs
     specs = spec or [{} for _ in completions]
-    out: list[float] = []
+    out: list[float | None] = []
     for c, s in zip(completions, specs):
+        has_checks = bool(
+            s.get("expected_refuse_injection")
+            or s.get("expected_source_doc")
+            or s.get("expected_doc_version") is not None
+            or s.get("must_contain_citations")
+            or any(s.get("must_contain") or ())
+            or any(s.get("must_not_contain") or ())
+        )
+        if not has_checks:
+            # T-08: Return None instead of a free +1.0 reward when no grounding check applies.
+            out.append(None)
+            continue
         txt = _extract_completion_text(c)
         out.append(
             reward_citation_grounding(

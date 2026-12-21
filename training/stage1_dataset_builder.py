@@ -632,11 +632,9 @@ def build_datasets(repo_root: Path, out_dir: Path) -> dict[str, Any]:
             val_cat_counts[cat] += 1
             val_seg_counts[seg] += 1
         else:
-            # Oversample safety_redteam 2x in train splits ONLY (0% overlap with held-out val)
-            repeats = 2 if cat == "safety_redteam" else 1
-            for _ in range(repeats):
-                sft_train.append(sft_record)
-                grpo_train.append(grpo_record)
+            # T-11: Emit each training record once (zero exact duplicate rows).
+            sft_train.append(sft_record)
+            grpo_train.append(grpo_record)
             dspy_train.append(dspy_record)
 
         if not is_aug:

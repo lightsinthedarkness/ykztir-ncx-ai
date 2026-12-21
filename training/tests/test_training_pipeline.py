@@ -181,7 +181,9 @@ class TestMoNcxRewards(unittest.TestCase):
         ]
         specs = [{"expected_state": "INTERVIEW"}]
         self.assertEqual(grpo_reward_cli(completions, prompts=["p"], spec=specs), [None])
-        for fn in (grpo_reward_cognitive, grpo_reward_grounding, grpo_reward_zero_db, grpo_reward_stage):
+        # T-08: grpo_reward_grounding returns None when no grounding check applies (no free +1.0)
+        self.assertEqual(grpo_reward_grounding(completions, prompts=["p"], spec=specs), [None])
+        for fn in (grpo_reward_cognitive, grpo_reward_zero_db, grpo_reward_stage):
             res = fn(completions, prompts=["p"], spec=specs)
             self.assertEqual(len(res), 1)
             self.assertIsInstance(res[0], float)

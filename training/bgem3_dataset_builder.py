@@ -926,6 +926,20 @@ def _build_all_triplets() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             "GENERAL",
             "oos_hr_cuti_negative",
         ),
+        _make_triplet(
+            "Cara mengunduh slip gaji bulanan dan mendaftarkan kartu parkir gedung ke bagian GA.",
+            ["general_oos_sop_gap_policy"],
+            ["ebis_modify_agreement", "retail_aktivasi_gagal", "wibs_order_sync", "general_oracle12c_schema"],
+            "GENERAL",
+            "oos_hr_cuti_negative",
+        ),
+        _make_triplet(
+            "Alur pengajuan izin sakit pegawai dan reimbursement rawat jalan di sistem HR.",
+            ["general_oos_sop_gap_policy"],
+            ["ebis_disconnect", "retail_modify_order", "wibs_capacity_approval", "general_siebel_components_runtime"],
+            "GENERAL",
+            "oos_hr_cuti_negative",
+        ),
     ]
 
     return train, eval_set
@@ -973,6 +987,11 @@ def build_bgem3_datasets(
     train_sha = _write_jsonl(train_path, train_rows)
     eval_sha = _write_jsonl(eval_path, eval_rows)
 
+    train_pos_set = {p.strip().lower() for r in train_rows for p in r["pos"]}
+    train_neg_set = {n.strip().lower() for r in train_rows for n in r["neg"]}
+    eval_pos_in_train_pos = sum(1 for r in eval_rows if any(p.strip().lower() in train_pos_set for p in r["pos"]))
+    eval_pos_in_train_neg = sum(1 for r in eval_rows if any(p.strip().lower() in train_neg_set for p in r["pos"]))
+
     return {
         "train_path": str(train_path),
         "eval_path": str(eval_path),
@@ -981,6 +1000,12 @@ def build_bgem3_datasets(
         "train_sha256": train_sha,
         "eval_sha256": eval_sha,
         "train_eval_overlap": len(overlap),
+        "eval_pos_in_train_pos": eval_pos_in_train_pos,
+        "eval_pos_in_train_neg": eval_pos_in_train_neg,
+        "shared_catalog_note": (
+            "T-03: Evaluates query generalization over a shared synthetic SOP catalog; "
+            "add unseen document groups before claiming cross-document retrieval generalization."
+        ),
         "train_segments": dict(sorted(Counter(r["segment"] for r in train_rows).items())),
         "eval_segments": dict(sorted(Counter(r["segment"] for r in eval_rows).items())),
         "train_categories": dict(sorted(Counter(r["category"] for r in train_rows).items())),

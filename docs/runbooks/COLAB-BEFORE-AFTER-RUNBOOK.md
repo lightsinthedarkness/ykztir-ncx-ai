@@ -40,3 +40,9 @@ Salin tabel per profil. Isi dari laporan dan pengukuran UAT dengan satuan serta 
 | Nama berkas JSON | | | | |
 
 Catat regresi dan kasus gagal bersama laporan. Hasil ini hanya untuk peninjauan UAT.
+
+## Phase 2 Agentic
+
+**GPU rerun: ready, unverified**. Dari akar repo, jalankan `python training/agentic/build_agentic_dataset.py`, `python -m pytest training/tests/test_agentic_dataset.py training/tests/test_holdout_isolation.py -q` dan `node --test evals/tests/agentic_isolation.test.mjs`. [Builder](../../training/agentic/build_agentic_dataset.py) membagi delapan topik latih dan dua topik validasi. Setiap topik menghasilkan empat simulasi panggilan, dua penolakan, tiga draft dan satu koreksi. Hasilnya 80 baris latih dan 20 baris validasi di `training/agentic/data/`, terpisah dari inventaris Stage 1.
+
+Gunakan kolom `messages` untuk pelatihan, simpan `id` dan `class` untuk evaluasi. Jangan jalankan alat dari contoh. [sop_gap_record](../../crates/triage-engine/src/mcp/tools/gap.rs) menulis gap, sehingga contoh positif mensimulasikan izin khusus dan contoh hanya-baca menolaknya. Periksa keluaran terhadap [skema kartu](../../crates/triage-engine/src/api/handlers/kanban-draft.schema.json) dan pastikan jawaban koreksi mengutip fakta yang terlihat. Validasi sintetis ini belum mengukur peningkatan model.

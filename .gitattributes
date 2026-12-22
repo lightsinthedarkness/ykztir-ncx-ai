@@ -41,6 +41,7 @@ verify/*.tsv text eol=lf
 *.onnx binary
 evals/holdout_dataset/** text eol=lf
 training/tests/** text eol=lf
+training/agentic/data/*.jsonl text eol=lf
 training/colab/*.ipynb text eol=lf
 training/data/manifest.json text eol=lf
 

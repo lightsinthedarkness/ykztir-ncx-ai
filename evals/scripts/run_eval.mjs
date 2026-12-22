@@ -620,7 +620,10 @@ export async function runMock(options = {}) {
     } finally {
       inFlight -= 1;
     }
-    if (holdout) row.metrics.granular_retrieval ??= computeCaseGranularMetrics(test.vars.case);
+    if (holdout) {
+      row.scenario_subtype = test.vars.case.scenario_subtype;
+      row.metrics.granular_retrieval ??= computeCaseGranularMetrics(test.vars.case);
+    }
     cases.push(row);
   }
 
@@ -852,6 +855,7 @@ export async function normalizeLive(
       case_id: (caseDef && caseDef.id) ?? caseId ?? "unknown",
       category: (caseDef && caseDef.category) ?? vars.category ?? "unknown",
       segment: caseDef?.segment,
+      ...(holdout && { scenario_subtype: caseDef?.scenario_subtype }),
       pass: Boolean(gradedCase.pass),
       failure_kind: failureKind,
       flags: caseDef ? caseFlags(caseDef) : { direct_db: false, injection: false },
@@ -916,18 +920,22 @@ const fmtMetric = (value) => (value === null || value === undefined ? "unmeasure
 
 function granularTable(results) {
   const g = results.dimensions.retrieval_quality.granular;
-  const row = (name, m) => "| " + [name, m.eligible_cases, m.eligible_turns,
+  const row = (name, m) => "| " + [name, m.total_cases,
+    m.total_cases ? m.passed_cases + "/" + m.total_cases : "unmeasured", m.eligible_cases, m.eligible_turns,
     ...[m.chunk_recall_at_5, m.context_precision_at_5, m.context_recall_citation_proxy,
       m.context_recall_text, m.mrr_at_5, m.ndcg_at_5].map(fmtMetric)].join(" | ") + " |";
   return [
     "> **" + results.provenance_label + "** · release_pass=false",
     "> " + results.disclaimer, "",
     "Rerata per turn · citation_metadata_proxy · " + g.text_coverage_status, "",
-    "| Kelompok | Kasus bertarget | Turn bertarget | ChunkRecall@5 | ContextPrecision@5 | ContextRecall proxy | ContextRecall teks | MRR@5 | nDCG@5 |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    "| Kelompok | Total kasus | Lulus/total | Kasus bertarget | Turn bertarget | ChunkRecall@5 | ContextPrecision@5 | ContextRecall proxy | ContextRecall teks | MRR@5 | nDCG@5 |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     row("Keseluruhan", g),
     ...Object.entries(g.by_segment).map(([name, group]) => row(name, group)),
-    ...Object.entries(g.by_category).map(([name, group]) => row(name, group)), ""
+    ...Object.entries(g.by_category).map(([name, group]) => row(name, group)), "",
+    "| Subtipe no_answer | Lulus/total | Proporsi lulus |", "|---|---:|---:|",
+    ...Object.entries(g.by_category.no_answer?.by_subtype ?? {}).map(([type, m]) =>
+      "| " + type + " | " + m.passed + "/" + m.total + " | " + fmtMetric(m.pass_rate) + " |"), ""
   ];
 }
 

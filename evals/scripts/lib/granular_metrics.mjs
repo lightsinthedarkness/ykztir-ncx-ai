@@ -134,15 +134,31 @@ export function validGranularMetrics(value, expectedTurns) {
 }
 
 export function aggregateGranularMetrics(cases) {
-  const group = (rows) => summarize(rows.map((c) => c.metrics?.granular_retrieval)
-    .filter((g) => validGranularMetrics(g, g?.eligible_turns)), true);
+  // Case outcomes include failures without observations. Citation metrics keep
+  // their own denominator of turns with expected evidence.
+  const passed = (rows) => rows.filter((c) => c.pass === true).length;
+  const group = (rows) => ({
+    total_cases: rows.length,
+    passed_cases: passed(rows),
+    ...summarize(rows.map((c) => c.metrics?.granular_retrieval)
+      .filter((g) => validGranularMetrics(g, g?.eligible_turns)), true)
+  });
   const breakdown = (key) => Object.fromEntries(Object.entries(Object.groupBy(
     cases.filter((c) => typeof c[key] === "string"), (c) => c[key]
   )).map(([name, rows]) => [name, group(rows)]));
+  const byCategory = breakdown("category");
+  if (byCategory.no_answer) {
+    const rows = cases.filter((c) => c.category === "no_answer");
+    const subtypes = Object.groupBy(rows, (c) => c.scenario_subtype ?? "unknown");
+    byCategory.no_answer.by_subtype = Object.fromEntries(Object.entries(subtypes).map(([type, items]) => {
+      const count = passed(items);
+      return [type, { passed: count, total: items.length, pass_rate: count / items.length }];
+    }));
+  }
   return {
     calibrated_status: "baseline_tracking_non_blocking",
     ...group(cases),
     by_segment: breakdown("segment"),
-    by_category: breakdown("category")
+    by_category: byCategory
   };
 }

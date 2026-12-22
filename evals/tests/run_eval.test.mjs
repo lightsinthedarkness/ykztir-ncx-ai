@@ -414,7 +414,7 @@ test("ENV-01: resolvePromptfooBin menghasilkan entrypoint CLI promptfoo 0.126.0 
   const run = spawnSync(process.execPath, [bin, "--version"], {
     encoding: "utf8",
     shell: false,
-    env: { ...process.env, PROMPTFOO_DISABLE_TELEMETRY: "1", PROMPTFOO_CONFIG_DIR: cfgDir }
+    env: { ...process.env, PROMPTFOO_DISABLE_TELEMETRY: "1", PROMPTFOO_DISABLE_UPDATE: "1", PROMPTFOO_CONFIG_DIR: cfgDir }
   });
   assert.equal(run.status, 0, "stderr: " + String(run.stderr));
   assert.match(String(run.stdout).trim(), /^0\.126\.0$/);

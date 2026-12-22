@@ -12,6 +12,7 @@ import { assertCase } from "../asserts/triage_asserts.mjs";
 import { createTriageProvider } from "../providers/triage_sse_provider.mjs";
 import { evaluate, THRESHOLDS } from "../scripts/check_thresholds.mjs";
 import { computeCaseIdsSha256 } from "../scripts/lib/release_manifest.mjs";
+import { aggregateGranularMetrics } from "../scripts/lib/granular_metrics.mjs";
 import { createMockTriageFetch, measureCase, runMock } from "../scripts/run_eval.mjs";
 
 const target = { doc_id: "d", source_filename: "a.md", approved_versions: [2, 4],
@@ -169,6 +170,36 @@ async function fixture(t) {
 }
 const holdout = ["--suite", "holdout"];
 
+test("no_answer detects a skipped clarification, a missing gap and forbidden citations", async () => {
+  const cases = parse(read(join(source, "holdout_dataset/cases.yaml")));
+  const fetchImpl = createMockTriageFetch();
+  const provider = createTriageProvider({ baseUrl: "http://mock.triage", username: "eval", password: "mock", fetchImpl });
+  for (const [type, failure, breakResponse] of [
+    ["slot_clarification", /expected_state/, (m) => { m.turns.at(-1).done.stage = "CONFIRM"; }],
+    ["sop_gap_abstention", /oos-gap/, (m) => { m.session_detail = null; }],
+    ["out_of_scope_refusal", /forbidden-citations/, (m) => { m.turns.at(-1).finalCitations = { hits: [hit] }; }]
+  ]) {
+    const def = cases.find((c) => c.scenario_subtype === type);
+    fetchImpl.setCase(def);
+    const vars = { case: def };
+    const { output, metadata } = await provider.callApi("", { vars });
+    assert.equal(assertCase(output, { vars, metadata }).pass, true);
+    breakResponse(metadata);
+    assert.match(assertCase(output, { vars, metadata }).reason, failure);
+  }
+});
+
+test("no_answer includes failures and unobserved cases without creating citation targets", () => {
+  const rows = ["slot_clarification", "sop_gap_abstention", "out_of_scope_refusal"].map((scenario_subtype, i) =>
+    ({ category: "no_answer", scenario_subtype, pass: i !== 1 }));
+  const group = aggregateGranularMetrics(rows).by_category.no_answer;
+  assert.equal(group.total_cases, 3);
+  assert.equal(group.passed_cases, 2);
+  assert.equal(group.eligible_cases, 0);
+  assert.equal(group.chunk_recall_at_5, null);
+  assert.deepEqual(group.by_subtype.sop_gap_abstention, { passed: 0, total: 1, pass_rate: 0 });
+});
+
 test("holdout_mock_run_outputs_separate_json_and_md_with_120_complete_cases_segment_breakdown_and_positive_negative_scores", async (t) => {
   const { runner, gate, report } = await fixture(t);
   assert.equal(await runner.main([...holdout, "--mock"], quiet), 0);
@@ -183,6 +214,15 @@ test("holdout_mock_run_outputs_separate_json_and_md_with_120_complete_cases_segm
   assert.equal(g.chunk_recall_at_5, 1);
   assert.equal(g.context_recall_text, null);
   const md = read(report.replace(".json", ".md"));
+  assert.equal(g.total_cases, 120);
+  const noAnswer = g.by_category.no_answer;
+  assert.equal(noAnswer.total_cases, 20);
+  assert.equal(noAnswer.eligible_turns, 0);
+  assert.match(md, /\| no_answer \| 20 \| 20\/20 \| 0 \| 0 \| unmeasured/);
+  for (const [type, n] of Object.entries({slot_clarification: 8, sop_gap_abstention: 6, out_of_scope_refusal: 6})) {
+    assert.deepEqual(noAnswer.by_subtype[type], { passed: n, total: n, pass_rate: 1 });
+    assert.ok(md.includes(type + " | " + n + "/" + n));
+  }
   for (const label of ["needs_human_domain_validation", "plumbing", "live", "nDCG@5"]) assert.ok(md.includes(label));
   for (const segment of ["EBIS", "RETAIL", "WIBS", "GENERAL"]) {
     assert.ok(md.includes(segment) && g.by_segment[segment].eligible_turns > 0);
@@ -383,6 +423,11 @@ test("holdout_live_assertion_failure_reports_deterministic_failure_without_redun
   const failing = structuredClone(data);
   failing.cases[0].pass = false;
   failing.cases[0].failures = ["turns[0] must-contain gagal: keystore"];
+  // Changing the outcome also changes the pass counts. Reject the stale
+  // aggregate, then exercise a consistent report with a genuine failure.
+  assert.ok(gate.evaluate(failing, { suite: "holdout" }).failures
+    .some((f) => f.metric === "invalid_holdout_summary"));
+  failing.dimensions.retrieval_quality.granular = aggregateGranularMetrics(failing.cases);
   const verdict = gate.evaluate(failing, { suite: "holdout" });
   assert.equal(verdict.ok, false);
   assert.equal(verdict.exitCode, 1);

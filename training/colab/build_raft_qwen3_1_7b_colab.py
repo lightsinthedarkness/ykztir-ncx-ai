@@ -373,10 +373,20 @@ for q_method, g_filename in (
         tokenizer,
         quantization_method=q_method,
     )
-    gguf_candidates = sorted(
-        [p for p in q_dir.rglob("*.gguf") if q_method in p.name.lower()]
-    ) or sorted(q_dir.rglob("*.gguf"))
-    assert gguf_candidates, f"Tidak ditemukan berkas .gguf ({q_method}) di {q_dir}"
+    search_dirs = [Path(f"{q_dir}_gguf"), q_dir, EXPORT_DIR]
+    gguf_candidates = []
+    for sdir in search_dirs:
+        if sdir.exists():
+            gguf_candidates = sorted(
+                [p for p in sdir.rglob("*.gguf") if q_method in p.name.lower() and p.parent != EXPORT_DIR]
+            )
+            if gguf_candidates:
+                break
+    if not gguf_candidates:
+        gguf_candidates = sorted(
+            [p for p in EXPORT_DIR.rglob("*.gguf") if p.parent != EXPORT_DIR]
+        )
+    assert gguf_candidates, f"Tidak ditemukan berkas .gguf ({q_method}) di {q_dir} atau {q_dir}_gguf"
 
     target_gguf = EXPORT_DIR / g_filename
     if gguf_candidates[0].resolve() != target_gguf.resolve():

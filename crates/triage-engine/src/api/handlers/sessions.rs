@@ -1944,17 +1944,14 @@ async fn run_turn(
                     None => AgentSink::NonStreaming,
                 }
             };
-            // Disable MCP tool schemas on Kanban turns (unless admin tools are later explicitly
-            // enabled), on any untrusted `log_paste` turn (preventing indirect injection from
-            // invoking tools), and on INTERVIEW/VERDICT or strongly-grounded CONFIRM turns.
-            // Allow selective read-only dynamic tools when CONFIRM has weak retrieval (<= 1 hit)
-            // and no untrusted log_paste so the agent can refine SOP/memory lookup.
+            // In CONFIRM, offer read-only lookup only when retrieval found no SOP chunks.
+            // Advertising tools buffers the reply and can trigger a second model pass.
             let tools_disabled = is_kanban_context
                 || input.log_paste.is_some()
                 || triage.stage == TriageStage::Interview
                 || triage.stage == TriageStage::Verdict
                 || (triage.stage == TriageStage::Analyze && input.chunks.is_empty())
-                || (triage.stage == TriageStage::Confirm && input.chunks.len() > 1);
+                || (triage.stage == TriageStage::Confirm && !input.chunks.is_empty());
             let scoped_session_digest = if fresh_topic_retrieval || boundary_topic_reset {
                 None
             } else {

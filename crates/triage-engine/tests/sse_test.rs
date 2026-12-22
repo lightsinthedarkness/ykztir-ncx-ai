@@ -1719,6 +1719,7 @@ type Transcripts = Arc<std::sync::Mutex<Vec<Transcript>>>;
 struct TranscriptModel {
     replies: Arc<std::sync::Mutex<VecDeque<String>>>,
     calls: Arc<AtomicUsize>,
+    advertised_tools: Arc<AtomicUsize>,
     systems: Arc<std::sync::Mutex<Vec<String>>>,
     transcripts: Transcripts,
 }
@@ -1730,6 +1731,7 @@ impl TranscriptModel {
                 replies.iter().map(|reply| (*reply).to_string()).collect(),
             )),
             calls: Arc::new(AtomicUsize::new(0)),
+            advertised_tools: Arc::new(AtomicUsize::new(0)),
             systems: Arc::new(std::sync::Mutex::new(Vec::new())),
             transcripts: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -1765,6 +1767,8 @@ impl TriageModelClient for TranscriptModel {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, TriageError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.advertised_tools
+            .fetch_add(request.tools.len(), Ordering::SeqCst);
         if let Ok(mut guard) = self.systems.lock() {
             guard.push(request.system.clone());
         }
@@ -2054,6 +2058,7 @@ async fn model_tool_call_runs_through_registry_and_writes_receipt() {
         2,
         "the loop must call the model again after the tool result"
     );
+    assert!(model.advertised_tools.load(Ordering::SeqCst) > 0);
     let body = String::from_utf8(bytes).expect("sse");
     assert!(body.contains("Grounded answer from the tool result."));
     assert!(
@@ -3165,23 +3170,20 @@ impl SopRetriever for SequentialDocRetriever {
 }
 
 #[tokio::test]
-async fn topic_switch_preserves_active_frame_after_sop_search() {
+async fn one_hit_confirm_preserves_active_frame_without_tools_on_topic_switch() {
     let mut a = chunk(vec![]);
     a.doc_id = "doc-quote-agreement".into();
     a.content = "TOPIC-A-SENTINEL".into();
     let mut b = chunk(vec![]);
     b.doc_id = "doc-disconnect-do".into();
     b.content = format!("{}END-B", "Periksa Disconnect Order. ".repeat(48));
-    let mut lookup = b.clone();
-    lookup.section_heading = "Disconnect Order ".repeat(250);
     let retriever = Arc::new(SequentialDocRetriever {
-        hits_by_call: Arc::new(std::sync::Mutex::new(VecDeque::from([a, b, lookup]))),
+        hits_by_call: Arc::new(std::sync::Mutex::new(VecDeque::from([a, b]))),
         queries: Default::default(),
     });
     let answer = "Buka Asset lalu periksa Disconnect Order.";
     let model = Arc::new(TranscriptModel::new(&[
         "Periksa Quote dan Agreement.",
-        r#"{"name":"sop_search","arguments":{"query":"Disconnect Order","top_k":1}}"#,
         answer,
     ]));
     let harness = harness_with_agent(
@@ -3219,16 +3221,14 @@ async fn topic_switch_preserves_active_frame_after_sop_search() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let events = harness.audit.events().await;
-    let receipt = events
+    assert_eq!(model.calls(), 2, "one model call per grounded turn");
+    assert_eq!(model.advertised_tools.load(Ordering::SeqCst), 0);
+    assert!(!harness
+        .audit
+        .events()
+        .await
         .iter()
-        .position(|event| {
-            event.kind == AuditEventKind::ToolReceipt && event.detail["tool_name"] == "sop_search"
-        })
-        .expect("sop_search receipt");
-    assert!(events[receipt + 1..]
-        .iter()
-        .any(|event| event.kind == AuditEventKind::ContextCompacted));
+        .any(|event| event.kind == AuditEventKind::ToolReceipt));
     let stream = String::from_utf8(bytes).expect("SSE");
     assert!(parse_sse_event_data(&stream, "error").is_empty());
     let done = parse_sse_event_data(&stream, "done");
@@ -3244,23 +3244,19 @@ async fn topic_switch_preserves_active_frame_after_sop_search() {
     assert_eq!(replies.len(), 2);
     assert_eq!(replies[1].content, answer);
     let prompts = model.transcripts.lock().expect("transcripts");
-    assert_eq!(prompts.len(), 3);
-    let mut frames = Vec::new();
-    for prompt in &prompts[1..] {
-        assert!(prompt
-            .iter()
-            .all(|(_, text)| !text.contains("TOPIC-A-SENTINEL")
-                && !text.contains("Quote dan Agreement")
-                && !text.contains("doc-quote-agreement")));
-        let (_, user) = prompt
-            .iter()
-            .find(|(role, _)| role == "user")
-            .expect("user");
-        let (frame, _) = user.split_once("</user_message>").expect("complete frame");
-        assert!(frame.contains("END-B"));
-        frames.push(frame);
-    }
-    assert!(frames[0] == frames[1]);
+    assert_eq!(prompts.len(), 2);
+    let prompt = &prompts[1];
+    assert!(prompt
+        .iter()
+        .all(|(_, text)| !text.contains("TOPIC-A-SENTINEL")
+            && !text.contains("Quote dan Agreement")
+            && !text.contains("doc-quote-agreement")));
+    let (_, user) = prompt
+        .iter()
+        .find(|(role, _)| role == "user")
+        .expect("user");
+    let (frame, _) = user.split_once("</user_message>").expect("complete frame");
+    assert!(frame.contains("END-B"));
 }
 
 /// Regression (QA P0 #2): Negative correction with a new topic in CONFIRM ("bukan itu, maksud

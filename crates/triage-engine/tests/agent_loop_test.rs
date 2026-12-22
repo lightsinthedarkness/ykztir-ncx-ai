@@ -321,6 +321,72 @@ async fn full_tool_result_reaches_the_prompt_and_matches_the_receipt_hash() {
     assert_eq!(receipt.detail["truncated"], false);
 }
 
+// ANALYZE can still run a tool with SOP evidence. Compaction after that lookup
+// must preserve the complete active frame on the second provider request.
+#[tokio::test]
+async fn analyze_preserves_active_frame_after_sop_search() {
+    let model = Arc::new(ScriptedModel::new(
+        vec![tool_reply("Disconnect Order"), "Buka Asset.".into()],
+        "unexpected call",
+        1,
+    ));
+    let tool = Arc::new(FixedTool {
+        result: Ok(loop_result(&"Disconnect Order ".repeat(400))),
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let mut engine = AgentLoop::new(
+        AgentLoopConfig {
+            context_window_tokens: 5_120,
+            compaction_ratio: 0.5,
+            ..AgentLoopConfig::default()
+        },
+        model.clone(),
+        tool,
+        ToolCallParser::new(vec![tool_spec()]),
+        audit.clone(),
+        Arc::new(MonotonicClock::new()),
+    )
+    .expect("agent loop");
+    let mut input = TurnInput::new("Bagaimana cara disconnect?", TriageStage::Analyze);
+    let content = format!("{}END-B", "Periksa Disconnect Order. ".repeat(48));
+    input.chunks.push(triage_engine::agent::PromptChunk {
+        doc_id: "doc-disconnect-do".into(),
+        chunk_id: "chunk-1".into(),
+        doc_version: 2,
+        content_sha256: sha256_bytes(content.as_bytes()),
+        content,
+    });
+    engine.run_turn(&input).await.expect("turn");
+    let events = audit.events().await;
+    let receipt = events
+        .iter()
+        .position(|event| {
+            event.kind == AuditEventKind::ToolReceipt && event.detail["tool_name"] == "sop_search"
+        })
+        .expect("sop_search receipt");
+    assert!(events[receipt + 1..]
+        .iter()
+        .any(|event| event.kind == AuditEventKind::ContextCompacted));
+    let seen = model.seen.lock().await;
+    assert_eq!(seen.len(), 2);
+    let mut frames = Vec::new();
+    for request in seen.iter() {
+        let user = request
+            .messages
+            .iter()
+            .find(|message| message.role.as_str() == "user")
+            .expect("user");
+        let (frame, _) = user
+            .content
+            .split_once("</user_message>")
+            .expect("complete frame");
+        assert!(frame.contains("END-B"));
+        frames.push(frame);
+    }
+    assert_eq!(frames[0], frames[1]);
+}
+
 fn long_turn(index: u32, content: String) -> ConversationTurn {
     ConversationTurn {
         turn_index: index,

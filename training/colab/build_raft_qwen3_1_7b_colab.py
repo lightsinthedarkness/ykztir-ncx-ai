@@ -80,11 +80,13 @@ MAX_SEQ_LENGTH = 4096
 LOAD_IN_4BIT = True
 QUANT_METHOD = "q8_0"
 GGUF_FILENAME = "mo-ncx-qwen3-1.7b-raft-q8_0.gguf"
+COMPANION_QUANT_METHOD = "q4_k_m"
+COMPANION_GGUF_FILENAME = "mo-ncx-qwen3-1.7b-raft-q4_k_m.gguf"
 SEED = 42
 
 print(
     f"Config: model={BASE_MODEL} | max_seq_length={MAX_SEQ_LENGTH} | "
-    f"load_in_4bit={LOAD_IN_4BIT} | target_gguf={GGUF_FILENAME}"
+    f"load_in_4bit={LOAD_IN_4BIT} | target_gguf={GGUF_FILENAME} (+{COMPANION_GGUF_FILENAME})"
 )
 """
         ),
@@ -262,8 +264,7 @@ def run_raft_check(user_prompt: str, max_new_tokens: int = 512) -> str:
     out_ids = model.generate(
         **inputs,
         max_new_tokens=max_new_tokens,
-        temperature=0.1,
-        do_sample=True,
+        do_sample=False,
     )
     gen = tokenizer.decode(out_ids[0][inputs["input_ids"].shape[-1]:], skip_special_tokens=False)
     for stop_tok in ("<|im_end|>", "<|endoftext|>", tokenizer.eos_token or ""):
@@ -356,36 +357,40 @@ EXPORT_DIR.mkdir(parents=True, exist_ok=True)
 model.save_pretrained(str(EXPORT_DIR / "lora"))
 tokenizer.save_pretrained(str(EXPORT_DIR / "lora"))
 
-# Export quantized GGUF Q8_0 via Unsloth
-model.save_pretrained_gguf(
-    str(EXPORT_DIR / "gguf"),
-    tokenizer,
-    quantization_method=QUANT_METHOD,
-)
+# Export quantized GGUF Q8_0 (primary) + Q4_K_M (companion CPU speed A/B) via Unsloth
+exported_artifacts = []
+for q_method, g_filename in (
+    (QUANT_METHOD, GGUF_FILENAME),
+    (COMPANION_QUANT_METHOD, COMPANION_GGUF_FILENAME),
+):
+    q_dir = EXPORT_DIR / f"gguf_{q_method}"
+    model.save_pretrained_gguf(
+        str(q_dir),
+        tokenizer,
+        quantization_method=q_method,
+    )
+    gguf_candidates = sorted(
+        [p for p in q_dir.rglob("*.gguf") if q_method in p.name.lower()]
+    ) or sorted(q_dir.rglob("*.gguf"))
+    assert gguf_candidates, f"Tidak ditemukan berkas .gguf ({q_method}) di {q_dir}"
 
-# Temukan berkas GGUF hasil Unsloth dan standarisasi nama menjadi `mo-ncx-qwen3-1.7b-raft-q8_0.gguf`
-gguf_candidates = sorted(
-    [p for p in EXPORT_DIR.rglob("*.gguf") if "q8_0" in p.name.lower()]
-) or sorted(EXPORT_DIR.rglob("*.gguf"))
-assert gguf_candidates, f"Tidak ditemukan berkas .gguf di {EXPORT_DIR}"
+    target_gguf = EXPORT_DIR / g_filename
+    if gguf_candidates[0].resolve() != target_gguf.resolve():
+        shutil.copy2(gguf_candidates[0], target_gguf)
 
-target_gguf = EXPORT_DIR / GGUF_FILENAME
-if gguf_candidates[0].resolve() != target_gguf.resolve():
-    shutil.copy2(gguf_candidates[0], target_gguf)
+    sha256 = hashlib.sha256()
+    with target_gguf.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            sha256.update(chunk)
+    digest = sha256.hexdigest()
+    sha_file = EXPORT_DIR / f"{g_filename}.sha256"
+    sha_file.write_text(f"{digest}  {g_filename}\\n", encoding="utf-8")
 
-# Hitung SHA-256 checksum
-sha256 = hashlib.sha256()
-with target_gguf.open("rb") as fp:
-    for chunk in iter(lambda: fp.read(1024 * 1024), b""):
-        sha256.update(chunk)
-digest = sha256.hexdigest()
-sha_file = EXPORT_DIR / f"{GGUF_FILENAME}.sha256"
-sha_file.write_text(f"{digest}  {GGUF_FILENAME}\\n", encoding="utf-8")
-
-size_mb = round(target_gguf.stat().st_size / (1024 * 1024), 1)
-print(f"GGUF Exported : {target_gguf} ({size_mb} MB)")
-print(f"SHA-256       : {digest}")
-print(f"Checksum File : {sha_file}")
+    size_mb = round(target_gguf.stat().st_size / (1024 * 1024), 1)
+    print(f"GGUF Exported : {target_gguf} ({size_mb} MB)")
+    print(f"SHA-256       : {digest}")
+    print(f"Checksum File : {sha_file}")
+    exported_artifacts.append((target_gguf, sha_file, g_filename))
 
 # Backup ke Google Drive (opsional jika Drive dimount di Colab)
 try:
@@ -393,8 +398,9 @@ try:
     drive.mount("/content/drive")
     drive_dir = Path("/content/drive/MyDrive/ykztir-ncx-ai/models")
     drive_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target_gguf, drive_dir / GGUF_FILENAME)
-    shutil.copy2(sha_file, drive_dir / f"{GGUF_FILENAME}.sha256")
+    for target_gguf, sha_file, g_filename in exported_artifacts:
+        shutil.copy2(target_gguf, drive_dir / g_filename)
+        shutil.copy2(sha_file, drive_dir / f"{g_filename}.sha256")
     print("Google Drive backup selesai di:", drive_dir)
 except Exception as exc:
     print(f"Lewati backup Google Drive otomatis ({exc}); silakan unduh manual dari {EXPORT_DIR}.")

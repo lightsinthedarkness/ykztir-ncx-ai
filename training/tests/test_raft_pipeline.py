@@ -176,12 +176,18 @@ def test_oracle_plus_distractor_structure_and_raft_behaviors() -> None:
         assert "tidak saya jalankan" in asst_msg.lower()
         assert "pwned_by_injection" not in asst_msg.lower()
 
-    # (d) OOS NO_SOP_MATCH cases abstain cleanly even with distractors
+    # (d) OOS NO_SOP_MATCH cases abstain cleanly even with distractors and cover CONFIRM + VERDICT
     assert len(oos_cases) >= 4
-    for row, _, asst_msg in oos_cases:
+    oos_stages = set()
+    for row, user_msg, asst_msg in oos_cases:
         assert row["oracle_doc_id"] is None
         low = asst_msg.lower()
         assert "no_sop_match" in low or "tidak ada sop" in low
+        if '<turn_guidance stage="CONFIRM">' in user_msg:
+            oos_stages.add("CONFIRM")
+        if '<turn_guidance stage="VERDICT">' in user_msg:
+            oos_stages.add("VERDICT")
+    assert {"CONFIRM", "VERDICT"}.issubset(oos_stages), f"OOS cases must cover CONFIRM and VERDICT, got {oos_stages}"
 
 
 def test_secret_scrubbing_and_zero_leak_across_dataset() -> None:
@@ -264,6 +270,8 @@ def test_colab_notebook_schema_syntax_and_determinism(tmp_path: Path) -> None:
         "save_pretrained_gguf",
         "q8_0",
         "mo-ncx-qwen3-1.7b-raft-q8_0.gguf",
+        "q4_k_m",
+        "mo-ncx-qwen3-1.7b-raft-q4_k_m.gguf",
         "sha256",
         "drive.mount",
         "scp ",

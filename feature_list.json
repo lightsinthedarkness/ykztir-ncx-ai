@@ -2,6 +2,32 @@
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
   "active_phase": "Phase 6B — Backlog Hardening (F6.5 round 2 APPROVED, awaiting Owner commit approval)",
+  "uat_agentic_r11": {
+    "date": "2026-12-22",
+    "uat_commit": "2a8de22d10af8a1d0e9e5ea8e55b4e3f76c71b1e",
+    "ci": "https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/50960608232",
+    "phases": {
+      "A": "6468ec4",
+      "B": "Hermes terisolasi, tanpa perubahan kode",
+      "C": "54b5954",
+      "D": "374c0f0",
+      "E": "2a8de22"
+    },
+    "backup": "ykztir-daily-backup exit 0, 45,939319 detik dari selisih ExecMainExitTimestampMonotonic dan ExecMainStartTimestampMonotonic. TimeoutStartSec=30min. yaml.safe_load sukses, Langfuse tetap nonaktif.",
+    "hermes": "uat-dc8-loop2-56463, hermes-eval-daemon --once --lookback-hours 24. PostgreSQL SCRAM sementara, 17 checksum migrasi cocok. Job dan run completed 1/1, sampled_fail_count=1, evaluated_count=1, unmeasured_count=0, temuan berskor 1, proposal/cabang baru 0/0. Klaster uji dihapus. eval_runs, eval_findings dan skill_proposals bersama tetap 0.",
+    "retrieval": "retrieval_recall --expected-cases 41, 40/41 hit, MRR@5 0,963415, corpus_mismatch_count=0, NCX-SOP-009 meleset, release_pass=false. no_answer pada mock 20 kasus (8/6/6), 0 turn bertarget.",
+    "draft": "POST /api/v1/admin/kanban/draft-from-chat, admin HTTP 200 dengan 7 kolom. Jumlah kartu/run workflow/job 61/13/1107 sebelum dan setelah. Checklist disimpan sebagai teks setelah persetujuan.",
+    "training": "training/agentic/data 80 train, 20 val. assert_zero_leak lulus, regenerasi identik. Id dan prompt terhadap golden serta holdout overlap=0. training/data tetap.",
+    "local": "pytest training/tests infra/scripts/test_uat_live_eval.py -q 93 passed, 28 subtests passed. node --test evals/tests/*.test.mjs 380 passed. Gitleaks detect git dan --no-git bersih, 100x verify status 2/2 holds, git diff --check lulus. init.ps1 Windows exit 101 karena link.exe tidak tersedia.",
+    "web": "typecheck, lint dan test:cov lulus, 343 tes, 29 berkas, 96,73% baris. pnpm build di Linux, check:bundle 390585 B maksimum, check:offline 19 berkas. Playwright API simulasi 1280/390 px, axe panel 0 serius/kritis, POST pembuatan 0 sebelum dan 1 setelah persetujuan.",
+    "rust": "CARGO_BUILD_JOBS=1, PostgreSQL sementara. cargo fmt --all -- --check dan cargo clippy --workspace --all-targets -- -D warnings exit 0. cargo test --workspace -- --test-threads=1 dan cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 masing-masing 820 passed, 0 failed, 0 ignored. 41001/47885 baris (85,62%). secret_scrubber/input_scrub/asset_review_gate/zero_db_policy/jev_redaction 7/4/3/3/7. cargo test -p triage-engine --example retrieval_recall 8 passed.",
+    "deploy": "cargo build --release --locked, 4 biner dan dist dicadangkan dan diganti. cmp proses API dan automation lulus. readyz/healthz 200/200, 6/6 layanan aktif, CHECK_QDRANT=1 onprem-uat-smoke.sh terautentikasi 4/4, aset 2 approved dan 2908 pending_review.",
+    "evidence": "lightvela-vm /root/uat-r11-lf-dc8/ dan /root/uat-467e/dc8-c.log",
+    "report": "/var/tmp/uat-live-eval-r11.json",
+    "sha256": "159fa89700897e9c9df8e400f2d267b16eb252c5fc6c9571434fbb730d968e8f",
+    "live": "uat-live-eval.py --timeout 360 satu kali, 2026-12-22T03:52:40Z, 17 passed, 0 failed, 0 skipped. EBIS 143308 ms. Lintas topik 369896 ms, giliran 116079/253789 ms, HTTP 200/200, multi_topic_distinct_docs_verified.",
+    "remaining": "Review satu lab. GPU rerun: ready, unverified. Validasi domain, aset, CA, GPU dan sign-off UAT menunggu Owner. Tidak ada deploy produksi."
+  },
   "uat_agentic_r10": {
     "date": "2026-12-22",
     "docs_commit": "eea435d87a5a3272aa9a99ae0e5277debe301a52",

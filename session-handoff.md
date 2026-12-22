@@ -1,5 +1,13 @@
 # Session Handoff — `ykztir-ncx-ai`
 
+- **Last Updated** 2026-12-22 10:54 (Asia/Jakarta)
+- **Current Objective** — UAT `2a8de22` aktif, r11 17/17, CI 4/4. Bukti lengkap di `feature_list.json` bagian `uat_agentic_r11` dan `progress.md`.
+- **Files** — `infra/systemd/`, `infra/docker-compose.langfuse.yml`, `crates/triage-engine/examples/retrieval_recall.rs`, `evals/`, `crates/triage-engine/src/api/handlers/kanban.rs`, `web/src/features/admin/BoardAssistantPane.tsx`, `training/agentic/`, `docs/runbooks/KANBAN-DRAFT.md`.
+- **Blockers** — Windows tanpa link.exe, esbuild gagal menghapus berkas sementara. Gate Rust dan build portal lulus di Linux. Review satu lab. GPU rerun: ready, unverified. Validasi domain, aset, CA, GPU dan sign-off UAT menunggu Owner. Tidak ada deploy produksi.
+- **Recommended Next Step** — Tinjau kasus `NCX-SOP-009`, validasi 120 kasus independen dan bandingkan metrik GPU sebelum/sesudah sesuai runbook Colab. Hermes hanya diuji satu siklus terisolasi. Langfuse nonaktif.
+
+## Riwayat sebelum r11
+
 - **Last Updated** 2026-12-22 00:56 (Asia/Jakarta)
 - **Current Objective** — UAT `a89fd6d`, r10 lulus 17/17. Bukti di `feature_list.json` bagian `uat_agentic_r10` dan `progress.md`. Sign-off UAT menunggu Owner.
 - **Files** — `crates/triage-engine/src/agent/{compaction,agent_loop}.rs`, `crates/triage-engine/tests/{compaction_test,sse_test}.rs`, `infra/scripts/uat-live-eval.py`, tes evaluator di `infra/scripts/` dan `training/tests/`. Audit dan panduan di `eea435d`.

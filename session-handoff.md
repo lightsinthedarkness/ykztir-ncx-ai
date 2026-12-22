@@ -1,5 +1,13 @@
 # Session Handoff — `ykztir-ncx-ai`
 
+- **Last Updated** 2026-12-22 21:50 (Asia/Jakarta)
+- **Current Objective** — UAT CPU `1b8acef` lulus 17/17. CONFIRM satu hit memakai satu panggilan. Waktu giliran kedua 272123 → 55712 ms. Bukti di `feature_list.json` bagian `uat_perf_20261222` dan `progress.md`.
+- **Blockers** — Q4_K_M RAFT belum tersedia di Downloads atau VM. P1a, P1b dan P2 hanya lulus 16/17, 13/17 dan 15/17. Konfigurasi awal sudah dipulihkan. Windows tanpa link.exe. GPU dan persetujuan Owner masih tertunda.
+- **Files** — `crates/triage-engine/src/api/handlers/sessions.rs`, `crates/triage-engine/tests/{agent_loop_test,sse_test}.rs`. lightvela-vm /root/perf-0b16e0aa/ and /var/backups/ykztir-ncx-ai/perf-0b16e0aa672f/ (ledger.json, p3.json, final-health.log).
+- **Recommended Next Step** — Setelah model tersedia, cocokkan SHA-256 dan lakukan uji terpisah sesuai §20 laporan UAT. Pantau tekanan I/O pada sesi panjang. Pertahankan `--no-cache-prompt` pada build 13097. Tidak ada deploy produksi.
+
+## Riwayat sebelum optimasi UAT CPU
+
 - **Last Updated** 2026-12-22 10:54 (Asia/Jakarta)
 - **Current Objective** — UAT `2a8de22` aktif, r11 17/17, CI 4/4. Bukti lengkap di `feature_list.json` bagian `uat_agentic_r11` dan `progress.md`.
 - **Files** — `infra/systemd/`, `infra/docker-compose.langfuse.yml`, `crates/triage-engine/examples/retrieval_recall.rs`, `evals/`, `crates/triage-engine/src/api/handlers/kanban.rs`, `web/src/features/admin/BoardAssistantPane.tsx`, `training/agentic/`, `docs/runbooks/KANBAN-DRAFT.md`.

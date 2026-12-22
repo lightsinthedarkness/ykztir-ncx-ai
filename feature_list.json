@@ -2,6 +2,51 @@
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
   "active_phase": "Phase 6B — Backlog Hardening (F6.5 round 2 APPROVED, awaiting Owner commit approval)",
+  "uat_perf_20261222": {
+    "date": "2026-12-22",
+    "uat_commit": "1b8acefc12276f20111cb59036bd0bdf70ff45c1",
+    "ci": "https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/51083834784",
+    "ci_status": "success",
+    "push_warning": "GitHub reported both required checks bypassed at push time.",
+    "scope": "UAT only. Omit tool schemas for CONFIRM with one or more SOP chunks. Zero-hit lookup and ANALYZE unchanged.",
+    "decision": "Keep P3 only. Restore llama-server 13097, --cache-reuse 0 --no-cache-prompt, Qwen3-1.7B-Q8_0, total/chunk 4500/1800. TTL 900.",
+    "live_eval_passed_of_17": {
+      "p1b_cache": 13,
+      "p1a_uncached": 16,
+      "p1_rollback": 17,
+      "p2_3000": 15,
+      "p2_rollback": 17,
+      "p3": 17
+    },
+    "multi_topic_before_after_ms": [
+      388637,
+      172557
+    ],
+    "second_turn_before_after_ms": [
+      272123,
+      55712
+    ],
+    "first_visible_text_before_after_ms": [
+      272087,
+      55678
+    ],
+    "second_turn_model_calls": [
+      2,
+      1
+    ],
+    "p3_report_sha256": "18ad684ae1472299356a49c90d61e3b433c543d550988c1a778d15dd050891c3",
+    "gates": [
+      "CARGO_BUILD_JOBS=1, isolated PostgreSQL. cargo fmt --all -- --check and cargo clippy --workspace --all-targets -- -D warnings exit 0.",
+      "cargo test --workspace -- --test-threads=1 and cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 each passed 821, failed 0, ignored 0. Lines 41006/47885 (85.63%).",
+      "cargo test --workspace <filter> -- --test-threads=1 passed secret_scrubber 7, input_scrub 4, asset_review_gate 3, zero_db_policy 3, jev_redaction 7.",
+      "Windows init.ps1 exit 101 (missing link.exe). VM bash ./init.sh exit 0. cargo build --release --locked -p triage-engine --bin triage-api exit 0.",
+      "gitleaks detect --source . --redact --no-banner with and without --no-git clean. 100x verify status 2/2 holds. git diff --check clean, 0 CR.",
+      "python -m pytest --import-mode=importlib training/tests infra/scripts/test_uat_live_eval.py -q 93 passed, 28 subtests passed. node --test evals/tests/*.test.mjs 380 passed.",
+      "CHECK_QDRANT=1 onprem-uat-smoke.sh 4/4. uat-live-eval.py --timeout 360 passed 17/17, skipped 0. readyz/healthz 200, audit first_broken_seq null, 6 active services, assets 2 approved / 2908 pending_review."
+    ],
+    "pending": "Q4_K_M A/B: pending manual download from Google Drive (MyDrive/ykztir-ncx-ai/models/). Owner sign-off and GPU verification remain open.",
+    "evidence": "lightvela-vm /root/perf-0b16e0aa/ and /var/backups/ykztir-ncx-ai/perf-0b16e0aa672f/ (ledger.json, p3.json, final-health.log)."
+  },
   "uat_agentic_r11": {
     "date": "2026-12-22",
     "uat_commit": "2a8de22d10af8a1d0e9e5ea8e55b4e3f76c71b1e",

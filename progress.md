@@ -1,6 +1,17 @@
 # Progress Log — NCX Triage & Internal Self-Evolving Autonomous AI (`ykztir-ncx-ai`)
 
 - **Last Updated** `2026-12-22` (Asia/Jakarta)
+- **Kinerja UAT P1–P5 · 2026-12-22** — [1b8acef](https://github.com/lightsinthedarkness/ykztir-ncx-ai/commit/1b8acefc12276f20111cb59036bd0bdf70ff45c1) aktif. GitHub melaporkan dua pemeriksaan wajib dilewati saat push. [CI](https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/51083834784) kemudian lulus 4/4.
+  - P1b cache 13/17, P1a tanpa cache 16/17, rollback 17/17. P2 anggaran 3000 karakter 15/17 (grounding), rollback 17/17. Tetap build 13097 tanpa cache, Q8_0 dan 4500/1800 karakter. Q4_K_M RAFT belum tersedia untuk diuji.
+  - P3 hanya menonaktifkan skema tool pada CONFIRM dengan bukti SOP. Uji awal melihat 10 skema untuk dua giliran, setelah perubahan 0. SSE dan agent loop 79 + 18 lulus. Lintas topik 388637 → 172557 ms. Giliran kedua 272123 → 55712 ms, 2 → 1 panggilan. Teks pertama 272087 → 55678 ms. Satu evaluasi per varian, tanpa klaim peningkatan semua segmen.
+  - CARGO_BUILD_JOBS=1, isolated PostgreSQL. cargo fmt --all -- --check and cargo clippy --workspace --all-targets -- -D warnings exit 0.
+  - cargo test --workspace -- --test-threads=1 and cargo llvm-cov --workspace --fail-under-lines 80 -- --test-threads=1 each passed 821, failed 0, ignored 0. Lines 41006/47885 (85.63%).
+  - cargo test --workspace <filter> -- --test-threads=1 passed secret_scrubber 7, input_scrub 4, asset_review_gate 3, zero_db_policy 3, jev_redaction 7.
+  - Windows init.ps1 exit 101 (missing link.exe). VM bash ./init.sh exit 0. cargo build --release --locked -p triage-engine --bin triage-api exit 0.
+  - gitleaks detect --source . --redact --no-banner with and without --no-git clean. 100x verify status 2/2 holds. git diff --check clean, 0 CR.
+  - python -m pytest --import-mode=importlib training/tests infra/scripts/test_uat_live_eval.py -q 93 passed, 28 subtests passed. node --test evals/tests/*.test.mjs 380 passed.
+  - CHECK_QDRANT=1 onprem-uat-smoke.sh 4/4. uat-live-eval.py --timeout 360 passed 17/17, skipped 0. readyz/healthz 200, audit first_broken_seq null, 6 active services, assets 2 approved / 2908 pending_review.
+  - lightvela-vm /root/perf-0b16e0aa/ and /var/backups/ykztir-ncx-ai/perf-0b16e0aa672f/ (ledger.json, p3.json, final-health.log).
 - **UAT r11 · 2026-12-22** — A `6468ec4`, B smoke tanpa commit, C `54b5954`, D `374c0f0`, E `2a8de22`. [CI](https://github.com/lightsinthedarkness/ykztir-ncx-ai/actions/runs/50960608232) 4/4 lulus. GitHub melaporkan dua pemeriksaan wajib dilewati ketika push C, D dan E. CI C dan D dibatalkan.
   - ykztir-daily-backup exit 0, 45,939319 detik dari selisih ExecMainExitTimestampMonotonic dan ExecMainStartTimestampMonotonic. TimeoutStartSec=30min. yaml.safe_load sukses, Langfuse tetap nonaktif.
   - uat-dc8-loop2-56463, hermes-eval-daemon --once --lookback-hours 24. PostgreSQL SCRAM sementara, 17 checksum migrasi cocok. Job dan run completed 1/1, sampled_fail_count=1, evaluated_count=1, unmeasured_count=0, temuan berskor 1, proposal/cabang baru 0/0. Klaster uji dihapus. eval_runs, eval_findings dan skill_proposals bersama tetap 0.

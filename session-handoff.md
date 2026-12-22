@@ -1,5 +1,13 @@
 # Session Handoff — `ykztir-ncx-ai`
 
+- **Last Updated** 2026-12-22 23:37 (Asia/Jakarta)
+- **Current Objective** — Model hasil fine-tune RAFT **`mo-ncx-qwen3-1.7b-raft-q4_k_m.gguf`** (Colab T4 commit `efd5b9e`, SHA-256 `3743fe93...`) lulus uji A/B `17/17` (`481,2 s` vs `772,7 s` pada `Q8_0`, `-37,7%`, `43,5–51,4` prefill / `4,61–6,11` decode tok/s) dan **sudah aktif permanen di UAT `lightvela-vm`** (PID `1264727`, `6/6` layanan `active`, `smoke.sh` `4/4 PASS`). Bukti lengkap di `§21` `C:\Users\Administrator\.orca-pipeline\reports\live-uat-dab1795.md`.
+- **Blockers** — Kuota gratis Colab T4 habis sementara (Notebook 2 Stage 2 SFT/GRPO & Notebook 3 BGE-M3 siap rerun saat kuota reset). Item manusia Owner: uji live UAT, kurasi 45 SOP + 2.908 aset (`2 approved / 2908 pending_review`), validasi 120 holdout, CA produksi, keputusan GPU/migrasi produksi, & tanda tangan Section 6. Tidak ada deploy produksi.
+- **Files** — `lightvela-vm`: `/etc/systemd/system/ykztir-llamacpp.service` (`mo-ncx-qwen3-1.7b-raft-q4_k_m.gguf`), `/var/backups/ykztir-ncx-ai/perf-0b16e0aa672f/` (`q4-trial-run.sh`, `q4.json`, `q4.metrics`, `q4.smoke`, backup rollback `ykztir-llamacpp.service` untuk `Q8_0`).
+- **Recommended Next Step** — Owner uji live di `http://100.125.114.51:8080/app` + beri feedback UI, kurasi 10–15 SOP/aset teratas, lalu jalankan ulang Notebook 3 (`BGE-M3`) & Notebook 2 (`Stage 2 SFT/GRPO`) setelah kuota Colab T4 reset.
+
+## Riwayat sebelum aktivasi RAFT Q4_K_M
+
 - **Last Updated** 2026-12-22 21:50 (Asia/Jakarta)
 - **Current Objective** — UAT CPU `1b8acef` lulus 17/17. CONFIRM satu hit memakai satu panggilan. Waktu giliran kedua 272123 → 55712 ms. Bukti di `feature_list.json` bagian `uat_perf_20261222` dan `progress.md`.
 - **Blockers** — Q4_K_M RAFT belum tersedia di Downloads atau VM. P1a, P1b dan P2 hanya lulus 16/17, 13/17 dan 15/17. Konfigurasi awal sudah dipulihkan. Windows tanpa link.exe. GPU dan persetujuan Owner masih tertunda.

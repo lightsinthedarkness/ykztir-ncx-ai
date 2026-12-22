@@ -161,6 +161,10 @@ pub fn router(state: ApiState) -> Router {
             get(kanban::stream_kanban_events),
         )
         .route(
+            "/api/v1/admin/kanban/draft-from-chat",
+            post(kanban::draft_from_chat),
+        )
+        .route(
             "/api/v1/admin/kanban/cards",
             get(kanban::list_cards).post(kanban::create_card),
         )

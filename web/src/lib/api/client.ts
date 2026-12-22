@@ -34,6 +34,7 @@ import type {
   UpdateKanbanChecklistItemRequest,
   InvestigateKanbanCardResponse,
   KanbanCardDto,
+  KanbanDraft,
   KanbanCardKind,
   KanbanCardListResponse,
   KanbanChecklistItemDto,
@@ -629,6 +630,10 @@ export const api = {
       }),
       { headers: { Accept: "application/json" } },
     );
+  },
+
+  draftKanbanCard(payload: { message: string; card_id?: string; segment?: SopSegment }): Promise<KanbanDraft> {
+    return requestJson<KanbanDraft>("/api/v1/admin/kanban/draft-from-chat", jsonInit("POST", payload));
   },
 
   createKanbanCard(payload: CreateKanbanCardRequest): Promise<KanbanCardDto> {

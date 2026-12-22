@@ -428,6 +428,13 @@ pub trait TriageModelClient: Send + Sync {
     fn provider_id(&self) -> &'static str;
     async fn complete(&self, request: CompletionRequest)
         -> Result<CompletionResponse, TriageError>;
+    /// A read-only preview must never start a fallback or write a fallback audit event.
+    async fn complete_primary(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        self.complete(request).await
+    }
     /// Streams the reply as incremental deltas.
     ///
     /// The default implementation falls back to [complete](Self::complete) and yields the
@@ -615,6 +622,17 @@ impl TriageModelClient for ProviderChain {
         request: CompletionRequest,
     ) -> Result<CompletionResponse, TriageError> {
         ProviderChain::complete(self, request).await
+    }
+
+    async fn complete_primary(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, TriageError> {
+        self.clients
+            .first()
+            .ok_or_else(|| TriageError::new(TriageErrorCode::ModelUnavailable, "no primary model"))?
+            .complete_primary(request)
+            .await
     }
 
     async fn complete_stream(

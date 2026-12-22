@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "title": { "type": "string" },
+    "description": { "type": "string" },
+    "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+    "card_kind": { "type": "string", "enum": ["manual", "workflow_task", "sop_gap"] },
+    "labels": { "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$" }, "maxItems": 8 },
+    "checklist_items": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+    "advisory_note": { "type": "string" }
+  },
+  "required": ["title", "description", "priority", "card_kind", "labels", "checklist_items", "advisory_note"]
+}

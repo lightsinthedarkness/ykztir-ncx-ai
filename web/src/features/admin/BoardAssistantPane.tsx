@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { SafeMarkdown } from "../../components/SafeMarkdown";
 import { api } from "../../lib/api/client";
-import type { KanbanCardDto } from "../../lib/api/types";
+import type { KanbanCardDto, KanbanDraft } from "../../lib/api/types";
 import { useTriageSession, toFailure } from "../triage/useTriageSession";
 import type { StreamFailure } from "../triage/types";
 import adminStyles from "./admin.module.css";
@@ -10,6 +10,7 @@ import styles from "./KanbanBoardPage.module.css";
 interface BoardAssistantPaneProps {
   selectedCard: KanbanCardDto | null;
   onClearCard: () => void;
+  onCardCreated: () => void;
   onClose: () => void;
   onCardUpdated?: (card: KanbanCardDto) => void;
 }
@@ -23,6 +24,7 @@ interface BoardAssistantPaneProps {
 export function BoardAssistantPane({
   selectedCard,
   onClearCard,
+  onCardCreated,
   onClose,
   onCardUpdated,
 }: BoardAssistantPaneProps) {
@@ -39,6 +41,15 @@ export function BoardAssistantPane({
     logPaste: string | undefined;
   } | null>(null);
   const [draft, setDraft] = useState("");
+  const [preview, setPreview] = useState<KanbanDraft | null>(null);
+  const [pending, setPending] = useState<"draft" | "approve" | null>(null);
+  const generation = useRef(0);
+  useEffect(() => {
+    generation.current++;
+    setPreview(null);
+    setPending(null);
+    setCreateFailure(null);
+  }, [scopeKey]);
   const [creating, setCreating] = useState(false);
   const [createFailure, setCreateFailure] = useState<StreamFailure | null>(null);
   const triage = useTriageSession(sessionId);
@@ -76,7 +87,7 @@ export function BoardAssistantPane({
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim();
-    if (text.length === 0 || creating || triage.loading || triage.streaming) {
+    if (text.length === 0 || busy || preview !== null) {
       return;
     }
     setCreateFailure(null);
@@ -137,7 +148,49 @@ export function BoardAssistantPane({
     void sendTurn(text, cardContext);
   };
 
-  const busy = creating || triage.loading || triage.streaming;
+  const busy = pending !== null || creating || triage.loading || triage.streaming;
+
+  const requestDraft = async () => {
+    if (busy || !draft.trim() || preview) return;
+    const id = ++generation.current;
+    setCreateFailure(null);
+    setPending("draft");
+    try {
+      const result = await api.draftKanbanCard({
+        message: draft.trim(),
+        ...(selectedCard && { card_id: selectedCard.card_id }),
+      });
+      if (mountedRef.current && generation.current === id) setPreview(result);
+    } catch (error) {
+      if (mountedRef.current && generation.current === id) setCreateFailure(toFailure(error));
+    } finally {
+      if (mountedRef.current && generation.current === id) setPending(null);
+    }
+  };
+
+  const approveDraft = async () => {
+    if (busy || !preview) return;
+    const id = ++generation.current;
+    setCreateFailure(null);
+    setPending("approve");
+    const { title, description, priority, card_kind, labels, checklist_items } = preview;
+    const checklist = checklist_items.map((item) => "- [ ] " + item).join("\n");
+    try {
+      await api.createKanbanCard({
+        title, priority, card_kind, labels, column_status: "backlog",
+        description: checklist ? description + "\n\n" + checklist : description,
+      });
+      onCardCreated();
+      if (mountedRef.current && generation.current === id) {
+        setPreview(null);
+        setDraft("");
+      }
+    } catch (error) {
+      if (mountedRef.current && generation.current === id) setCreateFailure(toFailure(error));
+    } finally {
+      if (mountedRef.current && generation.current === id) setPending(null);
+    }
+  };
   const activeFailure = createFailure ?? triage.failure;
 
   return (
@@ -247,7 +300,32 @@ export function BoardAssistantPane({
         </p>
       ) : null}
 
-      <div className={styles.assistantComposer}>
+      {preview && (
+        <section className={styles.draftPreview} aria-label="Pratinjau draft kartu">
+          <strong>Draft Backlog · Belum disimpan</strong>
+          <h3>{preview.title}</h3>
+          <p>{preview.priority} · {preview.card_kind} · {preview.labels.join(", ")}</p>
+          <p>{preview.description}</p>
+          {preview.checklist_items.length > 0 && (
+            <>
+              <strong>Checklist dalam deskripsi</strong>
+              <ul>{preview.checklist_items.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            </>
+          )}
+          <p>{preview.advisory_note}</p>
+          <div className={styles.assistantComposerActions}>
+            <button type="button" className={adminStyles.button} disabled={busy}
+              onClick={() => { setPreview(null); setCreateFailure(null); }}>
+              Batalkan draft
+            </button>
+            <button type="button" className={adminStyles.buttonPrimary} disabled={busy}
+              onClick={() => void approveDraft()}>
+              {pending === "approve" ? "Menyimpan…" : "Setujui & Buat Kartu"}
+            </button>
+          </div>
+        </section>
+      )}
+      <div className={styles.assistantComposer} hidden={preview !== null}>
         <label className="sr-only" htmlFor="kanban-ai-prompt">
           Tanya AI tentang kartu atau otomasi
         </label>
@@ -255,7 +333,7 @@ export function BoardAssistantPane({
           id="kanban-ai-prompt"
           className={styles.assistantTextarea}
           value={draft}
-          disabled={busy}
+          disabled={busy || preview !== null}
           placeholder="Tanya AI terkait kartu, SOP, atau approval..."
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
@@ -271,10 +349,14 @@ export function BoardAssistantPane({
               Hentikan
             </button>
           ) : null}
+          <button type="button" className={adminStyles.button}
+            disabled={busy || preview !== null || !draft.trim()} onClick={() => void requestDraft()}>
+            {pending === "draft" ? "Menyiapkan draft…" : "Buat Draft Kartu"}
+          </button>
           <button
             type="button"
             className={adminStyles.buttonPrimary}
-            disabled={busy || draft.trim().length === 0}
+            disabled={busy || preview !== null || draft.trim().length === 0}
             onClick={() => void sendMessage(draft)}
           >
             Kirim

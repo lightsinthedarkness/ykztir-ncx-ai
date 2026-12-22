@@ -695,12 +695,23 @@ export interface KanbanCardListResponse {
   next_cursor: string | null;
 }
 
+export interface KanbanDraft {
+  title: string;
+  description: string;
+  priority: KanbanPriority;
+  card_kind: "manual" | "workflow_task" | "sop_gap";
+  labels: string[];
+  checklist_items: string[];
+  advisory_note: string;
+}
+
 export interface CreateKanbanCardRequest {
   title: string;
   description?: string;
   column_status?: KanbanColumn;
   priority?: KanbanPriority;
   card_kind?: KanbanCardKind;
+  labels?: string[];
 }
 
 export interface MoveKanbanCardRequest {

@@ -1181,6 +1181,10 @@ export function KanbanBoardPage() {
         {assistantOpen ? (
           <BoardAssistantPane
             selectedCard={selectedCard}
+            onCardCreated={() => {
+              setNotice("Kartu dibuat di Backlog. Checklist tersimpan dalam deskripsi.");
+              void load({ silent: true });
+            }}
             onClearCard={() => setSelectedCardId(null)}
             onClose={() => setAssistantOpen(false)}
             onCardUpdated={handleCardUpdated}

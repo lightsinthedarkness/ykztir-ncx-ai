@@ -19,6 +19,7 @@ vi.mock("../../lib/api/client", () => ({
   api: {
     listKanbanCards: vi.fn(),
     createKanbanCard: vi.fn(),
+    draftKanbanCard: vi.fn(),
     updateKanbanCard: vi.fn(),
     investigateKanbanCard: vi.fn(),
     moveKanbanCard: vi.fn(),
@@ -125,6 +126,61 @@ describe("KanbanBoardPage", () => {
         updated_at: "2026-12-14T12:00:00Z",
       }),
     );
+  });
+
+  it("previews a draft without a chat or write and requires explicit approval", async () => {
+    mockedApi.listKanbanCards.mockResolvedValue({ items: [makeCard()], next_cursor: null });
+    const fields = { title: "Cek status", priority: "high", card_kind: "manual", labels: ["review"] } as const;
+    mockedApi.draftKanbanCard.mockResolvedValue({
+      ...fields, labels: ["review"], description: "Periksa layanan",
+      checklist_items: ["Validasi laporan"], advisory_note: "Tinjau dahulu",
+    });
+    mockedApi.createKanbanCard.mockResolvedValue(makeCard({ card_id: "new", title: fields.title }));
+    render(<KanbanBoardPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Tanya AI untuk Tindak Lanjut SOP EBIS" }));
+    const prompt = screen.getByLabelText("Tanya AI tentang kartu atau otomasi");
+    fireEvent.change(prompt, { target: { value: "Cek status layanan" } });
+    const generate = screen.getByRole("button", { name: "Buat Draft Kartu" });
+    fireEvent.click(generate);
+    const approve = { name: "Setujui & Buat Kartu" };
+    expect(await screen.findByText("Validasi laporan")).toBeTruthy();
+    expect(mockedApi.draftKanbanCard).toHaveBeenCalledWith({ message: "Cek status layanan", card_id: "card-1" });
+    expect(mockedApi.createSession).not.toHaveBeenCalled();
+    expect(mockedApi.createKanbanCard).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Batalkan draft" }));
+    expect(screen.queryByRole("button", approve)).toBeNull();
+    expect(mockedApi.createKanbanCard).not.toHaveBeenCalled();
+    fireEvent.click(generate);
+    fireEvent.click(await screen.findByRole("button", approve));
+    await waitFor(() => expect(screen.queryByRole("button", approve)).toBeNull());
+    expect(mockedApi.createKanbanCard).toHaveBeenCalledTimes(1);
+    expect(mockedApi.createKanbanCard).toHaveBeenCalledWith({
+      ...fields, column_status: "backlog", description: "Periksa layanan\n\n- [ ] Validasi laporan",
+    });
+  });
+
+  it("keeps failed approval visible and discards a preview on context change", async () => {
+    mockedApi.listKanbanCards.mockResolvedValue({ items: [makeCard()], next_cursor: null });
+    mockedApi.draftKanbanCard.mockRejectedValueOnce(new Error("model unavailable")).mockResolvedValue({
+      title: "Tinjau layanan", description: "Cek manual", card_kind: "manual", priority: "low",
+      labels: [], checklist_items: [], advisory_note: "Perlu tinjauan",
+    });
+    mockedApi.createKanbanCard.mockRejectedValueOnce(new Error("create failed"));
+    render(<KanbanBoardPage />);
+    const select = await screen.findByRole("button", { name: "Tanya AI untuk Tindak Lanjut SOP EBIS" });
+    fireEvent.click(screen.getByRole("button", { name: "Panel AI" }));
+    fireEvent.change(screen.getByLabelText("Tanya AI tentang kartu atau otomasi"), { target: { value: "Cek" } });
+    const generate = screen.getByRole("button", { name: "Buat Draft Kartu" });
+    fireEvent.click(generate);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(mockedApi.createKanbanCard).not.toHaveBeenCalled();
+    fireEvent.click(generate);
+    fireEvent.click(await screen.findByRole("button", { name: "Setujui & Buat Kartu" }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByText("Perlu tinjauan")).toBeTruthy();
+    fireEvent.click(select);
+    expect(screen.queryByText("Perlu tinjauan")).toBeNull();
+    expect(mockedApi.createKanbanCard).toHaveBeenCalledTimes(1);
   });
 
   afterEach(() => {

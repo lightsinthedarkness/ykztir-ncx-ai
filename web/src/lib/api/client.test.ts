@@ -414,6 +414,10 @@ describe("api client hardening", () => {
       "/api/v1/admin/kanban/cards?column_status=backlog&card_kind=workflow_task&priority=high&limit=50",
     );
 
+    const draftCalls = stubFetch(jsonOk({ title: "T" }));
+    await api.draftKanbanCard({ message: "Buat draft" });
+    expect(draftCalls[0]?.url).toBe("/api/v1/admin/kanban/draft-from-chat");
+
     const createCardCalls = stubFetch(jsonOk({ card_id: "c1" }));
     await api.createKanbanCard({ title: "T" });
     expect(createCardCalls[0]?.url).toBe("/api/v1/admin/kanban/cards");

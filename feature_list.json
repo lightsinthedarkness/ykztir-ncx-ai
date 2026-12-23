@@ -1,7 +1,59 @@
 {
   "project": "ykztir-ncx-ai",
   "design_version": "2.5",
-  "active_phase": "Phase 6B — Backlog Hardening (F6.5 round 2 APPROVED, awaiting Owner commit approval)",
+  "active_phase": "Phase O1-O5 COMPLETE on UAT (40a689e pushed; Langfuse Tailscale live, 12 KB-OPS-* runbooks live, Router enriched, ops_real training pack ready; Colab GPU rerun ready/unverified; awaiting Owner sign-off)",
+  "uat_ops_real_o1_o5_20261224": {
+    "date": "2026-12-24",
+    "baseline_commit": "3a5226d",
+    "uat_commit": "40a689e",
+    "commits": {
+      "o1_telemetry": "12f112e",
+      "o1_runbook": "c024129",
+      "o2_runbooks_extractor": "95967b3",
+      "o3_router": "0f7db41",
+      "o4_training_datasets": "ba59ec1",
+      "o5_kb_ops_v2": "5814040",
+      "o5_kb_ops_07_v3": "50d4880",
+      "o5_kb_ops_05_v3": "c52e2f9",
+      "o5_colab_pin_final": "40a689e"
+    },
+    "o1_langfuse_oracle_vm": {
+      "endpoint": "http://100.76.159.41:3000 (Tailscale-only)",
+      "containers_healthy": "6/6 (langfuse/langfuse:4.101.0)",
+      "oci_worker_untouched": true,
+      "observations_verified": 50,
+      "distinct_traces": 13,
+      "span_name_counts": {
+        "llm.completion": 12,
+        "retrieval.hybrid": 12,
+        "triage.router": 13,
+        "triage.turn": 13
+      },
+      "secret_pii_leaks": 0,
+      "otel_export_errors": 0
+    },
+    "o2_o3_o4_gates": [
+      "extract_telegram_ops.py stats on 24 HTML files (22579 real messages): privacy_leaks=0; audit knowledge/ncx-ops-runbooks: 13/13 PASS, privacy_leaks=0.",
+      "lightvela-vm (CARGO_BUILD_JOBS=1, isolated PG): cargo fmt --check & clippy -D warnings exit 0; cargo test --workspace -- --test-threads=1 823 passed / 0 failed / 0 ignored; 5 guards 7/4/3/3/7; cargo llvm-cov --fail-under-lines 80 exit 0, lines 85.64% (41019/47896).",
+      "Local tests: pytest training/tests infra/scripts/test_uat_live_eval.py -q 99 passed, 28 subtests passed; node --test evals/tests/*.test.mjs 381 passed; check_holdout_isolation.mjs overlap=0; gitleaks git & --no-git no leaks; 100x verify status 2/2 holds; git diff --check clean (0 CR)."
+    ],
+    "o5_uat_live": {
+      "services_active": "6/6",
+      "healthz": 200,
+      "readyz": 200,
+      "access_ttl_secs": 900,
+      "active_llm": "mo-ncx-qwen3-1.7b-raft-q4_k_m.gguf (--cache-reuse 0 --no-cache-prompt --n-predict 640)",
+      "sop_documents_active": 57,
+      "sop_assets": "2 approved / 2908 pending_review",
+      "qdrant_points": 1725,
+      "smoke": "CHECK_QDRANT=1 onprem-uat-smoke.sh 4/4 PASS",
+      "live_eval": "uat-live-eval.py --timeout 360 17/17 PASS, 0 failed, 0 skipped (7m59s; /var/tmp/uat-live-eval-ops-real.json sha256 afca425689ca5291229c0ba13c6e6abb3b7596560085dc21d1945167bb6f471e)",
+      "live_ops_probes": "6/6 expected KB-OPS-* cited top-3 (0 XML/PII leak, unverified=False); 5 PASS grounded_response_verified on final state (probe1/2/3/5/6); probe4 (kb-ops-07) passed pre-KB-OPS-05-v3 and emitted trailing SOP Gap phrase post-v3 (/var/tmp/ops-real-5probes.json sha256 e9ab7b4aefcc70958281f707e29d75955731ae3697253d020a4c8ac28f427f1b)",
+      "backup_dir": "/var/backups/ykztir-ncx-ai/ops-real-deploy",
+      "report_section": "§22 in C:\\Users\\Administrator\\.orca-pipeline\\reports\\live-uat-dab1795.md"
+    },
+    "pending": "GPU rerun (Colab T4 BGE-M3 & RAFT with ops_real): ready, unverified. Owner live UAT, SOP/asset curation (2 approved / 2908 pending_review), 120 holdout validation, CA cert, production GPU decision, and Section 6 sign-off remain open. Zero production deploy."
+  },
   "uat_perf_20261222": {
     "date": "2026-12-22",
     "uat_commit": "1b8acefc12276f20111cb59036bd0bdf70ff45c1",

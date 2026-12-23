@@ -133,9 +133,13 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from training.bgem3_dataset_builder import build_bgem3_datasets
+from training.ops_real.build_ops_training_datasets import JSONL_EXT, build_ops_datasets
 from training.rewards.mo_ncx_rewards import assert_zero_leak
 
 DATA_DIR = REPO / "training" / "data"
+OPS_DATA_DIR = REPO / "training" / "ops_real" / "data"
+INCLUDE_OPS_REAL = True
+
 summary = build_bgem3_datasets(DATA_DIR)
 print("Dataset Summary:", json.dumps(summary, indent=2, ensure_ascii=False))
 
@@ -148,6 +152,19 @@ TRAIN_JSONL = DATA_DIR / "mo_ncx_bgem3_train.jsonl"
 EVAL_JSONL = DATA_DIR / "mo_ncx_bgem3_eval.jsonl"
 assert_zero_leak(TRAIN_JSONL.read_text(encoding="utf-8"), "colab:mo_ncx_bgem3_train.jsonl")
 assert_zero_leak(EVAL_JSONL.read_text(encoding="utf-8"), "colab:mo_ncx_bgem3_eval.jsonl")
+
+EXTRA_TRAIN_SOURCES = []
+EXTRA_EVAL_SOURCES = []
+if INCLUDE_OPS_REAL and (REPO / "knowledge" / "ncx-ops-runbooks").is_dir():
+    ops_summary = build_ops_datasets(OPS_DATA_DIR, REPO / "knowledge" / "ncx-ops-runbooks")
+    print("Ops-Real Summary:", json.dumps(ops_summary["counts"], indent=2, ensure_ascii=False))
+    assert ops_summary["privacy_leaks"] == 0
+    assert ops_summary["bgem3_eval_pos_in_train_pos"] == 0
+    assert ops_summary["bgem3_eval_pos_in_train_neg"] == 0
+    for split_name, bucket in (("train", EXTRA_TRAIN_SOURCES), ("eval", EXTRA_EVAL_SOURCES)):
+        src = OPS_DATA_DIR / f"bgem3_ops_{split_name}{JSONL_EXT}"
+        assert_zero_leak(src.read_text(encoding="utf-8"), f"colab:ops_real:{split_name}")
+        bucket.append(src)
 print("ZERO-LEAK PRIVACY GATE: PASS")
 """
         ),
@@ -158,11 +175,14 @@ import numpy as np
 from pathlib import Path
 from sentence_transformers import SentenceTransformer
 
-def load_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+def load_jsonl_many(paths: list[Path]) -> list[dict]:
+    merged: list[dict] = []
+    for p in paths:
+        merged.extend(json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip())
+    return merged
 
-def evaluate_retrieval(model_name_or_path: str, eval_path: Path) -> dict[str, float]:
-    rows = load_jsonl(eval_path)
+def evaluate_retrieval(model_name_or_path: str, eval_paths: list[Path]) -> dict[str, float]:
+    rows = load_jsonl_many(eval_paths)
     # Kumpulkan seluruh korpus unik (pos + hard neg) dari eval set
     corpus_set: list[str] = []
     seen: set[str] = set()
@@ -207,7 +227,9 @@ def evaluate_retrieval(model_name_or_path: str, eval_path: Path) -> dict[str, fl
     torch.cuda.empty_cache()
     return metrics
 
-baseline_metrics = evaluate_retrieval(BASE_MODEL, EVAL_JSONL)
+EVAL_SOURCES = [EVAL_JSONL, *EXTRA_EVAL_SOURCES]
+TRAIN_SOURCES = [TRAIN_JSONL, *EXTRA_TRAIN_SOURCES]
+baseline_metrics = evaluate_retrieval(BASE_MODEL, EVAL_SOURCES)
 print("BASELINE (SEBELUM Fine-Tuning):", json.dumps(baseline_metrics, indent=2))
 """
         ),
@@ -219,11 +241,10 @@ from pathlib import Path
 OUTPUT_DIR = Path("/content/bge-m3-mo-ncx-ft")
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Format khusus FlagEmbedding JSONL (query, pos, neg)
+# Format khusus FlagEmbedding JSONL (query, pos, neg) — gabungan base + ops_real
 FLAG_TRAIN_JSONL = Path("/content/flag_train_bge_m3.jsonl")
-with TRAIN_JSONL.open("r", encoding="utf-8") as fin, FLAG_TRAIN_JSONL.open("w", encoding="utf-8") as fout:
-    for line in fin:
-        row = json.loads(line)
+with FLAG_TRAIN_JSONL.open("w", encoding="utf-8") as fout:
+    for row in load_jsonl_many(TRAIN_SOURCES):
         fout.write(json.dumps({"query": row["query"], "pos": row["pos"], "neg": row["neg"]}, ensure_ascii=False) + "\\n")
 
 cmd = [
@@ -267,7 +288,7 @@ if proc.returncode != 0 or not (OUTPUT_DIR / "config.json").exists():
 
     st_model = SentenceTransformer(BASE_MODEL)
     triplets = []
-    for row in load_jsonl(TRAIN_JSONL):
+    for row in load_jsonl_many(TRAIN_SOURCES):
         pos_doc = row["pos"][0]
         for neg_doc in row["neg"][:3]:
             triplets.append({"anchor": row["query"], "positive": pos_doc, "negative": neg_doc})
@@ -298,7 +319,7 @@ print(f"Fine-tuning selesai. Model tersimpan di: {OUTPUT_DIR}")
         ),
         code_cell(
             """# Cell 6 — Evaluasi Retrieval SETELAH Fine-Tuning (Before vs After Delta)
-ft_metrics = evaluate_retrieval(str(OUTPUT_DIR), EVAL_JSONL)
+ft_metrics = evaluate_retrieval(str(OUTPUT_DIR), EVAL_SOURCES)
 
 comparison = {
     "base_model": BASE_MODEL,

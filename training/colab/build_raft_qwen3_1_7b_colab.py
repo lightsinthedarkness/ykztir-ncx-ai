@@ -127,9 +127,13 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from training.raft_dataset_builder import build_raft_datasets, assert_no_forbidden_tags
+from training.ops_real.build_ops_training_datasets import JSONL_EXT, build_ops_datasets
 from training.rewards.mo_ncx_rewards import assert_zero_leak
 
 DATA_DIR = REPO / "training" / "data"
+OPS_DATA_DIR = REPO / "training" / "ops_real" / "data"
+INCLUDE_OPS_REAL = True
+
 summary = build_raft_datasets(REPO, DATA_DIR, seed=SEED)
 print("RAFT Dataset Summary:", json.dumps(summary, indent=2, ensure_ascii=False))
 
@@ -148,6 +152,25 @@ for fname in ("mo_ncx_raft_train.jsonl", "mo_ncx_raft_val.jsonl"):
         for msg in rec["messages"]:
             if msg["role"] == "assistant":
                 assert_no_forbidden_tags(msg["content"], f"{fname}:{idx}")
+
+EXTRA_RAFT_TRAIN = []
+EXTRA_RAFT_VAL = []
+if INCLUDE_OPS_REAL and (REPO / "knowledge" / "ncx-ops-runbooks").is_dir():
+    ops_summary = build_ops_datasets(OPS_DATA_DIR, REPO / "knowledge" / "ncx-ops-runbooks")
+    print("Ops-Real RAFT Summary:", json.dumps(ops_summary["counts"], indent=2, ensure_ascii=False))
+    assert ops_summary["privacy_leaks"] == 0
+    for split_name, bucket in (("train", EXTRA_RAFT_TRAIN), ("val", EXTRA_RAFT_VAL)):
+        src = OPS_DATA_DIR / f"raft_ops_{split_name}{JSONL_EXT}"
+        raw = src.read_text(encoding="utf-8")
+        assert_zero_leak(raw, f"colab:ops_real_raft:{split_name}")
+        for idx, line in enumerate(raw.splitlines()):
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            for msg in rec["messages"]:
+                if msg["role"] == "assistant":
+                    assert_no_forbidden_tags(msg["content"], f"ops_real:{split_name}:{idx}")
+        bucket.append(src)
 
 print("ZERO-LEAK & ZERO-FORBIDDEN-TAG GATE: PASS")
 """
@@ -187,8 +210,10 @@ from datasets import Dataset
 from trl import SFTConfig, SFTTrainer
 from unsloth.chat_templates import train_on_responses_only
 
-def load_raft_dataset(path: Path) -> Dataset:
-    rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+def load_raft_dataset(paths: list[Path]) -> Dataset:
+    rows = []
+    for path in paths:
+        rows.extend(json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip())
     for r in rows:
         r["text"] = tokenizer.apply_chat_template(
             r["messages"],
@@ -198,9 +223,9 @@ def load_raft_dataset(path: Path) -> Dataset:
         )
     return Dataset.from_list(rows)
 
-train_ds = load_raft_dataset(DATA_DIR / "mo_ncx_raft_train.jsonl")
-val_ds = load_raft_dataset(DATA_DIR / "mo_ncx_raft_val.jsonl")
-print(f"Loaded RAFT splits: train={len(train_ds)}, val={len(val_ds)}")
+train_ds = load_raft_dataset([DATA_DIR / "mo_ncx_raft_train.jsonl", *EXTRA_RAFT_TRAIN])
+val_ds = load_raft_dataset([DATA_DIR / "mo_ncx_raft_val.jsonl", *EXTRA_RAFT_VAL])
+print(f"Loaded RAFT splits (base + ops_real): train={len(train_ds)}, val={len(val_ds)}")
 
 trainer = SFTTrainer(
     model=model,

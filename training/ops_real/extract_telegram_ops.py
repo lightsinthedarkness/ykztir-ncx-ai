@@ -36,8 +36,8 @@ _IPV4_RE = re.compile(
 )
 _IPV6_RE = re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b")
 _PHONE_ID_RE = re.compile(r"(?<!\w)(?:\+62|62|08)[\s-]?8?\d{2,4}[\s-]?\d{3,4}[\s-]?\d{2,5}\b")
-_NIK_16_RE = re.compile(r"(?<!\d)\d{16}(?!\d)")
-_LONG_NUMERIC_ID_RE = re.compile(r"(?<!\d)\d{9,15}(?!\d)")
+_NIK_16_RE = re.compile(r"(?<![A-Za-z0-9])\d{16}(?![A-Za-z0-9])")
+_LONG_NUMERIC_ID_RE = re.compile(r"(?<![A-Za-z0-9])\d{9,15}(?![A-Za-z0-9])")
 
 # Siebel Row IDs (e.g., 1-ABCDE12, 2-98XY123), operational tickets/orders/accounts
 _ROW_ID_RE = re.compile(r"\b[1-9]-[A-Z0-9]{5,14}\b")

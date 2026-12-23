@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "source_runbooks_count": 12,
+  "train_doc_groups": [
+    "KB-OPS-01",
+    "KB-OPS-02",
+    "KB-OPS-03",
+    "KB-OPS-04",
+    "KB-OPS-05",
+    "KB-OPS-06",
+    "KB-OPS-07",
+    "KB-OPS-08",
+    "KB-OPS-09"
+  ],
+  "eval_doc_groups": [
+    "KB-OPS-10",
+    "KB-OPS-11",
+    "KB-OPS-12"
+  ],
+  "counts": {
+    "bgem3_ops_train": 36,
+    "bgem3_ops_eval": 12,
+    "raft_ops_train": 43,
+    "raft_ops_val": 17,
+    "sft_ops_train": 43,
+    "sft_ops_val": 17,
+    "uat_ops_eval_cases": 20
+  },
+  "bgem3_eval_pos_in_train_pos": 0,
+  "bgem3_eval_pos_in_train_neg": 0,
+  "privacy_leaks": 0,
+  "golden_overlap": 0,
+  "reserved_eval_overlap": 0,
+  "sha256": {
+    "bgem3_ops_train": "dbe0730003e891e20b008858f12b0266c122b7e4689556a6668ecdef850049c8",
+    "bgem3_ops_eval": "29ceaaafa1c0783cc5cfac726dcea482cd2cafc13fc76b9bbcf3f7501f31341c",
+    "raft_ops_train": "5b5d077fbd86cf44d58c36f99efa0772aad8f6f365af654f6d889ed1b933e7bc",
+    "raft_ops_val": "9cfcc45a13c56ef6c2df929dcfd7ddb3b811f3250f936ab25606af6255a32463",
+    "sft_ops_train": "f317cdb862cff81af92b9643ee6de454611862768e97cac13bbf38f9e5d72784",
+    "sft_ops_val": "15387e01e812b7b5df3a517395122c90e07746cb49813ed9e203fbb5a55508c0",
+    "uat_ops_eval_cases": "634aabfdea5420c355bc4c8b7590d8645d7c5d42f39d7009908d4128bcb1e3bf"
+  }
+}

@@ -19,13 +19,13 @@
 
 ## Langkah Verifikasi & Penanganan
 
-1. Verifikasi status task `Technical Suspend` pada `OSM`, `BIMA`, dan `EAI` sudah benar-benar `Complete` dan tidak ada task suspend terbuka yang menggantung.
-2. Periksa status order `Technical Resume` pada **`Carent`** dan antrean job **`EAI`** secara manual (pastikan tidak ada job aktif yang masih berjalan pada order yang sama).
-3. Koordinasikan dengan tim EAI untuk menjalankan **resubmit network** terlebih dahulu, lalu coba submit ulang perintah `Technical Resume` setelah job resubmit selesai.
-4. Periksa kembali status di **`Carent`** serta apakah task `Technical Resume` sudah masuk ke `OSM` dan `BIMA`.
-5. Jika setelah job selesai status di `Carent` masih tertahan di `TO_SUBMIT` dan belum maju ke `OSM`/`BIMA`, lakukan eskalasi ke EAI/NOSSF untuk pengecekan apakah diperlukan **RTU (hit ulang Technical Resume)** oleh pemohon/sistem upstream.
+1. Pastikan task `Technical Suspend` di `OSM`, `BIMA`, dan `EAI` sudah `Complete` penuh tanpa task suspend menggantung.
+2. Cek status `Technical Resume` di **`Carent`** (`TO_SUBMIT`) serta antrean job **`EAI`** secara manual (pastikan tidak ada job aktif berjalan).
+3. Koordinasikan dengan tim EAI untuk melakukan **resubmit network**, lalu lakukan submit ulang `Technical Resume` setelah job resubmit selesai.
+4. Periksa kembali apakah task `Technical Resume` sudah masuk ke `OSM` dan `BIMA` serta status `Carent` sudah maju.
+5. Jika status `Carent` tetap `TO_SUBMIT` dan belum masuk `OSM`/`BIMA`, lakukan eskalasi ke EAI/NOSSF untuk **RTU (hit ulang `Technical Resume`)**.
 
 ## Eskalasi
 
-- Sertakan status pada empat sistem (`NCX`, `EAI`, `Carent`, serta `OSM`/`BIMA`) dan referensi tiket internal (NOSSF / HD NCX tanpa data pribadi pelanggan) saat melakukan koordinasi lintas tim.
-- Seluruh proses resubmit network maupun RTU dijalankan secara manual oleh operator EAI/NCX melalui antarmuka resmi; AI hanya memberikan panduan verifikasi.
+- Lampirkan status pada `NCX`, `EAI`, `Carent`, dan `OSM`/`BIMA` serta referensi tiket NOSSF/HD NCX teranonimisasi.
+- Panduan bersifat advisory-only (`ADR-002`); resubmit network dan RTU dilakukan manual oleh operator EAI/NCX melalui antarmuka resmi.

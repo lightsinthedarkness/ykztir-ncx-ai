@@ -4,7 +4,7 @@
 
 ## Gejala
 
-- Tahap `Orchestrate Product` pada order NCX gagal saat menjalankan Business Service `PTI3 Attribute Line Items BS`.
+- Tahap `Orchestrate Product` pada order NCX gagal saat memproses Business Service `PTI3 Attribute Line Items BS`.
 - Pesan kesalahan menyatakan `PropertySet.GetChild()` gagal karena indeks child yang diminta melebihi jumlah child yang tersedia (misalnya indeks `2` tidak valid saat property set hanya memiliki `1` child).
 
 ## Kode Error
@@ -25,7 +25,7 @@
 2. Bandingkan kelengkapan child Line Item pada order bermasalah dengan template/struktur produk standar atau revisi order sebelumnya yang masih lengkap.
 3. Identifikasi apakah ada child item wajib yang hilang, terhapus, atau belum ter-generate atribut OLI-nya.
 4. Lengkapi child Line Item yang kurang melalui mekanisme revisi/perbaikan order di aplikasi NCX atau minta upstream mengirim ulang struktur produk lengkap sesuai katalog.
-5. Setelah seluruh child Line Item lengkap, lakukan validasi dan jalankan ulang proses submit/orchestrate melalui alur resmi aplikasi.
+5. Setelah seluruh child Line Item lengkap, lakukan validasi dan proses ulang submit/orchestrate melalui alur resmi aplikasi.
 
 ## Eskalasi
 

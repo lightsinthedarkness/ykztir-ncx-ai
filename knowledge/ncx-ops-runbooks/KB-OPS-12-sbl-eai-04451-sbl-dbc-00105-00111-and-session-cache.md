@@ -31,11 +31,11 @@
    - Periksa apakah terjadi percobaan paralel pada record yang sama, lalu coba ulang transaksi satu kali setelah memastikan tidak ada lock aktif.
    - Jika error berulang pada banyak transaksi, kumpulkan stempel waktu dan nama Business Component (`MACD Quote Item` / `SWIOrderItem`) untuk pengecekan log `EAISiebAdpt` oleh tim L2/L3.
 3. **Untuk `ERR_INVALID_ORDER : ServiceAddress/LineOne attribute is Mandatory`:**
-   - Periksa kelengkapan alamat `ServiceAddress/LineOne` pada Service Account & Order Line; bila order sudah gagal submit ke BIMA dengan payload tidak lengkap, lakukan prosedur **drop dan create ulang** order dengan alamat layanan yang lengkap.
+   - Periksa kelengkapan alamat `ServiceAddress/LineOne` pada Service Account & Order Line; bila order sudah gagal submit ke BIMA dengan payload tidak lengkap, lakukan prosedur **pembatalan dan pembuatan ulang** order dengan alamat layanan yang lengkap.
 4. **Untuk Gejala Sesi Lama / UI Tidak Berubah:**
-   - Minta pengguna melakukan **clear cache browser** lalu login ulang agar tidak tertahan pada session lama, kemudian minta tangkapan layar konfirmasi bila sudah normal.
+   - Minta pengguna melakukan **clear cache browser** lalu masuk ulang ke aplikasi agar tidak tertahan pada session lama, kemudian minta tangkapan layar konfirmasi bila sudah normal.
 
 ## Eskalasi
 
 - Eskalasikan error berulang `SBL-DBC-00105`/`00111`/`00104` ke tim L2/L3 NCX & EAI (beserta jam kejadian dan nama Business Component teranonimisasi) untuk pemeriksaan kesehatan komponen server secara manual oleh administrator berwenang.
-- AI tidak melakukan akses SSH ke server Siebel maupun eksekusi SQL ke database Oracle (`ADR-002`).
+- Panduan ini bersifat advisory-only (`ADR-002`) untuk tindak lanjut manual melalui antarmuka resmi.

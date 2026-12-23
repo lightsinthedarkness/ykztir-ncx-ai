@@ -29,11 +29,11 @@
    - Klik tombol **Undo** pada layar konfigurator Siebel untuk membatalkan request terakhir yang konflik, lalu klik **Explanation** untuk membaca aturan constraint yang terpicu.
    - Selesaikan atau batalkan Quote yang bertabrakan sebelum mengulang proses `Verify`.
 3. **Untuk `PTI1 Build Default Line Item Attribute`:**
-   - Periksa kelengkapan atribut default Line Item pada Quote dan pastikan tidak ada item gagal (`Failed Requests`) yang menggantung sebelum menjalankan `Verify` ulang.
+   - Periksa kelengkapan atribut default Line Item pada Quote dan pastikan tidak ada item gagal (`Failed Requests`) yang menggantung sebelum melakukan `Verify` ulang.
 4. **Untuk `PTI SISOMResumeWebService-Order`:**
    - Verifikasi status Asset yang akan di-Resume sudah berstatus `Suspended` penuh dan tidak ada order suspend/modify lain yang masih berjalan.
 
 ## Eskalasi
 
 - Jika tidak ada Quote/Order paralel yang aktif dan klik `Undo` tidak menyelesaikan `SBL-BPR-00183` / `SBL-CFG-00164`, eskalasikan ke tim L2/L3 NCX dengan melampirkan teks lengkap stack error sub-process serta penjelasan dari tombol `Explanation` (teranonimisasi).
-- Penanganan selalu dilakukan melalui aplikasi NCX/SCONE tanpa eksekusi langsung ke database Oracle.
+- Penanganan bersifat advisory-only (`ADR-002`) dan selalu dilakukan manual melalui aplikasi NCX/SCONE oleh operator berwenang.

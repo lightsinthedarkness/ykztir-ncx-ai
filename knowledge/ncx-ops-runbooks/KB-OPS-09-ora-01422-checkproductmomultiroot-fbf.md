@@ -27,4 +27,4 @@
 ## Eskalasi
 
 - Eskalasikan tiket `FBF` dengan `ORA-01422` (`CHECKPRODUCTMOMULTIROOT`) langsung ke tim **TIBS** beserta hasil cek EAI/NCX yang sudah disanitasi.
-- Sesuai kebijakan `ADR-002`, AI tidak melakukan koneksi langsung ke database Oracle maupun menjalankan query/DML; seluruh pemeriksaan data di TIBS dilakukan oleh tim DBA/TIBS berwenang.
+- Sesuai kebijakan `ADR-002`, panduan ini bersifat advisory-only; seluruh pemeriksaan data di TIBS dilakukan manual oleh tim DBA/TIBS berwenang.

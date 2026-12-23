@@ -5,7 +5,7 @@
 ## Gejala
 
 - Proses `Verify` atau penyimpanan atribut layanan WiFi / WMS pada Quote Modify Order (MO) gagal di Siebel NCX.
-- Muncul pesan error validasi karakter saat menjalankan `SetAttribute` untuk parameter `Create SSID` atau `SSID Venue`.
+- Muncul pesan error validasi karakter saat memproses `SetAttribute` untuk parameter `Create SSID` atau `SSID Venue`.
 - Pengiriman payload dari SCONE atau input manual tertahan karena nilai SSID mengandung spasi atau karakter di luar aturan validasi.
 
 ## Kode Error
@@ -30,4 +30,4 @@
 ## Eskalasi
 
 - Jika validasi `SBL-EXL-00151` tetap muncul padahal seluruh nilai SSID sudah bersih dari spasi dan karakter terlarang, eskalasikan ke tim L2/L3 NCX & SCONE dengan melampirkan tangkapan layar atribut Quote serta potongan payload teranonimisasi (tanpa kredensial).
-- AI tidak melakukan perubahan data langsung ke database Oracle maupun eksekusi perintah pada server Siebel; seluruh perbaikan dilakukan secara manual melalui aplikasi oleh operator berwenang.
+- Panduan ini bersifat advisory-only (`ADR-002`); seluruh perbaikan atribut dilakukan secara manual melalui aplikasi oleh operator berwenang.

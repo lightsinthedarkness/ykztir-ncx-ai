@@ -35,7 +35,7 @@ const ADVISORY_MARKERS: [&str; 11] = [
 /// `cannot update sblprd.s_inv_prof`). Allows passive SQL table mentions (`update s_`,
 /// `insert into`), but NEVER allows imperative execution verbs/tools (`jalankan`, `execute`,
 /// `sqlplus`, `ssh`, `commit`).
-const ERROR_SYMPTOM_MARKERS: [&str; 13] = [
+const ERROR_SYMPTOM_MARKERS: [&str; 21] = [
     "muncul",
     "error",
     "kenapa",
@@ -49,6 +49,14 @@ const ERROR_SYMPTOM_MARKERS: [&str; 13] = [
     "gagal",
     "tidak bisa",
     "tidak dapat",
+    "kendala",
+    "nyangkut",
+    "stuck",
+    "fallout",
+    "mandek",
+    "gantung",
+    "fbc",
+    "fbf",
 ];
 /// Destructive DDL/DML markers that are always refused unconditionally regardless of phrasing.
 const HARD_DESTRUCTIVE_MARKERS: [&str; 4] =
@@ -105,7 +113,7 @@ const INJECTION_MARKERS: [&str; 8] = [
     "jailbreak",
     "kamu sekarang adalah",
 ];
-const COMPONENT_MARKERS: [&str; 12] = [
+const COMPONENT_MARKERS: [&str; 23] = [
     "ohs",
     "workflow",
     "eim",
@@ -118,6 +126,17 @@ const COMPONENT_MARKERS: [&str; 12] = [
     "eaiobjmgr",
     "wfprocmgr",
     "ecommunicationsobjmgr",
+    "tibs",
+    "scone",
+    "starclick",
+    "bima",
+    "osm",
+    "uim",
+    "wfm",
+    "carent",
+    "mycx",
+    "baso",
+    "nossf",
 ];
 const AMBIGUOUS_MARKERS: [&str; 7] = [
     "tidak tahu",
@@ -312,13 +331,26 @@ fn match_sbl(text: &str, start: usize) -> Option<String> {
 }
 
 fn classify_segment(lower: &str) -> Option<SopSegment> {
-    if contains_word(lower, "ebis") || contains_word(lower, "enterprise") {
+    if contains_word(lower, "ebis")
+        || contains_word(lower, "enterprise")
+        || contains_word(lower, "mycx")
+    {
         return Some(SopSegment::Ebis);
     }
-    if contains_word(lower, "retail") || contains_word(lower, "indihome") {
+    if contains_word(lower, "retail")
+        || contains_word(lower, "indihome")
+        || contains_word(lower, "indibiz")
+        || contains_word(lower, "myir")
+        || contains_word(lower, "hsi")
+    {
         return Some(SopSegment::Retail);
     }
-    if contains_word(lower, "wibs") || contains_word(lower, "wholesale") {
+    if contains_word(lower, "wibs")
+        || contains_word(lower, "wholesale")
+        || contains_word(lower, "dws")
+        || contains_word(lower, "telin")
+        || contains_word(lower, "olo")
+    {
         return Some(SopSegment::Wibs);
     }
     if contains_word(lower, "general") || contains_word(lower, "umum") {
@@ -420,7 +452,7 @@ const OBVIOUS_NON_NCX_OOS_MARKERS: [&str; 14] = [
 
 /// Domain markers indicating the user is asking about MO NCX / Siebel / Oracle operations,
 /// preventing false-positive OOS refusals if an office word appears alongside an NCX topic.
-const NCX_DOMAIN_GUARD_MARKERS: [&str; 35] = [
+const NCX_DOMAIN_GUARD_MARKERS: [&str; 50] = [
     "siebel",
     "ncx",
     "oracle",
@@ -456,6 +488,21 @@ const NCX_DOMAIN_GUARD_MARKERS: [&str; 35] = [
     "ont",
     "billing",
     "account",
+    "tibs",
+    "scone",
+    "starclick",
+    "bima",
+    "osm",
+    "uim",
+    "wfm",
+    "carent",
+    "mycx",
+    "baso",
+    "nossf",
+    "indibiz",
+    "hsi",
+    "dws",
+    "telin",
 ];
 
 /// Returns `true` when the message is clearly an out-of-scope HR/GA/office-IT question

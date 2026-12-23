@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use opentelemetry_http::{Bytes, HttpClient, Request, Response};
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::runtime::TokioCurrentThread;
+use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sop_core::scrub_secrets;
@@ -180,11 +182,14 @@ pub fn init_telemetry(config: &TelemetryConfig) -> Result<TelemetryGuard, Triage
     let resource = opentelemetry_sdk::Resource::builder()
         .with_service_name(config.service_name.clone())
         .build();
+    // The default SDK processor polls the async HTTP client without a Tokio reactor.
+    // A dedicated runtime also keeps the exporter alive during synchronous shutdown.
+    let processor = BatchSpanProcessor::builder(exporter, TokioCurrentThread).build();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_sampler(opentelemetry_sdk::trace::Sampler::TraceIdRatioBased(
             f64::from(config.sample_ratio),
         ))
-        .with_batch_exporter(exporter)
+        .with_span_processor(processor)
         .with_resource(resource)
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());

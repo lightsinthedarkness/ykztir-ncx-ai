@@ -44,7 +44,10 @@ rmcp = { version = "=1.4.0", default-features = false, features = ["server", "tr
 opentelemetry = "0.33.1"
 opentelemetry-http = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "reqwest-client", "reqwest-rustls", "tls-ring"] }
-opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
+opentelemetry_sdk = { version = "0.33.1", features = [
+    "rt-tokio-current-thread",
+    "experimental_trace_batch_span_processor_with_async_runtime",
+] }
 schemars = { version = "0.8", features = ["chrono", "uuid1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

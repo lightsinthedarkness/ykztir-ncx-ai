@@ -28,4 +28,4 @@
 ## Eskalasi
 
 - Jika callback `Resume` dari EAI sudah dikirim ulang tetapi status layanan di NCX tidak berubah, eskalasikan ke tim L2/L3 NCX & EAI dengan menyertakan bukti status `Completed` pada EAI dan pesan `SBL-EXL-00151` (teranonimisasi).
-- Jangan melakukan pembaruan status langsung ke tabel database Oracle; gunakan mekanisme sinkronisasi EAI atau prosedur eskalasi resmi.
+- Gunakan hanya mekanisme sinkronisasi EAI atau prosedur eskalasi resmi sesuai mode advisory-only (`ADR-002`).

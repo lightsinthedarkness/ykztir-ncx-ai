@@ -108,7 +108,7 @@ subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps"
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *deps_pkgs])
 
 # T-13: Pin to exact commit SHA for reproducible Colab runs
-PINNED_REF = "ba59ec1ad4bbd95346fc645dd11c53854dcbda17"
+PINNED_REF = "581404028f8faa3ff4a506aef719854ae4e510c2"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():

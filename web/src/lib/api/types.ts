@@ -2,6 +2,7 @@ import type {
   ApprovalStatus,
   AssetReviewDecision,
   AssetReviewStatus,
+  AssetSort,
   AutomationWorkflowKind,
   CitationStatus,
   DurableJobKind,
@@ -10,6 +11,7 @@ import type {
   FeedbackRating,
   FeedbackReasonCode,
   GapStatus,
+  GroundingStatus,
   KanbanCardKind,
   KanbanColumn,
   KanbanCommentAuthorKind,
@@ -32,6 +34,7 @@ export type {
   ApprovalStatus,
   AssetReviewDecision,
   AssetReviewStatus,
+  AssetSort,
   AutomationWorkflowKind,
   CitationStatus,
   DurableJobKind,
@@ -40,6 +43,7 @@ export type {
   FeedbackRating,
   FeedbackReasonCode,
   GapStatus,
+  GroundingStatus,
   KanbanCardKind,
   KanbanColumn,
   KanbanCommentAuthorKind,
@@ -110,6 +114,7 @@ export interface MessageCitationsEnvelope {
   status: CitationStatus;
   hits: CitationHit[];
   gap: CitationGap | null;
+  grounding_status?: GroundingStatus;
 }
 
 export interface CreateSessionRequest {
@@ -131,6 +136,8 @@ export interface SessionSummaryDto {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+  title?: string | null;
+  symptom_preview?: string | null;
 }
 
 export interface SessionListResponse {
@@ -233,10 +240,26 @@ export interface ArchiveDocumentResponse {
 export interface AssetListParams {
   reviewStatus?: AssetReviewStatus;
   docId?: string;
+  segment?: SopSegment;
   includeArchived?: boolean;
   includeInactiveVersions?: boolean;
+  sort?: AssetSort;
+  includeDocSummary?: boolean;
   limit?: number;
   cursor?: string;
+}
+
+export interface AdminPendingCountsResponse {
+  pending_assets_count: number;
+  open_gaps_count: number;
+}
+
+export interface AssetDocPriorityDto {
+  doc_id: string;
+  source_filename: string;
+  segment: SopSegment;
+  doc_version: number;
+  pending_count: number;
 }
 
 export interface AssetSummaryDto {
@@ -256,6 +279,7 @@ export interface AssetListResponse {
   total_matching: number;
   items: AssetSummaryDto[];
   next_cursor: string | null;
+  doc_priority_summary?: AssetDocPriorityDto[];
 }
 
 export interface ReviewAssetRequest {
@@ -379,6 +403,7 @@ export interface DoneEvent {
   verdict_kind: VerdictKind | null;
   audit_seq: number | null;
   partial: boolean;
+  grounding_status?: GroundingStatus;
 }
 
 export interface ErrorEvent {

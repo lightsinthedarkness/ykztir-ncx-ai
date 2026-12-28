@@ -9,6 +9,7 @@ import type {
 } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
+import { AdminPageHeader } from "./AdminPageHeader";
 import styles from "./admin.module.css";
 
 const RATING_LABEL: Record<FeedbackRating, string> = {
@@ -94,7 +95,12 @@ export function FeedbackPage() {
 
   return (
     <div className={styles.page}>
-      <h1>Feedback User</h1>
+      <AdminPageHeader
+        group="Basis SOP"
+        groupTo="/admin/documents"
+        title="Feedback User"
+        description="Evaluasi penilaian dan catatan user terhadap jawaban AI untuk menentukan perbaikan SOP."
+      />
       {failure === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerError}>
           {failureText(failure)}

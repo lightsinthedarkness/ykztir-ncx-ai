@@ -144,10 +144,22 @@ describe("api client", () => {
 
   it("lists assets and reviews them with and without a note", async () => {
     const calls = stubFetch(jsonOk({ items: [], next_cursor: null }));
-    await api.listAssets({ reviewStatus: "pending_review", docId: "d-1", limit: 5 });
+    await api.listAssets({
+      reviewStatus: "pending_review",
+      docId: "d-1",
+      segment: "EBIS",
+      sort: "priority",
+      includeDocSummary: true,
+      limit: 5,
+    });
     expect(calls[0]?.url).toBe(
-      "/api/v1/admin/assets?review_status=pending_review&doc_id=d-1&limit=5",
+      "/api/v1/admin/assets?review_status=pending_review&doc_id=d-1&segment=EBIS&sort=priority&include_doc_summary=true&limit=5",
     );
+
+    const countsCalls = stubFetch(jsonOk({ pending_assets_count: 12, open_gaps_count: 3 }));
+    const counts = await api.getAdminPendingCounts();
+    expect(countsCalls[0]?.url).toBe("/api/v1/admin/pending-counts");
+    expect(counts).toEqual({ pending_assets_count: 12, open_gaps_count: 3 });
 
     const reviewCalls = stubFetch(
       jsonOk({ asset_id: "a", review_status: "approved", reviewed_at: null }),

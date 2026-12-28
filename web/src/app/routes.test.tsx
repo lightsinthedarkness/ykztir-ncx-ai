@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RouterProvider, createMemoryRouter } from "react-router-dom";
 import { createAppRouter, routes } from "./router";
@@ -128,7 +128,7 @@ describe("routes", () => {
     expect(screen.queryByRole("link", { name: "Basis SOP" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Audit Log" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Dokumen SOP" })).toBeNull();
-    expect(screen.getByText("user_kantor")).toBeTruthy();
+    expect(screen.getByText("User Kantor")).toBeTruthy();
     expect(screen.getByText("engineer")).toBeTruthy();
   });
 
@@ -160,8 +160,9 @@ describe("routes", () => {
     const router = renderAt("/admin/documents");
 
     await screen.findByRole("heading", { name: "Dokumen SOP" });
+    const primaryNav = within(screen.getByRole("navigation", { name: "Navigasi utama" }));
     for (const label of ["Chat", "Automation", "Basis SOP", "Audit Log"]) {
-      expect(screen.getByRole("link", { name: label })).toBeTruthy();
+      expect(primaryNav.getByRole("link", { name: label })).toBeTruthy();
     }
     for (const subLabel of ["Dokumen SOP", "Review Aset", "SOP-Gap", "Feedback User"]) {
       expect(screen.getByRole("link", { name: subLabel })).toBeTruthy();
@@ -175,7 +176,7 @@ describe("routes", () => {
     for (const subLabel of ["Papan Kanban", "Workflow Visual", "Otomasi & Memori", "Antrean Job"]) {
       expect(screen.getByRole("link", { name: subLabel })).toBeTruthy();
     }
-    expect(screen.getByText("admin_sop")).toBeTruthy();
+    expect(screen.getByText("Admin SOP")).toBeTruthy();
   });
 
   it("redirects the index route and /admin to their defaults", async () => {
@@ -298,5 +299,79 @@ describe("routes", () => {
     const router = createAppRouter();
     expect(router.state.location.pathname).toBe("/");
     expect(routes.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("f7_admin_shell_shows_friendly_role_breadcrumbs_and_pending_badges", async () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    try {
+    vi.spyOn(api, "getAdminPendingCounts").mockResolvedValue({
+      pending_assets_count: 14,
+      open_gaps_count: 3,
+    });
+    vi.spyOn(api, "listWorkflows").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listWorkflowRuns").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listAutomationRuns").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listAutomationApprovals").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listSkillProposals").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "getMemoryHealth").mockResolvedValue({
+      backend: "pg",
+      sidecar_configured: false,
+      sidecar_reachable: false,
+      active_edges: 0,
+      invalidated_edges: 0,
+      total_episodes: 0,
+    });
+    vi.spyOn(api, "listMemoryEpisodes").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "listKanbanCards").mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, "streamKanbanEvents").mockResolvedValue(undefined);
+
+    setSession(engineer, 0);
+    renderAt("/triage");
+    await screen.findByRole("heading", { name: "Mulai Triage SOP" });
+    expect(screen.getByText("User Kantor")).toBeTruthy();
+    expect(screen.queryByText("user_kantor")).toBeNull();
+    cleanup();
+
+    setSession(admin, 0);
+    const router = renderAt("/admin/documents");
+    await screen.findByRole("heading", { name: "Dokumen SOP" });
+    expect(screen.getByText("Admin SOP")).toBeTruthy();
+    expect(screen.queryByText("admin_sop")).toBeNull();
+    expect(screen.getByRole("link", { name: "Audit Log" })).toBeTruthy();
+
+    // Pending badges on BOTH Review Aset and SOP-Gap sub-tabs.
+    expect(await screen.findByLabelText("14 aset menunggu review")).toBeTruthy();
+    expect(await screen.findByLabelText("3 SOP-Gap terbuka")).toBeTruthy();
+
+    // All 9 Admin routes from router.tsx:69-81 carry Breadcrumb nav + purpose description.
+    const adminPaths: ReadonlyArray<readonly [string, string]> = [
+      ["/admin/documents", "Dokumen SOP"],
+      ["/admin/assets", "Review Aset"],
+      ["/admin/gaps", "Gap SOP"],
+      ["/admin/audit", "Audit Log"],
+      ["/admin/automation", "Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal"],
+      ["/admin/feedback", "Feedback User"],
+      ["/admin/jobs", "Antrean Job"],
+      ["/admin/board", "Papan Kanban"],
+      ["/admin/workflows", "Workflow Visual"],
+    ];
+
+    for (const [path, heading] of adminPaths) {
+      await act(async () => {
+        await router.navigate(path);
+      });
+      await screen.findByRole("heading", { name: heading }, { timeout: 5000 });
+      const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
+      expect(breadcrumb.textContent).toContain("Admin");
+      expect(breadcrumb.nextElementSibling?.tagName).toBe("H1");
+    }
+    } finally {
+      globalThis.ResizeObserver = originalResizeObserver;
+    }
   });
 });

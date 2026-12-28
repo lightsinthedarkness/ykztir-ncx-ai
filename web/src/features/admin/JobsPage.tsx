@@ -10,6 +10,7 @@ import type {
 } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
+import { AdminPageHeader } from "./AdminPageHeader";
 import styles from "./admin.module.css";
 
 const KIND_LABEL: Record<DurableJobKind, string> = {
@@ -155,7 +156,12 @@ export function JobsPage() {
 
   return (
     <div className={styles.page}>
-      <h1>Antrean Job</h1>
+      <AdminPageHeader
+        group="Automation"
+        groupTo="/admin/board"
+        title="Antrean Job"
+        description="Awasi eksekusi job latar belakang, status percobaan ulang, dan requeue tugas dead-letter."
+      />
       {failure === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerError}>
           {failureText(failure)}

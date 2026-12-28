@@ -1,6 +1,7 @@
-import { useSyncExternalStore, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { api } from "../lib/api/client";
+import type { AdminPendingCountsResponse, Role } from "../lib/api/types";
 import {
   getRefreshToken,
   getSession,
@@ -16,6 +17,11 @@ interface NavItem {
   readonly to: string;
   readonly label: string;
 }
+
+const ROLE_LABEL: Record<Role, string> = {
+  admin_sop: "Admin SOP",
+  user_kantor: "User Kantor",
+};
 
 const AUTOMATION_SUB_LINKS: readonly NavItem[] = [
   { to: "/admin/board", label: "Papan Kanban" },
@@ -61,9 +67,8 @@ function matchesAny(pathname: string, prefixes: readonly string[]): boolean {
 }
 
 /**
- * Role-aware shell (spec §3): one skip link, clean primary navigation (`Chat`, `Automation`,
- * `Basis SOP`, `Audit Log`) with contextual sub-tabs for Automation & Basis SOP, signed-in
- * identity, theme toggle, and logout that always revokes the in-memory session.
+ * Role-aware shell (spec §3 / F7.4 Item 7): friendly role badges, separate primary `Audit Log`
+ * link, contextual sub-tabs with live pending count badges on `Review Aset` & `SOP-Gap`.
  */
 export function AppShell() {
   const session = useSyncExternalStore(subscribe, getSession, getSession);
@@ -73,7 +78,33 @@ export function AppShell() {
     document.documentElement.dataset.theme === "dark" ? "dark" : "light",
   );
   const [loggingOut, setLoggingOut] = useState(false);
+  const [pendingCounts, setPendingCounts] = useState<AdminPendingCountsResponse | null>(null);
   const isAdmin = session.user?.role === "admin_sop";
+  const roleLabel =
+    session.user?.role === undefined ? "" : (ROLE_LABEL[session.user.role] ?? session.user.role);
+
+  useEffect(() => {
+    if (!isAdmin) {
+      setPendingCounts(null);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getAdminPendingCounts()
+      .then((counts) => {
+        if (!cancelled) {
+          setPendingCounts(counts);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPendingCounts(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, pathname]);
 
   const activeSubLinks: readonly NavItem[] | null = !isAdmin
     ? null
@@ -139,7 +170,9 @@ export function AppShell() {
         </nav>
         <div className={styles.user}>
           <span className={styles.username}>{session.user?.username}</span>
-          <span className={styles.badge}>{session.user?.role}</span>
+          <span className={styles.badge} data-role={session.user?.role}>
+            {roleLabel}
+          </span>
           <button
             type="button"
             className={styles.action}
@@ -161,11 +194,28 @@ export function AppShell() {
       {activeSubLinks === null ? null : (
         <nav aria-label={activeSubLabel} className={styles.subNav}>
           <div className={styles.subNavInner}>
-            {activeSubLinks.map((item) => (
-              <NavLink key={item.to} to={item.to} className={subNavClass}>
-                {item.label}
-              </NavLink>
-            ))}
+            {activeSubLinks.map((item) => {
+              const count =
+                item.to === "/admin/assets"
+                  ? (pendingCounts?.pending_assets_count ?? 0)
+                  : item.to === "/admin/gaps"
+                    ? (pendingCounts?.open_gaps_count ?? 0)
+                    : 0;
+              const countLabel =
+                item.to === "/admin/assets"
+                  ? String(count) + " aset menunggu review"
+                  : String(count) + " SOP-Gap terbuka";
+              return (
+                <NavLink key={item.to} to={item.to} className={subNavClass}>
+                  <span>{item.label}</span>
+                  {count > 0 ? (
+                    <span className={styles.subNavCount} aria-label={countLabel}>
+                      {String(count)}
+                    </span>
+                  ) : null}
+                </NavLink>
+              );
+            })}
           </div>
         </nav>
       )}

@@ -5,6 +5,7 @@ import { ApiError } from "../../lib/api/types";
 import type { GapListResponse, GapStatus, GapSummaryDto, SopSegment } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
+import { AdminPageHeader } from "./AdminPageHeader";
 import styles from "./admin.module.css";
 
 const STATUS_LABEL: Record<GapStatus, string> = {
@@ -134,7 +135,12 @@ export function GapsPage() {
 
   return (
     <div className={styles.page}>
-      <h1>Gap SOP</h1>
+      <AdminPageHeader
+        group="Basis SOP"
+        groupTo="/admin/documents"
+        title="Gap SOP"
+        description="Pantau pertanyaan user yang belum memiliki rujukan SOP resmi dan perbarui status tindak lanjutnya."
+      />
       {failure === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerError}>
           {failureText(failure)}

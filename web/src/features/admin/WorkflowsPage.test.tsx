@@ -186,7 +186,7 @@ describe("WorkflowsPage", () => {
     mockedApi.listWorkflowRuns.mockResolvedValue({ items: [], next_cursor: null });
 
     render(<WorkflowsPage />);
-    expect(await screen.findByText("Workflow Visual")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Workflow Visual" })).toBeTruthy();
 
     fireEvent.click(screen.getByText("Template: Laporan Periodik + Kanban"));
 
@@ -248,7 +248,7 @@ describe("WorkflowsPage", () => {
     mockedApi.listWorkflowRuns.mockResolvedValue({ items: [], next_cursor: null });
 
     render(<WorkflowsPage />);
-    expect(await screen.findByText("Workflow Visual")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Workflow Visual" })).toBeTruthy();
 
     fireEvent.click(screen.getByText("+ Buat Kartu Kanban"));
     fireEvent.change(screen.getByLabelText("Label Node"), { target: { value: "Kartu Baru" } });
@@ -296,7 +296,7 @@ describe("WorkflowsPage", () => {
     mockedApi.updateWorkflow.mockResolvedValue({ ...savedWf, version: 2 });
 
     render(<WorkflowsPage />);
-    expect(await screen.findByText("Workflow Visual")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Workflow Visual" })).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Simulasi Drag" }));
     fireEvent.click(screen.getByRole("button", { name: "Simulasi Connect" }));

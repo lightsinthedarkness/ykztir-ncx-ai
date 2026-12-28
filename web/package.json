@@ -13,7 +13,9 @@
     "check:bundle": "node scripts/check-chunk-size.mjs",
     "preview": "vite preview",
     "check:offline": "node scripts/check-offline-bundle.mjs",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "e2e:isolated": "node scripts/run-isolated-e2e.mjs",
+    "e2e:isolated:with-probe": "node scripts/run-isolated-e2e.mjs --with-probe"
   },
   "dependencies": {
     "@xyflow/react": "^13.0.3",

@@ -40,21 +40,39 @@ test.describe("Admin RBAC, Asset Review and Audit Hash-Chain E2E", () => {
     await expect(page).toHaveURL(/\/app\/admin\/assets$/);
     await expect(page.getByRole("heading", { name: "Review Aset" })).toBeVisible();
 
-    const approveButton = page.getByRole("button", { name: /^Setujui / }).first();
+    const targetAssetId = process.env.E2E_SEEDED_ASSET_ID?.trim() ?? "";
+    expect(
+      targetAssetId.length > 0,
+      "E2E_SEEDED_ASSET_ID must be set to target the seeded asset by ID",
+    ).toBe(true);
+    const seededDocId = process.env.E2E_SEEDED_DOC_ID?.trim();
+    if (seededDocId) {
+      await page.getByLabel("Doc ID").fill(seededDocId);
+      await page.getByRole("button", { name: "Terapkan filter" }).click();
+    }
+
+    const approveButton = page.getByRole("button", {
+      name: `Setujui ${targetAssetId}`,
+      exact: true,
+    });
     await expect(approveButton).toBeVisible();
 
-    // Capture exact wire payload AND assert 200 OK response + UI update.
+    const escapedEncodedId = encodeURIComponent(targetAssetId).replace(
+      /[.*+?^${}()|[\]\\]/g,
+      "\\$&",
+    );
+    const targetReviewPattern = new RegExp(`/api/v1/admin/assets/${escapedEncodedId}/review$`);
+
+    // Capture exact wire payload AND assert 200 OK response + UI update for the seeded asset ID.
     let capturedBody: Record<string, unknown> | null = null;
     page.on("request", (req) => {
-      if (req.method() === "POST" && /\/api\/v1\/admin\/assets\/[^/]+\/review$/.test(req.url())) {
+      if (req.method() === "POST" && targetReviewPattern.test(req.url())) {
         capturedBody = JSON.parse(req.postData() ?? "{}") as Record<string, unknown>;
       }
     });
 
     const reviewResponsePromise = page.waitForResponse(
-      (res) =>
-        res.request().method() === "POST" &&
-        /\/api\/v1\/admin\/assets\/[^/]+\/review$/.test(res.url()),
+      (res) => res.request().method() === "POST" && targetReviewPattern.test(res.url()),
     );
     await approveButton.click();
     const reviewResponse = await reviewResponsePromise;
@@ -66,6 +84,7 @@ test.describe("Admin RBAC, Asset Review and Audit Hash-Chain E2E", () => {
     expect(reviewBody.review_status).toBe("approved");
     expect(capturedBody).toEqual({ decision: "approved" });
     await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByRole("status")).toContainText(targetAssetId);
     await expect(page.getByRole("status")).toContainText(
       reviewBody.caption_indexed === false
         ? /disetujui\. Caption tidak diindeks pada tinjauan ini\./i
@@ -154,5 +173,140 @@ test("admin_assets_queue_desktop_mobile_390px_and_axe_a11y", async ({ page }) =>
     await box.uncheck();
     await expect(page.getByText("Menampilkan 1 dari 1 aset")).toBeVisible();
   }
+  guard.assertClean();
+});
+
+test("f7_admin_orientation_and_pending_badges_axe_1280_390", async ({ page }) => {
+  const guard = await attachSecurityGuard(page);
+  await loginViaUi(page, ADMIN_CREDS, "/app/login?next=/app/admin/assets", /\/app\/admin\/assets$/);
+
+  const adminRoutes: ReadonlyArray<{
+    nav: () => Promise<void>;
+    url: RegExp;
+    title: string;
+    description: RegExp;
+  }> = [
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Basis SOP" }).click();
+        await page.getByRole("link", { name: "Review Aset" }).click();
+      },
+      url: /\/app\/admin\/assets$/,
+      title: "Review Aset",
+      description: /Tinjau dan setujui atau tolak screenshot SOP/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Dokumen SOP" }).click();
+      },
+      url: /\/app\/admin\/documents$/,
+      title: "Dokumen SOP",
+      description: /Kelola daftar dokumen SOP aktif/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: /SOP-Gap/ }).click();
+      },
+      url: /\/app\/admin\/gaps$/,
+      title: "Gap SOP",
+      description: /Pantau pertanyaan user yang belum memiliki rujukan SOP resmi/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Feedback User" }).click();
+      },
+      url: /\/app\/admin\/feedback$/,
+      title: "Feedback User",
+      description: /Evaluasi penilaian dan catatan user terhadap jawaban AI/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Audit Log" }).click();
+      },
+      url: /\/app\/admin\/audit$/,
+      title: "Audit Log",
+      description: /Telusuri jejak audit berantai SHA-256/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Automation" }).click();
+      },
+      url: /\/app\/admin\/board$/,
+      title: "Papan Kanban",
+      description: /Workspace operasi dan otomasi bergaya Vibe-Kanban/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Workflow Visual" }).click();
+      },
+      url: /\/app\/admin\/workflows$/,
+      title: "Workflow Visual",
+      description: /Rancang alur otomasi SOP/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Otomasi & Memori" }).click();
+      },
+      url: /\/app\/admin\/automation$/,
+      title: "Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal",
+      description: /Jalankan audit otomasi non-DB/i,
+    },
+    {
+      nav: async () => {
+        await page.getByRole("link", { name: "Antrean Job" }).click();
+      },
+      url: /\/app\/admin\/jobs$/,
+      title: "Antrean Job",
+      description: /Awasi eksekusi job latar belakang/i,
+    },
+  ];
+
+  for (const viewport of [
+    { width: 1280, height: 720 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await expect(page.getByText("Admin SOP", { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Audit Log", exact: true })).toBeVisible();
+
+    for (const routeCheck of adminRoutes) {
+      await routeCheck.nav();
+      await expect(page).toHaveURL(routeCheck.url);
+      const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+      await expect(breadcrumb).toBeVisible();
+      await expect(breadcrumb).toContainText(routeCheck.title);
+      await expect(page.getByRole("heading", { level: 1, name: routeCheck.title })).toBeVisible();
+      await expect(page.getByText(routeCheck.description)).toBeVisible();
+
+      if (routeCheck.url.test("/app/admin/assets")) {
+        // Real seeded pending counts on BOTH sub-nav badges (no API mock).
+        await expect(page.getByLabel(/^[1-9]\d* aset menunggu review$/)).toBeVisible();
+        await expect(page.getByLabel(/^[1-9]\d* SOP-Gap terbuka$/)).toBeVisible();
+        // Priority filter shows priority chips from seeded active doc.
+        const sortSelect = page.getByLabel("Urutkan");
+        await sortSelect.selectOption("priority");
+        const priorityStrip = page.getByLabel("Prioritas dokumen SOP");
+        await expect(priorityStrip).toBeVisible();
+        const firstChip = priorityStrip.getByRole("button").first();
+        await expect(firstChip).toBeVisible();
+        await firstChip.click();
+        await expect(page.getByLabel("Doc ID")).not.toHaveValue("");
+        await sortSelect.selectOption("default");
+        await page.getByLabel("Doc ID").fill("");
+        await page.getByRole("button", { name: "Terapkan filter" }).click();
+      }
+
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+        viewport.width,
+      );
+      const result = await new AxeBuilder({ page })
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+        .analyze();
+      expect(result.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual(
+        [],
+      );
+    }
+  }
+
   guard.assertClean();
 });

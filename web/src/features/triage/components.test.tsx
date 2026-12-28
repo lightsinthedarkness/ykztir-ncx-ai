@@ -62,17 +62,23 @@ describe("SlotTracker", () => {
 
   it("copes with non-object slots and empty missing list", () => {
     render(<SlotTracker slots={"teks"} missing={[]} />);
-    expect(screen.getByText("Segment: —")).toBeTruthy();
-    expect(screen.getByText("Paste log: tidak")).toBeTruthy();
+    expect(screen.queryByText("Segment: —")).toBeNull();
+    expect(screen.queryByText("Paste log: tidak")).toBeNull();
     expect(screen.queryByLabelText("Slot kurang")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Rincian slot" }));
+    expect(screen.getByText("Segment: belum diisi")).toBeTruthy();
+    expect(screen.getByText("Lampiran log: belum ada")).toBeTruthy();
   });
 });
 
 describe("ChatComposer", () => {
-  it("counts UTF-8 bytes, not characters", () => {
+  it("counts UTF-8 bytes, not characters, and hides counter below 70%", () => {
     render(<ChatComposer disabled={false} streaming={false} onSend={vi.fn()} onStop={vi.fn()} />);
-    fireEvent.change(screen.getByLabelText("Pesan triage"), { target: { value: "é" } });
-    expect(screen.getByText("16382 byte tersisa dari 16384")).toBeTruthy();
+    const textarea = screen.getByLabelText("Pesan triage");
+    fireEvent.change(textarea, { target: { value: "é" } });
+    expect(document.getElementById("composer-counter")).toBeNull();
+    fireEvent.change(textarea, { target: { value: "é".repeat(5735) } });
+    expect(document.getElementById("composer-counter")?.textContent).toBe("11.2 KB · 70%");
   });
 
   it("sends on Enter but not on Shift+Enter", () => {
@@ -852,5 +858,167 @@ describe("GuidedEmptyState", () => {
     expect(
       screen.getByRole("button", { name: "Workflow WIBS tidak berpindah status" }),
     ).toBeTruthy();
+  });
+});
+
+describe("F7 UI/UX Ergonomics", () => {
+  it("f7_sidebar_renders_title_relative_time_and_searches_by_symptom", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-27T12:00:00Z"));
+    try {
+      const items: SessionSummaryDto[] = Array.from({ length: 6 }, (_, i) =>
+        summary({
+          session_id: `${String(i + 1).repeat(8)}-0000-0000-0000-000000000000`,
+          ...(i === 0 ? { title: "Error ORA-01407 pada Modify Order" } : {}),
+          ...(i === 1 ? { symptom_preview: "Quote EBIS stuck saat submit" } : {}),
+          updated_at: i === 0 ? "2026-12-27T11:55:00Z" : "2026-12-27T10:00:00Z",
+          segment: i === 0 ? "EBIS" : "WIBS",
+        }),
+      );
+      render(
+        <SessionSidebar
+          sessions={items}
+          nextCursor={null}
+          includeClosed={false}
+          selectedSessionId={undefined}
+          loading={false}
+          limitNotice={null}
+          onToggleIncludeClosed={vi.fn()}
+          onLoadMore={vi.fn()}
+          onSelect={vi.fn()}
+          onNewSession={vi.fn()}
+          onCloseSession={vi.fn()}
+        />,
+      );
+      expect(screen.getByText("Error ORA-01407 pada Modify Order")).toBeTruthy();
+      expect(screen.getByText("Quote EBIS stuck saat submit")).toBeTruthy();
+      expect(screen.getByText("Sesi 33333333")).toBeTruthy();
+      expect(screen.getByText(/5 mnt lalu/)).toBeTruthy();
+      expect(screen.getAllByText(/2 jam lalu/).length).toBeGreaterThanOrEqual(1);
+
+      const search = screen.getByRole("searchbox", { name: "Cari sesi" });
+      fireEvent.change(search, { target: { value: "stuck saat submit" } });
+      expect(screen.getByText("Quote EBIS stuck saat submit")).toBeTruthy();
+      expect(screen.queryByText("Error ORA-01407 pada Modify Order")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("f7_message_list_syncs_stepper_with_turn_status_timer_and_early_citations", () => {
+    vi.useFakeTimers();
+    try {
+      const hit = {
+        doc_id: "d-early",
+        source_filename: "SOP-EARLY.pdf",
+        segment: "EBIS" as const,
+        doc_version: 2,
+        section_heading: "Langkah 1",
+        content_sha256: "c".repeat(64),
+        asset_ids: [],
+      };
+      const { rerender } = render(
+        <MessageList
+          messages={[{ turn_index: 1, role: "user", content: "Cek", citations: null, created_at: "2026-12-27T00:00:00Z" }]}
+          notices={[]}
+          failure={null}
+          partial={false}
+          streaming
+          citations={{ status: "matched", hits: [hit] }}
+          turnStatus={{ phase: "verifying_grounding", label: "Memverifikasi terhadap SOP", turn_index: 1 }}
+        />,
+      );
+      const status = screen.getByRole("status");
+      expect(status.getAttribute("data-step")).toBe("3");
+      expect(status.textContent).toContain("Memverifikasi terhadap SOP");
+      expect(status.textContent).toContain("Memeriksa akurasi langkah terhadap SOP resmi");
+      expect(status.textContent).toContain("0 dtk");
+      // Early citations render neutral preview cards while streaming, NEVER Terverifikasi.
+      expect(screen.getAllByText("SOP-EARLY.pdf").length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText(/Referensi SOP · Memverifikasi/)).toBeTruthy();
+      expect(screen.queryByText("Terverifikasi")).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(screen.getByRole("status").textContent).toContain("4 dtk");
+
+      rerender(
+        <MessageList
+          messages={[
+            { turn_index: 1, role: "user", content: "Cek", citations: null, created_at: "2026-12-27T00:00:00Z" },
+            { turn_index: 1, role: "assistant", content: "Token...", citations: null, created_at: "2026-12-27T00:00:00Z", persisted: false },
+          ]}
+          notices={[]}
+          failure={null}
+          partial={false}
+          streaming
+          citations={{ status: "matched", hits: [hit] }}
+          turnStatus={null}
+        />,
+      );
+      expect(screen.getByRole("status").getAttribute("data-step")).toBe("4");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("f7_stage_bar_removes_vonis_and_slot_tracker_is_compact_collapsible", () => {
+    render(<StageProgressBar stage="VERDICT" fastPath={false} verdictKind="grounded" />);
+    expect(screen.queryByText(/vonis/i)).toBeNull();
+    expect(screen.getByText("Info Kendala")).toBeTruthy();
+    expect(screen.getByText("Cari SOP")).toBeTruthy();
+    expect(screen.getByText("Konfirmasi")).toBeTruthy();
+    expect(screen.getByText("Solusi Final")).toBeTruthy();
+    expect(screen.getByText(/Solusi final selesai/)).toBeTruthy();
+
+    cleanup();
+    render(
+      <SlotTracker
+        slots={{ segment: "EBIS", environment: "prod", has_log_paste: false }}
+        missing={["symptom", "component"]}
+      />,
+    );
+    expect(screen.getByText("Segment: EBIS")).toBeTruthy();
+    expect(screen.getByText("Environment: prod")).toBeTruthy();
+    expect(screen.getByText("Belum diisi: Gejala")).toBeTruthy();
+    expect(screen.getByText("Belum diisi: Komponen")).toBeTruthy();
+    expect(screen.queryByText(/Paste log: tidak/i)).toBeNull();
+    expect(screen.queryByText(/Komponen: —/i)).toBeNull();
+
+    const toggle = screen.getByRole("button", { name: /Rincian slot/i });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("f7_composer_hides_counter_below_70pct_and_integrates_paste_log_badge", () => {
+    // 11468 / 16384 = 69.995% -> hidden
+    const { rerender } = render(
+      <ChatComposer disabled={false} streaming={false} onSend={vi.fn()} onStop={vi.fn()} />,
+    );
+    const textarea = screen.getByLabelText("Pesan triage");
+    expect(document.getElementById("composer-counter")).toBeNull();
+
+    fireEvent.change(textarea, { target: { value: "a".repeat(11468) } });
+    expect(document.getElementById("composer-counter")).toBeNull();
+
+    // 11469 / 16384 = 70.001% -> visible with KB and percent
+    fireEvent.change(textarea, { target: { value: "a".repeat(11469) } });
+    const counter = document.getElementById("composer-counter");
+    expect(counter).not.toBeNull();
+    expect(counter?.textContent).toMatch(/11\.2 KB · 70%/);
+
+    rerender(
+      <PasteLogDrawer
+        open={false}
+        value={"line 1\nline 2\nline 3"}
+        disabled={false}
+        onToggle={vi.fn()}
+        onChange={vi.fn()}
+        onClear={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Log terlampir · 3 baris")).toBeTruthy();
   });
 });

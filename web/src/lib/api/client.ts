@@ -3,6 +3,7 @@ import { authFetch, parseErrorEnvelope } from "./auth-fetch";
 import { ApiError } from "./types";
 import type {
   AdminFeedbackResponse,
+  AdminPendingCountsResponse,
   ApprovalStatus,
   ArchiveDocumentResponse,
   AssetListParams,
@@ -273,6 +274,12 @@ export const api = {
     );
   },
 
+  getAdminPendingCounts(): Promise<AdminPendingCountsResponse> {
+    return requestJson<AdminPendingCountsResponse>("/api/v1/admin/pending-counts", {
+      headers: { Accept: "application/json" },
+    });
+  },
+
   listAssets(params: AssetListParams = {}): Promise<AssetListResponse> {
     return requestJson<AssetListResponse>(
       withQuery("/api/v1/admin/assets", {
@@ -280,6 +287,9 @@ export const api = {
         include_archived: params.includeArchived?.toString(),
         include_inactive_versions: params.includeInactiveVersions?.toString(),
         doc_id: params.docId,
+        segment: params.segment,
+        sort: params.sort,
+        include_doc_summary: params.includeDocSummary === true ? true : undefined,
         limit: params.limit,
         cursor: params.cursor,
       }),

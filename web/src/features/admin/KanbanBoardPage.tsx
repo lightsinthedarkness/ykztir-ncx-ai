@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DragEvent, FormEvent } from "react";
+import { AdminPageHeader } from "./AdminPageHeader";
 import { api } from "../../lib/api/client";
 import {
   KANBAN_CARD_KINDS,
@@ -553,9 +554,12 @@ export function KanbanBoardPage() {
   return (
     <section className={adminStyles.page}>
       <div className={styles.headerRow}>
-        <div>
-          <div className={styles.titleHeadingRow}>
-            <h1>Papan Kanban</h1>
+        <AdminPageHeader
+          group="Automation"
+          groupTo="/admin/board"
+          title="Papan Kanban"
+          description="Workspace operasi dan otomasi bergaya Vibe-Kanban (advisory-only) untuk melacak tindak lanjut."
+          titleBadge={
             <span
               className={liveBadgeClass(liveState)}
               role="status"
@@ -564,11 +568,8 @@ export function KanbanBoardPage() {
               <span className={styles.liveDot} aria-hidden="true" />
               {LIVE_LABEL[liveState]}
             </span>
-          </div>
-          <p className={styles.subtitle}>
-            Workspace operasi &amp; otomasi bergaya Vibe-Kanban (advisory-only).
-          </p>
-        </div>
+          }
+        />
         <div className={styles.viewToggle}>
           <button
             type="button"

@@ -13,6 +13,7 @@ import type {
 } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
+import { AdminPageHeader } from "./AdminPageHeader";
 import styles from "./admin.module.css";
 
 function mergeDocuments(
@@ -212,7 +213,12 @@ export function DocumentsPage() {
 
   return (
     <div className={styles.page}>
-      <h1>Dokumen SOP</h1>
+      <AdminPageHeader
+        group="Basis SOP"
+        groupTo="/admin/documents"
+        title="Dokumen SOP"
+        description="Kelola daftar dokumen SOP aktif, cek konsistensi indeks vektor, dan arsipkan versi lama."
+      />
       {failure === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerError}>
           {failureText(failure)}

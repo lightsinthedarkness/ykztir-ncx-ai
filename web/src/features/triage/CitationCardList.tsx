@@ -1,7 +1,13 @@
 import { useMemo, useRef, useState } from "react";
 import { AuthenticatedImage } from "../../components/AuthenticatedImage";
 import { ScreenshotLightbox } from "../../components/ScreenshotLightbox";
-import type { CitationGap, CitationHit, CitationStatus, SopSegment } from "../../lib/api/types";
+import type {
+  CitationGap,
+  CitationHit,
+  CitationStatus,
+  GroundingStatus,
+  SopSegment,
+} from "../../lib/api/types";
 import { GapBanner } from "./GapBanner";
 import styles from "./citation.module.css";
 
@@ -9,7 +15,10 @@ export interface CitationPayload {
   status: CitationStatus;
   hits: CitationHit[];
   gap?: CitationGap | null;
+  grounding_status?: GroundingStatus;
 }
+
+type VerificationState = "pending_preview" | "verified" | "neutral" | "unverified";
 
 interface GroupedAsset {
   assetId: string;
@@ -108,16 +117,52 @@ function groupCitations(hits: CitationHit[]): GroupedCitation[] {
   return Array.from(byDocVersion.values(), (entry) => entry.group);
 }
 
+function resolveVerificationState(
+  citations: CitationPayload,
+  streamingPreview: boolean,
+  partial: boolean,
+  unverifiedNotice: boolean,
+): VerificationState {
+  if (streamingPreview) {
+    return "pending_preview";
+  }
+  if (unverifiedNotice || citations.grounding_status === "unverified") {
+    return "unverified";
+  }
+  if (partial) {
+    return "neutral";
+  }
+  if (citations.grounding_status === "verified") {
+    return "verified";
+  }
+  return "neutral";
+}
+
+const VERIFICATION_LABEL: Record<VerificationState, string> = {
+  pending_preview: "Referensi SOP · Memverifikasi...",
+  verified: "Terverifikasi",
+  neutral: "Referensi SOP",
+  unverified: "Perlu tinjauan manual",
+};
+
 interface CitationCardListProps {
   citations: CitationPayload;
+  streamingPreview?: boolean;
+  partial?: boolean;
+  unverifiedNotice?: boolean;
 }
 
 /**
- * Approved SOP citations, grouped by (doc_id, doc_version) inside a compact native
- * collapsible panel. Only asset_ids carried by a hit are requested, and each image
- * goes through AuthenticatedImage (bearer header, blob URL), never a token in the URL.
+ * Approved SOP citations with compact always-visible status pills driven exclusively by the
+ * single server-owned `grounding_status` rule (SPEC-F7 D8 #5 / B05 / C04). Technical hashes
+ * (`doc_id`, `content_sha256`) live inside a nested collapsible `Detail Teknis / Audit` section.
  */
-export function CitationCardList({ citations }: CitationCardListProps) {
+export function CitationCardList({
+  citations,
+  streamingPreview = false,
+  partial = false,
+  unverifiedNotice = false,
+}: CitationCardListProps) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const [active, setActive] = useState<{ src: string; caption: string } | null>(null);
   const groups = useMemo(() => groupCitations(citations.hits), [citations.hits]);
@@ -129,6 +174,19 @@ export function CitationCardList({ citations }: CitationCardListProps) {
     return null;
   }
 
+  const verificationState = resolveVerificationState(
+    citations,
+    streamingPreview,
+    partial,
+    unverifiedNotice,
+  );
+  const pillClass =
+    verificationState === "verified"
+      ? styles.statusPill + " " + styles.statusVerified
+      : verificationState === "unverified"
+        ? styles.statusPill + " " + styles.statusUnverified
+        : styles.statusPill + " " + styles.statusNeutral;
+
   const close = () => {
     setActive(null);
     triggerRef.current?.focus();
@@ -139,6 +197,16 @@ export function CitationCardList({ citations }: CitationCardListProps) {
 
   return (
     <>
+      <div className={styles.pillRow} aria-label="Ringkasan verifikasi SOP">
+        <span className={pillClass}>{VERIFICATION_LABEL[verificationState]}</span>
+        {groups.map((group) => (
+          <span key={group.key} className={styles.docPill}>
+            <span className={styles.docPillName}>{group.source_filename}</span>
+            <span className={styles.badge}>{group.segment}</span>
+            <span className={styles.badge}>{"v" + String(group.doc_version)}</span>
+          </span>
+        ))}
+      </div>
       <details className={styles.panel}>
         <summary className={styles.summary}>
           {"Sumber SOP (" +
@@ -159,17 +227,24 @@ export function CitationCardList({ citations }: CitationCardListProps) {
                   <span className={styles.badge}>{group.segment}</span>
                   <span className={styles.badge}>{"v" + String(group.doc_version)}</span>
                 </div>
-                <p className={styles.meta}>
-                  {combinedHeadings.length === 0 ? null : <span>{combinedHeadings}</span>}
-                  <span>
-                    {"doc: "}
-                    <span className={styles.hash}>{shortHash(group.doc_id)}</span>
-                  </span>
-                  <span title={group.content_sha256}>
-                    {"sha: "}
-                    <span className={styles.hash}>{shortHash(group.content_sha256)}</span>
-                  </span>
-                </p>
+                {combinedHeadings.length === 0 ? null : (
+                  <p className={styles.meta}>
+                    <span>{combinedHeadings}</span>
+                  </p>
+                )}
+                <details className={styles.techDetails}>
+                  <summary className={styles.techSummary}>Detail Teknis / Audit</summary>
+                  <p className={styles.meta}>
+                    <span>
+                      {"doc: "}
+                      <span className={styles.hash}>{shortHash(group.doc_id)}</span>
+                    </span>
+                    <span title={group.content_sha256}>
+                      {"sha: "}
+                      <span className={styles.hash}>{shortHash(group.content_sha256)}</span>
+                    </span>
+                  </p>
+                </details>
                 {group.assets.length === 0 ? null : (
                   <ul className={styles.thumbs}>
                     {group.assets.map((asset, assetIndex) => {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AdminPageHeader } from "./AdminPageHeader";
 import { api } from "../../lib/api/client";
 import { ApiError } from "../../lib/api/types";
 import { WORKFLOW_EDGE_BRANCHES, WORKFLOW_NODE_KINDS } from "../../lib/api/wire";
@@ -435,8 +436,13 @@ export function WorkflowsPage() {
 
   return (
     <section className={adminStyles.page}>
+      <AdminPageHeader
+        group="Automation"
+        groupTo="/admin/board"
+        title="Workflow Visual"
+        description="Rancang alur otomasi SOP, hubungkan node persetujuan, dan jalankan simulasi atau eksekusi aman."
+      />
       <div className={adminStyles.filters}>
-        <h1>Workflow Visual</h1>
         <button
           type="button"
           className={adminStyles.button}

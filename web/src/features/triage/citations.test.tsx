@@ -82,16 +82,18 @@ describe("CitationCardList", () => {
     const list = screen.getByRole("list", { name: "Sitasi SOP" });
     expect(list.querySelectorAll(":scope > li")).toHaveLength(2);
 
-    expect(screen.getByText("SOP HTTPS.docx")).toBeTruthy();
-    expect(screen.getByText("EBIS")).toBeTruthy();
-    expect(screen.getByText("v2")).toBeTruthy();
+    expect(screen.getAllByText("SOP HTTPS.docx").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("EBIS").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("v2").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Slide 12, 13, 14, 34")).toBeTruthy();
+    const techSummary = screen.getAllByText("Detail Teknis / Audit")[0]!;
+    fireEvent.click(techSummary);
     expect(screen.getByTitle("a".repeat(64))).toBeTruthy();
     expect(screen.getAllByRole("button", { name: /Buka screenshot/ })).toHaveLength(3);
 
-    expect(screen.getByText("SOP Billing.pdf")).toBeTruthy();
-    expect(screen.getByText("WIBS")).toBeTruthy();
-    expect(screen.getByText("v1")).toBeTruthy();
+    expect(screen.getAllByText("SOP Billing.pdf").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("WIBS").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("v1").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Konfigurasi")).toBeTruthy();
   });
 
@@ -108,8 +110,8 @@ describe("CitationCardList", () => {
       />,
     );
     fireEvent.click(screen.getByText("Sumber SOP (2 dokumen · 2 referensi)"));
-    expect(screen.getByText("v1")).toBeTruthy();
-    expect(screen.getByText("v2")).toBeTruthy();
+    expect(screen.getAllByText("v1").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("v2").length).toBeGreaterThanOrEqual(1);
   });
 
   it("loads only the hit asset ids and opens the lightbox with focus restore", async () => {
@@ -182,7 +184,7 @@ describe("HandoverModal", () => {
     render(<HandoverModal sessionId="s-1" onClose={onClose} />);
 
     expect(await screen.findByRole("heading", { name: "Ringkasan" })).toBeTruthy();
-    expect(screen.getByText("SOP HTTPS.docx")).toBeTruthy();
+    expect(screen.getAllByText("SOP HTTPS.docx").length).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getByRole("button", { name: "Salin Markdown" }));
 
     await screen.findByText("Tersalin");
@@ -252,5 +254,72 @@ describe("HandoverModal", () => {
     render(<HandoverModal sessionId="s-1" onClose={vi.fn()} />);
     await screen.findByRole("heading", { name: "X" });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Tutup" }));
+  });
+});
+
+describe("F7 Citation verification pills and collapsible technical hashes", () => {
+  it("f7_citations_show_compact_pills_and_collapse_technical_hashes", () => {
+    const sample = hit({ doc_id: "doc-secret-hash-id", content_sha256: "f".repeat(64) });
+
+    // 1. Streaming preview: NEVER shows Terverifikasi.
+    const { rerender, container } = render(
+      <CitationCardList citations={{ status: "matched", hits: [sample], grounding_status: "verified" }} streamingPreview />,
+    );
+    expect(screen.queryByText("Terverifikasi")).toBeNull();
+    expect(screen.getByText(/Referensi SOP · Memverifikasi/)).toBeTruthy();
+
+    // 2. Affirmative verified on final reply: shows Terverifikasi pill directly & collapses hashes.
+    rerender(
+      <CitationCardList citations={{ status: "matched", hits: [sample], grounding_status: "verified" }} />,
+    );
+    expect(screen.getByText("Terverifikasi")).toBeTruthy();
+    expect(screen.getAllByText("SOP HTTPS.docx").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("v2").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("EBIS").length).toBeGreaterThanOrEqual(1);
+
+    const outerDetails = container.querySelector("details");
+    expect(outerDetails).not.toBeNull();
+    fireEvent.click(screen.getByText("Sumber SOP (1 dokumen · 1 referensi)"));
+    const techSummary = screen.getByText("Detail Teknis / Audit");
+    const techDetails = techSummary.closest("details");
+    expect(techDetails).not.toBeNull();
+    expect(techDetails?.open).toBe(false);
+    fireEvent.click(techSummary);
+    expect(techDetails?.open).toBe(true);
+    expect(screen.getByTitle("f".repeat(64))).toBeTruthy();
+
+    // 3. Clean skipped verifier (not_evaluated): neutral Referensi SOP, NEVER Terverifikasi.
+    rerender(
+      <CitationCardList citations={{ status: "matched", hits: [sample], grounding_status: "not_evaluated" }} />,
+    );
+    expect(screen.queryByText("Terverifikasi")).toBeNull();
+    expect(screen.getByText("Referensi SOP")).toBeTruthy();
+
+    // 4. Skipped-plus-rejection / fallback / unverified (identical on SSE done & reload).
+    rerender(
+      <CitationCardList citations={{ status: "matched", hits: [sample], grounding_status: "unverified" }} />,
+    );
+    expect(screen.queryByText("Terverifikasi")).toBeNull();
+    expect(screen.queryByText("Referensi SOP")).toBeNull();
+    expect(screen.getByText("Perlu tinjauan manual")).toBeTruthy();
+
+    // 5. Late GROUNDING_UNVERIFIED notice after citations overrides even verified status.
+    rerender(
+      <CitationCardList citations={{ status: "matched", hits: [sample], grounding_status: "verified" }} unverifiedNotice />,
+    );
+    expect(screen.queryByText("Terverifikasi")).toBeNull();
+    expect(screen.getByText("Perlu tinjauan manual")).toBeTruthy();
+
+    // 6. Aborted / partial turn: NEVER Terverifikasi, neutral state.
+    rerender(
+      <CitationCardList citations={{ status: "matched", hits: [sample], grounding_status: "verified" }} partial />,
+    );
+    expect(screen.queryByText("Terverifikasi")).toBeNull();
+    expect(screen.getByText("Referensi SOP")).toBeTruthy();
+
+    // 7. Legacy reload absent grounding_status: neutral Referensi SOP.
+    rerender(<CitationCardList citations={{ status: "matched", hits: [sample] }} />);
+    expect(screen.queryByText("Terverifikasi")).toBeNull();
+    expect(screen.getByText("Referensi SOP")).toBeTruthy();
   });
 });

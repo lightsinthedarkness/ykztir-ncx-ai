@@ -150,6 +150,7 @@
 .subNavLink {
   display: inline-flex;
   align-items: center;
+  gap: var(--space-1);
   min-height: 30px;
   padding: var(--space-1) var(--space-3);
   font-size: var(--text-sm);
@@ -158,6 +159,21 @@
   border-radius: 999px;
   white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
+}
+
+.subNavCount {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--warn-fg);
+  background: var(--warn-bg);
+  border-radius: 999px;
 }
 
 .subNavLink:hover {

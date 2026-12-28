@@ -205,7 +205,7 @@ describe("TriageWorkspacePage", () => {
     expect(screen.getByText("Bersitasi SOP")).toBeTruthy();
     expect(screen.getByText("Environment: prod")).toBeTruthy();
     expect(screen.getByText("Belum diisi: Komponen")).toBeTruthy();
-    expect(screen.getByText("SOP EBIS.docx")).toBeTruthy();
+    expect(screen.getAllByText("SOP EBIS.docx").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Konfigurasi")).toBeTruthy();
     expect(streamMock).toHaveBeenCalledWith(
       SESSION_ID,
@@ -638,7 +638,7 @@ describe("TriageWorkspacePage", () => {
     renderAt("/triage/" + SESSION_ID);
     await screen.findByLabelText("Pesan triage");
     await sendMessage("OHS error");
-    expect(await screen.findByText(/sop_ohs\.docx/)).toBeTruthy();
+    expect((await screen.findAllByText(/sop_ohs\.docx/)).length).toBeGreaterThanOrEqual(1);
 
     // Send a second turn that emits a token and is aborted mid-stream by the user:
     // Turn 0 citation must remain visible, and mid-stream abort must surface the partial banner.
@@ -654,7 +654,7 @@ describe("TriageWorkspacePage", () => {
     );
     await sendMessage("Ya sesuai");
     expect(await screen.findByText("Sebagian jawaban...")).toBeTruthy();
-    expect(screen.getByText(/sop_ohs\.docx/)).toBeTruthy();
+    expect(screen.getAllByText(/sop_ohs\.docx/).length).toBeGreaterThanOrEqual(1);
 
     fireEvent.click(await screen.findByRole("button", { name: "Hentikan" }));
     await waitFor(() => {
@@ -900,5 +900,46 @@ describe("TriageWorkspacePage", () => {
 
     fireEvent.keyDown(pasteArea, { key: "Escape" });
     expect(screen.queryByLabelText("Paste log")).toBeNull();
+  });
+
+  it("f7_confirm_quick_actions_and_handover_tooltip_highlight", async () => {
+    vi.mocked(api.getSession).mockResolvedValue(detail({ stage: "CONFIRM", verdict_kind: "grounded" }));
+    streamMock.mockResolvedValue({ sawDone: true });
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+
+    const handoverBtn = screen.getByRole("button", { name: "Buat Handover Note" }) as HTMLButtonElement;
+    expect(handoverBtn.disabled).toBe(true);
+    expect(handoverBtn.getAttribute("title")).toMatch(/Solusi Final/i);
+    const describedBy = handoverBtn.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+
+    const quickConfirm = screen.getByRole("button", { name: "Ya, sesuai — Buat Solusi Final" });
+    const quickCorrect = screen.getByRole("button", { name: "Koreksi Gejala / Tambah Detail" });
+    expect(quickConfirm).toBeTruthy();
+    expect(quickCorrect).toBeTruthy();
+
+    fireEvent.click(quickCorrect);
+    expect(document.activeElement).toBe(screen.getByLabelText("Pesan triage"));
+    expect(streamMock).not.toHaveBeenCalled();
+
+    fireEvent.click(quickConfirm);
+    await waitFor(() => {
+      expect(streamMock).toHaveBeenCalledWith(
+        SESSION_ID,
+        { content: "Ya, sesuai — Buat Solusi Final" },
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+    cleanup();
+
+    vi.mocked(api.getSession).mockResolvedValue(detail({ stage: "VERDICT", verdict_kind: "grounded" }));
+    renderAt("/triage/" + SESSION_ID);
+    await screen.findByText("Halo");
+    expect(screen.queryByRole("button", { name: "Ya, sesuai — Buat Solusi Final" })).toBeNull();
+    const activeHandover = screen.getByRole("button", { name: "Buat Handover Note" }) as HTMLButtonElement;
+    expect(activeHandover.disabled).toBe(false);
+    expect(activeHandover.getAttribute("data-highlight")).toBe("true");
   });
 });

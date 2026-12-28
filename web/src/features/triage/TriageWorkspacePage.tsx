@@ -8,7 +8,7 @@ import { ChatComposer } from "./ChatComposer";
 import { GuidedEmptyState } from "./GuidedEmptyState";
 import { HandoverModal } from "./HandoverModal";
 import { MessageList } from "./MessageList";
-import { PasteLogDrawer } from "./PasteLogDrawer";
+import { PasteLogPanel, PasteLogTrigger } from "./PasteLogDrawer";
 import { SessionSidebar } from "./SessionSidebar";
 import { SlotTracker } from "./SlotTracker";
 import { StageProgressBar } from "./StageProgressBar";
@@ -115,8 +115,13 @@ export function TriageWorkspacePage() {
   const sessionsGeneration = useRef(0);
   const mountedRef = useRef(true);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const pasteToggleRef = useRef<HTMLButtonElement | null>(null);
   const welcomePromptRef = useRef<HTMLTextAreaElement | null>(null);
   const logOverLimit = byteLength(logPaste) > LOG_PASTE_MAX_BYTES;
+  const handoverDisabled = triage.stage !== "VERDICT" || triage.streaming;
+  const handoverHighlight = triage.stage === "VERDICT" && !triage.streaming;
+  const showConfirmQuickActions =
+    triage.stage === "CONFIRM" && !triage.streaming && triage.closedAt === null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -410,12 +415,28 @@ export function TriageWorkspacePage() {
                 />
                 <button
                   type="button"
-                  className={styles.ghostButton}
-                  disabled={triage.stage !== "VERDICT" || triage.streaming}
+                  className={
+                    handoverHighlight
+                      ? styles.primaryButton + " " + styles.handoverHighlight
+                      : styles.ghostButton
+                  }
+                  disabled={handoverDisabled}
+                  title={
+                    handoverDisabled
+                      ? "Tersedia setelah tahap Solusi Final selesai"
+                      : "Buat Handover Note dari solusi final"
+                  }
+                  aria-describedby={handoverDisabled ? "handover-disabled-hint" : undefined}
+                  data-highlight={handoverHighlight ? "true" : undefined}
                   onClick={() => setHandoverSessionId(sessionId)}
                 >
                   Buat Handover Note
                 </button>
+                {handoverDisabled ? (
+                  <span id="handover-disabled-hint" className="sr-only">
+                    Tersedia setelah tahap Solusi Final selesai
+                  </span>
+                ) : null}
               </div>
               <SlotTracker slots={triage.slots} missing={triage.missing} />
             </header>
@@ -443,6 +464,8 @@ export function TriageWorkspacePage() {
                 }
                 citations={triage.citations}
                 turnStatus={triage.turnStatus}
+                unverifiedTurns={triage.unverifiedTurns}
+                groundingStatus={triage.groundingStatus}
                 suggestions={triage.suggestions}
                 closed={triage.closedAt !== null}
                 blocked={logOverLimit}
@@ -454,11 +477,34 @@ export function TriageWorkspacePage() {
               />
             </div>
             <div className={styles.composerDock}>
-              <PasteLogDrawer
+              {showConfirmQuickActions ? (
+                <div
+                  className={styles.confirmQuickBar}
+                  role="group"
+                  aria-label="Aksi cepat konfirmasi SOP"
+                >
+                  <button
+                    type="button"
+                    className={styles.primaryButton}
+                    disabled={logOverLimit}
+                    onClick={() => send("Ya, sesuai — Buat Solusi Final")}
+                  >
+                    Ya, sesuai — Buat Solusi Final
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.ghostButton}
+                    onClick={() => composerRef.current?.focus()}
+                  >
+                    Koreksi Gejala / Tambah Detail
+                  </button>
+                </div>
+              ) : null}
+              <PasteLogPanel
                 open={pasteOpen}
                 value={logPaste}
                 disabled={triage.closedAt !== null || triage.streaming}
-                onToggle={() => setPasteOpen((previous) => !previous)}
+                toggleRef={pasteToggleRef}
                 onClose={() => setPasteOpen(false)}
                 onChange={setLogPaste}
                 onClear={() => setLogPaste("")}
@@ -468,6 +514,14 @@ export function TriageWorkspacePage() {
                 streaming={triage.streaming}
                 blocked={logOverLimit}
                 textareaRef={composerRef}
+                leadingToolbar={
+                  <PasteLogTrigger
+                    open={pasteOpen}
+                    value={logPaste}
+                    triggerRef={pasteToggleRef}
+                    onToggle={() => setPasteOpen((previous) => !previous)}
+                  />
+                }
                 onSend={send}
                 onStop={triage.stop}
               />

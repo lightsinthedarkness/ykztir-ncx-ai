@@ -9,9 +9,11 @@ export const SOURCE_TYPES = ["sop", "domain_pack"] as const;
 export const TRIAGE_STAGES = ["INTERVIEW", "ANALYZE", "CONFIRM", "VERDICT"] as const;
 export const VERDICT_KINDS = ["grounded", "no_sop_match"] as const;
 export const CITATION_STATUSES = ["matched", "no_sop_match", "none"] as const;
+export const GROUNDING_STATUSES = ["verified", "unverified", "not_evaluated"] as const;
 export const GAP_STATUSES = ["open", "triaged", "resolved", "dismissed"] as const;
 export const ASSET_REVIEW_DECISIONS = ["approved", "rejected"] as const;
 export const ASSET_REVIEW_STATUSES = ["pending_review", "approved", "rejected"] as const;
+export const ASSET_SORTS = ["default", "priority"] as const;
 export const AUTOMATION_WORKFLOWS = [
   "sop_freshness_audit",
   "knowledge_consistency_sync",
@@ -156,9 +158,11 @@ export type SourceType = (typeof SOURCE_TYPES)[number];
 export type TriageStage = (typeof TRIAGE_STAGES)[number];
 export type VerdictKind = (typeof VERDICT_KINDS)[number];
 export type CitationStatus = (typeof CITATION_STATUSES)[number];
+export type GroundingStatus = (typeof GROUNDING_STATUSES)[number];
 export type GapStatus = (typeof GAP_STATUSES)[number];
 export type AssetReviewDecision = (typeof ASSET_REVIEW_DECISIONS)[number];
 export type AssetReviewStatus = (typeof ASSET_REVIEW_STATUSES)[number];
+export type AssetSort = (typeof ASSET_SORTS)[number];
 export type AutomationWorkflowKind = (typeof AUTOMATION_WORKFLOWS)[number];
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
 export type SkillProposalStatus = (typeof SKILL_PROPOSAL_STATUSES)[number];

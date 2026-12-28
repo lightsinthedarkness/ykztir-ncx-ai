@@ -31,17 +31,17 @@ const STAGE_ACTIVE_CLASS: Record<TriageStage, string> = {
 };
 
 const STAGE_LABEL: Record<TriageStage, string> = {
-  INTERVIEW: "Interview",
-  ANALYZE: "Analisa",
+  INTERVIEW: "Info Kendala",
+  ANALYZE: "Cari SOP",
   CONFIRM: "Konfirmasi",
-  VERDICT: "Vonis",
+  VERDICT: "Solusi Final",
 };
 
 const STAGE_HINT: Record<TriageStage, string> = {
   INTERVIEW: "Kumpulkan segmen, environment, dan gejala utama.",
   ANALYZE: "Mencocokkan gejala dengan dokumen SOP terverifikasi.",
-  CONFIRM: "Konfirmasi kecocokan langkah SOP sebelum vonis final.",
-  VERDICT: "Vonis final selesai — Handover Note siap dibuat.",
+  CONFIRM: "Konfirmasi kecocokan langkah SOP sebelum solusi final.",
+  VERDICT: "Solusi final selesai — Handover Note siap dibuat.",
 };
 
 const VERDICT_LABEL: Record<VerdictKind, string> = {
@@ -55,7 +55,7 @@ interface StageProgressBarProps {
   verdictKind: VerdictKind | null;
 }
 
-/** Four-stage indicator driven only by server state (spec §3.3.3). */
+/** Four-stage indicator driven only by server state (spec §3.3.3 / F7.4 Item 3). */
 export function StageProgressBar({ stage, fastPath, verdictKind }: StageProgressBarProps) {
   const currentIndex = TRIAGE_STAGES.indexOf(stage);
   return (

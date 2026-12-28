@@ -21,7 +21,40 @@ function shortId(value: string): string {
   return value.slice(0, 8);
 }
 
-/** Compact, collapsible session history with segmented filter, conditional search, and calm card states. */
+function sessionLabel(session: SessionSummaryDto): string {
+  const title = session.title?.trim() ?? "";
+  if (title.length > 0) {
+    return title;
+  }
+  const symptom = session.symptom_preview?.trim() ?? "";
+  if (symptom.length > 0) {
+    return symptom;
+  }
+  return "Sesi " + shortId(session.session_id);
+}
+
+function formatRelativeTime(iso: string): string {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) {
+    return "";
+  }
+  const diffSecs = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSecs < 60) {
+    return "Baru saja";
+  }
+  const diffMins = Math.floor(diffSecs / 60);
+  if (diffMins < 60) {
+    return String(diffMins) + " mnt lalu";
+  }
+  const diffHours = Math.floor(diffMins / 60);
+  if (diffHours < 24) {
+    return String(diffHours) + " jam lalu";
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  return String(diffDays) + " hari lalu";
+}
+
+/** Compact, collapsible session history with human titles, relative timestamps, and symptom search. */
 export function SessionSidebar({
   sessions,
   nextCursor,
@@ -46,7 +79,15 @@ export function SessionSidebar({
     trimmedQuery.length === 0
       ? sessions
       : sessions.filter((s) => {
-          const hay = [s.session_id, s.segment ?? "", s.stage].join(" ").toLowerCase();
+          const hay = [
+            s.title ?? "",
+            s.symptom_preview ?? "",
+            s.session_id,
+            s.segment ?? "",
+            s.stage,
+          ]
+            .join(" ")
+            .toLowerCase();
           return hay.includes(trimmedQuery);
         });
 
@@ -99,7 +140,7 @@ export function SessionSidebar({
         <input
           type="search"
           className={styles.sessionSearchInput}
-          placeholder="Cari sesi atau segmen…"
+          placeholder="Cari judul, gejala, atau segmen…"
           aria-label="Cari sesi"
           spellCheck={false}
           value={query}
@@ -203,6 +244,8 @@ export function SessionSidebar({
           {visibleSessions.map((session) => {
             const closed = session.closed_at !== null;
             const selected = session.session_id === selectedSessionId;
+            const label = sessionLabel(session);
+            const relTime = formatRelativeTime(session.updated_at);
             const itemClass = [
               styles.sessionItem,
               selected ? styles.sessionSelected : "",
@@ -211,8 +254,8 @@ export function SessionSidebar({
               .filter(Boolean)
               .join(" ");
             const metaParts = [
+              relTime,
               session.segment,
-              session.stage,
               String(session.turn_count) + " turn",
               closed ? "Ditutup" : null,
             ].filter((part): part is string => part !== null && part.length > 0);
@@ -222,10 +265,11 @@ export function SessionSidebar({
                   <button
                     type="button"
                     className={styles.sessionLink}
+                    title={label}
                     aria-current={selected ? "true" : undefined}
                     onClick={() => onSelect(session.session_id)}
                   >
-                    Sesi {shortId(session.session_id)}
+                    {label}
                   </button>
                   <span className={styles.sessionMeta}>{metaParts.join(" · ")}</span>
                 </div>

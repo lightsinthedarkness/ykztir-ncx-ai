@@ -4,6 +4,7 @@ import { ApiError } from "../../lib/api/types";
 import type {
   CitationsEvent,
   FeedbackDto,
+  GroundingStatus,
   JsonValue,
   MessageDto,
   SessionDetailResponse,
@@ -36,6 +37,10 @@ interface TriageState {
   activeTurnIndex: number | null;
   draftTurn: number | null;
   feedbackByTurn: Record<number, FeedbackDto>;
+  /** Turns where a late GROUNDING_UNVERIFIED notice arrived during streaming. */
+  unverifiedTurns: Record<number, boolean>;
+  /** Server-owned grounding_status of the active/last live turn. */
+  groundingStatus: GroundingStatus | null;
   /** Live `event: status` phase label; cleared on the first token or when the turn ends. */
   turnStatus: StatusEvent | null;
 }
@@ -55,7 +60,13 @@ type Action =
   | { type: "suggestions"; items: string[] }
   | { type: "notice"; notice: Notice }
   | { type: "error"; failure: StreamFailure }
-  | { type: "done"; stage: TriageStage; verdictKind: VerdictKind | null; partial: boolean }
+  | {
+      type: "done";
+      stage: TriageStage;
+      verdictKind: VerdictKind | null;
+      partial: boolean;
+      groundingStatus: GroundingStatus | undefined;
+    }
   | { type: "partial" }
   | { type: "closed" }
   | { type: "finish" };
@@ -79,6 +90,8 @@ const initialState = (): TriageState => ({
   activeTurnIndex: null,
   draftTurn: null,
   feedbackByTurn: {},
+  unverifiedTurns: {},
+  groundingStatus: null,
   turnStatus: null,
 });
 
@@ -147,6 +160,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         suggestions: [],
         activeTurnIndex: null,
         draftTurn: null,
+        groundingStatus: null,
         turnStatus: null,
         messages: [
           ...committed,
@@ -258,11 +272,31 @@ function reducer(state: TriageState, action: Action): TriageState {
           ),
         };
       }
+      if (action.notice.code === "GROUNDING_UNVERIFIED") {
+        const turnKey = state.draftTurn ?? state.activeTurnIndex;
+        return {
+          ...state,
+          notices: [...state.notices, action.notice],
+          groundingStatus: "unverified",
+          unverifiedTurns:
+            turnKey === null
+              ? state.unverifiedTurns
+              : { ...state.unverifiedTurns, [turnKey]: true },
+        };
+      }
       return { ...state, notices: [...state.notices, action.notice] };
     }
     case "error":
       return { ...state, failure: action.failure, suggestions: [], turnStatus: null };
     case "done": {
+      const hasLateUnverified = state.notices.some(
+        (notice) => notice.code === "GROUNDING_UNVERIFIED",
+      );
+      const effectiveStatus: GroundingStatus | undefined = action.partial
+        ? undefined
+        : hasLateUnverified
+          ? "unverified"
+          : action.groundingStatus;
       let attachedCitations = false;
       const messages =
         !action.partial && state.draftTurn !== null
@@ -277,6 +311,9 @@ function reducer(state: TriageState, action: Action): TriageState {
                       status: state.citations.status,
                       hits: state.citations.hits,
                       gap: null,
+                      ...(effectiveStatus !== undefined
+                        ? { grounding_status: effectiveStatus }
+                        : {}),
                     },
                   };
                 }
@@ -291,6 +328,7 @@ function reducer(state: TriageState, action: Action): TriageState {
         verdictKind: action.verdictKind,
         partial: action.partial,
         turnStatus: null,
+        groundingStatus: effectiveStatus ?? null,
         citations: attachedCitations ? null : state.citations,
         messages,
       };
@@ -348,6 +386,8 @@ export interface TriageSession {
   streaming: boolean;
   partial: boolean;
   feedbackByTurn: Record<number, FeedbackDto>;
+  unverifiedTurns: Record<number, boolean>;
+  groundingStatus: GroundingStatus | null;
   turnStatus: StatusEvent | null;
   sendTurn: (content: string, logPaste?: string) => Promise<void>;
   submitFeedback: (payload: SubmitFeedbackRequest) => Promise<FeedbackDto>;
@@ -478,6 +518,7 @@ export function useTriageSession(sessionId: string | undefined): TriageSession {
                 stage: event.stage,
                 verdictKind: event.verdict_kind,
                 partial: event.partial,
+                groundingStatus: event.grounding_status,
               });
             },
           },

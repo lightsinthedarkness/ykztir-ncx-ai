@@ -333,4 +333,39 @@ describe("AssetsReviewPage", () => {
       "Aset asset-1 disetujui. Caption tidak diindeks pada tinjauan ini.",
     );
   });
+
+  it("supports priority sort mode and clicking a top pending SOP chip to filter by doc_id", async () => {
+    const list = vi.mocked(api.listAssets);
+    list.mockResolvedValueOnce({ items: [asset()], total_matching: 1, next_cursor: null });
+    list.mockResolvedValueOnce({
+      items: [asset()],
+      total_matching: 1,
+      next_cursor: null,
+      doc_priority_summary: [
+        {
+          doc_id: "sop-top-1",
+          source_filename: "SOP-TOP.pdf",
+          segment: "EBIS",
+          doc_version: 2,
+          pending_count: 17,
+        },
+      ],
+    });
+    render(<AssetsReviewPage />);
+    await screen.findByText("asset-1");
+
+    fireEvent.change(screen.getByLabelText("Urutkan"), { target: { value: "priority" } });
+    await waitFor(() => {
+      expect(list).toHaveBeenCalledWith(
+        expect.objectContaining({ sort: "priority", includeDocSummary: true }),
+      );
+    });
+    const chip = await screen.findByRole("button", { name: "SOP-TOP.pdf (17)" });
+    fireEvent.click(chip);
+    await waitFor(() => {
+      expect(list).toHaveBeenLastCalledWith(
+        expect.objectContaining({ docId: "sop-top-1", sort: "priority" }),
+      );
+    });
+  });
 });

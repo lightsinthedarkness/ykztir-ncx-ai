@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api/client";
 import { ASSET_REVIEW_STATUSES } from "../../lib/api/wire";
-import type { AssetListParams, AssetListResponse, AssetReviewStatus, AssetSummaryDto } from "../../lib/api/types";
+import type {
+  AssetDocPriorityDto,
+  AssetListParams,
+  AssetListResponse,
+  AssetReviewStatus,
+  AssetSort,
+  AssetSummaryDto,
+} from "../../lib/api/types";
+import { AdminPageHeader } from "./AdminPageHeader";
 import { AuthenticatedImage } from "../../components/AuthenticatedImage";
 import type { ImageState } from "../../components/AuthenticatedImage";
 import { ScreenshotLightbox } from "../../components/ScreenshotLightbox";
@@ -38,6 +46,8 @@ function failureText(failure: StreamFailure): string {
 
 export function AssetsReviewPage() {
   const [reviewStatus, setReviewStatus] = useState<ReviewFilter>("pending_review");
+  const [sortMode, setSortMode] = useState<AssetSort>("default");
+  const [docPrioritySummary, setDocPrioritySummary] = useState<AssetDocPriorityDto[]>([]);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [totalMatching, setTotalMatching] = useState<number | null>(null);
   const [docIdInput, setDocIdInput] = useState("");
@@ -62,6 +72,10 @@ export function AssetsReviewPage() {
       setFailure(null);
       try {
         const params: AssetListParams = { limit: 25, includeArchived };
+        if (sortMode === "priority") {
+          params.sort = "priority";
+          params.includeDocSummary = true;
+        }
         if (reviewStatus !== "") {
           params.reviewStatus = reviewStatus;
         }
@@ -80,6 +94,7 @@ export function AssetsReviewPage() {
         setTotalMatching(page.total_matching);
         if (cursor === null) {
           setServerStatus({});
+          setDocPrioritySummary(page.doc_priority_summary ?? []);
         }
         return true;
       } catch (caught) {
@@ -93,7 +108,7 @@ export function AssetsReviewPage() {
         }
       }
     },
-    [docId, reviewStatus, includeArchived],
+    [docId, reviewStatus, includeArchived, sortMode],
   );
 
   useEffect(() => {
@@ -157,7 +172,12 @@ export function AssetsReviewPage() {
 
   return (
     <div className={styles.page}>
-      <h1>Review Aset</h1>
+      <AdminPageHeader
+        group="Basis SOP"
+        groupTo="/admin/documents"
+        title="Review Aset"
+        description="Tinjau dan setujui atau tolak screenshot SOP agar caption yang valid masuk ke indeks pencarian."
+      />
       {failure === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerError}>
           {failureText(failure)}
@@ -183,6 +203,19 @@ export function AssetsReviewPage() {
                 {option.label}
               </option>
             ))}
+          </select>
+        </div>
+        <div className={styles.field}>
+          <label htmlFor="asset-sort">Urutkan</label>
+          <select
+            id="asset-sort"
+            disabled={savingId !== null}
+            className={styles.select}
+            value={sortMode}
+            onChange={(event) => setSortMode(event.target.value as AssetSort)}
+          >
+            <option value="default">Default (Terbaru)</option>
+            <option value="priority">Prioritas SOP (Pending terbanyak)</option>
           </select>
         </div>
         <div className={styles.field}>
@@ -212,6 +245,24 @@ export function AssetsReviewPage() {
           Sertakan dokumen arsip
         </label>
       </div>
+      {sortMode === "priority" && docPrioritySummary.length > 0 ? (
+        <div className={styles.priorityStrip} aria-label="Prioritas dokumen SOP">
+          <span className={styles.muted}>Top SOP pending:</span>
+          {docPrioritySummary.slice(0, 5).map((doc) => (
+            <button
+              key={doc.doc_id}
+              type="button"
+              className={styles.priorityChip}
+              onClick={() => {
+                setDocIdInput(doc.doc_id);
+                setDocId(doc.doc_id);
+              }}
+            >
+              {doc.source_filename} ({String(doc.pending_count)})
+            </button>
+          ))}
+        </div>
+      ) : null}
       {totalMatching === null ? null : (
         <p aria-live="polite">Menampilkan {items.length} dari {totalMatching} aset</p>
       )}

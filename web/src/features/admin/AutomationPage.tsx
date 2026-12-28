@@ -12,6 +12,7 @@ import type {
   SkillProposalDto,
   TemporalEpisodeDto,
 } from "../../lib/api/types";
+import { AdminPageHeader } from "./AdminPageHeader";
 import { SafeMarkdown } from "../../components/SafeMarkdown";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
@@ -183,7 +184,12 @@ export function AutomationPage() {
 
   return (
     <div className={adminStyles.page}>
-      <h1>Otomasi Pengetahuan, Approval Queue &amp; Memori Bi-Temporal</h1>
+      <AdminPageHeader
+        group="Automation"
+        groupTo="/admin/board"
+        title="Otomasi Pengetahuan, Approval Queue & Memori Bi-Temporal"
+        description="Jalankan audit otomasi non-DB, tinjau draft persetujuan dan proposal skill, serta pantau memori temporal."
+      />
 
       {failure !== null ? (
         <div role="alert" className={`${adminStyles.banner} ${adminStyles.bannerError}`}>

@@ -4,6 +4,7 @@ import { copyText } from "../../lib/clipboard";
 import type {
   CitationsEvent,
   FeedbackDto,
+  GroundingStatus,
   MessageDto,
   StatusEvent,
   SubmitFeedbackRequest,
@@ -132,6 +133,10 @@ interface MessageListProps {
   citations: CitationsEvent | null;
   /** Live `event: status` phase from the server (ephemeral progress label). */
   turnStatus?: StatusEvent | null;
+  /** Turns flagged by a late `GROUNDING_UNVERIFIED` notice. */
+  unverifiedTurns?: Record<number, boolean>;
+  /** Server-owned final grounding_status for trailing citations. */
+  groundingStatus?: GroundingStatus | null;
   suggestions?: string[];
   closed?: boolean;
   blocked?: boolean;
@@ -172,6 +177,33 @@ function streamingStatusText(
   return "Mencari referensi SOP yang relevan...";
 }
 
+function resolveStreamStep(
+  citations: CitationsEvent | null,
+  hasTokens: boolean,
+  turnStatus: StatusEvent | null,
+): 1 | 2 | 3 | 4 {
+  if (hasTokens) {
+    return 4;
+  }
+  if (turnStatus?.phase === "verifying_grounding") {
+    return 3;
+  }
+  if (turnStatus?.phase === "drafting_answer") {
+    return 2;
+  }
+  if (turnStatus?.phase === "retrieving_sop") {
+    return 1;
+  }
+  return citations !== null && citations.hits.length > 0 ? 2 : 1;
+}
+
+const STEP_PHASE_LABEL: Record<1 | 2 | 3 | 4, string> = {
+  1: "Pencarian SOP",
+  2: "Menganalisa SOP",
+  3: "Verifikasi SOP",
+  4: "Menyusun jawaban",
+};
+
 /** Conversation log. Everything renders as text: no raw HTML reaches this tree. */
 export function MessageList({
   messages,
@@ -182,6 +214,8 @@ export function MessageList({
   hasStreamedTokens,
   citations,
   turnStatus = null,
+  unverifiedTurns,
+  groundingStatus = null,
   suggestions = [],
   closed = false,
   blocked = false,
@@ -191,15 +225,36 @@ export function MessageList({
   onSelectSuggestion,
   onReload,
 }: MessageListProps) {
+  const [elapsedSecs, setElapsedSecs] = useState(0);
+
+  useEffect(() => {
+    if (!streaming) {
+      setElapsedSecs(0);
+      return;
+    }
+    setElapsedSecs(0);
+    const id = setInterval(() => {
+      setElapsedSecs((prev) => prev + 1);
+    }, 1000);
+    return () => {
+      clearInterval(id);
+    };
+  }, [streaming]);
+
   const tokensStarted = hasStreamedTokens ?? hasActiveAssistantTokens(messages);
-  const streamStep = tokensStarted
-    ? 3
-    : citations !== null && citations.hits.length > 0
-      ? 2
-      : 1;
+  const streamStep = resolveStreamStep(citations, tokensStarted, turnStatus);
   const hasGapBanner =
     citations?.status === "no_sop_match" ||
     messages.some((message) => message.citations?.status === "no_sop_match");
+  const hasUnverifiedNotice = notices.some((notice) => notice.code === "GROUNDING_UNVERIFIED");
+  const fillClass =
+    streamStep === 4
+      ? styles.streamingFillStep4
+      : streamStep === 3
+        ? styles.streamingFillStep3
+        : streamStep === 2
+          ? styles.streamingFillStep2
+          : styles.streamingFillStep1;
   return (
     <section aria-label="Percakapan triage">
       {notices.length === 0 ? null : (
@@ -259,7 +314,11 @@ export function MessageList({
                   <p className={styles.messageText}>{message.content}</p>
                 )}
                 {message.citations === null || (streaming && message.persisted === false) ? null : (
-                  <CitationCardList citations={message.citations} />
+                  <CitationCardList
+                    citations={message.citations}
+                    unverifiedNotice={unverifiedTurns?.[message.turn_index] === true}
+                    partial={partial && message.persisted === false}
+                  />
                 )}
                 {message.role === "assistant" &&
                 message.persisted !== false &&
@@ -277,39 +336,44 @@ export function MessageList({
         </ol>
       </div>
       {streaming ? (
-        <div role="status" className={styles.streamingCard}>
+        <div role="status" className={styles.streamingCard} data-step={String(streamStep)}>
           <div className={styles.streamingHeader}>
             <span className={styles.streamingDots} aria-hidden="true">
               <span className={styles.streamingDot} />
               <span className={styles.streamingDot} />
               <span className={styles.streamingDot} />
             </span>
-            <span className={styles.streamingPhase}>
-              {streamStep === 3
-                ? "Menyusun jawaban"
-                : streamStep === 2
-                  ? "Menganalisa SOP"
-                  : "Pencarian SOP"}
-            </span>
+            <span className={styles.streamingPhase}>{STEP_PHASE_LABEL[streamStep]}</span>
             <span className={styles.streamingText}>
               {streamingStatusText(citations, tokensStarted, turnStatus)}
             </span>
+            <span className={styles.streamingTimer}>{String(elapsedSecs) + " dtk"}</span>
           </div>
+          {turnStatus?.phase === "verifying_grounding" ? (
+            <p className={styles.streamingHint}>
+              Memeriksa akurasi langkah terhadap SOP resmi...
+            </p>
+          ) : null}
           <span className={styles.streamingTrack} aria-hidden="true">
-            <span
-              className={
-                streamStep === 3
-                  ? styles.streamingFill + " " + styles.streamingFillStep3
-                  : streamStep === 2
-                    ? styles.streamingFill + " " + styles.streamingFillStep2
-                    : styles.streamingFill + " " + styles.streamingFillStep1
-              }
-            />
+            <span className={styles.streamingFill + " " + fillClass} />
           </span>
         </div>
       ) : null}
+      {streaming && citations !== null && citations.hits.length > 0 ? (
+        <CitationCardList citations={citations} streamingPreview />
+      ) : null}
       {!streaming && verdictKind === "no_sop_match" && !hasGapBanner ? <GapBanner gap={null} /> : null}
-      {!streaming && citations !== null ? <CitationCardList citations={citations} /> : null}
+      {!streaming && citations !== null ? (
+        <CitationCardList
+          citations={
+            groundingStatus !== null
+              ? { ...citations, grounding_status: groundingStatus }
+              : citations
+          }
+          partial={partial}
+          unverifiedNotice={hasUnverifiedNotice}
+        />
+      ) : null}
       {suggestions.length > 0 ? (
         <div
           className={styles.suggestionsRegion}

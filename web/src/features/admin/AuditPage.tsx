@@ -4,6 +4,7 @@ import type { AuditListResponse, AuditRecordDto, AuditVerifyResponse } from "../
 import { ApiError } from "../../lib/api/types";
 import type { StreamFailure } from "../triage/types";
 import { toFailure } from "../triage/useTriageSession";
+import { AdminPageHeader } from "./AdminPageHeader";
 import styles from "./admin.module.css";
 
 import { parseRange } from "./audit-range";
@@ -153,7 +154,10 @@ export function AuditPage() {
 
   return (
     <div className={styles.page}>
-      <h1>Audit Log</h1>
+      <AdminPageHeader
+        title="Audit Log"
+        description="Telusuri jejak audit berantai SHA-256 dan verifikasi integritas catatan aktivitas sistem."
+      />
       {failure === null ? null : (
         <p role="alert" className={styles.banner + " " + styles.bannerError}>
           {failureText(failure)}

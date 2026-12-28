@@ -66,6 +66,7 @@ gitleaks detect --source . --redact --no-banner
 - **Never commit secrets or real customer/server credentials** (including passwords found inside sample SOP docs) into code, tests, docs, or git.
 - **Never weaken `CONSTRAINTS.md`** or skip failing tests to reach green.
 - **No production deploy without explicit Owner approval.**
+- **Explicit Owner approval required for any action outside the active context:** Never provision, modify, or deploy services/containers to another VM/host (e.g., `oracle-vm`, `muse-docker`, or any host outside the explicitly requested target), or add out-of-scope phases to worker/Orca mandates, without explicit Owner confirmation first.
 
 ## Strict Step & Phase Discipline (Non-Negotiable)
 1. **Review, Audit, Debug & Zero-Error Gate:** Never advance to the next step or task without completing review, adversarial audit, debugging, and verifying **zero errors** on the current step.

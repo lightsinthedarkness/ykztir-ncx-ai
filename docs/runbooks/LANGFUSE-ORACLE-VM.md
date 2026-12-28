@@ -1,5 +1,8 @@
 # Runbook Observability Langfuse (Tailscale-Only) — `oracle-vm`
 
+> [!WARNING]
+> **DEPRECATED / DECOMMISSIONED (`2026-12-29`):** Host `oracle-vm` sudah **tidak berhubungan** dengan `ykztir-ncx-ai` dan tidak lagi dipakai untuk Langfuse UAT. Variabel usang `TRIAGE_LANGFUSE_HOST` telah dihapus dari `lightvela-vm:/etc/ykztir-ncx-ai/triage.env` (backup `0600` di `/var/backups/ykztir-ncx-ai/triage.env.bak-pre-langfuse-rm`). Saat ini `TRIAGE_OTLP_ENDPOINT` tidak diset sehingga tracing OTel/LLM berjalan sebagai **no-op** (`crates/triage-engine/src/telemetry.rs:164`). Dokumen ini dipertahankan hanya sebagai arsip historis.
+
 > [!IMPORTANT]
 > **Isolasi Host & Keamanan (`CONSTRAINTS.md` / `ADR-002`):**
 > - Host `oracle-vm` menjalankan layanan lain (`oci-worker.service` dan container `oci-worker-mysql` pada `127.0.0.1:3306` / port `6699`). **Dilarang** menghentikan, me-restart, atau mengubah unit/container tersebut saat mengelola stack Langfuse.

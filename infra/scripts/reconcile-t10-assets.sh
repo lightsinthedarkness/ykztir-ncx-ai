@@ -30,7 +30,7 @@ unset DATABASE_URL PGSERVICE PGSERVICEFILE PGHOSTADDR
 [[ -n ${PGPASSWORD:-} || ( -f ${PGPASSFILE:-} && -r ${PGPASSFILE:-} ) ]] ||
     fail 'PGPASSWORD or readable PGPASSFILE required'
 
-readonly PINNED_SQL_SHA256=8f6a6745dd4d30ecb47427cb9ecb0aaf9996d2745969101af6cdb18a1adffe6e
+readonly PINNED_SQL_SHA256=9399d5fb7ba0fdf68dc64bd4d925f17c4f112951ca0f210547339f8febc98fee
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source_sql="$SCRIPT_DIR/reconcile-t10-assets.sql"
 [[ -f $source_sql && -s $source_sql && -r $source_sql ]] || fail 'SQL file missing or unreadable'

@@ -28,6 +28,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .build_stage2_colab_notebook import COLAB_SETUP, OPS_BUILD
+else:
+    from build_stage2_colab_notebook import COLAB_SETUP, OPS_BUILD
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
@@ -69,13 +74,14 @@ def build_notebook() -> dict[str, Any]:
 - Isolasi lintas segmen: `RETAIL` vs `EBIS` vs `WIBS`
 - Penolakan Out-of-Scope (OOS): `HR / cuti / reimburse / slip gaji / parkir`
 
-> **Kepatuhan Keamanan (`CONSTRAINTS.md`):** Notebook ini **HANYA** memakai dataset sintetis ter-anonymize (`training/data/mo_ncx_bgem3_*.jsonl`, `privacy_leaks=0`). **DILARANG** mengunggah SOP produksi mentah, IP internal, atau kredensial ke Google Colab.
+Secara default, BGE-M3 menggabungkan data sintetis dengan data `ops_real` dari runbook yang sudah dianonimkan. Pelatihan memakai `bgem3_ops_train.jsonl` dan evaluasi sebelum serta sesudah pelatihan memakai `bgem3_ops_eval.jsonl`.
+
+> **Keamanan (`CONSTRAINTS.md`)** — Pastikan `privacy_leaks=0`. **DILARANG** mengunggah SOP produksi mentah, IP internal, atau kredensial ke Google Colab.
 """
         ),
         code_cell(
             """# Cell 1 — Cek GPU Google Colab (T4 16 GB) & Konfigurasi Memori Aman
-import torch
-
+""" + COLAB_SETUP + """
 assert torch.cuda.is_available(), "Aktifkan Runtime -> Change runtime type -> T4 GPU!"
 gpu_name = torch.cuda.get_device_name(0)
 vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 1)
@@ -111,16 +117,16 @@ pkgs = [
     "datasets>=2.20.0,<4.0.0",
     "accelerate>=0.34.0,<2.0.0",
 ]
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs], env=SUBPROCESS_ENV)
 
 # T-13: Pin to exact commit SHA for reproducible Colab runs
-PINNED_REF = "c52e2f9c87e8bbc748884dbc750c96abe01e190c"
+PINNED_REF = "2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():
-    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
-subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF])
-subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"])
+    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)], env=SUBPROCESS_ENV)
+subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF], env=SUBPROCESS_ENV)
+subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"], env=SUBPROCESS_ENV)
 """
         ),
         code_cell(
@@ -133,12 +139,9 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from training.bgem3_dataset_builder import build_bgem3_datasets
-from training.ops_real.build_ops_training_datasets import JSONL_EXT, build_ops_datasets
 from training.rewards.mo_ncx_rewards import assert_zero_leak
 
 DATA_DIR = REPO / "training" / "data"
-OPS_DATA_DIR = REPO / "training" / "ops_real" / "data"
-INCLUDE_OPS_REAL = True
 
 summary = build_bgem3_datasets(DATA_DIR)
 print("Dataset Summary:", json.dumps(summary, indent=2, ensure_ascii=False))
@@ -155,15 +158,13 @@ assert_zero_leak(EVAL_JSONL.read_text(encoding="utf-8"), "colab:mo_ncx_bgem3_eva
 
 EXTRA_TRAIN_SOURCES = []
 EXTRA_EVAL_SOURCES = []
-if INCLUDE_OPS_REAL and (REPO / "knowledge" / "ncx-ops-runbooks").is_dir():
-    ops_summary = build_ops_datasets(OPS_DATA_DIR, REPO / "knowledge" / "ncx-ops-runbooks")
+""" + OPS_BUILD + """
     print("Ops-Real Summary:", json.dumps(ops_summary["counts"], indent=2, ensure_ascii=False))
-    assert ops_summary["privacy_leaks"] == 0
     assert ops_summary["bgem3_eval_pos_in_train_pos"] == 0
     assert ops_summary["bgem3_eval_pos_in_train_neg"] == 0
     for split_name, bucket in (("train", EXTRA_TRAIN_SOURCES), ("eval", EXTRA_EVAL_SOURCES)):
         src = OPS_DATA_DIR / f"bgem3_ops_{split_name}{JSONL_EXT}"
-        assert_zero_leak(src.read_text(encoding="utf-8"), f"colab:ops_real:{split_name}")
+        assert_zero_leak(require_ops_split(src), f"colab:ops_real:{split_name}")
         bucket.append(src)
 print("ZERO-LEAK PRIVACY GATE: PASS")
 """
@@ -278,7 +279,7 @@ cmd = [
 ]
 
 print("Menjalankan FlagEmbedding fine-tuning...")
-proc = subprocess.run(cmd, env={**os.environ, "WANDB_DISABLED": "true", "TOKENIZERS_PARALLELISM": "false"})
+proc = subprocess.run(cmd, env={**SUBPROCESS_ENV, "WANDB_DISABLED": "true", "TOKENIZERS_PARALLELISM": "false"})
 
 if proc.returncode != 0 or not (OUTPUT_DIR / "config.json").exists():
     print(f"FlagEmbedding CLI exit={proc.returncode}; beralih ke fallback sentence-transformers MultipleNegativesRankingLoss...")
@@ -334,7 +335,9 @@ comparison = {
 }
 print("=== PERBANDINGAN RETRIEVAL (BEFORE vs AFTER) ===")
 print(json.dumps(comparison, indent=2))
-Path("/content/bgem3_eval_comparison.json").write_text(
+comparison_path = Path("/content/exports/bgem3_eval_comparison.json")
+comparison_path.parent.mkdir(parents=True, exist_ok=True)
+comparison_path.write_text(
     json.dumps(comparison, indent=2), encoding="utf-8"
 )
 """
@@ -351,7 +354,7 @@ from pathlib import Path
 from transformers import AutoModel, AutoTokenizer
 
 ONNX_FP32_DIR = Path("/content/bge-m3-mo-ncx-onnx-fp32")
-ONNX_INT8_DIR = Path("/content/bge-m3-mo-ncx-onnx-int8")
+ONNX_INT8_DIR = Path("/content/exports/bge-m3-mo-ncx-onnx-int8")
 ONNX_FP32_DIR.mkdir(parents=True, exist_ok=True)
 ONNX_INT8_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -440,14 +443,14 @@ for fname in REQUIRED_FILES:
 import tarfile
 from pathlib import Path
 
-ARCHIVE_PATH = Path("/content/bge-m3-mo-ncx-onnx-int8.tar.gz")
+ARCHIVE_PATH = Path("/content/exports/bge-m3-mo-ncx-onnx-int8.tar.gz")
 with tarfile.open(ARCHIVE_PATH, "w:gz") as tar:
     for item in sorted(ONNX_INT8_DIR.iterdir()):
         if item.is_file():
             tar.add(item, arcname=item.name)
 
 archive_sha = sha256_file(ARCHIVE_PATH)
-sha_file = Path("/content/bge-m3-mo-ncx-onnx-int8.tar.gz.sha256")
+sha_file = Path(str(ARCHIVE_PATH) + ".sha256")
 sha_file.write_text(f"{archive_sha}  {ARCHIVE_PATH.name}\\n", encoding="utf-8")
 print(f"Archive siap: {ARCHIVE_PATH} ({ARCHIVE_PATH.stat().st_size / (1024*1024):.2f} MB)")
 print(f"Archive SHA-256: {archive_sha}")
@@ -455,12 +458,16 @@ print(f"Archive SHA-256: {archive_sha}")
 # Backup otomatis ke Google Drive (opsional jika Drive dimount di Colab)
 try:
     from google.colab import drive
-    drive.mount("/content/drive")
-    drive_dir = Path("/content/drive/MyDrive/ykztir-ncx-ai/models")
-    drive_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ARCHIVE_PATH, drive_dir / ARCHIVE_PATH.name)
-    shutil.copy2(sha_file, drive_dir / sha_file.name)
-    print("Google Drive backup selesai di:", drive_dir / ARCHIVE_PATH.name)
+    if AUTO_MOUNT_DRIVE or Path("/content/drive/MyDrive").is_dir():
+        if AUTO_MOUNT_DRIVE and not Path("/content/drive/MyDrive").is_dir():
+            drive.mount("/content/drive")
+        drive_dir = Path("/content/drive/MyDrive/ykztir-ncx-ai/models")
+        drive_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ARCHIVE_PATH, drive_dir / ARCHIVE_PATH.name)
+        shutil.copy2(sha_file, drive_dir / sha_file.name)
+        print("Google Drive backup selesai di:", drive_dir / ARCHIVE_PATH.name)
+    else:
+        print("Drive not mounted; artifacts remain in /content/exports")
 except Exception as exc:
     print(f"Lewati backup Google Drive otomatis ({exc}); silakan unduh manual dari {ARCHIVE_PATH}.")
 """

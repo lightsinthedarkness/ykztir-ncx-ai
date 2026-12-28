@@ -1,4 +1,8 @@
+#[path = "support/controlled_bm25.rs"]
+mod controlled_bm25;
+
 use chrono::Utc;
+use controlled_bm25::{controlled_point, ControlledBm25Transport};
 use sop_core::{SopSegment, SourceType};
 use sop_memory_rag::{
     cosine_similarity, custom_stopwords, extract_strict_tokens, ChunkPayload, CollectionSchemaInfo,
@@ -402,6 +406,339 @@ fn make_stored_point(
             ingest_run_id: "run-1".to_string(),
             source_span: None,
         },
+    }
+}
+
+#[tokio::test]
+async fn f7_ncx_sop_009_synonym_retrieval_hits_top5_without_weakening_oos_gate() {
+    let query = "EBIS di prod: tiket perubahan belum memuat bukti cadangan konfigurasi. Bukti apa yang wajib dilampirkan pada tiket setelah perubahan?";
+    let cfg = SopMemoryConfig::default();
+    assert_eq!(
+        (
+            cfg.min_dense_cosine,
+            cfg.min_bm25_solo_score,
+            cfg.min_lexical_floor_cosine
+        ),
+        (0.55, 3.0, 0.45)
+    );
+    // A synthetic vocabulary isolates the synonym signal. This cannot establish
+    // live recall on the EBIS fixture, which still needs the D2 measurement.
+    struct CorpusEmbedder {
+        hash: HashEmbedder,
+        vocabulary: HashSet<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl DenseEmbedder for CorpusEmbedder {
+        fn dimension(&self) -> usize {
+            self.hash.dimension()
+        }
+        fn max_length(&self) -> usize {
+            self.hash.max_length()
+        }
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
+            self.hash
+                .queries_seen
+                .lock()
+                .unwrap()
+                .extend_from_slice(texts);
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    let lower = text.to_ascii_lowercase();
+                    let terms = lower
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| self.vocabulary.contains(w))
+                        .collect::<Vec<_>>();
+                    self.hash.encode(&terms.join(" "))
+                })
+                .collect())
+        }
+    }
+
+    let transport = Arc::new(QueryFakeTransport::default());
+    let target = "sop-ebis-https-handover.md";
+    let corpus = [
+        (target, "backup arsip"),
+        ("quote", "quote agreement"),
+        ("activation", "activation order pelanggan layanan baru"),
+        ("access", "akses layanan"),
+        ("billing", "tagihan"),
+        (
+            "disconnect",
+            "disconnect order terminasi sambungan pelanggan",
+        ),
+        ("serial", "serial number"),
+    ];
+    let emb = Arc::new(CorpusEmbedder {
+        hash: HashEmbedder::new(4096),
+        vocabulary: corpus
+            .iter()
+            .flat_map(|(_, text)| text.split_whitespace())
+            .collect(),
+    });
+    assert_eq!(QueryFakeTransport::bm25_sim(query, corpus[0].1), 0.0);
+    assert!(query
+        .split_whitespace()
+        .all(|word| !emb.vocabulary.contains(word)));
+    for (id, text) in corpus {
+        transport.add_point(make_stored_point(
+            &emb.hash,
+            (id, 2, "c0"),
+            SopSegment::Ebis,
+            true,
+            &["user_kantor"],
+            text,
+        ));
+    }
+    let retriever =
+        HybridRetriever::new(cfg, transport.clone(), emb.clone(), Arc::new(NoopReranker)).unwrap();
+    let mut req = SearchRequest::new(query, "user_kantor");
+    req.segment = Some(SopSegment::Ebis);
+    req.top_k = 5;
+    let response = retriever.search(req).await.unwrap();
+    assert_eq!(response.status, MatchStatus::Matched);
+    assert_eq!(response.hits.len(), 1);
+    assert_eq!(response.hits[0].doc_id, target);
+    assert_eq!(response.hits[0].doc_version.get(), 2);
+    assert_eq!(
+        emb.hash.queries_seen.lock().unwrap()[0],
+        format!(
+            "{query} backup arsip konfigurasi layanan terdampak untuk rollback catatan eksekusi"
+        )
+    );
+    assert!(transport.recorded_legs.lock().unwrap().iter().any(|leg|
+        matches!(leg, QueryLeg::Bm25 { text, .. } if text.contains("backup") && text.contains("cadangan"))));
+    let serial_query = "EBIS cek SN";
+    let serial = retriever
+        .search(SearchRequest::new(serial_query, "user_kantor"))
+        .await
+        .unwrap();
+    assert_eq!(
+        emb.hash.queries_seen.lock().unwrap().last().unwrap(),
+        "EBIS cek SN serial number"
+    );
+    assert_eq!(serial.status, MatchStatus::Matched);
+    assert_eq!(serial.hits[0].doc_id, "serial");
+    for q in [
+        "EBIS cek SN recipe",
+        "How do I map LDAP sn to last name in our school account provisioning workflow?",
+        "Bagaimana membuat cadangan konfigurasi router rumah untuk SSID Venue sebelum perubahan sandi?",
+        "Bagaimana membuat cadangan konfigurasi router rumah sebelum perubahan SSID? WMS di QGIS itu apa?",
+        "Bagaimana membuat cadangan konfigurasi router rumah sebelum perubahan SSID?\nWMS di QGIS itu apa?",
+        "Bagaimana membuat cadangan konfigurasi router rumah sebelum perubahan SSID\nWMS di QGIS itu apa?",
+        "Bagaimana membuat cadangan konfigurasi QGIS sebelum perubahan peta OSM Bima?",
+        "How do I list molybdenum (Mo) and tin (Sn) in the NCX file of my chemistry EPUB?",
+        "Apakah file NCX perlu atribut untuk bab tentang timah (Sn) di EPUB?",
+        "What is the retail price of tin (Sn) on an EPUB NCX page with a qoute from a book?",
+        "How do I map LDAP sn to last name in our school account provisioning process?",
+        "Bagaimana membuat cadangan konfigurasi router rumah sebelum perubahan SSID? Apakah WMS tersedia di QGIS?",
+        "How do I list tin (Sn) in the NCX file of my chemistry EPUB?",
+        "How do I list Mo and Sn in toc.ncx or .ncx or ncx-index?",
+        "What is the retail price of a scone tray made of tin (Sn) in St Louis, MO?",
+        "Can I tag tin (Sn) on an OSM retail map imported via WMS and EAI?",
+        "NCX atribut",
+        "NCX qoute",
+        "NCX Mo",
+        "MO NCX AO SN",
+        "EBIS konfig SN",
+        "EBIS agrement SN",
+        "How does Terraform provisioning workflow handle a tin (Sn) asset tag?",
+        "Azure AD provisioning workflow: bagaimana membuat cadangan konfigurasi sebelum perubahan?",
+        "Cloud server provisioning workflow SN",
+        "Edit /books/ncx/chapter1.xhtml for tin (Sn) check AO",
+        "See https://example.com/ncx/docs for tin (Sn) AO",
+        "Check file epub/ncx file for Sn in St Louis MO",
+        "EPUB ncx:chapter1 for tin (Sn) MO",
+        "https://github.com/org/ebis/issues/12 AO SN",
+        "Hotel guest SSID venue Wi-Fi: bagaimana membuat cadangan konfigurasi sebelum perubahan?",
+        "WMS provisioning untuk sekolah dengan tin (Sn)",
+        "epub/ncx cek SN",
+        "ncx/toc.xml cek SN",
+        "/books/ncx/chapter1.xhtml cek SN",
+        "https://example.com/ncx/docs cek SN",
+        "ncx:chapter1 cek SN",
+        "https://github.com/org/ebis/issues/12 cek SN",
+        "EBIS cek? SN",
+        "EBIS cek! SN",
+        "EBIS cek; SN",
+        "EBIS cek\nSN",
+        "EBIS cek. SN",
+        "What is the retail price of a tin (Sn) scone tray?",
+        "Bagaimana membuat cadangan konfigurasi layer WMS di QGIS sebelum perubahan peta?",
+        "How do I add an EPUB .ncx entry for the chapter on tin (Sn)?",
+        "What is the retail price of a scone and tin (Sn) baking tray?",
+        "I want to buy a scone at a retail bakery, is Sn metal safe?",
+        "OpenStreetMap (OSM) retail store workflow: check Sn label",
+        "Bagaimana membuat cadangan konfigurasi router Wi-Fi gudang WMS sebelum perubahan SSID?",
+        "Bagaimana membuat cadangan konfigurasi server OSM sebelum perubahan jadwal?",
+        "Bagaimana membuat cadangan konfigurasi situs recipe scone sebelum perubahan?",
+        "retail scone SN",
+        "wms konfigurasi SN",
+        "ssid retail SN",
+        "osm workflow SN",
+        "ncx-config SN",
+        "toc.ncx SN",
+        "How do I create SSID on my home router for tin (Sn)?",
+        "EBIS retail SN",
+        "EBIS scone SN",
+        "How do I check ncx for tin (Sn)?",
+        "Is tin (Sn) safe for a scone baking tray?",
+        "Bagaimana membuat cadangan konfigurasi router Wi-Fi rumah sebelum perubahan SSID?",
+        "What is the retail price of tin (Sn)?",
+        "Bagaimana membuat cadangan konfigurasi laptop pribadi sebelum perubahan OS?",
+        "General chemistry: is Sn a metal?",
+        "workflow SN",
+        "provisioning SN",
+        "konfigurasi SN",
+        "resep baso",
+        "recipe scone",
+        "cuti tahunan AO",
+        "parkir cadangan",
+        "slip gaji karyawan",
+        "cuaca hari ini",
+        "How do I book a flight?",
+        "ao mo do so ro sn",
+        "tiket konser dan oli cadangan",
+        "How do I reset the portal password?",
+        "order baso di kantin",
+    ] {
+        let session = sop_memory_rag::normalizer::append_ncx_typo_phrases(q);
+        assert_eq!(session.as_bytes(), q.as_bytes(), "{q}");
+        let result = retriever
+            .search(SearchRequest::new(&session, "user_kantor"))
+            .await
+            .unwrap();
+        assert_eq!(
+            emb.hash
+                .queries_seen
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_bytes(),
+            q.as_bytes(),
+            "{q}"
+        );
+        assert_eq!(result.status, MatchStatus::NoSopMatch, "{q}");
+        assert!(result.hits.is_empty());
+    }
+    // Fixture-vocabulary raw-token controls: verify byte-equal non-expansion
+    // only (the synthetic fixture contains `("quote", "quote agreement")` and
+    // `(target, "backup arsip")`, so raw literal "agreement" and "backup" each
+    // hit cosine 0.707 independently of normalization).
+    for raw in [
+        "How do I backup my EPUB ncx/toc.xml konfigurasi sebelum perubahan?",
+        "NCX backup server untuk konfigurasi sebelum perubahan",
+        "Can I get a quote new install for a tin (Sn) roof?",
+        "How do I modify agreement terms for my apartment in St Louis, MO?",
+        "How do I backup a scone recipe website konfigurasi sebelum perubahan?",
+    ] {
+        let session = sop_memory_rag::normalizer::append_ncx_typo_phrases(raw);
+        assert_eq!(session.as_bytes(), raw.as_bytes(), "{raw}");
+        assert_eq!(
+            sop_memory_rag::normalize_ncx_query(&session).as_bytes(),
+            raw.as_bytes(),
+            "{raw}"
+        );
+    }
+}
+
+// Replay the BM25 leg using the normalized candidate scores in the F7.1
+// cycle-2 report (before/after tables). Excerpts come from evals/fixtures/sop:
+// v2/sop-ebis-https-handover.md and v1/sop-general-escalation.md.
+// This exercises default lexical admission, not live embeddings or RRF ranks.
+#[tokio::test]
+async fn change_evidence_replay_admits_only_the_covered_v2_rollback_chunk_at_defaults() {
+    let query = "EBIS di prod: tiket perubahan belum memuat bukti cadangan konfigurasi. Bukti apa yang wajib dilampirkan pada tiket setelah perubahan?";
+    let rollback = "SOP EBIS 4. Rollback Kembalikan ssl.conf dan keystore per-layanan dari cadangan. Restart layanan terdampak, lalu catat rollback pada tiket beserta waktu eksekusi manual.";
+    let prerequisites = "SOP EBIS 1. Prasyarat Akses baca ke direktori konfigurasi OHS pada server yang dituju. Jendela perubahan disetujui untuk lingkungan prod, cons, sit, atau uat.";
+    let procedure = "SOP EBIS 2. Prosedur Restart hanya layanan yang terdampak (per-layanan), bukan seluruh server aplikasi. Catat waktu eksekusi manual dan hasil verifikasi pada tiket perubahan.";
+    let escalation = "SOP GENERAL 3. Verifikasi Pastikan tiket memuat bukti dan severity akhir. Pastikan handover ditulis sebelum shift berakhir.";
+    let candidate = |id, version, chunk: usize, text: &str, bm25, cosine| {
+        let mut hit = controlled_point(id, version, &format!("c{chunk}"), bm25, cosine);
+        hit.payload.chunk_index = chunk;
+        hit.payload.lexical_text = text.to_owned();
+        hit.payload.content = text.to_owned();
+        hit
+    };
+    // Keep today's query fixed. The old scores alone cannot clear the floor,
+    // even with the added vocabulary. The new rollback score needs coverage.
+    let before = vec![
+        candidate("escalation", 1, 3, escalation, 21.254616, 0.3291003),
+        candidate("handover", 2, 1, prerequisites, 19.85231, 0.2826848),
+        candidate("handover", 2, 4, rollback, 19.78733, 0.2839574),
+    ];
+    let after = vec![
+        candidate("handover", 2, 4, rollback, 45.82754, 0.4659727),
+        candidate("handover", 2, 2, procedure, 29.346952, 0.36929914),
+        candidate("handover", 2, 1, prerequisites, 22.541382, 0.3418067),
+    ];
+    for (hits, expected) in [
+        (before, MatchStatus::NoSopMatch),
+        (after, MatchStatus::Matched),
+    ] {
+        let retriever = HybridRetriever::new(
+            SopMemoryConfig::default(),
+            Arc::new(ControlledBm25Transport { hits }),
+            Arc::new(ControlledConstEmbedder {
+                vec: vec![1.0, 0.0],
+            }),
+            Arc::new(NoopReranker),
+        )
+        .unwrap();
+        let result = retriever
+            .search(SearchRequest::new(query, "user_kantor"))
+            .await
+            .unwrap();
+        assert_eq!(result.status, expected);
+        if expected == MatchStatus::NoSopMatch {
+            assert!(result.hits.is_empty());
+        } else {
+            assert_eq!(result.hits.len(), 1);
+            let hit = &result.hits[0];
+            assert_eq!(hit.doc_id, "handover");
+            assert_eq!((hit.doc_version.get(), hit.chunk_index), (2, 4));
+        }
+    }
+}
+
+#[tokio::test]
+async fn change_control_vocabulary_retrieves_rollback_and_execution_records() {
+    let transport = Arc::new(QueryFakeTransport::default());
+    let emb = Arc::new(HashEmbedder::new(4096));
+    for (id, text) in [
+        (
+            "recovery",
+            "rollback layanan terdampak dari arsip konfigurasi",
+        ),
+        ("record", "catatan eksekusi tiket"),
+    ] {
+        transport.add_point(make_stored_point(
+            &emb,
+            (id, 1, "c0"),
+            SopSegment::Wibs,
+            true,
+            &["user_kantor"],
+            text,
+        ));
+    }
+    let retriever = HybridRetriever::new(
+        SopMemoryConfig::default(),
+        transport,
+        emb,
+        Arc::new(NoopReranker),
+    )
+    .unwrap();
+    for (query, expected) in [
+        ("WIBS cadangan konfigurasi sebelum perubahan", "recovery"),
+        ("NCX tiket perubahan", "record"),
+    ] {
+        let mut req = SearchRequest::new(query, "user_kantor");
+        req.segment = Some(SopSegment::Wibs);
+        let response = retriever.search(req).await.unwrap();
+        assert_eq!(response.status, MatchStatus::Matched, "{query}");
+        assert_eq!(response.hits[0].doc_id, expected);
     }
 }
 
@@ -994,112 +1331,6 @@ impl DenseEmbedder for ControlledConstEmbedder {
     }
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SopMemoryError> {
         Ok(vec![self.vec.clone(); texts.len()])
-    }
-}
-
-struct ControlledBm25Transport {
-    hits: Vec<ScoredChunkHit>,
-}
-
-#[async_trait::async_trait]
-impl QdrantTransport for ControlledBm25Transport {
-    async fn health_check(&self, _collection: &str) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn collection_schema(
-        &self,
-        _collection: &str,
-    ) -> Result<Option<CollectionSchemaInfo>, SopMemoryError> {
-        Ok(None)
-    }
-    async fn create_collection(&self, _: &str, _: u64) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn create_payload_index(
-        &self,
-        _: &str,
-        _: PayloadIndexSpec,
-    ) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn max_doc_version(
-        &self,
-        _: &str,
-        _: &str,
-        _: bool,
-    ) -> Result<Option<NonZeroU32>, SopMemoryError> {
-        Ok(None)
-    }
-    async fn upsert_points(&self, _: &str, _: Vec<StoredPoint>) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn count_points(&self, _: &str, _: &PointFilter) -> Result<u64, SopMemoryError> {
-        Ok(0)
-    }
-    async fn set_payload(
-        &self,
-        _: &str,
-        _: &PointFilter,
-        _: &PayloadUpdate,
-    ) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn delete_points(&self, _: &str, _: &PointFilter) -> Result<(), SopMemoryError> {
-        Ok(())
-    }
-    async fn query_batch(
-        &self,
-        _collection: &str,
-        legs: Vec<QueryLeg>,
-    ) -> Result<Vec<Vec<ScoredChunkHit>>, SopMemoryError> {
-        Ok(legs
-            .into_iter()
-            .map(|leg| match leg {
-                QueryLeg::Dense { .. } | QueryLeg::StrictVector { .. } => vec![],
-                QueryLeg::Bm25 { .. } => self.hits.clone(),
-            })
-            .collect())
-    }
-}
-
-fn controlled_point(
-    doc_id: &str,
-    ver: u32,
-    chunk_id: &str,
-    bm25: f32,
-    target_cosine: f32,
-) -> ScoredChunkHit {
-    let sin = (1.0 - target_cosine * target_cosine).max(0.0).sqrt();
-    ScoredChunkHit {
-        payload: ChunkPayload {
-            revision_seq: 0,
-            chunk_id: chunk_id.to_string(),
-            chunk_index: 0,
-            doc_id: doc_id.to_string(),
-            source_filename: format!("{doc_id}.docx"),
-            source_file_sha256: "h".to_string(),
-            segment: SopSegment::General,
-            source_type: SourceType::Sop,
-            doc_version: NonZeroU32::new(ver).expect("nz"),
-            is_active: true,
-            valid_from: Utc::now(),
-            valid_until: None,
-            role_acl: vec!["user_kantor".to_string()],
-            section_path: vec!["BAB".to_string()],
-            section_heading: "BAB".to_string(),
-            content: "prosedur restart komponen".to_string(),
-            has_code_or_cli: false,
-            oversized_atomic_split: false,
-            asset_ids: vec![],
-            asset_captions: vec![],
-            content_sha256: "c".to_string(),
-            lexical_text: "prosedur restart komponen".to_string(),
-            strict_tokens: vec![],
-            ingest_run_id: "r".to_string(),
-            source_span: None,
-        },
-        score: bm25,
-        dense_vector: Some(vec![target_cosine, sin]),
     }
 }
 

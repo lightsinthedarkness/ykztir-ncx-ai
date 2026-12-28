@@ -2,6 +2,7 @@ pub mod embedder;
 pub mod engine;
 pub mod error;
 pub mod models;
+pub mod normalizer;
 pub mod reranker;
 pub mod store;
 pub mod tokens;
@@ -18,6 +19,7 @@ pub use models::{
     ScoreKind, SearchRequest, SearchResponse, SimilarDocCandidate, SopMemoryConfig, UpsertOptions,
     UpsertReport, DEFAULT_BGE_M3_DIM, MAX_MODEL_CONTEXT_LENGTH,
 };
+pub use normalizer::normalize_ncx_query;
 pub use reranker::{LocalOnnxReranker, NoopReranker, Reranker};
 pub use store::{QdrantSopStore, SopVectorStore, REQUIRED_PAYLOAD_INDEXES};
 pub use tokens::{

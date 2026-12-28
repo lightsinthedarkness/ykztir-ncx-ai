@@ -71,4 +71,22 @@ SELECT sample.asset_id, coalesce(a.review_status, 'missing') AS review_status
 FROM (VALUES ('wibs-wibs-sop-suspend-aps-010818-pdf-7c80a5:v1:img9')) sample(asset_id)
 LEFT JOIN sop_assets a USING (asset_id);
 
+-- 7. Top 20 active SOP documents prioritized by pending asset count.
+WITH active_pending AS (
+    SELECT d.doc_id, d.segment, d.source_filename, d.active_version,
+           count(a.asset_id) AS active_pending_assets
+    FROM sop_documents d
+    JOIN sop_assets a ON a.doc_id = d.doc_id
+    WHERE d.source_type = 'sop'
+      AND NOT d.is_archived
+      AND a.doc_version = d.active_version
+      AND a.review_status = 'pending_review'
+    GROUP BY d.doc_id, d.segment, d.source_filename, d.active_version
+)
+-- Keep document IDs in this section distinct from the unprefixed candidates in report 5.
+SELECT 'top20' AS report, doc_id, segment, source_filename, active_version, active_pending_assets
+FROM active_pending
+ORDER BY active_pending_assets DESC, doc_id ASC
+LIMIT 20;
+
 ROLLBACK;

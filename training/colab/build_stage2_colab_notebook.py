@@ -4,8 +4,8 @@ Builds the validated Google Colab GPU Notebook for Stage 2:
   `training/colab/stage2_unsloth_sft_grpo_qwen3.ipynb`
 
 Hardened features:
-- 100% synthetic/anonymized MO NCX datasets ONLY (re-runs `assert_zero_leak` on all 4 splits).
-- Zero validation leakage: SFT trains on `mo_ncx_sft_train.jsonl`, GRPO trains on
+- Synthetic base datasets and anonymized ops_real runbook splits with privacy checks.
+- SFT combines matching base and ops_real splits, GRPO trains on
   `mo_ncx_grpo_train.jsonl`, and Cell 7 evaluates strictly on held-out `mo_ncx_grpo_val.jsonl`
   preserving full multi-turn conversation history.
 - Compatible with modern TRL (`>= 0.16`, `processing_class`, `SFTConfig(max_length=...)`,
@@ -20,6 +20,38 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+COLAB_SETUP = """AUTO_MOUNT_DRIVE = False
+import os
+import torch
+try:
+    from google.colab import userdata
+    HF_TOKEN = userdata.get("HF_TOKEN")
+except Exception:
+    HF_TOKEN = None
+HF_TOKEN = HF_TOKEN or os.environ.get("HF_TOKEN")
+if HF_TOKEN: os.environ["HF_TOKEN"] = HF_TOKEN
+SUBPROCESS_ENV = {key: value for key, value in os.environ.items() if key != "HF_TOKEN"}
+"""
+
+OPS_BUILD = """INCLUDE_OPS_REAL = True
+if INCLUDE_OPS_REAL:
+    from training.ops_real.build_ops_training_datasets import JSONL_EXT, build_ops_datasets
+    OPS_DATA_DIR = REPO / "training" / "ops_real" / "data"
+    runbooks = REPO / "knowledge" / "ncx-ops-runbooks"
+    if not runbooks.is_dir():
+        raise FileNotFoundError(f"Missing ops_real runbooks: {runbooks}")
+    ops_summary = build_ops_datasets(OPS_DATA_DIR, runbooks)
+    assert ops_summary["privacy_leaks"] == 0
+
+    def require_ops_split(path):
+        raw = path.read_text(encoding="utf-8")
+        count = sum(bool(line.strip()) for line in raw.splitlines())
+        if not count or count != ops_summary["counts"][path.stem]:
+            raise ValueError(f"Empty or incomplete ops_real split: {path} ({count} rows)")
+        return raw
+"""
 
 
 def md_cell(text: str) -> dict[str, Any]:
@@ -58,13 +90,14 @@ def build_notebook() -> dict[str, Any]:
 4. **Berpikir & Self-Review** di dalam `<think>...</think>` (sitasi, CLI/SQL verbatim, Zero Direct DB / `ADR-002`)
 5. **Output Terstruktur** dalam Bahasa Indonesia untuk Engineer.
 
-> **Kepatuhan Keamanan (`CONSTRAINTS.md`):** Notebook ini **HANYA** memakai dataset sintetis ter-anonymize (`training/data/mo_ncx_*.jsonl`, `privacy_leaks=0`, 0% kebocoran eval). **DILARANG** mengunggah dokumen SOP internal mentah, IP produksi, atau kredensial ke Google Colab.
+Secara default, SFT menggabungkan data sintetis dengan data `ops_real` dari runbook yang sudah dianonimkan. Pelatihan memakai `sft_ops_train.jsonl` dan validasi memakai `sft_ops_val.jsonl`. Evaluasi GRPO tetap memakai `mo_ncx_grpo_val.jsonl`.
+
+> **Keamanan (`CONSTRAINTS.md`)** — Pastikan `privacy_leaks=0`. **DILARANG** mengunggah dokumen SOP internal mentah, IP produksi, atau kredensial ke Google Colab.
 """
         ),
         code_cell(
             """# Cell 1 — Cek GPU Colab & Atur Kapasitas Memori Otomatis (T4 vs L4/A100)
-import torch
-
+""" + COLAB_SETUP + """
 assert torch.cuda.is_available(), "Aktifkan Runtime -> Change runtime type -> GPU (T4 / L4 / A100)!"
 gpu_name = torch.cuda.get_device_name(0)
 vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 1)
@@ -97,20 +130,20 @@ pkgs = [
 ]
 if USE_VLLM:
     pkgs.append("vllm>=0.8.0,<1.0.0")
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs], env=SUBPROCESS_ENV)
 
 # T-13: Pin to exact commit SHA for reproducible Colab runs
-PINNED_REF = "55e80b355e8e75e0e7d9d6f9da2197f9727e5103"
+PINNED_REF = "2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():
-    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
-subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF])
-subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"])
+    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)], env=SUBPROCESS_ENV)
+subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF], env=SUBPROCESS_ENV)
+subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"], env=SUBPROCESS_ENV)
 """
         ),
         code_cell(
-            """# Cell 3 — Bangun Dataset Sintetis Ter-Anonymize & Verifikasi Zero-Leak Gate (Semua 4 Split)
+            """# Cell 3 — Bangun dataset sintetis dan ops_real, lalu periksa privasi semua split
 import json, sys
 from pathlib import Path
 
@@ -120,6 +153,16 @@ if str(REPO) not in sys.path:
 
 from training.stage1_dataset_builder import build_datasets
 from training.rewards.mo_ncx_rewards import assert_zero_leak
+
+""" + OPS_BUILD + """
+    assert_zero_leak(
+        require_ops_split(OPS_DATA_DIR / f"sft_ops_train{JSONL_EXT}"),
+        "colab:ops_real_sft:train",
+    )
+    assert_zero_leak(
+        require_ops_split(OPS_DATA_DIR / f"sft_ops_val{JSONL_EXT}"),
+        "colab:ops_real_sft:val",
+    )
 
 data_dir = REPO / "training" / "data"
 manifest = build_datasets(REPO, data_dir)
@@ -204,22 +247,30 @@ for split, records in (("train", grpo_rows), ("val", val_rows)):
     print(split, "max Qwen3 prompt tokens", check_qwen_prompts(tokenizer, records, MAX_PROMPT_LEN))
 
 sft_rows = load_jsonl(data_dir / "mo_ncx_sft_train.jsonl")
-for row in sft_rows:
+sft_val_rows = load_jsonl(data_dir / "mo_ncx_sft_val.jsonl")
+if INCLUDE_OPS_REAL:
+    sft_rows.extend(load_jsonl(OPS_DATA_DIR / f"sft_ops_train{JSONL_EXT}"))
+    sft_val_rows.extend(load_jsonl(OPS_DATA_DIR / f"sft_ops_val{JSONL_EXT}"))
+for row in sft_rows + sft_val_rows:
     row["text"] = tokenizer.apply_chat_template(
         row["messages"], tokenize=False, add_generation_prompt=False
     )
 
 sft_dataset = Dataset.from_list(sft_rows)
+sft_val_dataset = Dataset.from_list(sft_val_rows)
 
 sft_trainer = SFTTrainer(
     model=model,
     processing_class=tokenizer,
     train_dataset=sft_dataset,
+    eval_dataset=sft_val_dataset,
     args=SFTConfig(
         output_dir="/content/outputs/mo-ncx-sft",
         dataset_text_field="text",
         max_length=MAX_SEQ_LEN,
         per_device_train_batch_size=2,
+        per_device_eval_batch_size=2,
+        eval_strategy="epoch",
         gradient_accumulation_steps=4,
         num_train_epochs=4,
         learning_rate=2e-4,
@@ -345,12 +396,19 @@ print(f"\\n=== STAGE 2 RUN 2 HELD-OUT VAL SUMMARY: avg_score={avg_val:.4f} | zer
         ),
         code_cell(
             """# Cell 8 — Export Adapter LoRA + Zip Backup (untuk vLLM Produksi / Download)
+import hashlib
 import shutil
+from pathlib import Path
 
 EXPORT_DIR = "/content/exports/mo-ncx-qwen3-grpo-run2"
+Path("/content/exports").mkdir(parents=True, exist_ok=True)
 model.save_pretrained(f"{EXPORT_DIR}/lora")
 tokenizer.save_pretrained(f"{EXPORT_DIR}/lora")
 zip_path = shutil.make_archive(f"{EXPORT_DIR}-lora", "zip", f"{EXPORT_DIR}/lora")
+digest = hashlib.sha256(Path(zip_path).read_bytes()).hexdigest()
+checksum_path = Path(zip_path + ".sha256")
+checksum_path.write_text(f"{digest}  {Path(zip_path).name}" + chr(10), encoding="utf-8")
+print("LoRA SHA-256:", checksum_path)
 
 # Opsional untuk vLLM server kantor (uncomment jika VRAM/disk cukup):
 # model.save_pretrained_merged(f"{EXPORT_DIR}/merged_16bit", tokenizer, save_method="merged_16bit")
@@ -359,6 +417,27 @@ zip_path = shutil.make_archive(f"{EXPORT_DIR}-lora", "zip", f"{EXPORT_DIR}/lora"
 # model.save_pretrained_gguf(f"{EXPORT_DIR}/gguf", tokenizer, quantization_method="q4_k_m")
 print("LoRA adapter tersimpan di:", f"{EXPORT_DIR}/lora")
 print("Zip backup tersimpan di:", zip_path)
+"""
+        ),
+        code_cell(
+            """# Cell 9 — Cadangan opsional ke Google Drive tanpa prompt login
+from pathlib import Path
+import shutil
+
+try:
+    from google.colab import drive
+    if AUTO_MOUNT_DRIVE or Path("/content/drive/MyDrive").is_dir():
+        if AUTO_MOUNT_DRIVE and not Path("/content/drive/MyDrive").is_dir():
+            drive.mount("/content/drive")
+        drive_dir = Path("/content/drive/MyDrive/ykztir-ncx-ai/models")
+        drive_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(zip_path, drive_dir / Path(zip_path).name)
+        shutil.copy2(checksum_path, drive_dir / checksum_path.name)
+        print("Google Drive backup selesai:", drive_dir)
+    else:
+        print("Drive tidak terpasang; artefak tersedia di /content/exports")
+except Exception as exc:
+    print(f"Lewati cadangan Google Drive: {type(exc).__name__}")
 """
         ),
     ]

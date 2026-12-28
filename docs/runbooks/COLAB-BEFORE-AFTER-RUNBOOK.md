@@ -2,6 +2,10 @@
 
 **GPU rerun: ready, unverified**
 
+Ketiga notebook dipin ke revisi `2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7`. Artefak disimpan di bawah `/content/exports/`: RAFT pada `mo-ncx-qwen3-1.7b-raft/` beserta GGUF dan checksum, Stage 2 pada `mo-ncx-qwen3-grpo-run2-lora.zip` beserta checksum, dan BGE-M3 pada `bge-m3-mo-ncx-onnx-int8/` serta arsip dan checksumnya.
+
+Untuk sesi Google yang persisten, buat profil satu kali dengan `orca tab profile create`, lalu gunakan `--profile colab`. Alternatifnya gunakan `--user-data-dir=%LOCALAPPDATA%\ykztir-colab-profile`. Simpan direktori profil di luar repositori. Notebook tidak meminta login Drive saat berjalan. Jika autentikasi Hugging Face diperlukan, tambahkan `HF_TOKEN` melalui Colab Secrets. Token dibaca opsional dan tidak dicetak.
+
 ## 1. Rekam kondisi awal
 
 1. Siapkan direktori privat di luar repositori, misalnya `D:\NCX-UAT\<run-id>\<profil>\`, dengan subfolder `before`, `after`, dan `artifacts`. Pisahkan profil CPU, GPU, dan embedding. Catat tanggal, perangkat, model dasar, kuantisasi, versi korpus, indeks, konfigurasi inferensi, dan versi judge.
@@ -15,11 +19,11 @@ node scripts/run_eval.mjs --suite holdout
 
 ## 2. Jalankan notebook
 
-Unggah masing-masing notebook dari checkout yang ditinjau ke Colab. Gunakan runtime GPU baru untuk setiap notebook. Pastikan `PINNED_REF` bernilai `55e80b355e8e75e0e7d9d6f9da2197f9727e5103`. Jalankan sel berurutan. Hentikan bila pemeriksaan revisi, kebocoran data, atau validasi gagal. Unduh hasil sebelum menghapus runtime.
+Unggah masing-masing notebook dari checkout yang ditinjau ke Colab. Gunakan runtime GPU baru untuk setiap notebook. Pastikan `PINNED_REF` bernilai `2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7`. Jalankan sel berurutan. Hentikan bila pemeriksaan revisi, kebocoran data, atau validasi gagal. Unduh hasil sebelum menghapus runtime.
 
-1. **[RAFT Qwen3 1.7B untuk UAT CPU](../../training/colab/raft_unsloth_qwen3_1_7b_gguf.ipynb)**. Periksa berkas `mo_ncx_raft_train.jsonl` dan `mo_ncx_raft_val.jsonl`. Jalankan QLoRA SFT, evaluasi validasi, lalu ekspor Q8_0. Simpan `mo-ncx-qwen3-1.7b-raft-q8_0.gguf` dan pendamping `.sha256` di `artifacts`. Cocokkan checksum sebelum uji CPU.
-2. **[Stage 2 Qwen3 untuk GPU](../../training/colab/stage2_unsloth_sft_grpo_qwen3.ipynb)**. Pastikan loss SFT hanya menghitung respons asisten. Jalankan GRPO dengan `beta=0.02` pada split train. Evaluasi greedy (`do_sample=False`) pada `mo_ncx_grpo_val.jsonl`. Simpan `/content/exports/mo-ncx-qwen3-grpo-run2-lora.zip` di `artifacts` beserta identitas model dasar yang cocok.
-3. **[BGE-M3 untuk retrieval](../../training/colab/finetune_bgem3_flagembedding_onnx.ipynb)**. Pastikan dokumen evaluasi terpisah dari dokumen latih. Jalankan FlagEmbedding, ekspor ONNX, lalu kuantisasi INT8. Verifikasi dimensi keluaran 1024. Salin seluruh folder `/content/bge-m3-mo-ncx-onnx-int8`, termasuk `model_quantized.onnx` dan tokenizer, ke `artifacts`.
+1. **[RAFT Qwen3 1.7B untuk UAT CPU](../../training/colab/raft_unsloth_qwen3_1_7b_gguf.ipynb)**. Periksa berkas `mo_ncx_raft_train.jsonl` dan `mo_ncx_raft_val.jsonl`. Jalankan QLoRA SFT, evaluasi validasi, lalu ekspor Q8_0 ke `/content/exports/mo-ncx-qwen3-1.7b-raft/` bersama pendamping `.sha256`. Cocokkan checksum sebelum uji CPU.
+2. **[Stage 2 Qwen3 untuk GPU](../../training/colab/stage2_unsloth_sft_grpo_qwen3.ipynb)**. Pastikan loss SFT hanya menghitung respons asisten. Jalankan GRPO dengan `beta=0.02` pada split train. Evaluasi greedy (`do_sample=False`) pada `mo_ncx_grpo_val.jsonl`. Verifikasi dan salin `/content/exports/mo-ncx-qwen3-grpo-run2-lora.zip` dan `/content/exports/mo-ncx-qwen3-grpo-run2-lora.zip.sha256` beserta identitas model dasar yang cocok.
+3. **[BGE-M3 untuk retrieval](../../training/colab/finetune_bgem3_flagembedding_onnx.ipynb)**. Pastikan dokumen evaluasi terpisah dari dokumen latih. Jalankan FlagEmbedding. Simpan `/content/exports/bgem3_eval_comparison.json` dari sel 6 untuk membandingkan Recall@1, Recall@5, dan MRR sebelum dan sesudah pelatihan. Ekspor ONNX, lalu kuantisasi INT8. Verifikasi dimensi keluaran 1024. Verifikasi arsip `/content/exports/bge-m3-mo-ncx-onnx-int8.tar.gz` dengan `/content/exports/bge-m3-mo-ncx-onnx-int8.tar.gz.sha256`. Salin keduanya beserta folder `/content/exports/bge-m3-mo-ncx-onnx-int8/` yang berisi `model_quantized.onnx` dan tokenizer.
 
 ## 3. Uji kandidat dan salin tabel
 

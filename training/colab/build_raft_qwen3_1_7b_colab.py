@@ -9,7 +9,7 @@ deployment on `lightvela-vm` via `ykztir-llamacpp.service`).
 
 Hardened invariants:
 - Valid nbformat v4.5 JSON with `ast.parse` syntax verification on every code cell.
-- 100% synthetic/anonymized MO NCX RAFT dataset ONLY (`privacy_leaks=0`, 0% val overlap).
+- Synthetic base data and anonymized ops_real runbook splits (`privacy_leaks=0`, 0% val overlap).
 - Zero real IPs, hostnames, or credentials (placeholders only).
 """
 from __future__ import annotations
@@ -19,6 +19,11 @@ import ast
 import json
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from .build_stage2_colab_notebook import COLAB_SETUP, OPS_BUILD
+else:
+    from build_stage2_colab_notebook import COLAB_SETUP, OPS_BUILD
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -63,13 +68,14 @@ def build_raft_notebook() -> dict[str, Any]:
 4. **Clean OOS Abstention:** menyatakan `NO_SOP_MATCH` / `Tidak ada SOP yang cocok` saat tidak ada chunk relevan.
 5. **Zero Wrapper Tag Leaks:** tidak pernah mencetak `<immutable_soul>`, `<turn_guidance>`, `<sop_chunk>`, atau `IMMUTABLE POLICY:`.
 
-> **Kepatuhan Keamanan (`CONSTRAINTS.md`):** Notebook ini **HANYA** memakai dataset sintetis ter-anonymize (`mo_ncx_raft_train.jsonl` & `mo_ncx_raft_val.jsonl`, `privacy_leaks=0`). **DILARANG** mengunggah SOP produksi mentah, IP internal, atau kredensial ke Google Colab.
+Secara default, RAFT menggabungkan data sintetis dengan data `ops_real` dari runbook yang sudah dianonimkan. Pelatihan memakai `raft_ops_train.jsonl` dan validasi memakai `raft_ops_val.jsonl`.
+
+> **Keamanan (`CONSTRAINTS.md`)** — Pastikan `privacy_leaks=0`. **DILARANG** mengunggah SOP produksi mentah, IP internal, atau kredensial ke Google Colab.
 """
         ),
         code_cell(
             """# Cell 1 — Cek GPU Colab T4 & Konfigurasi Hyperparameter RAFT
-import torch
-
+""" + COLAB_SETUP + """
 assert torch.cuda.is_available(), "Aktifkan Runtime -> Change runtime type -> T4 GPU!"
 gpu_name = torch.cuda.get_device_name(0)
 vram_gb = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 1)
@@ -104,17 +110,17 @@ deps_pkgs = [
     "datasets>=3.0.0,<4.0.0",
     "pyyaml>=6.0.1,<7.0.0",
 ]
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", *unsloth_pkgs])
-subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *deps_pkgs])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", *unsloth_pkgs], env=SUBPROCESS_ENV)
+subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *deps_pkgs], env=SUBPROCESS_ENV)
 
 # T-13: Pin to exact commit SHA for reproducible Colab runs
-PINNED_REF = "c52e2f9c87e8bbc748884dbc750c96abe01e190c"
+PINNED_REF = "2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7"
 REPO_URL = "https://github.com/lightsinthedarkness/ykztir-ncx-ai.git"
 REPO_DIR = Path("/content/ykztir-ncx-ai")
 if not REPO_DIR.exists():
-    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)])
-subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF])
-subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"])
+    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, str(REPO_DIR)], env=SUBPROCESS_ENV)
+subprocess.check_call(["git", "-C", str(REPO_DIR), "fetch", "--depth", "1", "origin", PINNED_REF], env=SUBPROCESS_ENV)
+subprocess.check_call(["git", "-C", str(REPO_DIR), "checkout", "--force", "FETCH_HEAD"], env=SUBPROCESS_ENV)
 """
         ),
         code_cell(
@@ -127,12 +133,9 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from training.raft_dataset_builder import build_raft_datasets, assert_no_forbidden_tags
-from training.ops_real.build_ops_training_datasets import JSONL_EXT, build_ops_datasets
 from training.rewards.mo_ncx_rewards import assert_zero_leak
 
 DATA_DIR = REPO / "training" / "data"
-OPS_DATA_DIR = REPO / "training" / "ops_real" / "data"
-INCLUDE_OPS_REAL = True
 
 summary = build_raft_datasets(REPO, DATA_DIR, seed=SEED)
 print("RAFT Dataset Summary:", json.dumps(summary, indent=2, ensure_ascii=False))
@@ -155,13 +158,11 @@ for fname in ("mo_ncx_raft_train.jsonl", "mo_ncx_raft_val.jsonl"):
 
 EXTRA_RAFT_TRAIN = []
 EXTRA_RAFT_VAL = []
-if INCLUDE_OPS_REAL and (REPO / "knowledge" / "ncx-ops-runbooks").is_dir():
-    ops_summary = build_ops_datasets(OPS_DATA_DIR, REPO / "knowledge" / "ncx-ops-runbooks")
+""" + OPS_BUILD + """
     print("Ops-Real RAFT Summary:", json.dumps(ops_summary["counts"], indent=2, ensure_ascii=False))
-    assert ops_summary["privacy_leaks"] == 0
     for split_name, bucket in (("train", EXTRA_RAFT_TRAIN), ("val", EXTRA_RAFT_VAL)):
         src = OPS_DATA_DIR / f"raft_ops_{split_name}{JSONL_EXT}"
-        raw = src.read_text(encoding="utf-8")
+        raw = require_ops_split(src)
         assert_zero_leak(raw, f"colab:ops_real_raft:{split_name}")
         for idx, line in enumerate(raw.splitlines()):
             if not line.strip():
@@ -434,13 +435,17 @@ for q_method, g_filename in (
 # Backup ke Google Drive (opsional jika Drive dimount di Colab)
 try:
     from google.colab import drive
-    drive.mount("/content/drive")
-    drive_dir = Path("/content/drive/MyDrive/ykztir-ncx-ai/models")
-    drive_dir.mkdir(parents=True, exist_ok=True)
-    for target_gguf, sha_file, g_filename in exported_artifacts:
-        shutil.copy2(target_gguf, drive_dir / g_filename)
-        shutil.copy2(sha_file, drive_dir / f"{g_filename}.sha256")
-    print("Google Drive backup selesai di:", drive_dir)
+    if AUTO_MOUNT_DRIVE or Path("/content/drive/MyDrive").is_dir():
+        if AUTO_MOUNT_DRIVE and not Path("/content/drive/MyDrive").is_dir():
+            drive.mount("/content/drive")
+        drive_dir = Path("/content/drive/MyDrive/ykztir-ncx-ai/models")
+        drive_dir.mkdir(parents=True, exist_ok=True)
+        for target_gguf, sha_file, g_filename in exported_artifacts:
+            shutil.copy2(target_gguf, drive_dir / g_filename)
+            shutil.copy2(sha_file, drive_dir / f"{g_filename}.sha256")
+        print("Google Drive backup selesai di:", drive_dir)
+    else:
+        print("Drive not mounted; artifacts remain in /content/exports")
 except Exception as exc:
     print(f"Lewati backup Google Drive otomatis ({exc}); silakan unduh manual dari {EXPORT_DIR}.")
 """

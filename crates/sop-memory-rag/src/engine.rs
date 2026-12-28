@@ -1216,7 +1216,7 @@ impl<T: QdrantTransport, E: DenseEmbedder, R: Reranker> SopRetriever for HybridR
         }
 
         let started = Instant::now();
-        let clean_query = scrub_secrets(req.query.trim());
+        let clean_query = crate::normalize_ncx_query(&scrub_secrets(req.query.trim()));
         let strict_token_count = extract_strict_tokens(&clean_query).all_tokens().len();
         let top_k = req.top_k.clamp(1, 20);
         let prefetch_limit = (top_k * 10).max(50) as u64;

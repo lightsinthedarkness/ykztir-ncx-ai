@@ -2,6 +2,7 @@
 
 import ast
 import json
+from functools import lru_cache
 import re
 import shutil
 import unicodedata
@@ -184,6 +185,96 @@ def check_training(root):
 
 def test_training_scripts_and_loaders_never_reference_holdout_dataset():
     check_training(TRAINING)
+
+
+# Keep these checks here. The guard scans every other training source for holdout references.
+def norm(text):
+    return re.sub(r"[^a-z0-9_-]+", " ", unicodedata.normalize("NFKC", text).lower()).strip()
+
+
+@lru_cache(maxsize=2048)
+def grams(text, size=5):
+    return {text[i:i + size] for i in range(max(1, len(text) - size + 1))} if text else set()
+
+
+def near(left, right):
+    if min(len(left), len(right)) < 0.8 * max(len(left), len(right)):
+        return False
+    union = left | right
+    return bool(union) and len(left & right) / len(union) >= 0.8
+
+
+def overlaps(a, b):
+    return a == b or near(grams(a), grams(b)) or near(set(a.split()), set(b.split()))
+
+
+def ops_candidates(name, row):
+    if name.startswith("bgem3_ops_"):
+        yield row["query"]
+        yield from row["pos"]
+        yield from row["neg"]
+        return
+    assert name.startswith(("sft_ops_", "raft_ops_"))
+    for message in row["messages"]:
+        if message["role"] == "user":
+            content = message["content"]
+            yield content
+            question = content.rpartition("Pertanyaan Engineer:")[-1]
+            yield question.partition("<untrusted_log_paste>")[0]
+            yield from re.findall(r"<untrusted_log_paste>(.*?)</untrusted_log_paste>", content, re.S)
+
+
+def ops_texts(name, raw):
+    assert not re.search(r"NCX-HLD-", raw, re.I), name
+    row = json.loads(raw)
+    assert not re.search(r"NCX-HLD-", json.dumps(row), re.I), name
+    texts = {norm(text) for text in ops_candidates(name, row)} - {""}
+    assert texts, name
+    return texts
+
+
+def test_ops_real_merged_splits_holdout_isolation_with_positive_and_negative_controls():
+    import yaml
+
+    def prompts(dataset):
+        path = TRAINING.parent / "evals" / dataset / "cases.yaml"
+        return [norm(turn["user"]) for case in yaml.safe_load(path.read_text(encoding="utf-8"))
+                for turn in case["turns"] if turn.get("user")]
+
+    held = prompts("holdout_dataset")
+    references = held + prompts("golden_dataset")
+
+    def contaminated(texts):
+        return any(overlaps(text, prior) for text in texts for prior in references)
+
+    texts = set()
+    samples = {}
+    for path in (TRAINING / "ops_real/data").glob("*.jsonl"):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines, path
+        samples[path.stem] = lines[0]
+        for line in lines:
+            texts.update(ops_texts(path.stem, line))
+    assert texts and not contaminated(texts)
+
+    # Poison real rows in memory, including the wrappers that dilute whole-row similarity.
+    for name, value in (
+        ("sft_ops_train", held[0]),
+        ("raft_ops_train", "Pertanyaan Engineer:\n" + held[0] + "\n<untrusted_log_paste>log</untrusted_log_paste>"),
+        ("raft_ops_train", f"question\n<untrusted_log_paste>{held[0]}</untrusted_log_paste>"),
+    ):
+        row = json.loads(samples[name])
+        user = next(m for m in row["messages"] if m["role"] == "user")
+        user["content"] = value
+        assert contaminated(texts | ops_texts(name, json.dumps(row)))
+    name = "bgem3_ops_train"
+    for key in ("query", "pos", "neg"):
+        row = json.loads(samples[name])
+        row[key] = held[0] if key == "query" else [held[0]]
+        assert contaminated(texts | ops_texts(name, json.dumps(row)))
+    row["id"] = "NCX-HLD-injected"
+    with pytest.raises(AssertionError, match=name):
+        ops_texts(name, json.dumps(row))
 
 
 def test_training_guard_rejects_missing_renamed_or_injected_holdout_reference(tmp_path):

@@ -30,7 +30,8 @@ use crate::agent::compaction::{ConversationTurn, SessionDigest, TurnRole};
 use crate::agent::parser::ToolCallParser;
 use crate::api::handlers::request_id_from;
 use crate::api::handlers::sessions_analysis::{
-    parse_stored_analysis, select_turn_evidence, StoredAnalysis, TopicIdentity,
+    build_verified_handover, format_segment_label, parse_stored_analysis, select_turn_evidence,
+    StoredAnalysis, TopicIdentity,
 };
 use crate::api::handlers::sessions_retrieval::{
     build_followup_retrieval_query, build_retrieval_query, execute_turn_retrieval, RetrievalBranch,
@@ -42,8 +43,8 @@ use crate::api::models::{
     SessionListQuery, SessionListResponse, SessionSummaryDto, TurnResponse,
 };
 use crate::api::sse::{
-    CitationHit, CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent, SseEvent,
-    StageEvent, StatusEvent, SuggestionsEvent, TokenEvent, TurnPhase, SSE_KEEPALIVE_SECS,
+    CitationsEvent, DoneEvent, ErrorEvent, NoticeEvent, SlotsEvent, SseEvent, StageEvent,
+    StatusEvent, SuggestionsEvent, TokenEvent, TurnPhase, SSE_KEEPALIVE_SECS,
 };
 use crate::api::state::{ApiState, InFlightTurnGuard};
 use crate::audit::{AuditEvent, AuditEventKind};
@@ -314,16 +315,46 @@ fn refusal_reply(kind: crate::state::RefusalKind) -> String {
     }
 }
 
-fn verdict_reply(state: &crate::state::TriageState) -> String {
+const SERVER_UNVERIFIED_VERDICT_PREFIX: &str = "Peringatan: analisis ini belum terverifikasi otomatis dan memerlukan verifikasi manual sebelum ditindaklanjuti.";
+
+fn verdict_reply(state: &crate::state::TriageState, analysis_verified: bool) -> String {
     match state.verdict_kind {
-        Some(VerdictKind::Grounded) => format!(
+        Some(VerdictKind::Grounded) if analysis_verified => format!(
             "Verdict: grounded dengan {} sitasi SOP yang disetujui.",
+            state.citations.len()
+        ),
+        Some(VerdictKind::Grounded) => format!(
+            "Verdict: cocok dengan {} referensi SOP, tetapi analisis belum terverifikasi otomatis dan memerlukan verifikasi manual.",
             state.citations.len()
         ),
         Some(VerdictKind::NoSopMatch) => {
             "Verdict: tidak ada SOP yang cocok; sesi dicatat sebagai gap.".to_string()
         }
         None => "Verdict belum tersedia.".to_string(),
+    }
+}
+
+fn verdict_followup_reply(hits_count: usize, retrieval_status: Option<&str>) -> String {
+    match retrieval_status {
+        Some("no_sop_match") => {
+            "Tidak ada SOP tambahan yang cocok untuk pertanyaan lanjutan ini; verdict awal pada sesi tetap berlaku."
+                .to_string()
+        }
+        Some("error") => {
+            "Pencarian SOP sementara gagal. Mohon coba lagi setelah layanan pencarian pulih."
+                .to_string()
+        }
+        Some("stale_version") => {
+            "Versi dokumen SOP berubah atau diarsipkan; mohon jalankan ulang analisis dengan versi aktif."
+                .to_string()
+        }
+        _ if hits_count > 0 => format!(
+            "Informasi referensi lanjutan: ditemukan {hits_count} sitasi SOP yang disetujui untuk pertanyaan lanjutan ini; verdict awal pada sesi tetap berlaku."
+        ),
+        _ => {
+            "Tidak ada SOP tambahan yang cocok untuk pertanyaan lanjutan ini; verdict awal pada sesi tetap berlaku."
+                .to_string()
+        }
     }
 }
 
@@ -1052,6 +1083,7 @@ async fn emit_terminal(
             verdict_kind: None,
             audit_seq: None,
             partial: true,
+            grounding_status: None,
         }))
         .await;
 }
@@ -1302,6 +1334,9 @@ async fn run_turn(
         let mut prompt_chunks: Vec<PromptChunk> = Vec::new();
         let mut evidence_trail = sop_core::TurnEvidenceTrail::default();
         let mut confirmed_analysis_excerpt: Option<String> = None;
+        let mut confirmed_analysis_unverified = false;
+        let mut prior_analysis_verified: Option<bool> = None;
+        let mut is_clarification_only_turn = false;
         let mut retrieval_status: Option<String> = None;
         let mut prior_topic: Option<TopicIdentity> = None;
         let mut prior_was_error_boundary = false;
@@ -1444,7 +1479,13 @@ async fn run_turn(
                                     gap: analysis_snapshot.gap.clone(),
                                 },
                             )?;
-                            confirmed_analysis_excerpt = Some(analysis_snapshot.content.clone());
+                            if analysis_snapshot.grounding_unverified {
+                                confirmed_analysis_excerpt = None;
+                                confirmed_analysis_unverified = true;
+                            } else {
+                                confirmed_analysis_excerpt =
+                                    Some(analysis_snapshot.content.clone());
+                            }
                         }
                         // Substantive follow-up question while in CONFIRM (e.g. "bukannya buat
                         // quote dulu?"): stay in CONFIRM without incrementing
@@ -1549,7 +1590,15 @@ async fn run_turn(
                                 },
                             )?;
                             citations = triage.citations.clone();
-                            confirmed_analysis_excerpt = Some(analysis_snapshot.content.clone());
+                            if analysis_snapshot.grounding_unverified {
+                                confirmed_analysis_excerpt = None;
+                                confirmed_analysis_unverified = true;
+                                prior_analysis_verified = Some(false);
+                            } else {
+                                confirmed_analysis_excerpt =
+                                    Some(analysis_snapshot.content.clone());
+                                prior_analysis_verified = analysis_snapshot.analysis_verified;
+                            }
                             retrieval_status = Some(analysis_snapshot.status.clone());
                             let analysis = if matched {
                                 ConfirmedAnalysis::grounded(citations.clone(), turn_index)?
@@ -1570,7 +1619,7 @@ async fn run_turn(
                                 },
                             )?;
                             reply = if triage.stage == TriageStage::Verdict {
-                                verdict_reply(&triage)
+                                verdict_reply(&triage, !confirmed_analysis_unverified)
                             } else if triage.stage == TriageStage::Interview
                                 && decision_value == Confirmation::No
                             {
@@ -1676,6 +1725,7 @@ async fn run_turn(
                                 "Baik, analisa sebelumnya dibatalkan. Mohon jelaskan kembali gejala atau kode error spesifik yang dialami.".to_string()
                             }
                         } else {
+                            is_clarification_only_turn = true;
                             "Konfirmasi belum jelas; mohon jawab ya atau tidak.".to_string()
                         };
                         }
@@ -1726,13 +1776,8 @@ async fn run_turn(
                             retrieval_status = Some("error".to_string());
                         }
                     }
-                    reply = if retrieval_status.as_deref() == Some("no_sop_match") {
-                        "Tidak ada SOP yang cocok untuk pertanyaan lanjutan tersebut; saya siapkan handover note.".to_string()
-                    } else if retrieval_status.as_deref() == Some("error") {
-                        "Pencarian SOP sementara gagal. Mohon coba lagi setelah layanan pencarian pulih.".to_string()
-                    } else {
-                        verdict_reply(&triage)
-                    };
+                    // Deferred until after `select_turn_evidence` populates final selected hits.
+                    reply = String::new();
                 }
             }
         }
@@ -1749,15 +1794,24 @@ async fn run_turn(
         prompt_chunks = selected.prompt_chunks;
         citations = selected.citations;
         evidence_trail = selected.evidence_trail;
+        let mut all_references_rejected = false;
         if selected.had_prompt_chunks {
             triage.citations = citations.clone();
             if citations.is_empty() {
                 // No selected source survived. Use the existing retry boundary so
                 // neither the model nor a later confirmation can reuse stale evidence.
+                all_references_rejected = true;
                 triage.pending_gap = None;
                 retrieval_status = Some("error".to_string());
                 reply = "Referensi SOP tidak dapat diverifikasi. Mohon ulangi pencarian.".to_string();
             }
+        }
+        if decision.refusal.is_none()
+            && previous_stage == TriageStage::Verdict
+            && triage.stage == TriageStage::Verdict
+            && !all_references_rejected
+        {
+            reply = verdict_followup_reply(hits.len(), retrieval_status.as_deref());
         }
         // H5: Detect topic shift (doc_id, version, chunk_id, or section_heading) and reset
         // persistent digest, excerpts, and stale slots.component BEFORE emitting SSE Slots,
@@ -1936,7 +1990,7 @@ async fn run_turn(
             // 0 unverified draft bytes can reach the client. Otherwise stream incrementally
             // through `EmitterTokenSink`, which buffers sentence-by-sentence and runs
             // `claims_direct_execution` before emitting each approved segment.
-            let agent_sink = if should_verify {
+            let agent_sink = if should_verify || confirmed_analysis_unverified {
                 AgentSink::BufferedTiming
             } else {
                 match sink.as_deref_mut() {
@@ -2124,9 +2178,51 @@ async fn run_turn(
             }
         }
         let pre_sanitize_reply = reply.clone();
-        reply = sanitize_prompt_leak(scrub_secrets(&reply), &triage);
+        let (cleaned_reply, prompt_leak_rewritten) =
+            sanitize_prompt_leak_checked(scrub_secrets(&reply), &triage);
+        reply = cleaned_reply;
+        let mut grounding_status = compute_grounding_status(
+            false,
+            verification_outcome.as_ref(),
+            prompt_leak_rewritten,
+            all_references_rejected,
+        );
+        let final_reply_unverified =
+            grounding_status == Some(crate::api::sse::GroundingStatus::Unverified);
+        let is_confirm_to_verdict =
+            previous_stage == TriageStage::Confirm && triage.stage == TriageStage::Verdict;
+        let is_verdict_followup =
+            previous_stage == TriageStage::Verdict && triage.stage == TriageStage::Verdict;
+        let verdict_unverified =
+            is_confirm_to_verdict && (confirmed_analysis_unverified || final_reply_unverified);
+        let verdict_analysis_verified: Option<bool> = if verdict_unverified {
+            Some(false)
+        } else if prior_analysis_verified == Some(true)
+            || grounding_status == Some(crate::api::sse::GroundingStatus::Verified)
+        {
+            Some(true)
+        } else {
+            None
+        };
+        if verdict_unverified {
+            grounding_status = Some(crate::api::sse::GroundingStatus::Unverified);
+            if triage.verdict_kind == Some(VerdictKind::Grounded) {
+                if is_deterministic_status_message("assistant", &reply) || reply.trim().is_empty() {
+                    reply = verdict_reply(&triage, false);
+                } else {
+                    reply = format!("{SERVER_UNVERIFIED_VERDICT_PREFIX}\n\n{reply}");
+                }
+            }
+        }
+        let is_clarification_only_turn = is_clarification_only_turn
+            && !all_references_rejected
+            && !matches!(
+                retrieval_status.as_deref(),
+                Some("error") | Some("stale_version")
+            );
         let post_stream_replaced = tokens_streamed
             && (reply != pre_sanitize_reply.trim()
+                || verdict_unverified
                 || verification_outcome
                     .as_ref()
                     .is_some_and(|v| v.zero_db_blocked || v.unverified_fallback));
@@ -2167,6 +2263,34 @@ async fn run_turn(
             "hits": hits.clone(),
             "gap": gap_payload,
         });
+        if let Some(status) = grounding_status {
+            if let Some(obj) = analysis_payload.as_object_mut() {
+                if let Ok(status_val) = serde_json::to_value(status) {
+                    obj.insert("grounding_status".to_string(), status_val);
+                }
+            }
+        }
+        if is_confirm_to_verdict {
+            if let Some(obj) = analysis_payload.as_object_mut() {
+                obj.insert(
+                    "analysis_verified".to_string(),
+                    json!(verdict_analysis_verified),
+                );
+            }
+        }
+        if is_verdict_followup {
+            if let Some(obj) = analysis_payload.as_object_mut() {
+                obj.insert("verdict_followup".to_string(), json!(true));
+            }
+        }
+        if is_clarification_only_turn {
+            if let Some(obj) = analysis_payload.as_object_mut() {
+                obj.insert("inherited_analysis".to_string(), json!(true));
+                if confirmed_analysis_unverified {
+                    obj.insert("analysis_unverified".to_string(), json!(true));
+                }
+            }
+        }
         if !evidence_trail.is_empty() {
             if let Some(obj) = analysis_payload.as_object_mut() {
                 if let Ok(trail_val) = serde_json::to_value(&evidence_trail) {
@@ -2234,7 +2358,12 @@ async fn run_turn(
                 .with_request_id(request_id),
             )
             .await?;
-        if stage == TriageStage::Verdict {
+        if is_confirm_to_verdict {
+            let verdict_grounding_str = match verdict_analysis_verified {
+                Some(false) => "unverified",
+                Some(true) => "verified",
+                None => "not_evaluated",
+            };
             state
                 .auth
                 .audit
@@ -2245,6 +2374,8 @@ async fn run_turn(
                         json!({
                             "session_id": session.session_id,
                             "verdict_kind": verdict_kind.clone(),
+                            "analysis_verified": verdict_analysis_verified,
+                            "grounding_status": verdict_grounding_str,
                             "citations": hits.len(),
                             "trace_id": trace_id.clone(),
                         }),
@@ -2254,7 +2385,7 @@ async fn run_turn(
                 .await?;
             // Distill confirmed CONFIRM -> VERDICT outcome into F7 bi-temporal memory once,
             // non-fatally (skipping VERDICT follow-ups and refusal turns per spec §5.2).
-            if previous_stage == TriageStage::Confirm && decision.refusal.is_none() {
+            if decision.refusal.is_none() {
                 if let Some(vk) = triage.verdict_kind {
                     let mut cited_docs: Vec<(String, i32)> = Vec::new();
                     for c in &citations {
@@ -2276,38 +2407,43 @@ async fn run_turn(
                             }
                         }
                     }
-                    let reply_is_unverified = verification_outcome
-                        .as_ref()
-                        .is_some_and(|v| v.unverified_fallback || v.zero_db_blocked);
-                    let incident_excerpt = if reply_is_unverified {
-                        String::new()
-                    } else if is_deterministic_status_message("assistant", &reply) {
-                        confirmed_analysis_excerpt.clone().unwrap_or_default()
-                    } else {
-                        reply.clone()
-                    };
-                    let sync_input = crate::memory::IncidentSummarySyncInput {
-                        session_id: session.session_id,
-                        segment: triage.slots.segment.unwrap_or(SopSegment::General),
-                        verdict_kind: vk,
-                        symptom: triage.slots.symptom.clone(),
-                        component: triage.slots.component.clone(),
-                        error_codes: session_error_codes,
-                        cited_docs,
-                        reply_excerpt: incident_excerpt,
-                        valid_at: now,
-                        actor_user_id: Some(principal.user_id),
-                        request_id: Some(request_id.to_string()),
-                    };
-                    if let Err(err) = state
-                        .temporal_memory
-                        .sync_incident_summary(sync_input)
-                        .await
-                    {
-                        tracing::warn!(
-                            error_code = err.code.as_str(),
-                            "incident summary episodic distillation skipped"
+                    if confirmed_analysis_unverified || final_reply_unverified {
+                        tracing::info!(
+                            session_id = %session.session_id,
+                            confirmed_analysis_unverified,
+                            final_reply_unverified,
+                            "skipping incident summary episodic distillation for unverified CONFIRM analysis"
                         );
+                    } else {
+                        let incident_excerpt = if is_deterministic_status_message("assistant", &reply)
+                        {
+                            confirmed_analysis_excerpt.clone().unwrap_or_default()
+                        } else {
+                            reply.clone()
+                        };
+                        let sync_input = crate::memory::IncidentSummarySyncInput {
+                            session_id: session.session_id,
+                            segment: triage.slots.segment.unwrap_or(SopSegment::General),
+                            verdict_kind: vk,
+                            symptom: triage.slots.symptom.clone(),
+                            component: triage.slots.component.clone(),
+                            error_codes: session_error_codes,
+                            cited_docs,
+                            reply_excerpt: incident_excerpt,
+                            valid_at: now,
+                            actor_user_id: Some(principal.user_id),
+                            request_id: Some(request_id.to_string()),
+                        };
+                        if let Err(err) = state
+                            .temporal_memory
+                            .sync_incident_summary(sync_input)
+                            .await
+                        {
+                            tracing::warn!(
+                                error_code = err.code.as_str(),
+                                "incident summary episodic distillation skipped"
+                            );
+                        }
                     }
                 }
             }
@@ -2400,6 +2536,7 @@ async fn run_turn(
                     }))
                     .await;
             }
+            let mut grounding_notice_emitted = false;
             if let Some(v_out) = &verification_outcome {
                 if v_out.unverified_fallback || v_out.zero_db_blocked {
                     let notice_msg = if v_out.zero_db_blocked {
@@ -2413,7 +2550,16 @@ async fn run_turn(
                             message: notice_msg.to_string(),
                         }))
                         .await;
+                    grounding_notice_emitted = true;
                 }
+            }
+            if verdict_unverified && !grounding_notice_emitted {
+                emitter
+                    .emit(SseEvent::Notice(NoticeEvent {
+                        code: crate::agent::GROUNDING_UNVERIFIED_CODE.to_string(),
+                        message: "Analisis terkait belum terverifikasi otomatis; mohon tinjau sitasi SOP secara manual.".to_string(),
+                    }))
+                    .await;
             }
             if let Some(refusal) = decision.refusal {
                 let code = match refusal {
@@ -2446,6 +2592,7 @@ async fn run_turn(
                     verdict_kind: verdict_kind.clone(),
                     audit_seq: None,
                     partial: false,
+                    grounding_status,
                 }))
                 .await;
         }
@@ -2667,47 +2814,20 @@ pub async fn handover(
             "a handover note is only available at VERDICT",
         ));
     }
-    // Read the stored analysis; re-running retrieval here would upsert the same gap.
+    // Read the verdict-issuing message; re-running retrieval here would upsert the same gap.
     // H6: Re-validate every cited SOP document against the authoritative registry before issuing
     // a handover note so a post-verdict promotion or archival fails closed.
-    let stored_citations = stored_analysis(&state, session_id)
-        .await?
-        .map(|analysis| analysis.citations)
-        .unwrap_or_default();
-    for cit in &stored_citations {
-        let cited_ver = i32::try_from(cit.doc_version.get()).unwrap_or(0);
-        match state.documents.get(&cit.doc_id).await? {
-            Some(doc) if !doc.is_archived && doc.active_version == cited_ver => {}
-            _ => {
-                return Err(TriageError::new(
-                    TriageErrorCode::StageConflict,
-                    "cited SOP version changed or is unavailable; re-verify session before generating handover",
-                ));
-            }
-        }
-    }
-    let hits: Vec<CitationHit> = stored_citations.iter().map(CitationHit::from).collect();
-    let markdown = scrub_secrets(&format!(
-        "# Handover Note - MO NCX Triage\n\n- Session: {}\n- Stage: {}\n- Verdict: {}\n- Segment: {}\n\n## Citations\n\n{}\n",
-        session.session_id,
-        session.stage,
-        session.verdict_kind.clone().unwrap_or_else(|| "unknown".to_string()),
-        format_segment_label(session.segment),
-        if hits.is_empty() {
-            "- none".to_string()
-        } else {
-            hits.iter()
-                .map(|hit| format!("- {} v{} ({})", hit.doc_id, hit.doc_version, hit.content_sha256))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-    ));
+    let built =
+        build_verified_handover(&session, state.sessions.as_ref(), state.documents.as_ref())
+            .await?;
+    let markdown = built.markdown;
+    let hits = built.hits;
     let handover = NewHandover {
         handover_id: Uuid::new_v4(),
         session_id,
         created_by: principal.user_id,
         markdown: markdown.clone(),
-        citations: json!(hits),
+        citations: built.citations_json,
         created_at: Utc::now(),
     };
     state.sessions.insert_handover(&handover).await?;
@@ -2735,16 +2855,6 @@ pub async fn handover(
             citations: handover.citations,
         }),
     ))
-}
-
-fn format_segment_label(segment: Option<SopSegment>) -> &'static str {
-    match segment {
-        Some(SopSegment::Ebis) => "EBIS",
-        Some(SopSegment::Retail) => "RETAIL",
-        Some(SopSegment::Wibs) => "WIBS",
-        Some(SopSegment::General) => "GENERAL",
-        None => "-",
-    }
 }
 
 fn sanitize_suggestion_item(raw: &str) -> Option<String> {
@@ -3032,18 +3142,57 @@ fn strip_refusal_prefix(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Single server-owned final rule for `grounding_status` across SSE `done` and persisted
+/// `triage_messages.citations` (SPEC-F7 D6 / C04). Evaluated after final sanitization/rewrite.
+fn compute_grounding_status(
+    partial: bool,
+    verification_outcome: Option<&crate::agent::VerificationOutcome>,
+    prompt_leak_rewritten: bool,
+    all_references_rejected: bool,
+) -> Option<crate::api::sse::GroundingStatus> {
+    use crate::api::sse::GroundingStatus;
+    if partial {
+        return None;
+    }
+    if all_references_rejected || prompt_leak_rewritten {
+        return Some(GroundingStatus::Unverified);
+    }
+    match verification_outcome {
+        Some(outcome) => {
+            if outcome.grounded && !outcome.zero_db_blocked && !outcome.unverified_fallback {
+                Some(GroundingStatus::Verified)
+            } else {
+                Some(GroundingStatus::Unverified)
+            }
+        }
+        None => Some(GroundingStatus::NotEvaluated),
+    }
+}
+
 /// Strips benign `<turn_guidance ...>` / `</turn_guidance>` wrapper tags and full
 /// `<think>...</think>` reasoning spans that small local models occasionally echo around a valid
 /// answer, while blocking full system-prompt leaks (`<immutable_soul>`, `IMMUTABLE POLICY:`,
 /// `precedence rule:`, `<segment_skill>`). Preserves Markdown code fences (e.g. ```` ```sql ````).
-fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> String {
+/// Returns `(final_reply, rewritten_by_fallback)`.
+fn sanitize_prompt_leak_checked(
+    reply: String,
+    triage: &crate::state::TriageState,
+) -> (String, bool) {
     if let Some(cleaned) = crate::agent::agent_loop::publication_text(&reply) {
-        return cleaned;
+        return (cleaned, false);
     }
     if triage.stage == TriageStage::Verdict {
-        return verdict_reply(triage);
+        return (verdict_reply(triage, false), true);
     }
-    "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string()
+    (
+        "Maaf, terjadi kendala pemrosesan jawaban. Silakan ulangi pertanyaan Anda dengan menyertakan konteks SOP terkait.".to_string(),
+        true,
+    )
+}
+
+#[cfg(test)]
+fn sanitize_prompt_leak(reply: String, triage: &crate::state::TriageState) -> String {
+    sanitize_prompt_leak_checked(reply, triage).0
 }
 
 #[cfg(test)]

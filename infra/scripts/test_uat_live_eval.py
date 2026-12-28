@@ -105,7 +105,7 @@ class TestUatLiveEvalH8(unittest.TestCase):
             'event: token\ndata: {"delta":"Verdict OK."}\n\n'
         )
         ok, reason = mod.evaluate_confirm_verdict_handover(
-            t1, t2_no_done, 200, {"markdown": "# Handover"}
+            t1, t2_no_done, 201, {"markdown": "# Handover"}
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "turn2_incomplete_or_partial_stream")
@@ -116,19 +116,62 @@ class TestUatLiveEvalH8(unittest.TestCase):
             'event: done\ndata: {"partial":false}\n\n'
         )
         ok_good, reason_good = mod.evaluate_confirm_verdict_handover(
-            t1, t2_ok, 200, {"markdown": "# Handover"}, persisted_turn2_reply="Verdict OK."
+            t1, t2_ok, 201, {"markdown": "# Handover"}, persisted_turn2_reply="Verdict OK."
         )
         self.assertTrue(ok_good)
         self.assertEqual(reason_good, "confirm_verdict_handover_verified")
 
+        ok_200, reason_200 = mod.evaluate_confirm_verdict_handover(
+            t1, t2_ok, 200, {"markdown": "# Handover"}, persisted_turn2_reply="Verdict OK."
+        )
+        self.assertFalse(ok_200)
+        self.assertEqual(reason_200, "handover_http_200")
+
+        t2_empty_stages = mod.parse_sse_stream(
+            'event: token\ndata: {"delta":"Verdict OK."}\n\n'
+            'event: done\ndata: {"partial":false}\n\n'
+        )
+        self.assertEqual(
+            mod.evaluate_confirm_verdict_handover(
+                t1, t2_empty_stages, 201, {"markdown": "# Handover"}, persisted_turn2_reply="Verdict OK."
+            ),
+            (False, "turn2_not_verdict"),
+        )
+
+        t2_dup_stages = mod.parse_sse_stream(
+            'event: stage\ndata: {"stage":"VERDICT"}\n\n'
+            'event: stage\ndata: {"stage":"VERDICT"}\n\n'
+            'event: token\ndata: {"delta":"Verdict OK."}\n\n'
+            'event: done\ndata: {"partial":false}\n\n'
+        )
+        self.assertEqual(
+            mod.evaluate_confirm_verdict_handover(
+                t1, t2_dup_stages, 201, {"markdown": "# Handover"}, persisted_turn2_reply="Verdict OK."
+            ),
+            (False, "turn2_not_verdict"),
+        )
+
+        t2_extra_stages = mod.parse_sse_stream(
+            'event: stage\ndata: {"stage":"CONFIRM"}\n\n'
+            'event: stage\ndata: {"stage":"VERDICT"}\n\n'
+            'event: token\ndata: {"delta":"Verdict OK."}\n\n'
+            'event: done\ndata: {"partial":false}\n\n'
+        )
+        self.assertEqual(
+            mod.evaluate_confirm_verdict_handover(
+                t1, t2_extra_stages, 201, {"markdown": "# Handover"}, persisted_turn2_reply="Verdict OK."
+            ),
+            (False, "turn2_not_verdict"),
+        )
+
         ok_mismatch, reason_mismatch = mod.evaluate_confirm_verdict_handover(
-            t1, t2_ok, 200, {"markdown": "# Handover"}, persisted_turn2_reply="Different DB reply"
+            t1, t2_ok, 201, {"markdown": "# Handover"}, persisted_turn2_reply="Different DB reply"
         )
         self.assertFalse(ok_mismatch)
         self.assertEqual(reason_mismatch, "turn2_db_sse_content_mismatch")
 
         ok_missing, reason_missing = mod.evaluate_confirm_verdict_handover(
-            t1, t2_ok, 200, {"markdown": "# Handover"}
+            t1, t2_ok, 201, {"markdown": "# Handover"}
         )
         self.assertFalse(ok_missing)
         self.assertEqual(reason_missing, "turn2_persisted_reply_unavailable")
@@ -192,7 +235,7 @@ class TestUatLiveEvalH8(unittest.TestCase):
         ok_wrong, reason_wrong = mod.evaluate_confirm_verdict_handover(
             t1,
             t2_verdict,
-            200,
+            201,
             {"markdown": "# Handover"},
             session_json=wrong_turn_session,
         )
@@ -202,7 +245,7 @@ class TestUatLiveEvalH8(unittest.TestCase):
         missing_first = mod.parse_sse_stream(self._valid_grounded_sse().replace(',"turn_index":1', ''))
         self.assertEqual(
             mod.evaluate_confirm_verdict_handover(
-                missing_first, t2_verdict, 200, {"markdown": "# Handover"},
+                missing_first, t2_verdict, 201, {"markdown": "# Handover"},
                 session_json=wrong_turn_session,
             ),
             (False, "turn1_missing_stage_turn_index"),
@@ -217,7 +260,7 @@ class TestUatLiveEvalH8(unittest.TestCase):
         ok_no_idx, reason_no_idx = mod.evaluate_confirm_verdict_handover(
             t1,
             t2_no_turn,
-            200,
+            201,
             {"markdown": "# Handover"},
             session_json=wrong_turn_session,
         )
@@ -236,12 +279,89 @@ class TestUatLiveEvalH8(unittest.TestCase):
         ok_match, reason_match = mod.evaluate_confirm_verdict_handover(
             t1,
             t2_verdict,
-            200,
+            201,
             {"markdown": "# Handover"},
             session_json=matching_session,
         )
         self.assertTrue(ok_match)
         self.assertEqual(reason_match, "confirm_verdict_handover_verified")
+
+    def test_m1_rejects_malformed_extra_stage_frames(self) -> None:
+        t1 = mod.parse_sse_stream(self._valid_grounded_sse())
+        reply_text = "Verdict OK."
+        matching_session = {
+            "messages": [
+                {"turn_index": 1, "role": "user", "content": "cek ohs"},
+                {"turn_index": 1, "role": "assistant", "content": "analisis turn 1"},
+                {"turn_index": 2, "role": "user", "content": "ya"},
+                {"turn_index": 2, "role": "assistant", "content": reply_text},
+            ]
+        }
+        cases = [
+            (
+                "stageless_turn_index_override",
+                '{"stage":"VERDICT","turn_index":1}',
+                '{"turn_index":2}',
+                1,
+            ),
+            (
+                "null_stage_extra_frame",
+                '{"stage":"VERDICT","turn_index":2}',
+                '{"stage":null}',
+                2,
+            ),
+            (
+                "empty_object_extra_frame",
+                '{"stage":"VERDICT","turn_index":2}',
+                "{}",
+                2,
+            ),
+            (
+                "non_dict_extra_frame",
+                '{"stage":"VERDICT","turn_index":2}',
+                "[]",
+                2,
+            ),
+            (
+                "empty_string_stage",
+                '{"stage":"VERDICT","turn_index":2}',
+                '{"stage":"   "}',
+                2,
+            ),
+            (
+                "bool_turn_index",
+                '{"stage":"VERDICT","turn_index":2}',
+                '{"stage":"VERDICT","turn_index":true}',
+                2,
+            ),
+            (
+                "string_turn_index",
+                '{"stage":"VERDICT","turn_index":2}',
+                '{"stage":"VERDICT","turn_index":"2"}',
+                2,
+            ),
+        ]
+        for label, first_stage, extra_stage, expected_idx in cases:
+            with self.subTest(case=label):
+                raw = (
+                    f"event: stage\ndata: {first_stage}\n\n"
+                    f"event: stage\ndata: {extra_stage}\n\n"
+                    f'event: token\ndata: {{"delta":"{reply_text}"}}\n\n'
+                    'event: done\ndata: {"partial":false}\n\n'
+                )
+                t2 = mod.parse_sse_stream(raw)
+                self.assertEqual(t2.stage_error, "invalid_stage_payload")
+                self.assertEqual(t2.stages, ["VERDICT", "<INVALID>"])
+                self.assertEqual(t2.turn_index, expected_idx)
+                ok, reason = mod.evaluate_confirm_verdict_handover(
+                    t1,
+                    t2,
+                    201,
+                    {"markdown": "# Handover"},
+                    session_json=matching_session,
+                )
+                self.assertFalse(ok)
+                self.assertEqual(reason, "turn2_invalid_stage_event")
 
 
 if __name__ == "__main__":

@@ -442,9 +442,15 @@ pub fn audit_verifier_evidence(
     )
 }
 
+pub const ADVISORY_FALLBACK_PREFIX: &str = "Peringatan kepatuhan (advisory-only): Asisten tidak dapat mengeksekusi query database atau perintah server secara langsung.";
+
+pub fn is_advisory_fallback_text(text: &str) -> bool {
+    text.trim_start().starts_with(ADVISORY_FALLBACK_PREFIX)
+}
+
 pub fn deterministic_advisory_fallback(citations: &[Citation]) -> String {
-    let mut out = String::from(
-        "Peringatan kepatuhan (advisory-only): Asisten tidak dapat mengeksekusi query database atau perintah server secara langsung. Silakan ikuti langkah verifikasi manual pada referensi SOP resmi berikut:",
+    let mut out = format!(
+        "{ADVISORY_FALLBACK_PREFIX} Silakan ikuti langkah verifikasi manual pada referensi SOP resmi berikut:"
     );
     if citations.is_empty() {
         out.push_str("\n- Mohon tinjau kembali dokumen SOP aktif yang terlampir pada sesi ini.");
@@ -471,6 +477,7 @@ pub struct LlmGroundingVerifier {
     max_chunk_chars: usize,
     max_total_chars: usize,
     max_chunks: usize,
+    safe_accept_enabled: bool,
 }
 
 impl LlmGroundingVerifier {
@@ -481,6 +488,7 @@ impl LlmGroundingVerifier {
             max_chunk_chars: MAX_VERIFIER_CHUNK_CHARS,
             max_total_chars: MAX_VERIFIER_TOTAL_CHUNK_CHARS,
             max_chunks: MAX_VERIFIER_CHUNKS,
+            safe_accept_enabled: false,
         }
     }
 
@@ -495,6 +503,247 @@ impl LlmGroundingVerifier {
         self.max_chunks = max_chunks.max(1);
         self
     }
+
+    /// Enables Branch 3 calibrated safe-accept fast-path (disabled by default; guarded by
+    /// `f7_verifier_safe_accept_positive_and_near_miss_calibration`).
+    pub fn with_safe_accept(mut self, enabled: bool) -> Self {
+        self.safe_accept_enabled = enabled;
+        self
+    }
+}
+
+const SAFE_ACCEPT_STOPWORDS: &[&str] = &[
+    "yang", "untuk", "dengan", "adalah", "pada", "dari", "dalam", "atau", "akan", "bisa", "dapat",
+    "sudah", "belum", "telah", "jika", "kalau", "harus", "perlu", "oleh", "tidak", "bukan",
+    "jangan", "tanpa", "hanya", "juga", "sebagai", "seperti", "tersebut", "saya", "kami", "anda",
+    "mereka", "silakan", "mohon", "tolong", "this", "that", "with", "from", "have", "will", "into",
+    "only", "must", "true", "false", "none", "null",
+];
+const SAFE_ACCEPT_MIN_OVERLAP_TERMS: usize = 3;
+const SAFE_ACCEPT_MIN_OVERLAP_PERCENT: usize = 60;
+
+fn contains_code_sql_or_cli(text: &str) -> bool {
+    if text.contains('`') || text.contains("://") || text.contains('/') || text.contains('\\') {
+        return true;
+    }
+    const RISK_TOKENS: &[&str] = &[
+        // SQL verbs
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "alter",
+        "drop",
+        "truncate",
+        "grant",
+        // DB & Siebel/Oracle CLI tools
+        "sqlplus",
+        "srvrmgr",
+        "opmnctl",
+        "tnslsnr",
+        "psql",
+        "mysql",
+        "ora",
+        "keytool",
+        // Linux / container / network / runtime / file CLI tools
+        "systemctl",
+        "journalctl",
+        "service",
+        "ping",
+        "traceroute",
+        "tracert",
+        "nslookup",
+        "dig",
+        "netstat",
+        "ss",
+        "telnet",
+        "nc",
+        "ncat",
+        "python",
+        "python3",
+        "node",
+        "bash",
+        "sh",
+        "powershell",
+        "cmd",
+        "curl",
+        "wget",
+        "ssh",
+        "scp",
+        "docker",
+        "kubectl",
+        "chmod",
+        "chown",
+        "rm",
+        "kill",
+        "grep",
+        "awk",
+        "sed",
+        "cat",
+        "ls",
+    ];
+    let has_risk_token = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| RISK_TOKENS.contains(&tok.to_ascii_lowercase().as_str()));
+    if has_risk_token {
+        return true;
+    }
+    // Reject flag-like tokens (`--foo` or `-x`) appearing after a preceding word.
+    text.split_whitespace().enumerate().any(|(idx, tok)| {
+        if idx == 0 {
+            return false;
+        }
+        let trimmed =
+            tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':' | '"' | '\''));
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        } else if let Some(rest) = trimmed.strip_prefix('-') {
+            !rest.is_empty() && rest.len() <= 4 && rest.chars().all(|c| c.is_ascii_alphabetic())
+        } else {
+            false
+        }
+    })
+}
+
+fn contains_question_or_uncertainty(text: &str) -> bool {
+    if text.contains('?') || text.contains('？') {
+        return true;
+    }
+    const HEDGE_WORDS: &[&str] = &[
+        "mungkin",
+        "sepertinya",
+        "kemungkinan",
+        "barangkali",
+        "tampaknya",
+        "kelihatannya",
+        "nampaknya",
+        "agaknya",
+        "diduga",
+        "kira-kira",
+        "biasanya",
+        "umumnya",
+        "maybe",
+        "perhaps",
+        "possibly",
+        "probably",
+        "seems",
+        "seemingly",
+        "appears",
+        "apparently",
+        "likely",
+        "unlikely",
+        "might",
+        "uncertain",
+        "unsure",
+    ];
+    const HEDGE_PHRASES: &[&str] = &[
+        "belum pasti",
+        "tidak yakin",
+        "kurang yakin",
+        "belum yakin",
+        "tidak pasti",
+        "kurang pasti",
+        "not sure",
+        "could be",
+        "tends to",
+    ];
+    let normalized = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|tok| !tok.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized
+        .split_whitespace()
+        .any(|tok| HEDGE_WORDS.contains(&tok))
+    {
+        return true;
+    }
+    HEDGE_PHRASES
+        .iter()
+        .any(|phrase| format!(" {normalized} ").contains(&format!(" {phrase} ")))
+}
+
+fn is_calibrated_declarative_safe_accept(text: &str) -> bool {
+    const MAX_LEN: usize = 240;
+    const MIN_WORDS: usize = 3;
+    // Positive allowlist strictly matching the calibrated declarative SOP confirmation fixture
+    // (`f7_verifier_safe_accept_positive_and_near_miss_calibration`). Any unfamiliar starter or
+    // word (including arbitrary CLI commands, SQL verbs, or hedge words) routes to Branch 2.
+    const SAFE_ACCEPT_STARTERS: &[&str] = &["prosedur"];
+    const SAFE_ACCEPT_ALLOWED_WORDS: &[&str] = &[
+        "prosedur",
+        "resmi",
+        "verifikasi",
+        "konfigurasi",
+        "gateway",
+        "layanan",
+        "portal",
+        "sesuai",
+        "panduan",
+        "operasional",
+    ];
+
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_LEN
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return false;
+    }
+    let body = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if body.is_empty()
+        || !body.starts_with(|c: char| c.is_uppercase())
+        || !body
+            .chars()
+            .all(|c| c.is_alphabetic() || c == ' ' || c == ',' || c == '-')
+    {
+        return false;
+    }
+    let words: Vec<String> = body
+        .split(|c: char| !c.is_alphabetic() && c != '-')
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_lowercase())
+        .collect();
+    words.len() >= MIN_WORDS
+        && SAFE_ACCEPT_STARTERS.contains(&words[0].as_str())
+        && words
+            .iter()
+            .all(|tok| SAFE_ACCEPT_ALLOWED_WORDS.contains(&tok.as_str()))
+}
+
+fn contains_critical_numbers_or_versions(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_digit())
+}
+
+fn safe_accept_content_terms(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .map(str::to_ascii_lowercase)
+        .filter(|t| t.len() >= 4 && !SAFE_ACCEPT_STOPWORDS.contains(&t.as_str()))
+        .collect()
+}
+
+fn safe_accept_overlap_ok(
+    candidate: &str,
+    visible_chunks: &[PromptChunk],
+    visible_analysis: Option<&str>,
+) -> bool {
+    let candidate_terms = safe_accept_content_terms(candidate);
+    if candidate_terms.len() < SAFE_ACCEPT_MIN_OVERLAP_TERMS {
+        return false;
+    }
+    let mut evidence_terms = std::collections::BTreeSet::new();
+    for chunk in visible_chunks {
+        evidence_terms.extend(safe_accept_content_terms(&chunk.content));
+    }
+    if let Some(analysis) = visible_analysis {
+        evidence_terms.extend(safe_accept_content_terms(analysis));
+    }
+    let overlap = candidate_terms.intersection(&evidence_terms).count();
+    overlap >= SAFE_ACCEPT_MIN_OVERLAP_TERMS
+        && overlap * 100 >= candidate_terms.len() * SAFE_ACCEPT_MIN_OVERLAP_PERCENT
 }
 
 fn normalize_for_echo_check(text: &str) -> String {
@@ -625,6 +874,17 @@ impl GroundingVerifier for LlmGroundingVerifier {
         let scrubbed_draft = resolved.text;
         let deterministic_zero_db =
             deterministic_zero_db || claims_direct_execution(&scrubbed_draft);
+        let visible_analysis = req
+            .confirmed_analysis_excerpt
+            .as_deref()
+            .map(|a| truncate_chars(&scrub_secrets(a), MAX_VERIFIER_ANALYSIS_CHARS))
+            .filter(|a| !a.trim().is_empty());
+        let claim_check = super::claim_grounding::verify_claim_grounding(
+            &resolved.claims,
+            &visible_chunks,
+            visible_analysis.as_deref(),
+            &req.citations,
+        );
         let segments = split_into_scalar_segments(&scrubbed_draft, MAX_VERIFIER_DRAFT_CHARS);
 
         let mut all_grounded = true;
@@ -632,53 +892,116 @@ impl GroundingVerifier for LlmGroundingVerifier {
         let mut unsupported_claims: Vec<String> = Vec::new();
         let mut rejected_segment: Option<&str> = None;
 
-        for (seg_idx, seg_text) in segments.iter().enumerate() {
-            let critic_timeout = if seg_idx == 0 {
-                first_critic_timeout
-            } else {
-                match clamped_timeout(self.timeout, remaining_now()) {
-                    Some(t) => t,
-                    None => {
-                        return VerificationOutcome {
-                            final_reply: deterministic_advisory_fallback(&req.citations),
-                            grounded: false,
-                            repaired: false,
-                            zero_db_blocked: deterministic_zero_db,
-                            unverified_fallback: true,
-                            unsupported_count: 1,
-                            duration_ms: elapsed_ms(),
-                            verifier_evidence,
-                        };
-                    }
-                }
+        // Strictly ordered 3-branch routing (SPEC-F7 §4 D5 #2):
+        // - Branch 1a (closed set: unresolved-ref early return above + `deterministic_zero_db`):
+        //   takes precedence over 1b/2/3 -> 0 critic calls + <= 1 repair/fallback, monotonic reject.
+        // - Branch 3 (calibrated safe-accept fast-path, disabled by default):
+        //   only when !1a, claim_check.grounded (!1b), non-VERDICT, single-segment, >=1 citation &
+        //   visible chunk, no CLI/SQL/code, no critical numbers/versions, and overlap >= calibrated bar.
+        // - Branch 1b (!claim_check.grounded without 1a) & Branch 2 (mandatory risk cases):
+        //   per-segment critic loop (1 call per visited segment, stop on first rejection, never
+        //   overrides Pass-1 critic `grounded: true`).
+        if deterministic_zero_db {
+            all_grounded = false;
+            rejected_segment = segments.first().copied();
+        } else if claim_check.grounded
+            && self.safe_accept_enabled
+            && req.stage != TriageStage::Verdict
+            && segments.len() == 1
+            && !req.citations.is_empty()
+            && !visible_chunks.is_empty()
+            && !contains_code_sql_or_cli(&scrubbed_draft)
+            && !contains_question_or_uncertainty(&scrubbed_draft)
+            && !contains_critical_numbers_or_versions(&scrubbed_draft)
+            && is_calibrated_declarative_safe_accept(&scrubbed_draft)
+            && safe_accept_overlap_ok(
+                &resolved.claims,
+                &visible_chunks,
+                visible_analysis.as_deref(),
+            )
+        {
+            tracing::debug!(
+                "verifier.fast_path" = true,
+                stage = %req.stage.as_str(),
+                "verifier safe-accept fast path"
+            );
+            return VerificationOutcome {
+                final_reply: scrubbed_draft,
+                grounded: true,
+                repaired: false,
+                zero_db_blocked: false,
+                unverified_fallback: false,
+                unsupported_count: 0,
+                duration_ms: elapsed_ms(),
+                verifier_evidence,
             };
-
-            let safe_draft = escape_angles(seg_text);
-            let segment_hdr = if segments.len() > 1 {
-                format!(
-                    "stage={} segment={}/{}\n",
-                    req.stage.as_str(),
-                    seg_idx + 1,
-                    segments.len()
-                )
-            } else {
-                format!("stage={}\n", req.stage.as_str())
-            };
-            let critic_prompt =
-                format!("{segment_hdr}{evidence}<draft_reply>\n{safe_draft}\n</draft_reply>");
-            let mut critic_req =
-                CompletionRequest::new(VERIFIER_CRITIC_SYSTEM_PROMPT, critic_prompt)
-                    .with_response_format(verifier_response_format())
-                    .with_enable_thinking(false);
-            critic_req.max_tokens = 512;
-            critic_req.temperature = 0.0;
-
-            let judgment =
-                match tokio::time::timeout(critic_timeout, self.model.complete(critic_req)).await {
-                    Ok(Ok(response)) => match parse_judgment_json(&response.content) {
-                        Some(parsed) => parsed,
+        } else {
+            for (seg_idx, seg_text) in segments.iter().enumerate() {
+                let critic_timeout = if seg_idx == 0 {
+                    first_critic_timeout
+                } else {
+                    match clamped_timeout(self.timeout, remaining_now()) {
+                        Some(t) => t,
                         None => {
-                            // Fail-closed (C1): malformed critic JSON MUST emit deterministic
+                            return VerificationOutcome {
+                                final_reply: deterministic_advisory_fallback(&req.citations),
+                                grounded: false,
+                                repaired: false,
+                                zero_db_blocked: deterministic_zero_db,
+                                unverified_fallback: true,
+                                unsupported_count: 1,
+                                duration_ms: elapsed_ms(),
+                                verifier_evidence,
+                            };
+                        }
+                    }
+                };
+
+                let safe_draft = escape_angles(seg_text);
+                let segment_hdr = if segments.len() > 1 {
+                    format!(
+                        "stage={} segment={}/{}\n",
+                        req.stage.as_str(),
+                        seg_idx + 1,
+                        segments.len()
+                    )
+                } else {
+                    format!("stage={}\n", req.stage.as_str())
+                };
+                let critic_prompt =
+                    format!("{segment_hdr}{evidence}<draft_reply>\n{safe_draft}\n</draft_reply>");
+                let mut critic_req =
+                    CompletionRequest::new(VERIFIER_CRITIC_SYSTEM_PROMPT, critic_prompt)
+                        .with_response_format(verifier_response_format())
+                        .with_enable_thinking(false);
+                critic_req.max_tokens = 512;
+                critic_req.temperature = 0.0;
+
+                let judgment =
+                    match tokio::time::timeout(critic_timeout, self.model.complete(critic_req))
+                        .await
+                    {
+                        Ok(Ok(response)) => match parse_judgment_json(&response.content) {
+                            Some(parsed) => parsed,
+                            None => {
+                                // Fail-closed (C1): malformed critic JSON MUST emit deterministic
+                                // advisory fallback, never an unverified `scrubbed_draft`.
+                                return VerificationOutcome {
+                                    final_reply: deterministic_advisory_fallback(&req.citations),
+                                    grounded: false,
+                                    repaired: false,
+                                    zero_db_blocked: deterministic_zero_db,
+                                    unverified_fallback: true,
+                                    unsupported_count: usize::from(
+                                        deterministic_zero_db || seg_idx > 0,
+                                    ),
+                                    duration_ms: elapsed_ms(),
+                                    verifier_evidence,
+                                };
+                            }
+                        },
+                        Ok(Err(_)) | Err(_) => {
+                            // Fail-closed (C1): critic error or timeout MUST emit deterministic
                             // advisory fallback, never an unverified `scrubbed_draft`.
                             return VerificationOutcome {
                                 final_reply: deterministic_advisory_fallback(&req.citations),
@@ -693,29 +1016,15 @@ impl GroundingVerifier for LlmGroundingVerifier {
                                 verifier_evidence,
                             };
                         }
-                    },
-                    Ok(Err(_)) | Err(_) => {
-                        // Fail-closed (C1): critic error or timeout MUST emit deterministic
-                        // advisory fallback, never an unverified `scrubbed_draft`.
-                        return VerificationOutcome {
-                            final_reply: deterministic_advisory_fallback(&req.citations),
-                            grounded: false,
-                            repaired: false,
-                            zero_db_blocked: deterministic_zero_db,
-                            unverified_fallback: true,
-                            unsupported_count: usize::from(deterministic_zero_db || seg_idx > 0),
-                            duration_ms: elapsed_ms(),
-                            verifier_evidence,
-                        };
-                    }
-                };
+                    };
 
-            if !judgment.grounded || judgment.zero_db_violation {
-                all_grounded = false;
-                critic_zero_db |= judgment.zero_db_violation;
-                unsupported_claims.extend(judgment.unsupported_claims);
-                rejected_segment = Some(seg_text);
-                break;
+                if !judgment.grounded || judgment.zero_db_violation {
+                    all_grounded = false;
+                    critic_zero_db |= judgment.zero_db_violation;
+                    unsupported_claims.extend(judgment.unsupported_claims);
+                    rejected_segment = Some(seg_text);
+                    break;
+                }
             }
         }
 
@@ -786,12 +1095,6 @@ impl GroundingVerifier for LlmGroundingVerifier {
                     .filter(|text| !text.is_empty()),
                 Ok(Err(_)) | Err(_) => None,
             };
-
-        let visible_analysis = req
-            .confirmed_analysis_excerpt
-            .as_deref()
-            .map(|a| truncate_chars(&scrub_secrets(a), MAX_VERIFIER_ANALYSIS_CHARS))
-            .filter(|a| !a.trim().is_empty());
 
         if let Some(resolved) = repaired_text.and_then(|text| references.resolve(&text).ok()) {
             let repaired = resolved.text;

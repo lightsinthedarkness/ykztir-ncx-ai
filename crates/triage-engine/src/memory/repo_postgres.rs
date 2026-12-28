@@ -3,11 +3,12 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use uuid::Uuid;
 
 use crate::db::{clamp_limit, map_db_error, PageCursor};
 use crate::error::{TriageError, TriageErrorCode};
+use crate::memory::repo_memory::normalize_edge_fact;
 use crate::memory::{
     escape_ilike_pattern, parse_segment_str, segment_as_str, EntityKind, EpisodeKind,
     EpisodeListFilter, EpisodePage, MemoryHealthCounts, MemoryRoleAcl, NewTemporalEntity,
@@ -59,15 +60,21 @@ impl SqlxTemporalMemoryRepository {
             .map(|code| format!("err:{code}"))
             .collect();
         let res = sqlx::query(
-            "UPDATE temporal_edges e
-             SET invalid_at = GREATEST(e.valid_at, $2)
-             FROM temporal_entities src
-             WHERE e.source_entity_id = src.entity_id
-               AND e.doc_id IS NULL
-               AND e.fact LIKE 'Unmatched incident (%'
-               AND src.canonical_key = ANY($1)
-               AND e.invalid_at IS NULL
-               AND e.expired_at IS NULL",
+            "WITH locked AS (
+                 SELECT e.edge_id
+                 FROM temporal_edges e
+                 JOIN temporal_entities src ON e.source_entity_id = src.entity_id
+                 WHERE e.doc_id IS NULL
+                   AND e.fact LIKE 'Unmatched incident (%'
+                   AND src.canonical_key = ANY($1)
+                   AND e.invalid_at IS NULL
+                   AND e.expired_at IS NULL
+                 ORDER BY e.edge_id
+                 FOR UPDATE OF e
+             )
+             UPDATE temporal_edges
+             SET invalid_at = GREATEST(valid_at, $2)
+             WHERE edge_id IN (SELECT edge_id FROM locked)",
         )
         .bind(&keys)
         .bind(invalidated_at)
@@ -208,6 +215,24 @@ impl SqlxTemporalMemoryRepository {
             0
         };
 
+        // For incident summaries, drop intra-call normalized duplicates before locking/inserting
+        // while preserving edge insertion order.
+        if input.episode_kind == EpisodeKind::IncidentSummary {
+            let mut seen_incident = HashSet::with_capacity(input.edges.len());
+            input.edges.retain(|edge| {
+                seen_incident.insert((
+                    edge.source.entity_kind,
+                    edge.source.canonical_key.clone(),
+                    edge.target.entity_kind,
+                    edge.target.canonical_key.clone(),
+                    edge.relation,
+                    normalize_edge_fact(&edge.fact),
+                    edge.segment,
+                    edge.role_acl,
+                ))
+            });
+        }
+
         // Include the eval root even for error-only runs. Take every unique
         // entity lock once in canonical order, independent of edge order.
         let eval = (input.episode_kind == EpisodeKind::EvalProvenance).then(|| NewTemporalEntity {
@@ -262,6 +287,121 @@ impl SqlxTemporalMemoryRepository {
                     .bind(episode_id).bind(src).bind(serde_json::json!(expected)).execute(&mut *tx).await.map_err(|e|map_db_error("repair eval edges",e))?;
             }
         }
+        // Deduplication superseding follows write order: the latest committed write stays
+        // active and prior rows remain append-only with `expired_at` set.
+        // Lock candidate active incident_summary rows in ascending `e.edge_id` order and compare
+        // facts in Rust using the shared `normalize_edge_fact` helper for exact adapter parity.
+        if input.episode_kind == EpisodeKind::IncidentSummary && !input.edges.is_empty() {
+            let mut src_ids = Vec::with_capacity(input.edges.len());
+            let mut dst_ids = Vec::with_capacity(input.edges.len());
+            let mut relations = Vec::with_capacity(input.edges.len());
+            let mut segments = Vec::with_capacity(input.edges.len());
+            let mut role_acls = Vec::with_capacity(input.edges.len());
+            let mut incoming_keys = HashSet::with_capacity(input.edges.len());
+            for edge in &input.edges {
+                let src_id = entity_id(&edge.source)?;
+                let dst_id = entity_id(&edge.target)?;
+                let relation = edge.relation.as_str();
+                let segment = segment_as_str(edge.segment);
+                let role_acl = edge.role_acl.as_str();
+                src_ids.push(src_id);
+                dst_ids.push(dst_id);
+                relations.push(relation);
+                segments.push(segment);
+                role_acls.push(role_acl);
+                incoming_keys.insert((
+                    src_id,
+                    dst_id,
+                    relation,
+                    normalize_edge_fact(&edge.fact),
+                    segment,
+                    role_acl,
+                ));
+            }
+            let candidates = sqlx::query(
+                "SELECT e.edge_id, e.source_entity_id, e.target_entity_id,
+                        e.relation, e.fact, e.segment, e.role_acl
+                 FROM temporal_edges e
+                 JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+                 WHERE ep.episode_kind = 'incident_summary'
+                   AND e.episode_id <> $1
+                   AND e.invalid_at IS NULL
+                   AND e.expired_at IS NULL
+                   AND (
+                       e.source_entity_id,
+                       e.target_entity_id,
+                       e.relation,
+                       e.segment,
+                       e.role_acl
+                   ) IN (
+                       SELECT * FROM UNNEST(
+                           $2::uuid[],
+                           $3::uuid[],
+                           $4::text[],
+                           $5::text[],
+                           $6::text[]
+                       )
+                   )
+                 ORDER BY e.edge_id
+                 FOR UPDATE OF e",
+            )
+            .bind(episode_id)
+            .bind(&src_ids)
+            .bind(&dst_ids)
+            .bind(&relations)
+            .bind(&segments)
+            .bind(&role_acls)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_db_error("lock candidate incident temporal_edges", e))?;
+
+            let mut matched_ids = Vec::new();
+            for row in candidates {
+                let cand_edge_id: Uuid = row
+                    .try_get("edge_id")
+                    .map_err(|e| map_db_error("decode candidate edge_id", e))?;
+                let cand_src_id: Uuid = row
+                    .try_get("source_entity_id")
+                    .map_err(|e| map_db_error("decode candidate source_entity_id", e))?;
+                let cand_dst_id: Uuid = row
+                    .try_get("target_entity_id")
+                    .map_err(|e| map_db_error("decode candidate target_entity_id", e))?;
+                let cand_relation: String = row
+                    .try_get("relation")
+                    .map_err(|e| map_db_error("decode candidate relation", e))?;
+                let cand_fact: String = row
+                    .try_get("fact")
+                    .map_err(|e| map_db_error("decode candidate fact", e))?;
+                let cand_segment: String = row
+                    .try_get("segment")
+                    .map_err(|e| map_db_error("decode candidate segment", e))?;
+                let cand_role_acl: String = row
+                    .try_get("role_acl")
+                    .map_err(|e| map_db_error("decode candidate role_acl", e))?;
+                if incoming_keys.contains(&(
+                    cand_src_id,
+                    cand_dst_id,
+                    cand_relation.as_str(),
+                    normalize_edge_fact(&cand_fact),
+                    cand_segment.as_str(),
+                    cand_role_acl.as_str(),
+                )) {
+                    matched_ids.push(cand_edge_id);
+                }
+            }
+            if !matched_ids.is_empty() {
+                sqlx::query(
+                    "UPDATE temporal_edges
+                     SET expired_at = GREATEST(created_at, now())
+                     WHERE edge_id = ANY($1)",
+                )
+                .bind(&matched_ids)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_error("soft-expire duplicate incident temporal_edges", e))?;
+            }
+        }
+
         // Preserve edge insertion order.
         let mut created_edges = 0u64;
         for edge in &input.edges {
@@ -411,14 +551,20 @@ impl TemporalMemoryRepository for SqlxTemporalMemoryRepository {
         invalidated_at: DateTime<Utc>,
     ) -> Result<u64, TriageError> {
         let res = sqlx::query(
-            "UPDATE temporal_edges e
-             SET invalid_at = GREATEST(e.valid_at, $2)
-             FROM temporal_episodes ep
-             WHERE e.episode_id = ep.episode_id
-               AND ep.episode_kind = 'incident_summary'
-               AND ep.source_ref = $1
-               AND e.invalid_at IS NULL
-               AND e.expired_at IS NULL",
+            "WITH locked AS (
+                 SELECT e.edge_id
+                 FROM temporal_edges e
+                 JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+                 WHERE ep.episode_kind = 'incident_summary'
+                   AND ep.source_ref = $1
+                   AND e.invalid_at IS NULL
+                   AND e.expired_at IS NULL
+                 ORDER BY e.edge_id
+                 FOR UPDATE OF e
+             )
+             UPDATE temporal_edges
+             SET invalid_at = GREATEST(valid_at, $2)
+             WHERE edge_id IN (SELECT edge_id FROM locked)",
         )
         .bind(source_ref)
         .bind(invalidated_at)

@@ -1886,3 +1886,499 @@ async fn f6_r6_a13_decide_review_replay_keeps_unchanged_contract_while_recoverin
         ReviewOutcome::Unchanged
     );
 }
+
+#[tokio::test]
+async fn f7_admin_pending_counts_and_asset_priority_filter_enforce_rbac_and_accuracy() {
+    use triage_engine::db::repositories::gaps::{GapRepository, GapStatus};
+
+    let password = Argon2Config::fast();
+    let admin = UserRecord::new(
+        Uuid::new_v4(),
+        "f7.admin.priority",
+        password.hash_password(PASSWORD).unwrap(),
+        Role::AdminSop,
+    );
+    let engineer = UserRecord::new(
+        Uuid::new_v4(),
+        "f7.user.priority",
+        password.hash_password(PASSWORD).unwrap(),
+        Role::UserKantor,
+    );
+    let users = Arc::new(InMemoryUserRepository::new(vec![
+        admin.clone(),
+        engineer.clone(),
+    ]));
+    let jwt = jwt_signer();
+    let audit = Arc::new(InMemoryAuditSink::new());
+    let auth = AppState::new(
+        jwt.clone(),
+        users,
+        Arc::new(RateLimiter::new()),
+        RateLimitConfig::default(),
+        audit,
+    );
+    let documents = Arc::new(InMemoryDocumentRepository::new());
+    let assets = Arc::new(InMemoryAssetRepository::with_documents(documents.clone()));
+    let gaps = Arc::new(InMemoryGapRepository::new());
+    let root = tempfile::tempdir().unwrap();
+
+    let promote =
+        |doc_id: &str, filename: &str, seg: SopSegment, source_type: SourceType, ver: i32| {
+            DocumentPromotion {
+                doc_id: doc_id.to_string(),
+                source_filename: filename.to_string(),
+                segment: seg,
+                source_type,
+                role_acl: vec!["user_kantor".into(), "admin_sop".into()],
+                new_version: ver,
+                allow_rollback: false,
+                valid_from: Utc::now(),
+                chunk_count: 1,
+                updated_at: Utc::now(),
+            }
+        };
+
+    // Active SOPs: doc-high (3 pending), doc-tie-a (2 pending), doc-tie-b (2 pending), doc-zero (0 pending, 1 approved).
+    for (id, file, seg, st, ver) in [
+        (
+            "doc-high",
+            "high.docx",
+            SopSegment::Ebis,
+            SourceType::Sop,
+            2,
+        ),
+        (
+            "doc-tie-a",
+            "tie-a.docx",
+            SopSegment::Retail,
+            SourceType::Sop,
+            2,
+        ),
+        (
+            "doc-tie-b",
+            "tie-b.docx",
+            SopSegment::Wibs,
+            SourceType::Sop,
+            2,
+        ),
+        (
+            "doc-zero",
+            "zero.docx",
+            SopSegment::General,
+            SourceType::Sop,
+            2,
+        ),
+        (
+            "doc-pack",
+            "pack.md",
+            SopSegment::General,
+            SourceType::DomainPack,
+            2,
+        ),
+        (
+            "doc-arch",
+            "arch.docx",
+            SopSegment::Ebis,
+            SourceType::Sop,
+            2,
+        ),
+    ] {
+        documents
+            .promote_version(&promote(id, file, seg, st, ver))
+            .await
+            .unwrap();
+    }
+    documents.archive("doc-arch", Utc::now()).await.unwrap();
+
+    let seed = |asset_id: &str, doc_id: &str, ver: i32, status: AssetReviewStatus| AssetRecord {
+        asset_id: asset_id.to_string(),
+        doc_id: doc_id.to_string(),
+        doc_version: ver,
+        storage_uri: format!("local://{doc_id}/v{ver}/{asset_id}.png"),
+        mime_type: "image/png".to_string(),
+        content_sha256: sha256_bytes(asset_id.as_bytes()),
+        caption: "cap".to_string(),
+        section_heading: "Sec".to_string(),
+        review_status: status,
+        reviewed_by: None,
+        reviewed_at: None,
+    };
+
+    // Active pending SOP assets: 3 + 2 + 2 = 7.
+    for id in ["doc-high:a3", "doc-high:a2", "doc-high:a1"] {
+        assets
+            .seed(seed(id, "doc-high", 2, AssetReviewStatus::PendingReview))
+            .await;
+    }
+    for id in ["doc-tie-a:a2", "doc-tie-a:a1"] {
+        assets
+            .seed(seed(id, "doc-tie-a", 2, AssetReviewStatus::PendingReview))
+            .await;
+    }
+    for id in ["doc-tie-b:a2", "doc-tie-b:a1"] {
+        assets
+            .seed(seed(id, "doc-tie-b", 2, AssetReviewStatus::PendingReview))
+            .await;
+    }
+    // Non-counting assets: approved, rejected, inactive version, domain_pack, archived.
+    assets
+        .seed(seed(
+            "doc-zero:app",
+            "doc-zero",
+            2,
+            AssetReviewStatus::Approved,
+        ))
+        .await;
+    assets
+        .seed(seed(
+            "doc-high:rej",
+            "doc-high",
+            2,
+            AssetReviewStatus::Rejected,
+        ))
+        .await;
+    assets
+        .seed(seed(
+            "doc-high:old",
+            "doc-high",
+            1,
+            AssetReviewStatus::PendingReview,
+        ))
+        .await;
+    for i in 1..=5 {
+        assets
+            .seed(seed(
+                &format!("doc-pack:p{i}"),
+                "doc-pack",
+                2,
+                AssetReviewStatus::PendingReview,
+            ))
+            .await;
+    }
+    assets
+        .seed(seed(
+            "doc-arch:p1",
+            "doc-arch",
+            2,
+            AssetReviewStatus::PendingReview,
+        ))
+        .await;
+
+    // Gaps: 2 open, 1 resolved, 1 dismissed.
+    let now = Utc::now();
+    gaps.upsert_gap(SopSegment::Ebis, &"1".repeat(64), "gap 1", None, now)
+        .await
+        .unwrap();
+    gaps.upsert_gap(SopSegment::Retail, &"2".repeat(64), "gap 2", None, now)
+        .await
+        .unwrap();
+    let resolved = gaps
+        .upsert_gap(SopSegment::Wibs, &"3".repeat(64), "gap 3", None, now)
+        .await
+        .unwrap();
+    gaps.set_status(resolved.gap_id, GapStatus::Resolved, now)
+        .await
+        .unwrap();
+    let dismissed = gaps
+        .upsert_gap(SopSegment::General, &"4".repeat(64), "gap 4", None, now)
+        .await
+        .unwrap();
+    gaps.set_status(dismissed.gap_id, GapStatus::Dismissed, now)
+        .await
+        .unwrap();
+
+    let state = ApiState::new(auth, root.path().to_path_buf())
+        .with_dependencies(documents, assets, gaps)
+        .with_retrieval(
+            Arc::new(StaticRetriever::default()),
+            Arc::new(Captions::default()),
+        );
+    let app = triage_engine::api::router(state);
+    let (admin_token, _) = jwt
+        .issue_access_token(&admin, Uuid::new_v4(), Utc::now())
+        .unwrap();
+    let (user_token, _) = jwt
+        .issue_access_token(&engineer, Uuid::new_v4(), Utc::now())
+        .unwrap();
+
+    // 1. RBAC: user_kantor forbidden on pending-counts and assets priority.
+    let (st, _, _) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/pending-counts",
+        &user_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?sort=priority",
+        &user_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Pending counts accuracy (domain_pack, archived, inactive, approved, rejected excluded).
+    let (st, _, bytes) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/pending-counts",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{:?}", json_body(&bytes));
+    let counts = json_body(&bytes);
+    assert_eq!(counts["pending_assets_count"], 7);
+    assert_eq!(counts["open_gaps_count"], 2);
+
+    // 3. Invalid sort value rejected.
+    let (st, _, _) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?sort=bogus",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Default ordering remains asset_id DESC (includes domain_pack when active/non-archived).
+    let (st, _, bytes) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?review_status=pending_review&limit=20",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let default_ids: Vec<String> = json_body(&bytes)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["asset_id"].as_str().unwrap().to_string())
+        .collect();
+    let mut sorted_desc = default_ids.clone();
+    sorted_desc.sort_by(|a, b| b.cmp(a));
+    assert_eq!(default_ids, sorted_desc);
+    assert!(default_ids.iter().any(|id| id.starts_with("doc-pack:")));
+
+    // 5. Priority multi-page pagination (limit=2): excludes domain_pack, ties broken by doc_id ASC, asset_id DESC.
+    let expected_order = vec![
+        "doc-high:a3",
+        "doc-high:a2",
+        "doc-high:a1",
+        "doc-tie-a:a2",
+        "doc-tie-a:a1",
+        "doc-tie-b:a2",
+        "doc-tie-b:a1",
+    ];
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut first_summary: Option<Value> = None;
+    let mut first_cursor: Option<String> = None;
+    loop {
+        let mut uri =
+            "/api/v1/admin/assets?review_status=pending_review&sort=priority&include_doc_summary=true&limit=2"
+                .to_string();
+        if let Some(c) = &cursor {
+            uri.push_str(&format!("&cursor={c}"));
+        }
+        let (st, _, bytes) = send(&app, "GET", &uri, &admin_token, None).await;
+        assert_eq!(st, StatusCode::OK, "{:?}", json_body(&bytes));
+        let page = json_body(&bytes);
+        assert_eq!(page["total_matching"], 7);
+        if first_summary.is_none() {
+            first_summary = page.get("doc_priority_summary").cloned();
+        }
+        for row in page["items"].as_array().unwrap() {
+            collected.push(row["asset_id"].as_str().unwrap().to_string());
+        }
+        cursor = page["next_cursor"].as_str().map(str::to_string);
+        if first_cursor.is_none() {
+            first_cursor = cursor.clone();
+        }
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(collected, expected_order);
+
+    let summary = first_summary
+        .expect("doc_priority_summary present")
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(summary.len(), 3);
+    assert_eq!(summary[0]["doc_id"], "doc-high");
+    assert_eq!(summary[0]["pending_count"], 3);
+    assert_eq!(summary[1]["doc_id"], "doc-tie-a");
+    assert_eq!(summary[1]["pending_count"], 2);
+    assert_eq!(summary[2]["doc_id"], "doc-tie-b");
+    assert_eq!(summary[2]["pending_count"], 2);
+
+    // 6. Mismatched cursor mode is rejected with 400.
+    let priority_cursor = first_cursor.expect("priority cursor");
+    let (st, _, _) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/admin/assets?sort=default&cursor={priority_cursor}"),
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, bytes) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?review_status=pending_review&limit=2",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let default_cursor = json_body(&bytes)["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/admin/assets?review_status=pending_review&sort=priority&cursor={default_cursor}"),
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 7. Optional segment filter applies consistently to items, total_matching, and doc_priority_summary.
+    let (st, _, _) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?segment=BOGUS",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // EBIS priority + doc summary: only doc-high (3 pending); excludes Retail/Wibs/General/archived/rejected/inactive.
+    let mut ebis_ids = Vec::new();
+    let mut ebis_cursor: Option<String> = None;
+    let mut ebis_summary: Option<Vec<Value>> = None;
+    loop {
+        let mut uri = "/api/v1/admin/assets?segment=EBIS&review_status=pending_review&sort=priority&include_doc_summary=true&limit=2".to_string();
+        if let Some(c) = &ebis_cursor {
+            uri.push_str(&format!("&cursor={c}"));
+        }
+        let (st, _, bytes) = send(&app, "GET", &uri, &admin_token, None).await;
+        assert_eq!(st, StatusCode::OK, "{:?}", json_body(&bytes));
+        let page = json_body(&bytes);
+        assert_eq!(page["total_matching"], 3);
+        if ebis_summary.is_none() {
+            ebis_summary = Some(page["doc_priority_summary"].as_array().unwrap().clone());
+        }
+        for row in page["items"].as_array().unwrap() {
+            ebis_ids.push(row["asset_id"].as_str().unwrap().to_string());
+        }
+        ebis_cursor = page["next_cursor"].as_str().map(str::to_string);
+        if ebis_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(ebis_ids, vec!["doc-high:a3", "doc-high:a2", "doc-high:a1"]);
+    let ebis_summary = ebis_summary.unwrap();
+    assert_eq!(ebis_summary.len(), 1);
+    assert_eq!(ebis_summary[0]["doc_id"], "doc-high");
+    assert_eq!(ebis_summary[0]["segment"], "EBIS");
+    assert_eq!(ebis_summary[0]["pending_count"], 3);
+
+    // Mixed review statuses under segment=EBIS (default sort): 3 pending + 1 rejected = 4 active non-archived.
+    let (st, _, bytes) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?segment=EBIS&include_doc_summary=true&limit=2",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page = json_body(&bytes);
+    assert_eq!(page["total_matching"], 4);
+    assert_eq!(page["doc_priority_summary"].as_array().unwrap().len(), 1);
+    assert_eq!(page["doc_priority_summary"][0]["pending_count"], 3);
+
+    // GENERAL default includes domain_pack (5), while priority excludes domain_pack (0).
+    let mut gen_default_ids = Vec::new();
+    let mut gen_cursor: Option<String> = None;
+    loop {
+        let mut uri = "/api/v1/admin/assets?segment=GENERAL&review_status=pending_review&sort=default&limit=2".to_string();
+        if let Some(c) = &gen_cursor {
+            uri.push_str(&format!("&cursor={c}"));
+        }
+        let (st, _, bytes) = send(&app, "GET", &uri, &admin_token, None).await;
+        assert_eq!(st, StatusCode::OK, "{:?}", json_body(&bytes));
+        let page = json_body(&bytes);
+        assert_eq!(page["total_matching"], 5);
+        for row in page["items"].as_array().unwrap() {
+            gen_default_ids.push(row["asset_id"].as_str().unwrap().to_string());
+        }
+        gen_cursor = page["next_cursor"].as_str().map(str::to_string);
+        if gen_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(gen_default_ids.len(), 5);
+    assert!(gen_default_ids.iter().all(|id| id.starts_with("doc-pack:")));
+    let mut gen_sorted = gen_default_ids.clone();
+    gen_sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(gen_default_ids, gen_sorted);
+
+    let (st, _, bytes) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?segment=GENERAL&review_status=pending_review&sort=priority&include_doc_summary=true&limit=2",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page = json_body(&bytes);
+    assert_eq!(page["total_matching"], 0);
+    assert_eq!(page["items"].as_array().unwrap().len(), 0);
+    assert_eq!(page["doc_priority_summary"].as_array().unwrap().len(), 0);
+
+    // Combined segment + doc_id filter (match vs mismatch).
+    let (st, _, bytes) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?segment=RETAIL&doc_id=doc-tie-a&review_status=pending_review&sort=priority&include_doc_summary=true",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page = json_body(&bytes);
+    assert_eq!(page["total_matching"], 2);
+    assert_eq!(page["doc_priority_summary"].as_array().unwrap().len(), 1);
+    assert_eq!(page["doc_priority_summary"][0]["doc_id"], "doc-tie-a");
+
+    let (st, _, bytes) = send(
+        &app,
+        "GET",
+        "/api/v1/admin/assets?segment=RETAIL&doc_id=doc-high&review_status=pending_review&sort=priority&include_doc_summary=true",
+        &admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page = json_body(&bytes);
+    assert_eq!(page["total_matching"], 0);
+    assert_eq!(page["items"].as_array().unwrap().len(), 0);
+    assert_eq!(page["doc_priority_summary"].as_array().unwrap().len(), 0);
+}

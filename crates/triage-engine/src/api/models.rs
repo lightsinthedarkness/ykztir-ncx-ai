@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sop_core::{SopSegment, SourceType};
 
-use crate::db::repositories::assets::AssetSummary;
+use crate::db::repositories::assets::{AssetDocPriority, AssetSort, AssetSummary};
 use crate::db::repositories::documents::{DocumentFilter, DocumentSummary};
 use crate::db::PageCursor;
 
@@ -188,12 +188,28 @@ pub struct AssetListQuery {
     pub include_inactive_versions: bool,
     pub review_status: Option<String>,
     pub doc_id: Option<String>,
+    pub segment: Option<SopSegment>,
     #[serde(default = "default_limit")]
     pub limit: i64,
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default)]
+    pub include_doc_summary: bool,
 }
 
 impl AssetListQuery {
+    pub fn sort(&self) -> Result<AssetSort, crate::error::TriageError> {
+        match self.sort.as_deref() {
+            None | Some("default") => Ok(AssetSort::Default),
+            Some("priority") => Ok(AssetSort::Priority),
+            Some(_) => Err(crate::error::TriageError::new(
+                crate::error::TriageErrorCode::InvalidArgument,
+                "sort must be default or priority",
+            )),
+        }
+    }
+
     pub fn filter(
         &self,
     ) -> Result<crate::db::repositories::assets::AssetFilter, crate::error::TriageError> {
@@ -206,6 +222,7 @@ impl AssetListQuery {
             active_version_only: !self.include_inactive_versions,
             review_status,
             doc_id: self.doc_id.clone(),
+            segment: self.segment,
         })
     }
 
@@ -213,6 +230,33 @@ impl AssetListQuery {
         match self.cursor.as_deref() {
             Some(raw) => PageCursor::decode(raw).map(Some),
             None => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AdminPendingCountsResponse {
+    pub pending_assets_count: i64,
+    pub open_gaps_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AssetDocPriorityDto {
+    pub doc_id: String,
+    pub source_filename: String,
+    pub segment: SopSegment,
+    pub doc_version: i32,
+    pub pending_count: i64,
+}
+
+impl From<AssetDocPriority> for AssetDocPriorityDto {
+    fn from(item: AssetDocPriority) -> Self {
+        Self {
+            doc_id: item.doc_id,
+            source_filename: item.source_filename,
+            segment: item.segment,
+            doc_version: item.doc_version,
+            pending_count: item.pending_count,
         }
     }
 }
@@ -243,6 +287,8 @@ pub struct AssetListResponse {
     pub total_matching: i64,
     pub items: Vec<AssetSummaryDto>,
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_priority_summary: Option<Vec<AssetDocPriorityDto>>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -339,6 +385,10 @@ pub struct SessionSummaryDto {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symptom_preview: Option<String>,
 }
 
 impl From<crate::db::repositories::sessions::SessionSummary> for SessionSummaryDto {
@@ -351,6 +401,8 @@ impl From<crate::db::repositories::sessions::SessionSummary> for SessionSummaryD
             created_at: summary.created_at,
             updated_at: summary.updated_at,
             closed_at: summary.closed_at,
+            title: summary.title,
+            symptom_preview: summary.symptom_preview,
         }
     }
 }

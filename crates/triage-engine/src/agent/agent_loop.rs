@@ -552,16 +552,21 @@ struct StreamedOutcome {
     parsed: Result<ParseOutcome, ToolParseError>,
 }
 
+struct StreamedTurnContext<'a> {
+    clock: &'a dyn LoopClock,
+    counter: &'a dyn TokenCounter,
+    references: &'a TurnReferences<'a>,
+    stage: &'static str,
+}
+
 async fn streamed_reply(
     model: &dyn TriageModelClient,
     parser: &ToolCallParser,
     request: CompletionRequest,
-    clock: &dyn LoopClock,
-    counter: &dyn TokenCounter,
     sink: &mut dyn TokenSink,
-    references: &TurnReferences<'_>,
+    ctx: StreamedTurnContext<'_>,
 ) -> Result<StreamedOutcome, TriageError> {
-    let started_ms = clock.now_ms();
+    let started_ms = ctx.clock.now_ms();
     // A provider can return structured tool calls after arbitrary prose.
     let hold_reply = !request.tools.is_empty();
     let mut stream = model.complete_stream(request).await?;
@@ -571,11 +576,11 @@ async fn streamed_reply(
     let mut think_stripper = ReplyStripper::default();
     let mut ttft_sink = TtftSink {
         inner: sink,
-        clock,
+        clock: ctx.clock,
         started_ms,
         ttft_ms: None,
     };
-    let mut forwarder = TokenForwarder::new(&mut ttft_sink, references);
+    let mut forwarder = TokenForwarder::new(&mut ttft_sink, ctx.references);
     // Audit A1 (`P2-13`): TTFT is measured at the first non-empty visible delta straight off the
     // provider/ThinkStripper boundary — BEFORE any tool-call holdback — so `llm_ttft_ms` stays
     // consistent whether or not tools are enabled, and remains distinct from
@@ -586,7 +591,7 @@ async fn streamed_reply(
         let visible = think_stripper.push(&delta)?;
         if !visible.is_empty() {
             if first_visible_ms.is_none() {
-                first_visible_ms = Some(clock.now_ms().saturating_sub(started_ms));
+                first_visible_ms = Some(ctx.clock.now_ms().saturating_sub(started_ms));
             }
             accumulated.push_str(&visible);
             if !hold_reply {
@@ -597,7 +602,7 @@ async fn streamed_reply(
     let tail_visible = think_stripper.stripper.finish()?;
     if !tail_visible.is_empty() {
         if first_visible_ms.is_none() {
-            first_visible_ms = Some(clock.now_ms().saturating_sub(started_ms));
+            first_visible_ms = Some(ctx.clock.now_ms().saturating_sub(started_ms));
         }
         accumulated.push_str(&tail_visible);
         if !hold_reply {
@@ -610,7 +615,7 @@ async fn streamed_reply(
     let mut reference_rejection = None;
     let (reply, parsed) = if let Some(raw_tool_calls) = stream.take_tool_calls() {
         let scrubbed_tc = scrub_secrets(&raw_tool_calls);
-        tool_call_tokens = counter.count_tokens(&scrubbed_tc);
+        tool_call_tokens = ctx.counter.count_tokens(&scrubbed_tc);
         let parsed = parser.parse(&scrubbed_tc);
         (scrubbed_tc, parsed)
     } else {
@@ -624,7 +629,8 @@ async fn streamed_reply(
         let parsed = parser.parse(&reply);
         if matches!(&parsed, Ok(ParseOutcome::NoToolCall)) {
             reference_rejection =
-                references.resolve_visible(&mut reply, think_stripper.split_label);
+                ctx.references
+                    .resolve_visible(&mut reply, think_stripper.split_label, ctx.stage);
             if reference_rejection.is_none() {
                 forwarder
                     .finish_reply(&accumulated, &reply, hold_reply)
@@ -634,7 +640,8 @@ async fn streamed_reply(
         (reply, parsed)
     };
     let estimated_tokens = usage.map(|u| u.total_tokens).unwrap_or_else(|| {
-        let fallback = counter
+        let fallback = ctx
+            .counter
             .count_tokens(&accumulated)
             .saturating_add(tool_call_tokens);
         u32::try_from(fallback).unwrap_or(u32::MAX)
@@ -1070,6 +1077,37 @@ fn map_visible_chunks(
     Ok(visible)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DraftRejectReason {
+    SplitLabel,
+    NormalizeReply,
+    LiteralEscape,
+    ReferenceSyntax,
+    AmbiguousReference,
+    UnknownReference,
+    MissingProvenance,
+    UnsupportedClaim,
+    TrailingLabel,
+    PrefixConflict,
+}
+
+impl DraftRejectReason {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::SplitLabel => "split_label",
+            Self::NormalizeReply => "normalize_reply",
+            Self::LiteralEscape => "literal_escape",
+            Self::ReferenceSyntax => "reference_syntax",
+            Self::AmbiguousReference => "ambiguous_reference",
+            Self::UnknownReference => "unknown_reference",
+            Self::MissingProvenance => "missing_provenance",
+            Self::UnsupportedClaim => "unsupported_claim",
+            Self::TrailingLabel => "trailing_label",
+            Self::PrefixConflict => "prefix_conflict",
+        }
+    }
+}
+
 pub(super) struct TurnReferences<'a> {
     pub chunks: &'a [PromptChunk],
     pub citations: &'a [Citation],
@@ -1095,7 +1133,7 @@ fn local_candidate(text: &str) -> bool {
 
 /// Skip a complete literal, never a sentence selected by its first word.
 /// Preserve the original spelling for publication.
-fn literal_len(before: &str, rest: &str) -> Result<Option<usize>, TriageError> {
+fn literal_len(before: &str, rest: &str) -> Result<Option<usize>, DraftRejectReason> {
     let Some(first) = rest.chars().next() else {
         return Ok(None);
     };
@@ -1103,7 +1141,7 @@ fn literal_len(before: &str, rest: &str) -> Result<Option<usize>, TriageError> {
         // Never decode a disguised reference. Consume other entities intact
         // so their semicolon cannot split a cited sentence.
         if matches!(value, '[' | ']' | 'E' | '0'..='9' | '=' | ':' | '#') {
-            return Err(unsupported_reference());
+            return Err(DraftRejectReason::LiteralEscape);
         }
         return Ok(Some(len));
     }
@@ -1157,7 +1195,7 @@ fn literal_len(before: &str, rest: &str) -> Result<Option<usize>, TriageError> {
                 || tail.starts_with('&')
                 || bracket_contents(tail)?.is_some_and(full_label_shape)
             {
-                return Err(unsupported_reference());
+                return Err(DraftRejectReason::LiteralEscape);
             }
         }
         return Ok(Some(
@@ -1263,7 +1301,7 @@ fn full_label_shape(label: &str) -> bool {
 /// Inspect the entire label before the scanner can consume an entity as
 /// prose. Decoding is for classification only, never for source lookup or
 /// publication. Only whitespace and '#' have named forms in the delimiters.
-fn bracket_contents(after_open: &str) -> Result<Option<&str>, TriageError> {
+fn bracket_contents(after_open: &str) -> Result<Option<&str>, DraftRejectReason> {
     let Some((raw, _)) = after_open.split_once(']') else {
         return Ok(None);
     };
@@ -1309,7 +1347,7 @@ fn bracket_contents(after_open: &str) -> Result<Option<&str>, TriageError> {
         }
         visible.push_str(rest);
         if local_candidate(visible.trim()) || full_label_shape(&visible) {
-            return Err(unsupported_reference());
+            return Err(DraftRejectReason::LiteralEscape);
         }
     }
     Ok(Some(raw))
@@ -1337,7 +1375,7 @@ fn reference_field(rest: &str) -> bool {
 
 /// Publication may replay complete labels from resolution, but must not
 /// turn a raw local ID, an encoded marker, or a fresh join into a label.
-fn validate_publication(text: &str, unchanged: bool) -> Result<(), TriageError> {
+fn validate_publication(text: &str, unchanged: bool) -> Result<(), DraftRejectReason> {
     let mut pos = 0;
     while let Some(ch) = text[pos..].chars().next() {
         let rest = &text[pos..];
@@ -1347,20 +1385,22 @@ fn validate_publication(text: &str, unchanged: bool) -> Result<(), TriageError> 
         }
         if let Some(after) = rest.strip_prefix('[') {
             if let Some(label) = bracket_contents(after)?.filter(|id| full_label_shape(id)) {
-                if !unchanged
-                    || label.contains('&')
-                    || !label.contains(" v")
-                    || !label.contains(" #")
-                {
-                    return Err(unsupported_reference());
+                if label.contains('&') {
+                    return Err(DraftRejectReason::LiteralEscape);
+                }
+                if !unchanged || !label.contains(" v") || !label.contains(" #") {
+                    return Err(DraftRejectReason::ReferenceSyntax);
                 }
                 pos += label.len() + 2;
                 continue;
             }
         }
         let token = identifier(rest);
-        if local_id(token) || reference_field(rest) || encoded_marker(rest) {
-            return Err(unsupported_reference());
+        if encoded_marker(rest) {
+            return Err(DraftRejectReason::LiteralEscape);
+        }
+        if local_id(token) || reference_field(rest) {
+            return Err(DraftRejectReason::ReferenceSyntax);
         }
         pos += token.len().max(ch.len_utf8());
     }
@@ -1468,35 +1508,60 @@ impl TurnReferences<'_> {
         &self,
         reply: &mut String,
         split_label: bool,
+        stage: &str,
     ) -> Option<VerificationOutcome> {
         if split_label {
-            return Some(self.reject_draft(reply));
+            return Some(self.reject_draft(reply, stage, DraftRejectReason::SplitLabel));
         }
-        self.resolve_draft(reply)
+        self.resolve_draft_with_stage(reply, stage)
     }
 
+    #[cfg(test)]
     fn resolve_draft(&self, reply: &mut String) -> Option<VerificationOutcome> {
-        match self.resolve(reply) {
+        self.resolve_draft_with_stage(reply, "unknown")
+    }
+
+    fn resolve_draft_with_stage(
+        &self,
+        reply: &mut String,
+        stage: &str,
+    ) -> Option<VerificationOutcome> {
+        match self.resolve_with_reason(reply) {
             Ok(resolved) => {
                 *reply = resolved.text;
                 None
             }
-            Err(_) => Some(self.reject_draft(reply)),
+            Err(reason) => Some(self.reject_draft(reply, stage, reason)),
         }
     }
 
-    fn reject_draft(&self, reply: &mut String) -> VerificationOutcome {
+    fn reject_draft(
+        &self,
+        reply: &mut String,
+        stage: &str,
+        reason: DraftRejectReason,
+    ) -> VerificationOutcome {
         let rejection = VerificationOutcome::unsupported_reference(
             self.citations,
             super::verifier::claims_direct_execution(reply),
             0,
             Vec::new(),
         );
+        tracing::warn!(
+            reason = reason.as_str(),
+            stage,
+            chunk_count = self.chunks.len(),
+            zero_db_blocked = rejection.zero_db_blocked,
+            "turn reference guard rejected draft"
+        );
         reply.clone_from(&rejection.final_reply);
         rejection
     }
 
-    fn resolve_id(&self, id: &str) -> Result<(String, Option<usize>), TriageError> {
+    fn resolve_id_with_reason(
+        &self,
+        id: &str,
+    ) -> Result<(String, Option<usize>), DraftRejectReason> {
         // A verdict may replay confirmed full citations, but may never reuse an old E(n).
         if self.chunks.is_empty() && !local_id(id) {
             let mut matches = self.citations.iter().filter_map(|cit| {
@@ -1509,16 +1574,16 @@ impl TurnReferences<'_> {
                 };
                 (id == cit.doc_id || id == label).then_some(label)
             });
-            let label = matches.next().ok_or_else(unsupported_reference)?;
+            let label = matches.next().ok_or(DraftRejectReason::UnknownReference)?;
             if matches.next().is_none() {
                 return Ok((label, None));
             }
-            return Err(unsupported_reference());
+            return Err(DraftRejectReason::AmbiguousReference);
         }
         let mut found = None;
         for (index, chunk) in self.chunks.iter().enumerate() {
             let label = canonical_label(&chunk.doc_id, chunk.doc_version, &chunk.chunk_id)
-                .ok_or_else(unsupported_reference)?;
+                .ok_or(DraftRejectReason::MissingProvenance)?;
             let matches = if local_id(id) {
                 id == format!("E{}", index + 1)
             } else {
@@ -1527,32 +1592,46 @@ impl TurnReferences<'_> {
             if !matches {
                 continue;
             }
-            if found.is_some()
-                || chunk.content_sha256.is_empty()
-                || self
-                    .chunks
-                    .iter()
-                    .filter(|c| c.chunk_id == chunk.chunk_id)
-                    .count()
-                    != 1
-                || (!self.citations.is_empty()
-                    && self
-                        .citations
-                        .iter()
-                        .filter(|cit| chunk.matches_citation(cit))
-                        .count()
-                        != 1)
+            if found.is_some() {
+                return Err(DraftRejectReason::AmbiguousReference);
+            }
+            if chunk.content_sha256.is_empty() {
+                return Err(DraftRejectReason::MissingProvenance);
+            }
+            if self
+                .chunks
+                .iter()
+                .filter(|c| c.chunk_id == chunk.chunk_id)
+                .count()
+                != 1
             {
-                return Err(unsupported_reference());
+                return Err(DraftRejectReason::AmbiguousReference);
+            }
+            if !self.citations.is_empty() {
+                let matched_citations = self
+                    .citations
+                    .iter()
+                    .filter(|cit| chunk.matches_citation(cit))
+                    .count();
+                if matched_citations == 0 {
+                    return Err(DraftRejectReason::MissingProvenance);
+                }
+                if matched_citations > 1 {
+                    return Err(DraftRejectReason::AmbiguousReference);
+                }
             }
             found = Some((label, Some(index)));
         }
-        found.ok_or_else(unsupported_reference)
+        found.ok_or(DraftRejectReason::UnknownReference)
     }
 
     /// Bind typed claims to each cited source. Overlap and procedure checks
     /// need the whole answer, including context outside the cited sentence.
-    fn check_sources(&self, sentence: &str, indices: &[usize]) -> Result<(), TriageError> {
+    fn check_sources_with_reason(
+        &self,
+        sentence: &str,
+        indices: &[usize],
+    ) -> Result<(), DraftRejectReason> {
         if indices.is_empty() || !sentence.chars().any(char::is_alphanumeric) {
             return Ok(());
         }
@@ -1563,14 +1642,19 @@ impl TurnReferences<'_> {
             let source = &self.chunks[i];
             let citation = self.citations.iter().find(|c| source.matches_citation(c));
             if !super::claim_grounding::cited_source_supports(&sentence, source, citation) {
-                return Err(unsupported_reference());
+                return Err(DraftRejectReason::UnsupportedClaim);
             }
         }
         Ok(())
     }
 
     pub fn resolve(&self, reply: &str) -> Result<ResolvedReply, TriageError> {
-        let normalized = normalize_reply(reply).ok_or_else(unsupported_reference)?;
+        self.resolve_with_reason(reply)
+            .map_err(|_| unsupported_reference())
+    }
+
+    fn resolve_with_reason(&self, reply: &str) -> Result<ResolvedReply, DraftRejectReason> {
+        let normalized = normalize_reply(reply).ok_or(DraftRejectReason::NormalizeReply)?;
         let reply = normalized.as_str();
         let mut text = String::with_capacity(reply.len());
         let mut claims = String::with_capacity(reply.len());
@@ -1585,7 +1669,7 @@ impl TurnReferences<'_> {
             let rest = &reply[pos..];
             if let Some(len) = literal_len(&reply[..pos], rest)? {
                 if trailing_label {
-                    return Err(unsupported_reference());
+                    return Err(DraftRejectReason::TrailingLabel);
                 }
                 text.push_str(&rest[..len]);
                 // The code point of a rendered symbol is not a quantity.
@@ -1598,14 +1682,14 @@ impl TurnReferences<'_> {
                 continue;
             }
             if let Some((id, consumed)) = self.reference_at(rest)? {
-                let (label, index) = self.resolve_id(id)?;
+                let (label, index) = self.resolve_id_with_reason(id)?;
                 if let Some(i) = index {
                     let leading = !claims[sentence_start..].chars().any(char::is_alphanumeric);
                     inline_cited |= !leading;
                     let tail = rest[consumed..].trim_start_matches([' ', '\t']);
                     if leading && tail.starts_with(':') {
                         if trailing_label || prefix_pending {
-                            return Err(unsupported_reference());
+                            return Err(DraftRejectReason::PrefixConflict);
                         }
                         prefix_pending = true;
                     }
@@ -1614,7 +1698,7 @@ impl TurnReferences<'_> {
                     if let Some((start, end)) =
                         previous_sentence.filter(|_| leading && !prefix_pending)
                     {
-                        self.check_sources(&claims[start..end], &[i])?;
+                        self.check_sources_with_reason(&claims[start..end], &[i])?;
                         trailing_label = true;
                     } else if !indices.contains(&i) {
                         indices.push(i);
@@ -1627,7 +1711,7 @@ impl TurnReferences<'_> {
             }
             if trailing_label && ch.is_alphanumeric() {
                 // Content after a trailing label without a colon is ambiguous.
-                return Err(unsupported_reference());
+                return Err(DraftRejectReason::TrailingLabel);
             }
             // An inline citation can close an unpunctuated paragraph. A
             // single soft wrap (including CRLF) still belongs to this claim.
@@ -1642,7 +1726,7 @@ impl TurnReferences<'_> {
             {
                 let sentence = &claims[sentence_start..];
                 if sentence.chars().any(char::is_alphanumeric) {
-                    self.check_sources(sentence, &indices)?;
+                    self.check_sources_with_reason(sentence, &indices)?;
                     previous_sentence = Some((sentence_start, claims.len()));
                     indices.clear();
                     prefix_pending = false;
@@ -1662,9 +1746,9 @@ impl TurnReferences<'_> {
         }
         let last = &claims[sentence_start..];
         if prefix_pending && !last.chars().any(char::is_alphanumeric) {
-            return Err(unsupported_reference());
+            return Err(DraftRejectReason::PrefixConflict);
         }
-        self.check_sources(last, &indices)?;
+        self.check_sources_with_reason(last, &indices)?;
         validate_publication(&text, true)?;
         Ok(ResolvedReply { text, claims })
     }
@@ -1673,7 +1757,10 @@ impl TurnReferences<'_> {
         self.chunks.iter().any(|c| c.doc_id == id) || self.citations.iter().any(|c| c.doc_id == id)
     }
 
-    fn reference_at<'a>(&self, rest: &'a str) -> Result<Option<(&'a str, usize)>, TriageError> {
+    fn reference_at<'a>(
+        &self,
+        rest: &'a str,
+    ) -> Result<Option<(&'a str, usize)>, DraftRejectReason> {
         if let Some(after) = rest.strip_prefix('[') {
             if let Some(raw) = bracket_contents(after)? {
                 let id = raw.trim();
@@ -1689,7 +1776,7 @@ impl TurnReferences<'_> {
                     || self.known_document(id)
                     || document_shape(id, "", true)
                 {
-                    return Err(unsupported_reference());
+                    return Err(DraftRejectReason::ReferenceSyntax);
                 }
                 // An altered visible key must not be accepted as a citation by prefix.
                 if identifier(id) == id
@@ -1698,16 +1785,19 @@ impl TurnReferences<'_> {
                             .is_some_and(|s| s.starts_with('-'))
                     })
                 {
-                    return Err(unsupported_reference());
+                    return Err(DraftRejectReason::ReferenceSyntax);
                 }
             } else if local_candidate(after.trim_start())
                 || self.known_document(identifier(after.trim_start()))
             {
-                return Err(unsupported_reference());
+                return Err(DraftRejectReason::ReferenceSyntax);
             }
         }
-        if reference_field(rest) || encoded_marker(rest) {
-            return Err(unsupported_reference());
+        if encoded_marker(rest) {
+            return Err(DraftRejectReason::LiteralEscape);
+        }
+        if reference_field(rest) {
+            return Err(DraftRejectReason::ReferenceSyntax);
         }
         let token = identifier(rest);
         if token.is_empty() {
@@ -1724,7 +1814,7 @@ impl TurnReferences<'_> {
             || (name.contains(['-', '.', ':', '_']) && self.known_document(name))
             || (token.contains(['-', '_']) && self.known_document(token))
         {
-            return Err(unsupported_reference());
+            return Err(DraftRejectReason::ReferenceSyntax);
         }
         Ok(None)
     }
@@ -2489,67 +2579,71 @@ Also note honestly that no specific active SOP excerpt matched this card directl
                 response_format: None,
                 enable_thinking: self.enable_thinking,
             };
-            let (reply, estimated_tokens, provider_id, parsed, rejection) =
-                match sink.as_deref_mut() {
-                    Some(sink) => {
-                        let streamed = streamed_reply(
-                            self.model.as_ref(),
-                            &self.parser,
-                            request,
-                            self.clock.as_ref(),
-                            self.token_counter.as_ref(),
-                            sink,
-                            &references,
-                        )
-                        .await?;
-                        if let Some(usage) = streamed.usage {
-                            last_usage = Some(usage);
-                        }
-                        if first_ttft_ms.is_none() {
-                            first_ttft_ms = streamed.ttft_ms;
-                        }
-                        if streamed.provider_timings.is_some() {
-                            last_provider_timings = streamed.provider_timings;
-                        }
-                        (
-                            streamed.reply,
-                            streamed.estimated_tokens,
-                            streamed.provider_id,
-                            streamed.parsed,
-                            streamed.reference_rejection,
-                        )
+            let (reply, estimated_tokens, provider_id, parsed, rejection) = match sink
+                .as_deref_mut()
+            {
+                Some(sink) => {
+                    let streamed = streamed_reply(
+                        self.model.as_ref(),
+                        &self.parser,
+                        request,
+                        sink,
+                        StreamedTurnContext {
+                            clock: self.clock.as_ref(),
+                            counter: self.token_counter.as_ref(),
+                            references: &references,
+                            stage: input.stage.as_str(),
+                        },
+                    )
+                    .await?;
+                    if let Some(usage) = streamed.usage {
+                        last_usage = Some(usage);
                     }
-                    None => {
-                        let response = self.model.complete(request).await?;
-                        if let Some(usage) = response.usage {
-                            last_usage = Some(usage);
-                        }
-                        if response.timings.is_some() {
-                            last_provider_timings = response.timings;
-                        }
-                        let (stripped, split_label) = strip_reply_thoughts(&response.content)?;
-                        if stripped.trim().is_empty() {
-                            return Err(TriageError::new(
-                                TriageErrorCode::ModelUnavailable,
-                                "local model reply carried no visible assistant content",
-                            ));
-                        }
-                        let mut reply = scrub_secrets(&stripped);
-                        let parsed = self.parser.parse(&reply);
-                        let rejection = if matches!(&parsed, Ok(ParseOutcome::NoToolCall)) {
-                            references.resolve_visible(&mut reply, split_label)
-                        } else {
-                            None
-                        };
-                        (
-                            reply,
-                            response.estimated_tokens,
-                            response.provider_id,
-                            parsed,
-                            rejection,
-                        )
+                    if first_ttft_ms.is_none() {
+                        first_ttft_ms = streamed.ttft_ms;
                     }
-                };
+                    if streamed.provider_timings.is_some() {
+                        last_provider_timings = streamed.provider_timings;
+                    }
+                    (
+                        streamed.reply,
+                        streamed.estimated_tokens,
+                        streamed.provider_id,
+                        streamed.parsed,
+                        streamed.reference_rejection,
+                    )
+                }
+                None => {
+                    let response = self.model.complete(request).await?;
+                    if let Some(usage) = response.usage {
+                        last_usage = Some(usage);
+                    }
+                    if response.timings.is_some() {
+                        last_provider_timings = response.timings;
+                    }
+                    let (stripped, split_label) = strip_reply_thoughts(&response.content)?;
+                    if stripped.trim().is_empty() {
+                        return Err(TriageError::new(
+                            TriageErrorCode::ModelUnavailable,
+                            "local model reply carried no visible assistant content",
+                        ));
+                    }
+                    let mut reply = scrub_secrets(&stripped);
+                    let parsed = self.parser.parse(&reply);
+                    let rejection = if matches!(&parsed, Ok(ParseOutcome::NoToolCall)) {
+                        references.resolve_visible(&mut reply, split_label, input.stage.as_str())
+                    } else {
+                        None
+                    };
+                    (
+                        reply,
+                        response.estimated_tokens,
+                        response.provider_id,
+                        parsed,
+                        rejection,
+                    )
+                }
+            };
             steps = steps.saturating_add(1);
             self.session_tokens = self.session_tokens.saturating_add(estimated_tokens);
             if self.session_tokens > self.config.max_session_tokens {
@@ -3428,5 +3522,117 @@ mod reference_tests {
         slices[1].reference = 2;
         slices[1].chunk_index = 0;
         assert!(map_visible_chunks(&chunks, &slices).is_err());
+    }
+
+    #[test]
+    fn resolve_with_reason_classifies_draft_rejections() {
+        let chunk = |doc: &str, id: &str, content: &str| PromptChunk {
+            doc_id: doc.into(),
+            chunk_id: id.into(),
+            doc_version: 1,
+            content_sha256: "a".repeat(64),
+            content: content.into(),
+        };
+        let chunks = [
+            chunk("timeout-10", "c10", "Atur timeout gateway 10 detik"),
+            chunk("timeout-20", "c20", "Atur timeout gateway 20 detik"),
+        ];
+        let refs = TurnReferences {
+            chunks: &chunks,
+            citations: &[],
+        };
+        assert_eq!(
+            refs.resolve_with_reason("Cek [E<think>x</think>1]").err(),
+            Some(DraftRejectReason::NormalizeReply)
+        );
+        assert_eq!(
+            refs.resolve_with_reason("Cek &#91;E1&#93;.").err(),
+            Some(DraftRejectReason::LiteralEscape)
+        );
+        assert_eq!(
+            refs.resolve_with_reason("Cek [ E1 ].").err(),
+            Some(DraftRejectReason::ReferenceSyntax)
+        );
+        assert_eq!(
+            refs.resolve_with_reason("Cek [E9].").err(),
+            Some(DraftRejectReason::UnknownReference)
+        );
+        assert_eq!(
+            refs.resolve_with_reason("Atur timeout gateway 20 detik [E1].")
+                .err(),
+            Some(DraftRejectReason::UnsupportedClaim)
+        );
+        assert_eq!(
+            refs.resolve_with_reason("Atur timeout gateway 10 detik.\n[E1] extra")
+                .err(),
+            Some(DraftRejectReason::TrailingLabel)
+        );
+        assert_eq!(
+            refs.resolve_with_reason("[E1]:").err(),
+            Some(DraftRejectReason::PrefixConflict)
+        );
+
+        let mut split_reply = "Langkah awal [E1].".to_string();
+        let split_outcome = refs
+            .resolve_visible(&mut split_reply, true, "CONFIRM")
+            .expect("split label rejected");
+        assert!(split_outcome.unverified_fallback);
+
+        let dup_chunks = [
+            chunk("shared-doc", "c1", "Langkah satu"),
+            chunk("shared-doc", "c2", "Langkah dua"),
+        ];
+        let dup_refs = TurnReferences {
+            chunks: &dup_chunks,
+            citations: &[],
+        };
+        assert_eq!(
+            dup_refs
+                .resolve_with_reason("Cek [shared-doc v1 #c1] dan [shared-doc].")
+                .err(),
+            Some(DraftRejectReason::ReferenceSyntax)
+        );
+        let cit_a = Citation {
+            doc_id: "shared-doc".into(),
+            chunk_id: Some("c1".into()),
+            source_filename: "a.docx".into(),
+            segment: sop_core::SopSegment::Ebis,
+            doc_version: std::num::NonZeroU32::MIN,
+            section_heading: "A".into(),
+            content_sha256: "a".repeat(64),
+            asset_ids: vec![],
+            visible_evidence_sha256: None,
+            truncated: None,
+        };
+        let cit_b = Citation {
+            chunk_id: Some("c2".into()),
+            ..cit_a.clone()
+        };
+        let verdict_refs = TurnReferences {
+            chunks: &[],
+            citations: &[cit_a, cit_b],
+        };
+        assert_eq!(
+            verdict_refs.resolve_id_with_reason("shared-doc").err(),
+            Some(DraftRejectReason::AmbiguousReference)
+        );
+
+        let missing_sha = [PromptChunk {
+            content_sha256: String::new(),
+            ..chunk("doc-m", "cm", "Langkah satu")
+        }];
+        let missing_refs = TurnReferences {
+            chunks: &missing_sha,
+            citations: &[],
+        };
+        assert_eq!(
+            missing_refs.resolve_with_reason("Cek [E1].").err(),
+            Some(DraftRejectReason::MissingProvenance)
+        );
+        assert_eq!(DraftRejectReason::SplitLabel.as_str(), "split_label");
+        assert_eq!(
+            DraftRejectReason::AmbiguousReference.as_str(),
+            "ambiguous_reference"
+        );
     }
 }

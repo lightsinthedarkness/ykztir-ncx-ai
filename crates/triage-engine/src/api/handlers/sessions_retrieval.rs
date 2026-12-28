@@ -97,41 +97,24 @@ fn strip_slot_boilerplate(raw: &str) -> String {
     }
 }
 
-/// Normalizes common Indonesian/NCX typing typos on token boundaries so BM25 & dense
-/// retrieval still match the intended SOP (e.g. `qoute` -> `quote`, `agrement` -> `agreement`).
-fn normalize_ncx_typos(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(|token| {
-            let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            let lower = trimmed.to_ascii_lowercase();
-            let replacement = match lower.as_str() {
-                "qoute" | "quoute" => Some("quote"),
-                "qoutes" => Some("quotes"),
-                "agrement" | "aggrement" => Some("agreement"),
-                "modif" => Some("modify"),
-                "instal" => Some("install"),
-                "changge" => Some("change"),
-                _ => None,
-            };
-            if let Some(fixed) = replacement {
-                token.replacen(trimmed, fixed, 1)
-            } else {
-                token.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Assemble and scrub the complete query before adding any missing typo phrases.
+/// The hybrid engine performs contextual synonym expansion once, after assembly.
+fn session_query(raw: &str) -> String {
+    const MAX_QUERY_CHARS: usize = 4_000;
+    sop_memory_rag::normalizer::append_ncx_typo_phrases(&sop_core::scrub_secrets(raw))
+        .chars()
+        .take(MAX_QUERY_CHARS)
+        .collect()
 }
 
 pub(crate) fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> String {
-    const MAX_QUERY_CHARS: usize = 4_000;
-    let content = normalize_ncx_typos(&strip_slot_boilerplate(turn_content));
+    let content = strip_slot_boilerplate(turn_content);
     let mut parts: Vec<String> = Vec::new();
     for value in [slots.component.as_deref(), slots.symptom.as_deref()]
         .into_iter()
         .flatten()
     {
-        let value = normalize_ncx_typos(&strip_slot_boilerplate(value));
+        let value = strip_slot_boilerplate(value);
         if !value.is_empty() && !content.contains(&value) && !parts.contains(&value) {
             parts.push(value);
         }
@@ -139,24 +122,12 @@ pub(crate) fn build_retrieval_query(slots: &TriageSlots, turn_content: &str) -> 
     if !content.is_empty() {
         parts.push(content);
     }
-    let joined = parts.join("\n");
-    sop_core::scrub_secrets(&joined)
-        .chars()
-        .take(MAX_QUERY_CHARS)
-        .collect()
+    session_query(&parts.join("\n"))
 }
 
-/// Builds a retrieval query for a substantive follow-up or topic switch inside an already
-/// active session (CONFIRM / VERDICT). Uses ONLY the latest user question (with typo
-/// normalization) so asking a new SOP topic in the same chat session is never drowned out
-/// by Turn 1's `slots.symptom`.
+/// Use only the latest question for follow-ups so stale symptoms cannot dominate retrieval.
 pub(crate) fn build_followup_retrieval_query(turn_content: &str) -> String {
-    const MAX_QUERY_CHARS: usize = 4_000;
-    let cleaned = normalize_ncx_typos(&strip_slot_boilerplate(turn_content));
-    sop_core::scrub_secrets(&cleaned)
-        .chars()
-        .take(MAX_QUERY_CHARS)
-        .collect()
+    session_query(&strip_slot_boilerplate(turn_content))
 }
 
 /// Identifies which of the four retrieval branches in `sessions::run_turn` invoked

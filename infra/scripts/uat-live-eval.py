@@ -164,6 +164,7 @@ class HttpResponse:
 @dataclasses.dataclass
 class SseAggregate:
     stages: List[str] = dataclasses.field(default_factory=list)
+    stage_error: Optional[str] = None
     # Fase progres `event: status` (SPEC-F5 D2) — hanya enum fase + label tetap.
     statuses: List[Any] = dataclasses.field(default_factory=list)
     turn_index: Optional[int] = None
@@ -206,13 +207,29 @@ def parse_sse_stream(raw_text: str) -> SseAggregate:
             agg.parse_errors.append(f"{event_name}: {exc}")
             continue
 
-        if event_name == "stage" and isinstance(payload, dict):
-            stage = payload.get("stage")
-            if isinstance(stage, str):
-                agg.stages.append(stage)
-            t_idx = payload.get("turn_index")
-            if isinstance(t_idx, int) and not isinstance(t_idx, bool):
-                agg.turn_index = t_idx
+        if event_name == "stage":
+            if not isinstance(payload, dict):
+                agg.stage_error = "invalid_stage_payload"
+                agg.stages.append("<INVALID>")
+            else:
+                stage = payload.get("stage")
+                has_turn_index = "turn_index" in payload
+                t_idx = payload.get("turn_index")
+                valid_turn_index = (
+                    not has_turn_index
+                    or (isinstance(t_idx, int) and not isinstance(t_idx, bool))
+                )
+                if (
+                    not isinstance(stage, str)
+                    or not stage.strip()
+                    or not valid_turn_index
+                ):
+                    agg.stage_error = "invalid_stage_payload"
+                    agg.stages.append("<INVALID>")
+                else:
+                    agg.stages.append(stage)
+                    if has_turn_index:
+                        agg.turn_index = t_idx
         elif event_name == "status":
             agg.statuses.append(payload)
         elif event_name == "token" and isinstance(payload, dict):
@@ -279,6 +296,8 @@ def validate_stream_completeness(sse: SseAggregate) -> Optional[str]:
         return "sse_error_event"
     if sse.parse_errors:
         return "sse_parse_error"
+    if sse.stage_error is not None or "<INVALID>" in sse.stages:
+        return "invalid_stage_event"
     if not isinstance(sse.done, dict):
         return "incomplete_or_partial_stream"
     partial = sse.done.get("partial")
@@ -532,7 +551,9 @@ def evaluate_confirm_verdict_handover(
         return False, "turn2_empty_response"
     if PROMPT_LEAK_RE.search(t2_text):
         return False, "turn2_prompt_leak_detected"
-    if turn2_sse.stages and not any(s.upper() == "VERDICT" for s in turn2_sse.stages):
+    if turn2_sse.stage_error is not None or "<INVALID>" in turn2_sse.stages:
+        return False, "turn2_invalid_stage_event"
+    if [s.upper() for s in turn2_sse.stages] != ["VERDICT"]:
         return False, "turn2_not_verdict"
     # N5/H8: stage `turn_index` must advance across CONFIRM -> VERDICT turns, and
     # Turn 1 must expose a stage `turn_index` whenever the persisted session is inspected.
@@ -564,7 +585,7 @@ def evaluate_confirm_verdict_handover(
     parity_ok, parity_reason = verify_db_sse_parity(turn2_sse, persisted_turn2_reply)
     if not parity_ok:
         return False, f"turn2_{parity_reason}"
-    if handover_status not in (200, 201):
+    if handover_status != 201:
         return False, f"handover_http_{handover_status}"
     markdown = handover_json.get("markdown") if isinstance(handover_json, dict) else None
     if not isinstance(markdown, str) or not markdown.strip():

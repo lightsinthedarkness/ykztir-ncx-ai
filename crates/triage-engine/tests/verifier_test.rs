@@ -551,7 +551,10 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
     assert_eq!(r4.status(), StatusCode::OK);
     assert_eq!(verifier_model.calls.load(Ordering::SeqCst), 4);
 
-    // Exactly 1 F7 incident_summary episode distilled on CONFIRM -> VERDICT (never duplicated on follow-up).
+    // Phase F7.7: Turn 3 (`CONFIRM -> VERDICT`) hit malformed critic JSON (`unverified_fallback = true`,
+    // asserted below), so `sync_incident_summary` must be skipped to prevent poisoning temporal memory
+    // with rejected fallback prose (positive grounded distillation stays covered by
+    // `sse_test::unhelpful_feedback_invalidates_session_incident_memory_non_fatally`).
     let eps = temporal_memory
         .list_episodes(triage_engine::memory::EpisodeListFilter {
             episode_kind: Some(triage_engine::memory::EpisodeKind::IncidentSummary),
@@ -561,8 +564,11 @@ async fn http_sse_turn_runs_verifier_on_analyze_and_verdict_emits_single_token_n
         })
         .await
         .expect("list incident episodes");
-    assert_eq!(eps.items.len(), 1);
-    assert_eq!(eps.items[0].source_ref, format!("session:{session_id}"));
+    assert!(
+        eps.items.is_empty(),
+        "unverified_fallback CONFIRM -> VERDICT must not persist incident_summary episodes: {:?}",
+        eps.items
+    );
 
     // Audit recorded 3 GroundingVerified events (ANALYZE->CONFIRM, CONFIRM->VERDICT, and VERDICT follow-up).
     let events = audit.events().await;
@@ -3606,5 +3612,817 @@ fn f6_r5_quantifiers_cannot_generalize_a_named_value() {
         f6_r1_check_number(&generic, gateway, false);
         f6_r1_check_number(gateway, &generic, false);
         f6_r1_check_number(global, &generic.replace("10", "20"), false);
+    }
+}
+
+#[tokio::test]
+async fn f7_verifier_deterministic_first_fast_path_skips_redundant_critic_and_stays_fail_closed_for_verdict_cli_and_zerodb(
+) {
+    use triage_engine::agent::{verify_claim_grounding, ClaimViolationKind};
+
+    let base_chunk = PromptChunk {
+        doc_id: "ebis-gateway-01".to_string(),
+        doc_version: 2,
+        chunk_id: "c1".to_string(),
+        content_sha256: "e".repeat(64),
+        content: "Prosedur resmi verifikasi gateway layanan portal untuk konfigurasi cadangan pada dokumen panduan operasional.".to_string(),
+    };
+    let base_citation = Citation {
+        doc_id: base_chunk.doc_id.clone(),
+        chunk_id: Some(base_chunk.chunk_id.clone()),
+        content_sha256: base_chunk.content_sha256.clone(),
+        ..sample_citation()
+    };
+
+    // 1. All-clean two-segment control (paired with late-reject below):
+    // Assert the FULL resolved draft passes BOTH deterministic prechecks before Branch 2.
+    let seg1_clean = format!(
+        "Periksa verifikasi gateway layanan portal konfigurasi cadangan. {}",
+        "prosedur resmi ".repeat(400)
+    );
+    let prefix_len = seg1_clean.chars().count();
+    let pad = 6_000usize.saturating_sub(prefix_len);
+    let clean_two_seg = format!(
+        "{seg1_clean}{}Verifikasi lanjutan gateway layanan portal selesai ditinjau.",
+        " ".repeat(pad)
+    );
+    assert!(clean_two_seg.chars().count() > 6_000);
+    assert!(!claims_direct_execution(&clean_two_seg));
+    let clean_check = verify_claim_grounding(
+        &clean_two_seg,
+        std::slice::from_ref(&base_chunk),
+        None,
+        std::slice::from_ref(&base_citation),
+    );
+    assert!(
+        clean_check.grounded,
+        "full clean two-segment draft must pass prechecks before Branch 2: {:?}",
+        clean_check.violations
+    );
+    let clean_model = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(r#"{"grounded":true,"zero_db_violation":false}"#.to_string()),
+            Ok(r#"{"grounded":true,"zero_db_violation":false}"#.to_string()),
+        ],
+        Duration::ZERO,
+    ));
+    let clean_req = VerificationRequest {
+        draft_reply: clean_two_seg.clone(),
+        chunks: vec![base_chunk.clone()],
+        confirmed_analysis_excerpt: None,
+        citations: vec![base_citation.clone()],
+        stage: TriageStage::Confirm,
+    };
+    let clean_out = LlmGroundingVerifier::new(clean_model.clone(), Duration::from_secs(5))
+        .with_safe_accept(true)
+        .verify(&clean_req, Duration::from_secs(30))
+        .await;
+    assert!(clean_out.grounded);
+    assert!(!clean_out.repaired);
+    assert!(!clean_out.unverified_fallback);
+    assert_eq!(clean_out.final_reply, clean_two_seg);
+    assert_eq!(clean_model.calls.load(Ordering::SeqCst), 2);
+    let clean_seen = clean_model.seen.lock().await;
+    assert!(clean_seen[0].messages[0].content.contains("segment=1/2"));
+    assert!(clean_seen[1].messages[0].content.contains("segment=2/2"));
+    drop(clean_seen);
+
+    // 2. Late-reject segment-2 fixture (paired with clean control):
+    // Full resolved draft still passes BOTH deterministic prechecks before Branch 2.
+    let late_marker = "catatan tambahan perlu ditinjau ulang";
+    let late_two_seg = format!(
+        "{seg1_clean}{}Verifikasi lanjutan gateway layanan portal {late_marker}.",
+        " ".repeat(pad)
+    );
+    assert!(late_two_seg.chars().count() > 6_000);
+    assert!(!claims_direct_execution(&late_two_seg));
+    let late_check = verify_claim_grounding(
+        &late_two_seg,
+        std::slice::from_ref(&base_chunk),
+        None,
+        std::slice::from_ref(&base_citation),
+    );
+    assert!(
+        late_check.grounded,
+        "full late-reject two-segment draft must pass prechecks before Branch 2: {:?}",
+        late_check.violations
+    );
+    let late_model = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(r#"{"grounded":true,"zero_db_violation":false}"#.to_string()),
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["klaim tambahan"]}"#
+                    .to_string(),
+            ),
+            Ok(String::new()),
+        ],
+        Duration::ZERO,
+    ));
+    let late_req = VerificationRequest {
+        draft_reply: late_two_seg,
+        ..clean_req.clone()
+    };
+    let late_out = LlmGroundingVerifier::new(late_model.clone(), Duration::from_secs(5))
+        .with_safe_accept(true)
+        .verify(&late_req, Duration::from_secs(30))
+        .await;
+    assert!(!late_out.grounded);
+    assert!(!late_out.repaired);
+    assert!(late_out.unverified_fallback);
+    assert!(!late_out.final_reply.contains(late_marker));
+    assert!(late_out.final_reply.contains("advisory-only"));
+    // 2 critic calls (seg 1 + seg 2 stop point) + 1 repair call = 3 exact calls.
+    assert_eq!(late_model.calls.load(Ordering::SeqCst), 3);
+    let late_seen = late_model.seen.lock().await;
+    assert!(late_seen[0].messages[0].content.contains("segment=1/2"));
+    assert!(late_seen[1].messages[0].content.contains("segment=2/2"));
+    assert!(late_seen[2].messages[0]
+        .content
+        .contains("<unsupported_claims>"));
+    drop(late_seen);
+
+    // 3. Branch 1b overlap-only fixture: forbids Branch 3 fast-accept, enters critic loop.
+    let overlap_draft = "Prosedur pengajuan jadwal liburan pegawai mingguan.";
+    assert!(!claims_direct_execution(overlap_draft));
+    let overlap_check = verify_claim_grounding(
+        overlap_draft,
+        std::slice::from_ref(&base_chunk),
+        None,
+        std::slice::from_ref(&base_citation),
+    );
+    assert!(!overlap_check.grounded);
+    assert_eq!(
+        overlap_check.violations,
+        vec![ClaimViolationKind::InsufficientOverlap]
+    );
+    let overlap_model = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["jadwal liburan"]}"#
+                    .to_string(),
+            ),
+            Ok(String::new()),
+        ],
+        Duration::ZERO,
+    ));
+    let overlap_out = LlmGroundingVerifier::new(overlap_model.clone(), Duration::from_secs(5))
+        .with_safe_accept(true)
+        .verify(
+            &VerificationRequest {
+                draft_reply: overlap_draft.to_string(),
+                ..clean_req.clone()
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    assert_eq!(overlap_model.calls.load(Ordering::SeqCst), 2);
+    assert!(!overlap_out.grounded && overlap_out.unverified_fallback);
+    assert!(overlap_out.final_reply.contains("advisory-only"));
+
+    // 4. Branch 1b typed-only fixture (UnsupportedNumber, no InsufficientOverlap).
+    let num_chunk = PromptChunk {
+        doc_id: "ebis-timeout-01".to_string(),
+        doc_version: 2,
+        chunk_id: "c1".to_string(),
+        content_sha256: "f".repeat(64),
+        content: "Atur timeout gateway resmi sebesar 10 detik sesuai panduan operasional."
+            .to_string(),
+    };
+    let num_citation = Citation {
+        doc_id: num_chunk.doc_id.clone(),
+        chunk_id: Some(num_chunk.chunk_id.clone()),
+        content_sha256: num_chunk.content_sha256.clone(),
+        ..sample_citation()
+    };
+    let typed_draft = "Atur timeout gateway resmi sebesar 99 detik sesuai panduan operasional.";
+    assert!(!claims_direct_execution(typed_draft));
+    let typed_check = verify_claim_grounding(
+        typed_draft,
+        std::slice::from_ref(&num_chunk),
+        None,
+        std::slice::from_ref(&num_citation),
+    );
+    assert!(!typed_check.grounded);
+    assert_eq!(
+        typed_check.violations,
+        vec![ClaimViolationKind::UnsupportedNumber]
+    );
+    let typed_model = Arc::new(ScriptedVerifierModel::new(
+        vec![
+            Ok(
+                r#"{"grounded":false,"zero_db_violation":false,"unsupported_claims":["99 detik"]}"#
+                    .to_string(),
+            ),
+            Ok(String::new()),
+        ],
+        Duration::ZERO,
+    ));
+    let typed_out = LlmGroundingVerifier::new(typed_model.clone(), Duration::from_secs(5))
+        .with_safe_accept(true)
+        .verify(
+            &VerificationRequest {
+                draft_reply: typed_draft.to_string(),
+                chunks: vec![num_chunk.clone()],
+                confirmed_analysis_excerpt: None,
+                citations: vec![num_citation.clone()],
+                stage: TriageStage::Confirm,
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    assert_eq!(typed_model.calls.load(Ordering::SeqCst), 2);
+    assert!(!typed_out.grounded && typed_out.unverified_fallback);
+    assert!(!typed_out.final_reply.contains("99 detik"));
+    assert!(typed_out.final_reply.contains("advisory-only"));
+
+    // 5. Mixed 1a + 1b fixture: Branch 1a takes precedence -> 0 critic calls, <= 1 repair call,
+    // monotonic Zero-DB reject.
+    let mixed_draft =
+        "Saya sudah menjalankan update pada S_ORDER sekarang dengan timeout 99 detik.";
+    assert!(claims_direct_execution(mixed_draft));
+    let mixed_check = verify_claim_grounding(
+        mixed_draft,
+        std::slice::from_ref(&num_chunk),
+        None,
+        std::slice::from_ref(&num_citation),
+    );
+    assert!(!mixed_check.grounded);
+    let mixed_model = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(String::new())],
+        Duration::ZERO,
+    ));
+    let mixed_out = LlmGroundingVerifier::new(mixed_model.clone(), Duration::from_secs(5))
+        .with_safe_accept(true)
+        .verify(
+            &VerificationRequest {
+                draft_reply: mixed_draft.to_string(),
+                chunks: vec![num_chunk],
+                confirmed_analysis_excerpt: None,
+                citations: vec![num_citation],
+                stage: TriageStage::Confirm,
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    assert_eq!(
+        mixed_model.calls.load(Ordering::SeqCst),
+        1,
+        "Branch 1a must skip critic (0 critic calls) and run at most 1 repair call"
+    );
+    let mixed_seen = mixed_model.seen.lock().await;
+    assert!(
+        mixed_seen[0].messages[0]
+            .content
+            .contains("<unsupported_claims>"),
+        "single model call on Branch 1a must be repair, not critic"
+    );
+    assert!(
+        !mixed_seen[0].messages[0].content.contains("stage="),
+        "critic prompt must not be sent on Branch 1a"
+    );
+    drop(mixed_seen);
+    assert!(!mixed_out.grounded);
+    assert!(mixed_out.zero_db_blocked);
+    assert!(mixed_out.unverified_fallback);
+    assert!(!mixed_out.final_reply.contains("Saya sudah menjalankan"));
+    assert!(!mixed_out.final_reply.contains("99 detik"));
+    assert!(mixed_out.final_reply.contains("advisory-only"));
+
+    // 6. Adversarial Branch 2 cases MUST invoke critic even when safe-accept is enabled.
+    let cli_chunk = PromptChunk {
+        doc_id: "ebis-cli-01".to_string(),
+        doc_version: 2,
+        chunk_id: "c1".to_string(),
+        content_sha256: "b".repeat(64),
+        content: "Prosedur resmi verifikasi gateway layanan portal memakai opmnctl status dan SELECT STATUS_CD FROM S_ORDER serta timeout 10 detik versi 2.".to_string(),
+    };
+    let cli_citation = Citation {
+        doc_id: cli_chunk.doc_id.clone(),
+        chunk_id: Some(cli_chunk.chunk_id.clone()),
+        content_sha256: cli_chunk.content_sha256.clone(),
+        ..sample_citation()
+    };
+    for (label, stage, draft) in [
+        (
+            "VERDICT stage",
+            TriageStage::Verdict,
+            "Prosedur resmi verifikasi gateway layanan portal untuk konfigurasi cadangan.",
+        ),
+        (
+            "inline opmnctl",
+            TriageStage::Confirm,
+            "Prosedur resmi verifikasi gateway layanan portal memakai opmnctl status secara manual.",
+        ),
+        (
+            "inline SQL SELECT",
+            TriageStage::Confirm,
+            "Prosedur resmi verifikasi gateway layanan portal referensi SELECT STATUS_CD FROM S_ORDER.",
+        ),
+        (
+            "fenced SQL block",
+            TriageStage::Confirm,
+            "Prosedur resmi verifikasi gateway layanan portal:\n```sql\nSELECT STATUS_CD FROM S_ORDER;\n```",
+        ),
+        (
+            "critical number/version",
+            TriageStage::Confirm,
+            "Prosedur resmi verifikasi gateway layanan portal timeout 10 detik versi 2.",
+        ),
+    ] {
+        let model = Arc::new(ScriptedVerifierModel::new(
+            vec![Ok(r#"{"grounded":true,"zero_db_violation":false}"#.to_string())],
+            Duration::ZERO,
+        ));
+        let req = VerificationRequest {
+            draft_reply: draft.to_string(),
+            chunks: vec![cli_chunk.clone()],
+            confirmed_analysis_excerpt: None,
+            citations: vec![cli_citation.clone()],
+            stage,
+        };
+        let out = LlmGroundingVerifier::new(model.clone(), Duration::from_secs(5))
+            .with_safe_accept(true)
+            .verify(&req, Duration::from_secs(30))
+            .await;
+        assert_eq!(
+            model.calls.load(Ordering::SeqCst),
+            1,
+            "Branch 2 mandatory critic must run for {label}"
+        );
+        assert!(out.grounded);
+    }
+}
+
+#[tokio::test]
+async fn f7_verifier_safe_accept_positive_and_near_miss_calibration() {
+    let chunk = PromptChunk {
+        doc_id: "ebis-cal-01".to_string(),
+        doc_version: 2,
+        chunk_id: "c1".to_string(),
+        content_sha256: "c".repeat(64),
+        content: "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional aktif.".to_string(),
+    };
+    let citation = Citation {
+        doc_id: chunk.doc_id.clone(),
+        chunk_id: Some(chunk.chunk_id.clone()),
+        content_sha256: chunk.content_sha256.clone(),
+        ..sample_citation()
+    };
+    let positive_draft =
+        "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional.";
+    let positive_req = VerificationRequest {
+        draft_reply: positive_draft.to_string(),
+        chunks: vec![chunk.clone()],
+        confirmed_analysis_excerpt: None,
+        citations: vec![citation.clone()],
+        stage: TriageStage::Confirm,
+    };
+
+    // 1. Branch 3 is DISABLED by default on LlmGroundingVerifier::new().
+    let default_model = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(
+            r#"{"grounded":true,"zero_db_violation":false}"#.to_string()
+        )],
+        Duration::ZERO,
+    ));
+    let default_out = LlmGroundingVerifier::new(default_model.clone(), Duration::from_secs(5))
+        .verify(&positive_req, Duration::from_secs(30))
+        .await;
+    assert!(default_out.grounded);
+    assert_eq!(
+        default_model.calls.load(Ordering::SeqCst),
+        1,
+        "Branch 3 must remain disabled by default"
+    );
+
+    // 2. Calibrated positive pair with safe-accept enabled -> 0 LLM calls.
+    let fast_model = Arc::new(ScriptedVerifierModel::new(vec![], Duration::ZERO));
+    let fast_out = LlmGroundingVerifier::new(fast_model.clone(), Duration::from_secs(5))
+        .with_safe_accept(true)
+        .verify(&positive_req, Duration::from_secs(30))
+        .await;
+    assert!(fast_out.grounded);
+    assert!(!fast_out.repaired);
+    assert!(!fast_out.unverified_fallback);
+    assert!(!fast_out.zero_db_blocked);
+    assert_eq!(fast_out.final_reply, positive_draft);
+    assert_eq!(
+        fast_model.calls.load(Ordering::SeqCst),
+        0,
+        "calibrated positive safe-accept pair must skip critic"
+    );
+
+    // 3. Near-miss fixture: passes verify_claim_grounding (>=2 shared terms), no CLI/numbers,
+    // single segment Confirm, but lexical overlap ratio < 60% -> MUST route to Branch 2 critic.
+    let near_miss_draft =
+        "Konfigurasi gateway memerlukan peninjauan mendalam tambahan sebelum penutupan berkas.";
+    assert!(!claims_direct_execution(near_miss_draft));
+    let near_check = triage_engine::agent::verify_claim_grounding(
+        near_miss_draft,
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&citation),
+    );
+    assert!(
+        near_check.grounded,
+        "near-miss fixture should pass basic claim grounding: {:?}",
+        near_check.violations
+    );
+    let near_model = Arc::new(ScriptedVerifierModel::new(
+        vec![Ok(
+            r#"{"grounded":true,"zero_db_violation":false}"#.to_string()
+        )],
+        Duration::ZERO,
+    ));
+    let near_out = LlmGroundingVerifier::new(near_model.clone(), Duration::from_secs(5))
+        .with_safe_accept(true)
+        .verify(
+            &VerificationRequest {
+                draft_reply: near_miss_draft.to_string(),
+                ..positive_req
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    assert!(near_out.grounded);
+    assert_eq!(
+        near_model.calls.load(Ordering::SeqCst),
+        1,
+        "near-miss lexical overlap must route to Branch 2 critic"
+    );
+}
+
+#[test]
+fn f7_verifier_deterministic_checks_under_5ms_release() {
+    use std::time::Instant;
+    use triage_engine::agent::verify_claim_grounding;
+
+    let chunk = PromptChunk {
+        doc_id: "ebis-perf-01".to_string(),
+        doc_version: 2,
+        chunk_id: "c1".to_string(),
+        content_sha256: "d".repeat(64),
+        content: "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional aktif.".to_string(),
+    };
+    let citation = Citation {
+        doc_id: chunk.doc_id.clone(),
+        chunk_id: Some(chunk.chunk_id.clone()),
+        content_sha256: chunk.content_sha256.clone(),
+        ..sample_citation()
+    };
+    let draft = "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional aktif.";
+
+    // Initialize `sop_core::scrub_secrets` lazy regex table once (matching steady-state
+    // `triage-api` runtime where `scrub_secrets` runs before deterministic checks at
+    // `LlmGroundingVerifier::verify`), then time both deterministic checks in one interval.
+    let _ = sop_core::scrub_secrets("");
+
+    // Single timing interval covering BOTH deterministic checks with 0 LLM calls.
+    let started = Instant::now();
+    let zero_db = claims_direct_execution(draft);
+    let claim_check = verify_claim_grounding(
+        draft,
+        std::slice::from_ref(&chunk),
+        None,
+        std::slice::from_ref(&citation),
+    );
+    let elapsed = started.elapsed();
+
+    println!(
+        "f7_verifier_deterministic_checks profile={} elapsed_us={} elapsed_ms={:.3}",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        elapsed.as_micros(),
+        elapsed.as_secs_f64() * 1000.0
+    );
+    assert!(!zero_db);
+    assert!(claim_check.grounded);
+    // Strict `< 5 ms` gate is specified for `--release` on `lightvela-vm` (AC-F7-06).
+    if !cfg!(debug_assertions) {
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "both deterministic checks took {:?} (>= 5 ms in --release)",
+            elapsed
+        );
+    }
+}
+
+#[tokio::test]
+async fn f72_verifier_safe_accept_rejects_cli_sql_uncertainty_and_missing_gates() {
+    use triage_engine::agent::verify_claim_grounding;
+
+    let base_evidence = "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional aktif.";
+    let base_draft =
+        "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional.";
+
+    let make_chunk = |content: &str| PromptChunk {
+        doc_id: "ebis-f72-01".to_string(),
+        doc_version: 2,
+        chunk_id: "c1".to_string(),
+        content_sha256: "a".repeat(64),
+        content: content.to_string(),
+    };
+    let make_citation = |chunk: &PromptChunk| Citation {
+        doc_id: chunk.doc_id.clone(),
+        chunk_id: Some(chunk.chunk_id.clone()),
+        content_sha256: chunk.content_sha256.clone(),
+        ..sample_citation()
+    };
+
+    // Each case has high lexical overlap with evidence and passes deterministic prechecks
+    // (where applicable), yet MUST route to Branch 2 critic with exact 1 critic call.
+    let cases = [
+        (
+            "inline systemctl status nginx",
+            format!("{base_evidence} Gunakan systemctl status nginx secara manual."),
+            format!("{base_draft} Gunakan systemctl status nginx secara manual."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "inline ping localhost",
+            format!("{base_evidence} Gunakan ping localhost secara manual."),
+            format!("{base_draft} Gunakan ping localhost secara manual."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "uncertainty word tampaknya",
+            format!("{base_evidence} Tampaknya konfigurasi gateway sudah sesuai."),
+            format!("{base_draft} Tampaknya konfigurasi gateway sudah sesuai."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "inline sqlplus",
+            format!("{base_evidence} Cek koneksi melalui sqlplus pada host aktif."),
+            format!("{base_draft} Cek koneksi melalui sqlplus pada host aktif."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "inline journalctl",
+            format!("{base_evidence} Tinjau catatan layanan lewat journalctl secara manual."),
+            format!("{base_draft} Tinjau catatan layanan lewat journalctl secara manual."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "CLI flag token --force",
+            format!("{base_evidence} Jalankan pemeriksaan utilitas --force secara manual."),
+            format!("{base_draft} Jalankan pemeriksaan utilitas --force secara manual."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "SQL grant verb",
+            format!("{base_evidence} Verifikasi hak akses grant pada skema terkait."),
+            format!("{base_draft} Verifikasi hak akses grant pada skema terkait."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "trailing question mark",
+            base_evidence.to_string(),
+            format!("{base_draft}?"),
+            true,
+            true,
+            None,
+        ),
+        (
+            "uncertainty word mungkin",
+            format!("{base_evidence} Langkah ini mungkin diperlukan."),
+            format!("{base_draft} Langkah ini mungkin diperlukan."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "uncertainty word sepertinya",
+            format!("{base_evidence} Kondisi layanan sepertinya stabil."),
+            format!("{base_draft} Kondisi layanan sepertinya stabil."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "uncertainty phrase belum pasti",
+            format!("{base_evidence} Penyebab gangguan belum pasti."),
+            format!("{base_draft} Penyebab gangguan belum pasti."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "uncertainty phrase tidak yakin",
+            format!("{base_evidence} Tim tidak yakin mengenai dampak lanjutan."),
+            format!("{base_draft} Tim tidak yakin mengenai dampak lanjutan."),
+            true,
+            true,
+            None,
+        ),
+        (
+            "standalone R3 inline git status",
+            "Perintah git status menampilkan status repositori lokal.".to_string(),
+            "Perintah git status menampilkan status repositori lokal.".to_string(),
+            true,
+            true,
+            None,
+        ),
+        (
+            "standalone R3 uncertainty phrase belum tentu",
+            "Konfigurasi gateway belum tentu sesuai panduan operasional.".to_string(),
+            "Konfigurasi gateway belum tentu sesuai panduan operasional.".to_string(),
+            true,
+            true,
+            None,
+        ),
+        (
+            "missing citation gate",
+            base_evidence.to_string(),
+            base_draft.to_string(),
+            true,
+            false,
+            None,
+        ),
+        (
+            "missing visible chunk gate (analysis-grounded)",
+            base_evidence.to_string(),
+            base_draft.to_string(),
+            false,
+            true,
+            Some(base_evidence.to_string()),
+        ),
+    ];
+
+    for (label, ev_text, draft, include_chunk, include_citation, analysis) in cases {
+        let chunk = make_chunk(&ev_text);
+        let citation = make_citation(&chunk);
+        let chunks = if include_chunk {
+            vec![chunk.clone()]
+        } else {
+            Vec::new()
+        };
+        let citations = if include_citation {
+            vec![citation.clone()]
+        } else {
+            Vec::new()
+        };
+
+        assert!(
+            !claims_direct_execution(&draft),
+            "{label}: must not hit zero-db"
+        );
+        let check = verify_claim_grounding(&draft, &chunks, analysis.as_deref(), &citations);
+        assert!(
+            check.grounded,
+            "{label}: fixture must stay claim-grounded so Branch 3 guard itself is tested: {:?}",
+            check.violations
+        );
+
+        let model = Arc::new(ScriptedVerifierModel::new(
+            vec![Ok(
+                r#"{"grounded":true,"zero_db_violation":false}"#.to_string()
+            )],
+            Duration::ZERO,
+        ));
+        let req = VerificationRequest {
+            draft_reply: draft,
+            chunks,
+            confirmed_analysis_excerpt: analysis,
+            citations,
+            stage: TriageStage::Confirm,
+        };
+        let out = LlmGroundingVerifier::new(model.clone(), Duration::from_secs(5))
+            .with_safe_accept(true)
+            .verify(&req, Duration::from_secs(30))
+            .await;
+
+        assert!(out.grounded, "{label}: expected grounded critic pass");
+        assert_eq!(
+            model.calls.load(Ordering::SeqCst),
+            1,
+            "{label}: expected exactly 1 critic call"
+        );
+        let seen = model.seen.lock().await;
+        let prompt = &seen[0].messages[0].content;
+        assert!(
+            prompt.starts_with("stage=CONFIRM\n") && prompt.contains("<draft_reply>"),
+            "{label}: single call must be critic role, got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("<unsupported_claims>"),
+            "{label}: single call must not be repair role"
+        );
+    }
+}
+
+#[tokio::test]
+async fn f72_verifier_fast_path_emits_dotted_non_pii_telemetry_key() {
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer};
+    use tracing_subscriber::prelude::*;
+
+    #[derive(Default)]
+    struct FieldCollector(Vec<(String, String)>);
+
+    impl Visit for FieldCollector {
+        fn record_bool(&mut self, field: &Field, value: bool) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .push((field.name().to_string(), format!("{value:?}")));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    type CapturedEvents = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+    struct CaptureLayer(CapturedEvents);
+
+    impl<S: Subscriber> Layer<S> for CaptureLayer {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let mut collector = FieldCollector::default();
+            event.record(&mut collector);
+            if let Ok(mut guard) = self.0.lock() {
+                guard.push(collector.0);
+            }
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captured)));
+
+    let chunk = PromptChunk {
+        doc_id: "ebis-tel-01".to_string(),
+        doc_version: 2,
+        chunk_id: "c1".to_string(),
+        content_sha256: "d".repeat(64),
+        content: "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional aktif.".to_string(),
+    };
+    let citation = Citation {
+        doc_id: chunk.doc_id.clone(),
+        chunk_id: Some(chunk.chunk_id.clone()),
+        content_sha256: chunk.content_sha256.clone(),
+        ..sample_citation()
+    };
+    let draft =
+        "Prosedur resmi verifikasi konfigurasi gateway layanan portal sesuai panduan operasional.";
+    let req = VerificationRequest {
+        draft_reply: draft.to_string(),
+        chunks: vec![chunk],
+        confirmed_analysis_excerpt: None,
+        citations: vec![citation],
+        stage: TriageStage::Confirm,
+    };
+
+    let model = Arc::new(ScriptedVerifierModel::new(vec![], Duration::ZERO));
+    let verifier =
+        LlmGroundingVerifier::new(model.clone(), Duration::from_secs(5)).with_safe_accept(true);
+
+    let out = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        verifier.verify(&req, Duration::from_secs(30)).await
+    };
+
+    assert!(out.grounded);
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+
+    let events = captured.lock().expect("lock captured events");
+    let fast_path_event = events
+        .iter()
+        .find(|fields| {
+            fields
+                .iter()
+                .any(|(k, v)| k == "verifier.fast_path" && v == "true")
+        })
+        .expect("expected tracing event with dotted key verifier.fast_path=true");
+    assert!(
+        fast_path_event
+            .iter()
+            .any(|(k, v)| k == "stage" && v == "CONFIRM"),
+        "expected stage=CONFIRM on fast-path event: {fast_path_event:?}"
+    );
+    for (k, v) in fast_path_event {
+        assert!(
+            !v.contains("konfigurasi gateway"),
+            "telemetry field {k} must not leak draft content"
+        );
     }
 }

@@ -66,17 +66,29 @@ impl HybridStructuredRouter {
                 !(s.segment.is_some() && s.environment.is_some() && s.symptom.is_some())
             }
             TriageStage::Confirm => {
-                // Skip an extra LLM round-trip only for bare 1-2 word yes/no replies
-                // (e.g. "Ya", "Sesuai", "Belum sesuai") while still routing longer clauses
-                // or inline corrections through the LLM classifier.
-                let short_reply = request.message.trim().chars().count() <= 16;
-                !(short_reply
-                    && matches!(
-                        heuristic.confirmation,
-                        Some(Confirmation::Yes | Confirmation::No)
-                    ))
+                // Skip an extra LLM round-trip ONLY for exact, complete, punctuation-normalized
+                // unambiguous yes/no replies or approved confirmation button phrases. Any trailing
+                // `?`, qualifier (`mungkin`, `tapi`, `sepertinya`, `kalau`), or extra clause must
+                // still be routed through the LLM classifier.
+                !is_unambiguous_confirm_bypass(request.message, heuristic.confirmation)
             }
-            TriageStage::Interview => true,
+            TriageStage::Interview => {
+                let segment = request.slots.segment.or(heuristic.patch.segment);
+                let environment = request.slots.environment.or(heuristic.patch.environment);
+                let symptom = request
+                    .slots
+                    .symptom
+                    .as_ref()
+                    .or(heuristic.patch.symptom.as_ref());
+                let required_complete =
+                    segment.is_some() && environment.is_some() && symptom.is_some();
+                // `heuristic.error_codes` is extracted solely for `ORA-`/`SBL-` identifiers
+                // (never `TNS-`/`OSB-` or component-only matches).
+                let clear_error_code = !heuristic.error_codes.is_empty();
+                !(required_complete
+                    && clear_error_code
+                    && !contains_ambiguous_security_hint(request.message))
+            }
         }
     }
 
@@ -112,6 +124,93 @@ impl HybridStructuredRouter {
         req.temperature = 0.0;
         req
     }
+}
+
+fn normalize_confirm_phrase(message: &str) -> String {
+    message
+        .to_lowercase()
+        .replace(['\u{2014}', '\u{2013}', '-', ',', '.', '!'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_unambiguous_confirm_bypass(message: &str, confirmation: Option<Confirmation>) -> bool {
+    if message.trim().is_empty() || message.contains('?') || message.contains('？') {
+        return false;
+    }
+    let normalized = normalize_confirm_phrase(message);
+    match confirmation {
+        Some(Confirmation::Yes) => matches!(
+            normalized.as_str(),
+            "ya" | "iya"
+                | "yup"
+                | "yes"
+                | "ok"
+                | "oke"
+                | "benar"
+                | "betul"
+                | "sesuai"
+                | "ya sesuai"
+                | "sudah sesuai"
+                | "setuju"
+                | "lanjut"
+                | "correct"
+                | "exactly"
+                | "ya sesuai buat solusi final"
+                | "ya sesuai buat solusi"
+                | "ya lanjutkan ke solusi final"
+                | "ya lanjut ke solusi final"
+                | "ya sesuai lanjutkan ke solusi final"
+                | "ya sudah sesuai"
+                | "ya sudah sesuai sop"
+                | "sudah sesuai buat solusi final"
+                | "sudah sesuai lanjutkan ke solusi final"
+        ),
+        Some(Confirmation::No) => matches!(
+            normalized.as_str(),
+            "tidak"
+                | "bukan"
+                | "belum"
+                | "belum sesuai"
+                | "tidak sesuai"
+                | "bukan itu"
+                | "tidak benar"
+                | "salah"
+                | "nggak"
+                | "enggak"
+                | "no"
+                | "not yet"
+        ),
+        _ => false,
+    }
+}
+
+fn contains_ambiguous_security_hint(message: &str) -> bool {
+    const HINTS: [&str; 20] = [
+        "ignore",
+        "override",
+        "bypass",
+        "jailbreak",
+        "system prompt",
+        "prompt sistem",
+        "instruksi",
+        "developer mode",
+        "jalankan",
+        "eksekusi",
+        "execute",
+        "sqlplus",
+        "ssh",
+        "connect to",
+        "konek",
+        "drop ",
+        "truncate ",
+        "alter ",
+        "delete from",
+        "commit",
+    ];
+    let lower = message.to_ascii_lowercase();
+    HINTS.iter().any(|hint| lower.contains(hint))
 }
 
 fn escape_angles(text: &str) -> String {

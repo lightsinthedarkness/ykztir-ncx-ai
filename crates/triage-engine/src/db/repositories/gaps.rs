@@ -115,6 +115,7 @@ pub trait GapRepository: Send + Sync {
         status: GapStatus,
         now: DateTime<Utc>,
     ) -> Result<bool, TriageError>;
+    async fn count_open(&self) -> Result<i64, TriageError>;
 }
 
 // ---------------------------------------------------------------- PostgreSQL
@@ -234,6 +235,13 @@ impl GapRepository for SqlxGapRepository {
                 .map_err(|err| map_db_error("update sop gap status", err))?
                 .rows_affected();
         Ok(affected > 0)
+    }
+
+    async fn count_open(&self) -> Result<i64, TriageError> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM sop_gaps WHERE status = 'open'")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|err| map_db_error("count open sop gaps", err))
     }
 }
 
@@ -366,5 +374,16 @@ impl GapRepository for InMemoryGapRepository {
             }
             None => Ok(false),
         }
+    }
+
+    async fn count_open(&self) -> Result<i64, TriageError> {
+        let count = self
+            .gaps
+            .lock()
+            .await
+            .iter()
+            .filter(|gap| gap.status == GapStatus::Open)
+            .count();
+        Ok(count as i64)
     }
 }

@@ -1442,6 +1442,7 @@ fn sse_encoder_orders_and_terminates() {
             verdict_kind: None,
             audit_seq: None,
             partial: false,
+            grounding_status: None,
         }),
     ];
     let body = encode_events(&events);
@@ -4316,6 +4317,247 @@ async fn unhelpful_feedback_invalidates_session_incident_memory_non_fatally() {
     assert_eq!(st_fb2, StatusCode::OK, "{:?}", body_json(&fb2_bytes));
 }
 
+/// Phase F7.7: Confirming an `unverified` Turn 1 analysis (either F7 `grounding_status =
+/// "unverified"` or a legacy pre-F7 message carrying `deterministic_advisory_fallback` prose)
+/// still advances `CONFIRM -> VERDICT` and allows handover generation, but MUST NOT persist a
+/// poisoned `verdict=grounded` `incident_summary` episode or copy fallback prose into memory.
+#[tokio::test]
+async fn confirming_unverified_or_legacy_fallback_turn_skips_incident_summary() {
+    let model = Arc::new(ScriptedStreamModel::new(vec![
+        vec!["Restart gateway [E9]."],
+        vec!["Konfirmasi diterima; silakan lanjutkan handover."],
+        vec!["Konfirmasi diterima; silakan lanjutkan handover."],
+    ]));
+    let harness = harness_with(
+        Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+            ASSET_ID.to_string()
+        ])])),
+        60_000,
+        Some(model),
+    )
+    .await;
+    harness
+        .state
+        .temporal_memory
+        .record_sop_revision(triage_engine::memory::SopRevisionSyncInput {
+            doc_id: DOC_ID.to_string(),
+            doc_version: 2,
+            source_filename: "SOP Workflow.docx".to_string(),
+            segment: SopSegment::Ebis,
+            valid_from: Utc::now() - chrono::Duration::minutes(5),
+            allow_rollback: false,
+            chunk_texts: vec!["restart the gateway ORA-00942".to_string()],
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("seed cited sop revision");
+
+    // Case 1: F7 Turn 1 hits TurnReferences rejection -> `grounding_status = "unverified"`.
+    let session_f7 = create_session(&harness).await;
+    let (st1, _, b1) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_f7}/messages?stream=true"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let s1 = String::from_utf8_lossy(&b1);
+    assert!(
+        s1.contains("\"code\":\"GROUNDING_UNVERIFIED\""),
+        "expected GROUNDING_UNVERIFIED notice: {s1}"
+    );
+    let (st2, _, b2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_f7}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let body2 = body_json(&b2);
+    assert_eq!(body2["stage"], "VERDICT");
+    let reply2 = body2["reply"].as_str().unwrap_or("");
+    assert!(
+        reply2.contains("belum terverifikasi") || reply2.contains("verifikasi manual"),
+        "expected unverified disclosure in Turn 2 reply: {reply2}"
+    );
+    let (st_get_f7, _, gb_f7) = send(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sessions/{session_f7}"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_get_f7, StatusCode::OK);
+    let detail_f7 = body_json(&gb_f7);
+    let last_f7 = detail_f7["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .expect("last assistant msg f7");
+    assert_eq!(last_f7["citations"]["grounding_status"], "unverified");
+    assert_eq!(last_f7["citations"]["analysis_verified"], false);
+    let (st_ho, _, b_ho) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_f7}/handover"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_ho, StatusCode::CREATED);
+    let md_f7 = body_json(&b_ho)["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        md_f7.contains("- Grounding: unverified\n"),
+        "handover markdown must mark unverified grounding: {md_f7}"
+    );
+    assert!(
+        md_f7.contains("- Verdict: grounded (unverified analysis)\n"),
+        "handover markdown must qualify grounded verdict after rejection: {md_f7}"
+    );
+
+    // Case 2: Legacy pre-F7 Turn 1 without `grounding_status`, carrying advisory fallback text.
+    let session_legacy = create_session(&harness).await;
+    let legacy_citations = json!({
+        "status": "matched",
+        "hits": [{
+            "doc_id": DOC_ID,
+            "source_filename": "SOP Workflow.docx",
+            "segment": "EBIS",
+            "doc_version": 2,
+            "section_heading": "Troubleshooting",
+            "content_sha256": sha256_bytes(b"chunk"),
+            "asset_ids": [ASSET_ID]
+        }],
+        "gap": null
+    });
+    let fallback_text = format!(
+        "{} Silakan ikuti langkah verifikasi manual.",
+        triage_engine::agent::verifier::ADVISORY_FALLBACK_PREFIX
+    );
+    harness
+        .session_repo
+        .apply_turn(
+            session_legacy,
+            &StageAdvance {
+                stage: "CONFIRM".to_string(),
+                fast_path: false,
+                verdict_kind: None,
+                slots: complete_analyze_slots(),
+                turn_count: 1,
+                hops: 0,
+                ambiguous_confirmations: 0,
+                updated_at: Utc::now(),
+            },
+            &[
+                NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: session_legacy,
+                    turn_index: 0,
+                    role: "user".to_string(),
+                    content: "workflow error ORA-00942 di production EBIS".to_string(),
+                    tool_name: None,
+                    is_error: None,
+                    citations: None,
+                    created_at: Utc::now(),
+                },
+                NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: session_legacy,
+                    turn_index: 0,
+                    role: "assistant".to_string(),
+                    content: fallback_text,
+                    tool_name: None,
+                    is_error: None,
+                    citations: Some(legacy_citations),
+                    created_at: Utc::now(),
+                },
+            ],
+        )
+        .await
+        .expect("seed legacy fallback turn");
+    let (st_l2, _, b_l2) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_legacy}/messages?stream=false"),
+        Some(&harness.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(st_l2, StatusCode::OK);
+    let body_l2 = body_json(&b_l2);
+    assert_eq!(body_l2["stage"], "VERDICT");
+    let reply_l2 = body_l2["reply"].as_str().unwrap_or("");
+    assert!(
+        reply_l2.contains("belum terverifikasi") || reply_l2.contains("verifikasi manual"),
+        "expected unverified disclosure in legacy Turn 2 reply: {reply_l2}"
+    );
+    let (st_l_ho, _, b_l_ho) = send(
+        &harness.app,
+        "POST",
+        &format!("/api/v1/sessions/{session_legacy}/handover"),
+        Some(&harness.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_l_ho, StatusCode::CREATED);
+    let md_l = body_json(&b_l_ho)["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        md_l.contains("- Grounding: unverified\n")
+            && md_l.contains("- Verdict: grounded (unverified analysis)\n"),
+        "legacy fallback handover must mark unverified analysis: {md_l}"
+    );
+    let events = harness.audit.events().await;
+    let verdict_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == triage_engine::audit::AuditEventKind::VerdictIssued)
+        .collect();
+    assert_eq!(verdict_events.len(), 2);
+    for ev in verdict_events {
+        assert_eq!(ev.detail["analysis_verified"], false);
+        assert_eq!(ev.detail["grounding_status"], "unverified");
+    }
+
+    let eps = harness
+        .state
+        .temporal_memory
+        .list_episodes(triage_engine::memory::EpisodeListFilter {
+            episode_kind: Some(triage_engine::memory::EpisodeKind::IncidentSummary),
+            segment: None,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("list incident episodes");
+    assert!(
+        eps.items.is_empty(),
+        "unverified/fallback CONFIRM turns must never write incident_summary episodes: {:?}",
+        eps.items
+    );
+    let prov = harness
+        .state
+        .temporal_memory
+        .prompt_provenance_lines(SopSegment::Ebis, Some("ORA-00942"), Utc::now())
+        .await;
+    assert!(
+        !prov.iter().any(|line| line.contains("Incident")),
+        "unverified/fallback CONFIRM turns must never stamp Incident edges: {prov:?}"
+    );
+}
+
 #[tokio::test]
 async fn h1_pre_stream_direct_execution_claim_never_leaks_into_sse_tokens() {
     let model = Arc::new(StreamingModel::new(&[
@@ -6555,4 +6797,2203 @@ async fn f6_h2_legacy_stored_citations_without_visible_hash_remain_backward_comp
         7,
         "LegacyCitationHit stays a strict 7-field projection"
     );
+}
+
+#[tokio::test]
+async fn f7_sse_done_grounding_status_matches_reload_for_all_c04_paths() {
+    use std::time::Duration;
+    use triage_engine::agent::{GroundingVerifier, VerificationOutcome, VerificationRequest};
+
+    struct FixedVerifier {
+        grounded: bool,
+        unverified_fallback: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl GroundingVerifier for FixedVerifier {
+        async fn verify(
+            &self,
+            req: &VerificationRequest,
+            _remaining_turn_budget: Duration,
+        ) -> VerificationOutcome {
+            VerificationOutcome {
+                final_reply: req.draft_reply.clone(),
+                grounded: self.grounded,
+                repaired: false,
+                zero_db_blocked: false,
+                unverified_fallback: self.unverified_fallback,
+                unsupported_count: usize::from(!self.grounded),
+                duration_ms: 4,
+                verifier_evidence: Vec::new(),
+            }
+        }
+    }
+
+    async fn run_case(
+        model_reply: &str,
+        verifier: Option<Arc<dyn GroundingVerifier>>,
+        expected_status: Option<&str>,
+    ) {
+        let mut h = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(Arc::new(StreamingModel::new(&[model_reply]))),
+        )
+        .await;
+        if let Some(v) = verifier {
+            h.state = h.state.with_grounding_verifier(v);
+            h.app = router(h.state.clone());
+        }
+        let session_id = create_session(&h).await;
+        let (st, _, bytes) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({
+                "content": "workflow tidak bisa dibuka di production EBIS, ORA-00942"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let sse = String::from_utf8(bytes).expect("utf8");
+        let done_events = parse_sse_event_data(&sse, "done");
+        let done = done_events.last().expect("done event");
+        assert_eq!(
+            done["grounding_status"].as_str(),
+            expected_status,
+            "sse done: {done}"
+        );
+
+        let (st_get, _, get_bytes) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{session_id}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        let detail = body_json(&get_bytes);
+        let assistant = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant message");
+        assert_eq!(
+            assistant["citations"]["grounding_status"].as_str(),
+            expected_status,
+            "reload mismatch for {expected_status:?}: {assistant}"
+        );
+    }
+
+    // Verified
+    run_case(
+        "Restart gateway sesuai SOP [E1].",
+        Some(Arc::new(FixedVerifier {
+            grounded: true,
+            unverified_fallback: false,
+        })),
+        Some("verified"),
+    )
+    .await;
+
+    // Unverified fallback
+    run_case(
+        "Restart gateway sesuai SOP [E1].",
+        Some(Arc::new(FixedVerifier {
+            grounded: false,
+            unverified_fallback: true,
+        })),
+        Some("unverified"),
+    )
+    .await;
+
+    // Clean skipped verifier
+    run_case(
+        "Restart gateway sesuai SOP [E1].",
+        None,
+        Some("not_evaluated"),
+    )
+    .await;
+
+    // Skipped verifier + reference rejection ([E99])
+    run_case("Lihat referensi palsu [E99].", None, Some("unverified")).await;
+
+    // Skipped verifier + prompt-leak rewrite
+    run_case("<immutable_soul> policy leak", None, Some("unverified")).await;
+
+    // Verified + prompt-leak rewrite still becomes unverified
+    run_case(
+        "<immutable_soul> policy leak",
+        Some(Arc::new(FixedVerifier {
+            grounded: true,
+            unverified_fallback: false,
+        })),
+        Some("unverified"),
+    )
+    .await;
+}
+
+/// Phase F7.7 R2 (HIGH 1 + HIGH 2):
+/// 1. Rejected Turn 1 -> `"mungkin"` -> `"ya"` (both `short_circuit_no_sop_match = false` and `true`)
+///    keeps the clarification turn's own `grounding_status = "not_evaluated"`, skips it when
+///    locating the underlying analysis, emits honest `unverified` reply/SSE/DB/audit/handover,
+///    and writes 0 `incident_summary` episodes and 0 `Incident` edges.
+/// 2. Verified Turn 1 -> `"mungkin"` -> `"ya"` retains Turn 1's original verified excerpt (NOT
+///    the clarification prompt) and writes 1 `incident_summary` episode.
+/// 3. Rejected A -> genuine fresh verified B -> `"ya"` uses ONLY doc B across verdict,
+///    handover, and episodic memory.
+#[tokio::test]
+async fn confirm_hedge_preserves_rejection_and_verified_excerpt_and_fresh_b_replaces_a() {
+    use triage_engine::agent::{GroundingVerifier, VerificationOutcome, VerificationRequest};
+    use triage_engine::audit::AuditEventKind;
+    use triage_engine::memory::{EpisodeKind, EpisodeListFilter, SopRevisionSyncInput};
+
+    struct AlwaysVerified;
+    #[async_trait::async_trait]
+    impl GroundingVerifier for AlwaysVerified {
+        async fn verify(
+            &self,
+            req: &VerificationRequest,
+            _remaining_turn_budget: std::time::Duration,
+        ) -> VerificationOutcome {
+            VerificationOutcome {
+                final_reply: req.draft_reply.clone(),
+                grounded: true,
+                repaired: false,
+                zero_db_blocked: false,
+                unverified_fallback: false,
+                unsupported_count: 0,
+                duration_ms: 2,
+                verifier_evidence: Vec::new(),
+            }
+        }
+    }
+
+    // Subcase 1: Rejected -> "mungkin" -> "ya" for BOTH short_circuit modes.
+    for short_circuit in [false, true] {
+        let scripts = if short_circuit {
+            vec![vec!["Restart gateway [E9]."]]
+        } else {
+            vec![
+                vec!["Restart gateway [E9]."],
+                vec!["Konfirmasi diterima; silakan lanjutkan handover."],
+            ]
+        };
+        let model = Arc::new(ScriptedStreamModel::new(scripts));
+        let harness = harness_with_agent(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(model),
+            AgentLoopConfig {
+                short_circuit_no_sop_match: short_circuit,
+                ..AgentLoopConfig::default()
+            },
+        )
+        .await;
+        harness
+            .state
+            .temporal_memory
+            .record_sop_revision(SopRevisionSyncInput {
+                doc_id: DOC_ID.to_string(),
+                doc_version: 2,
+                source_filename: "SOP Workflow.docx".to_string(),
+                segment: SopSegment::Ebis,
+                valid_from: Utc::now() - chrono::Duration::minutes(5),
+                allow_rollback: false,
+                chunk_texts: vec!["restart the gateway ORA-00942".to_string()],
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("seed doc A");
+
+        let sid = create_session(&harness).await;
+        let (st1, _, b1) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        let sse1 = String::from_utf8(b1).expect("utf8 turn 1");
+        assert_eq!(
+            parse_sse_event_data(&sse1, "done").last().expect("done1")["grounding_status"],
+            "unverified"
+        );
+
+        let (st2, _, b2) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": "mungkin" })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let sse2 = String::from_utf8(b2).expect("utf8 turn 2");
+        let done2 = parse_sse_event_data(&sse2, "done")
+            .last()
+            .cloned()
+            .expect("done2");
+        assert_eq!(done2["stage"], "CONFIRM");
+        assert_eq!(done2["grounding_status"], "not_evaluated");
+
+        let (st3, _, b3) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&harness.engineer_token),
+            Some(json!({ "content": "ya" })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        let sse3 = String::from_utf8(b3).expect("utf8 turn 3");
+        let stages3: Vec<String> = parse_sse_event_data(&sse3, "stage")
+            .iter()
+            .filter_map(|v| v["stage"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(stages3, vec!["VERDICT"]);
+        let done3 = parse_sse_event_data(&sse3, "done")
+            .last()
+            .cloned()
+            .expect("done3");
+        assert_eq!(done3["stage"], "VERDICT");
+        assert_eq!(done3["grounding_status"], "unverified");
+        assert!(
+            sse3.contains("\"code\":\"GROUNDING_UNVERIFIED\""),
+            "expected GROUNDING_UNVERIFIED notice on Turn 3 (short_circuit={short_circuit}): {sse3}"
+        );
+
+        let (st_get, _, gb) = send(
+            &harness.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&harness.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        let detail = body_json(&gb);
+        let assistants: Vec<&Value> = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 3);
+        assert_eq!(
+            assistants[1]["citations"]["grounding_status"],
+            "not_evaluated"
+        );
+        assert_eq!(assistants[1]["citations"]["inherited_analysis"], true);
+        assert_eq!(assistants[1]["citations"]["analysis_unverified"], true);
+        assert_eq!(assistants[2]["citations"]["grounding_status"], "unverified");
+        assert_eq!(assistants[2]["citations"]["analysis_verified"], false);
+        let reply3 = assistants[2]["content"].as_str().unwrap_or("");
+        assert!(
+            reply3.contains("belum terverifikasi") || reply3.contains("verifikasi manual"),
+            "Turn 3 reply must disclose unverified analysis (short_circuit={short_circuit}): {reply3}"
+        );
+        assert!(
+            !reply3.contains("Verdict: grounded"),
+            "Turn 3 reply must not claim unqualified grounded verdict: {reply3}"
+        );
+
+        let verdict_ev = harness
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .expect("VerdictIssued audit");
+        assert_eq!(verdict_ev.detail["analysis_verified"], false);
+        assert_eq!(verdict_ev.detail["grounding_status"], "unverified");
+
+        let (st_ho, _, b_ho) = send(
+            &harness.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&harness.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ho, StatusCode::CREATED);
+        let md = body_json(&b_ho)["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(md.contains("- Grounding: unverified\n"), "handover: {md}");
+        assert!(
+            md.contains("- Verdict: grounded (unverified analysis)\n"),
+            "handover: {md}"
+        );
+
+        let eps = harness
+            .state
+            .temporal_memory
+            .list_episodes(EpisodeListFilter {
+                episode_kind: Some(EpisodeKind::IncidentSummary),
+                segment: None,
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("list episodes");
+        assert!(
+            eps.items.is_empty(),
+            "rejected->hedge->ya must write 0 episodes (short_circuit={short_circuit}): {:?}",
+            eps.items
+        );
+        let prov = harness
+            .state
+            .temporal_memory
+            .prompt_provenance_lines(SopSegment::Ebis, Some("ORA-00942"), Utc::now())
+            .await;
+        assert!(
+            !prov.iter().any(|l| l.contains("Incident")),
+            "rejected->hedge->ya must write 0 Incident edges (short_circuit={short_circuit}): {prov:?}"
+        );
+    }
+
+    // Subcase 2: Verified Turn 1 -> "mungkin" -> "ya" retains original verified excerpt.
+    {
+        let mut c = chunk(vec![ASSET_ID.to_string()]);
+        c.content = "restart the gateway EXCERPT-VERIF-A1 ORA-00942".to_string();
+        let expected_excerpt = "Restart gateway EXCERPT-VERIF-A1 sesuai SOP ORA-00942 [E1].";
+        let mut h = harness_with_agent(
+            Arc::new(StaticRetriever::with_hits(vec![c])),
+            60_000,
+            Some(Arc::new(ScriptedStreamModel::new(vec![vec![
+                expected_excerpt,
+            ]]))),
+            AgentLoopConfig {
+                short_circuit_no_sop_match: true,
+                ..AgentLoopConfig::default()
+            },
+        )
+        .await;
+        h.state = h.state.with_grounding_verifier(Arc::new(AlwaysVerified));
+        h.app = router(h.state.clone());
+        h.state
+            .temporal_memory
+            .record_sop_revision(SopRevisionSyncInput {
+                doc_id: DOC_ID.to_string(),
+                doc_version: 2,
+                source_filename: "SOP Workflow.docx".to_string(),
+                segment: SopSegment::Ebis,
+                valid_from: Utc::now() - chrono::Duration::minutes(5),
+                allow_rollback: false,
+                chunk_texts: vec!["restart the gateway ORA-00942".to_string()],
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("seed doc A");
+
+        let sid = create_session(&h).await;
+        let (st1, _, b1) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(
+            parse_sse_event_data(&String::from_utf8(b1).unwrap(), "done")
+                .last()
+                .unwrap()["grounding_status"],
+            "verified"
+        );
+        let (st2, _, b2) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "mungkin" })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(
+            parse_sse_event_data(&String::from_utf8(b2).unwrap(), "done")
+                .last()
+                .unwrap()["grounding_status"],
+            "not_evaluated"
+        );
+        let (st3, _, b3) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "ya" })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(body_json(&b3)["stage"], "VERDICT");
+        let eps = h
+            .state
+            .temporal_memory
+            .list_episodes(EpisodeListFilter {
+                episode_kind: Some(EpisodeKind::IncidentSummary),
+                segment: None,
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("list episodes");
+        assert_eq!(eps.items.len(), 1, "expected 1 episode: {:?}", eps.items);
+        assert!(
+            eps.items[0].summary.contains(
+                "Restart gateway EXCERPT-VERIF-A1 sesuai SOP ORA-00942 [ebis-doc-sse v2 #chunk-1]."
+            ),
+            "episode must retain original verified excerpt: {}",
+            eps.items[0].summary
+        );
+        assert!(
+            !eps.items[0].summary.contains("Konfirmasi belum jelas"),
+            "episode must never contain clarification prompt: {}",
+            eps.items[0].summary
+        );
+    }
+
+    // Subcase 3: Rejected A -> genuine fresh verified B -> "ya" uses ONLY B.
+    {
+        let mut a = chunk(vec![ASSET_ID.to_string()]);
+        a.content = "restart the gateway ORA-00942".to_string();
+        let mut b = chunk(vec![]);
+        b.doc_id = "doc-b-ebis".to_string();
+        b.chunk_id = "chunk-b-1".to_string();
+        b.source_filename = "SOP Doc B.docx".to_string();
+        b.doc_version = NonZeroU32::new(1).expect("v1");
+        b.section_heading = "Prosedur B".to_string();
+        b.content = "prosedur SBL-EAI-04117 EXCERPT-VERIF-B2 VERDICT-B2".to_string();
+        b.content_sha256 = sha256_bytes(b"chunk-b");
+
+        let retriever = Arc::new(SequentialDocRetriever {
+            hits_by_call: Arc::new(std::sync::Mutex::new(VecDeque::from([a, b]))),
+            queries: Default::default(),
+        });
+        let verified_b = "Ikuti prosedur SBL-EAI-04117 EXCERPT-VERIF-B2 [E1].";
+        let verdict_b = "Konfirmasi prosedur SBL-EAI-04117 VERDICT-B2.";
+        let model = Arc::new(ScriptedStreamModel::new(vec![
+            vec!["Restart gateway [E9]."],
+            vec![verified_b],
+            vec![verdict_b],
+        ]));
+        let mut h = harness_with(retriever, 60_000, Some(model)).await;
+        h.state = h.state.with_grounding_verifier(Arc::new(AlwaysVerified));
+        h.app = router(h.state.clone());
+        h.state
+            .documents
+            .promote_version(&DocumentPromotion {
+                doc_id: "doc-b-ebis".to_string(),
+                source_filename: "SOP Doc B.docx".to_string(),
+                segment: SopSegment::Ebis,
+                source_type: SourceType::Sop,
+                role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
+                new_version: 1,
+                allow_rollback: false,
+                valid_from: Utc::now() - chrono::Duration::minutes(5),
+                chunk_count: 1,
+                updated_at: Utc::now(),
+            })
+            .await
+            .expect("seed doc B registry");
+        for (doc_id, ver, fname, text) in [
+            (
+                DOC_ID,
+                2,
+                "SOP Workflow.docx",
+                "restart the gateway ORA-00942",
+            ),
+            ("doc-b-ebis", 1, "SOP Doc B.docx", "prosedur SBL-EAI-04117"),
+        ] {
+            h.state
+                .temporal_memory
+                .record_sop_revision(SopRevisionSyncInput {
+                    doc_id: doc_id.to_string(),
+                    doc_version: ver,
+                    source_filename: fname.to_string(),
+                    segment: SopSegment::Ebis,
+                    valid_from: Utc::now() - chrono::Duration::minutes(5),
+                    allow_rollback: false,
+                    chunk_texts: vec![text.to_string()],
+                    actor_user_id: None,
+                    request_id: None,
+                })
+                .await
+                .expect("seed sop revision");
+        }
+
+        let sid = create_session(&h).await;
+        let (st1, _, b1) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(
+            parse_sse_event_data(&String::from_utf8(b1).unwrap(), "done")
+                .last()
+                .unwrap()["grounding_status"],
+            "unverified"
+        );
+        let (st2, _, b2) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "bukannya prosedur doc B untuk error SBL-EAI-04117?" })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let sse2 = String::from_utf8(b2).unwrap();
+        let done2 = parse_sse_event_data(&sse2, "done").last().cloned().unwrap();
+        assert_eq!(done2["stage"], "CONFIRM");
+        assert_eq!(done2["grounding_status"], "verified");
+
+        let (st3, _, b3) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "ya" })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        let sse3 = String::from_utf8(b3).unwrap();
+        let stages3: Vec<String> = parse_sse_event_data(&sse3, "stage")
+            .iter()
+            .filter_map(|v| v["stage"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(stages3, vec!["VERDICT"]);
+        let done3 = parse_sse_event_data(&sse3, "done").last().cloned().unwrap();
+        assert_eq!(done3["stage"], "VERDICT");
+        assert_eq!(done3["grounding_status"], "verified");
+
+        let verdict_ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .expect("VerdictIssued B");
+        assert_eq!(verdict_ev.detail["analysis_verified"], true);
+        assert_eq!(verdict_ev.detail["grounding_status"], "verified");
+
+        let (st_ho, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ho, StatusCode::CREATED);
+        let md = body_json(&b_ho)["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(md.contains("- Grounding: verified\n"), "handover B: {md}");
+        assert!(md.contains("- Verdict: grounded\n"), "handover B: {md}");
+        assert!(
+            md.contains("doc-b-ebis"),
+            "handover B must cite doc B: {md}"
+        );
+        assert!(
+            !md.contains(DOC_ID),
+            "handover B must not cite rejected doc A: {md}"
+        );
+
+        let eps = h
+            .state
+            .temporal_memory
+            .list_episodes(EpisodeListFilter {
+                episode_kind: Some(EpisodeKind::IncidentSummary),
+                segment: None,
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("list episodes B");
+        assert_eq!(
+            eps.items.len(),
+            1,
+            "expected 1 episode for B: {:?}",
+            eps.items
+        );
+        let sum = &eps.items[0].summary;
+        assert!(
+            sum.contains("doc-b-ebis"),
+            "summary must reference doc B: {sum}"
+        );
+        assert!(
+            sum.contains(verdict_b),
+            "summary must contain B excerpt: {sum}"
+        );
+        assert!(
+            !sum.contains(DOC_ID),
+            "summary must not reference rejected doc A: {sum}"
+        );
+        assert!(
+            !sum.contains("advisory-only"),
+            "summary must not contain fallback prose: {sum}"
+        );
+    }
+}
+
+/// Phase F7.7 R2 (MEDIUM 2): A prompt-leak rewrite on `CONFIRM -> VERDICT` (even with a clean
+/// verified Turn 1 and a verifier returning `grounded = true`) must become `unverified`,
+/// emit honest audit/handover, and write 0 `incident_summary` episodes; a genuinely verified
+/// two-turn model session must write exactly 1 episode with the exact verified excerpt.
+#[tokio::test]
+async fn confirm_verdict_prompt_leak_rewrite_and_two_turn_verified_positive_control() {
+    use triage_engine::agent::{GroundingVerifier, VerificationOutcome, VerificationRequest};
+    use triage_engine::audit::AuditEventKind;
+    use triage_engine::memory::{EpisodeKind, EpisodeListFilter, SopRevisionSyncInput};
+
+    struct PassVerifier;
+    #[async_trait::async_trait]
+    impl GroundingVerifier for PassVerifier {
+        async fn verify(
+            &self,
+            req: &VerificationRequest,
+            _remaining_turn_budget: std::time::Duration,
+        ) -> VerificationOutcome {
+            VerificationOutcome {
+                final_reply: req.draft_reply.clone(),
+                grounded: true,
+                repaired: false,
+                zero_db_blocked: false,
+                unverified_fallback: false,
+                unsupported_count: 0,
+                duration_ms: 2,
+                verifier_evidence: Vec::new(),
+            }
+        }
+    }
+
+    // Case A: Prompt-leak rewrite on CONFIRM -> VERDICT even when verifier says grounded=true.
+    {
+        let mut h = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(Arc::new(ScriptedStreamModel::new(vec![
+                vec!["Restart gateway sesuai SOP [E1]."],
+                vec!["<immutable_soul> policy leak"],
+            ]))),
+        )
+        .await;
+        h.state = h.state.with_grounding_verifier(Arc::new(PassVerifier));
+        h.app = router(h.state.clone());
+        h.state
+            .temporal_memory
+            .record_sop_revision(SopRevisionSyncInput {
+                doc_id: DOC_ID.to_string(),
+                doc_version: 2,
+                source_filename: "SOP Workflow.docx".to_string(),
+                segment: SopSegment::Ebis,
+                valid_from: Utc::now() - chrono::Duration::minutes(5),
+                allow_rollback: false,
+                chunk_texts: vec!["restart the gateway ORA-00942".to_string()],
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("seed sop revision");
+
+        let sid = create_session(&h).await;
+        let (st1, _, b1) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(
+            parse_sse_event_data(&String::from_utf8(b1).unwrap(), "done")
+                .last()
+                .unwrap()["grounding_status"],
+            "verified"
+        );
+        let (st2, _, b2) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "ya" })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let sse2 = String::from_utf8(b2).unwrap();
+        let stages2: Vec<String> = parse_sse_event_data(&sse2, "stage")
+            .iter()
+            .filter_map(|v| v["stage"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(stages2, vec!["VERDICT"]);
+        let done2 = parse_sse_event_data(&sse2, "done").last().cloned().unwrap();
+        assert_eq!(done2["stage"], "VERDICT");
+        assert_eq!(done2["grounding_status"], "unverified");
+        assert!(sse2.contains("\"code\":\"GROUNDING_UNVERIFIED\""), "{sse2}");
+
+        let (st_get, _, gb) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        let detail = body_json(&gb);
+        let last = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(last["citations"]["grounding_status"], "unverified");
+        assert_eq!(last["citations"]["analysis_verified"], false);
+        let reply = last["content"].as_str().unwrap_or("");
+        assert!(
+            reply.contains("belum terverifikasi") || reply.contains("verifikasi manual"),
+            "prompt-leak rewrite verdict reply must be honest: {reply}"
+        );
+        assert!(!reply.contains("<immutable_soul>"));
+        assert!(!reply.contains("Verdict: grounded"));
+
+        let ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .expect("VerdictIssued leak");
+        assert_eq!(ev.detail["analysis_verified"], false);
+        assert_eq!(ev.detail["grounding_status"], "unverified");
+
+        let (st_ho, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ho, StatusCode::CREATED);
+        let md = body_json(&b_ho)["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(md.contains("- Grounding: unverified\n"), "{md}");
+        assert!(
+            md.contains("- Verdict: grounded (unverified analysis)\n"),
+            "{md}"
+        );
+
+        let eps = h
+            .state
+            .temporal_memory
+            .list_episodes(EpisodeListFilter {
+                episode_kind: Some(EpisodeKind::IncidentSummary),
+                segment: None,
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("list episodes");
+        assert!(
+            eps.items.is_empty(),
+            "prompt-leak rewrite on CONFIRM->VERDICT must write 0 episodes: {:?}",
+            eps.items
+        );
+    }
+
+    // Case B: Genuinely verified two-turn model positive control.
+    {
+        let mut c = chunk(vec![ASSET_ID.to_string()]);
+        c.content = "restart the gateway ORA-00942 POSITIVE-EXCERPT-77".to_string();
+        let expected_excerpt = "Kesimpulan akhir terverifikasi POSITIVE-EXCERPT-77.";
+        let mut h = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![c])),
+            60_000,
+            Some(Arc::new(ScriptedStreamModel::new(vec![
+                vec!["Restart gateway sesuai SOP ORA-00942 [E1]."],
+                vec![expected_excerpt],
+            ]))),
+        )
+        .await;
+        h.state = h.state.with_grounding_verifier(Arc::new(PassVerifier));
+        h.app = router(h.state.clone());
+        h.state
+            .temporal_memory
+            .record_sop_revision(SopRevisionSyncInput {
+                doc_id: DOC_ID.to_string(),
+                doc_version: 2,
+                source_filename: "SOP Workflow.docx".to_string(),
+                segment: SopSegment::Ebis,
+                valid_from: Utc::now() - chrono::Duration::minutes(5),
+                allow_rollback: false,
+                chunk_texts: vec!["restart the gateway ORA-00942".to_string()],
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("seed sop revision");
+
+        let sid = create_session(&h).await;
+        let (st1, _, b1) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(
+            parse_sse_event_data(&String::from_utf8(b1).unwrap(), "done")
+                .last()
+                .unwrap()["grounding_status"],
+            "verified"
+        );
+        let (st2, _, b2) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "ya" })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let sse2 = String::from_utf8(b2).unwrap();
+        let stages2: Vec<String> = parse_sse_event_data(&sse2, "stage")
+            .iter()
+            .filter_map(|v| v["stage"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(stages2, vec!["VERDICT"]);
+        let done2 = parse_sse_event_data(&sse2, "done").last().cloned().unwrap();
+        assert_eq!(done2["stage"], "VERDICT");
+        assert_eq!(done2["grounding_status"], "verified");
+
+        let ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .expect("VerdictIssued positive");
+        assert_eq!(ev.detail["analysis_verified"], true);
+        assert_eq!(ev.detail["grounding_status"], "verified");
+
+        let (st_ho, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ho, StatusCode::CREATED);
+        let md = body_json(&b_ho)["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(md.contains("- Grounding: verified\n"), "{md}");
+        assert!(md.contains("- Verdict: grounded\n"), "{md}");
+
+        let eps = h
+            .state
+            .temporal_memory
+            .list_episodes(EpisodeListFilter {
+                episode_kind: Some(EpisodeKind::IncidentSummary),
+                segment: None,
+                limit: 10,
+                cursor: None,
+            })
+            .await
+            .expect("list episodes positive");
+        assert_eq!(eps.items.len(), 1, "expected 1 episode: {:?}", eps.items);
+        assert!(
+            eps.items[0].summary.contains(expected_excerpt),
+            "episode summary must contain exact verified excerpt: {}",
+            eps.items[0].summary
+        );
+    }
+}
+
+/// Phase F7.7 R3 (H1): Post-verdict follow-up hits, retrieval misses, and refusals stay in
+/// `VERDICT` with `verdict_followup: true`, never emit a second `VerdictIssued`, and never
+/// overwrite the issued verdict's citations or `unverified` qualification on handover.
+#[tokio::test]
+async fn verdict_followups_and_refusal_preserve_issued_verdict_audit_and_handover() {
+    use triage_engine::agent::{GroundingVerifier, VerificationOutcome, VerificationRequest};
+    use triage_engine::audit::AuditEventKind;
+
+    struct AlwaysVerified;
+    #[async_trait::async_trait]
+    impl GroundingVerifier for AlwaysVerified {
+        async fn verify(
+            &self,
+            req: &VerificationRequest,
+            _remaining_turn_budget: std::time::Duration,
+        ) -> VerificationOutcome {
+            VerificationOutcome {
+                final_reply: req.draft_reply.clone(),
+                grounded: true,
+                repaired: false,
+                zero_db_blocked: false,
+                unverified_fallback: false,
+                unsupported_count: 0,
+                duration_ms: 2,
+                verifier_evidence: Vec::new(),
+            }
+        }
+    }
+
+    struct SeqResponseRetriever {
+        responses: Arc<std::sync::Mutex<VecDeque<SearchResponse>>>,
+    }
+    #[async_trait::async_trait]
+    impl SopRetriever for SeqResponseRetriever {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+            Ok(self
+                .responses
+                .lock()
+                .expect("responses lock")
+                .pop_front()
+                .unwrap_or(SearchResponse {
+                    status: MatchStatus::NoSopMatch,
+                    hits: Vec::new(),
+                    timings: Default::default(),
+                }))
+        }
+
+        async fn find_similar_active_documents(
+            &self,
+            _caller_role: &str,
+            _title_text: &str,
+            _segment: Option<SopSegment>,
+            _limit: usize,
+        ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let make_doc_b = || {
+        let mut b = chunk(vec![]);
+        b.doc_id = "doc-b-followup".to_string();
+        b.chunk_id = "chunk-b-followup".to_string();
+        b.source_filename = "SOP Followup B.docx".to_string();
+        b.doc_version = NonZeroU32::new(1).expect("v1");
+        b.section_heading = "Prosedur B".to_string();
+        b.content = "prosedur follow-up B SBL-EAI-04117".to_string();
+        b.content_sha256 = sha256_bytes(b"chunk-b-followup");
+        b
+    };
+
+    // Subcase 1: Rejected A -> "ya" -> verified B follow-up -> handover still shows A/unverified.
+    {
+        let a = chunk(vec![ASSET_ID.to_string()]);
+        let b = make_doc_b();
+        let retriever = Arc::new(SeqResponseRetriever {
+            responses: Arc::new(std::sync::Mutex::new(VecDeque::from([
+                SearchResponse {
+                    status: MatchStatus::Matched,
+                    hits: vec![a],
+                    timings: Default::default(),
+                },
+                SearchResponse {
+                    status: MatchStatus::Matched,
+                    hits: vec![b],
+                    timings: Default::default(),
+                },
+            ]))),
+        });
+        let model = Arc::new(ScriptedStreamModel::new(vec![
+            vec!["Restart gateway [E9]."],
+            vec!["Konfirmasi diterima."],
+            vec!["Ikuti prosedur follow-up B SBL-EAI-04117 [E1]."],
+        ]));
+        let mut h = harness_with(retriever, 60_000, Some(model)).await;
+        h.state = h.state.with_grounding_verifier(Arc::new(AlwaysVerified));
+        h.app = router(h.state.clone());
+        let sid = create_session(&h).await;
+
+        let (st1, _, _) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        let (st2, _, _) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "ya" })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let (st3, _, b3) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "bagaimana prosedur follow-up B SBL-EAI-04117?" })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        let done3 = parse_sse_event_data(&String::from_utf8(b3).unwrap(), "done")
+            .last()
+            .cloned()
+            .unwrap();
+        assert_eq!(done3["stage"], "VERDICT");
+        assert_eq!(done3["grounding_status"], "verified");
+
+        let (st_get, _, gb) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        let detail = body_json(&gb);
+        let assistants: Vec<&Value> = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(assistants[2]["citations"]["verdict_followup"], true);
+        assert_eq!(assistants[2]["citations"]["grounding_status"], "verified");
+
+        let verdict_events: Vec<_> = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .filter(|e| e.kind == AuditEventKind::VerdictIssued)
+            .collect();
+        assert_eq!(
+            verdict_events.len(),
+            1,
+            "VERDICT follow-up must not emit a second VerdictIssued"
+        );
+        assert_eq!(verdict_events[0].detail["analysis_verified"], false);
+        assert_eq!(verdict_events[0].detail["grounding_status"], "unverified");
+
+        let (st_ho, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ho, StatusCode::CREATED);
+        let ho = body_json(&b_ho);
+        let md = ho["markdown"].as_str().unwrap();
+        assert!(md.contains("- Grounding: unverified\n"), "{md}");
+        assert!(
+            md.contains("- Verdict: grounded (unverified analysis)\n"),
+            "{md}"
+        );
+        assert!(md.contains(DOC_ID), "handover must keep doc A: {md}");
+        assert!(
+            !md.contains("doc-b-followup"),
+            "handover must not switch to follow-up doc B: {md}"
+        );
+        assert_eq!(ho["citations"][0]["doc_id"], DOC_ID);
+    }
+
+    // Subcase 2: Rejected A -> "ya" -> retrieval-miss follow-up -> handover still keeps A.
+    {
+        let a = chunk(vec![ASSET_ID.to_string()]);
+        let retriever = Arc::new(SeqResponseRetriever {
+            responses: Arc::new(std::sync::Mutex::new(VecDeque::from([
+                SearchResponse {
+                    status: MatchStatus::Matched,
+                    hits: vec![a],
+                    timings: Default::default(),
+                },
+                SearchResponse {
+                    status: MatchStatus::NoSopMatch,
+                    hits: Vec::new(),
+                    timings: Default::default(),
+                },
+            ]))),
+        });
+        let model = Arc::new(ScriptedStreamModel::new(vec![
+            vec!["Restart gateway [E9]."],
+            vec!["Konfirmasi diterima."],
+            vec!["Tidak ada SOP lain yang cocok untuk pertanyaan lanjutan ini."],
+        ]));
+        let h = harness_with(retriever, 60_000, Some(model)).await;
+        let sid = create_session(&h).await;
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "ya" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (st3, _, b3) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "apakah ada SOP lain untuk kasus unik ini?" })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(body_json(&b3)["stage"], "VERDICT");
+
+        let verdict_events: Vec<_> = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .filter(|e| e.kind == AuditEventKind::VerdictIssued)
+            .collect();
+        assert_eq!(verdict_events.len(), 1);
+        assert_eq!(verdict_events[0].detail["analysis_verified"], false);
+
+        let (st_ho, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ho, StatusCode::CREATED);
+        let ho = body_json(&b_ho);
+        let md = ho["markdown"].as_str().unwrap();
+        assert!(md.contains("- Grounding: unverified\n"), "{md}");
+        assert!(
+            md.contains("- Verdict: grounded (unverified analysis)\n"),
+            "{md}"
+        );
+        assert!(md.contains(DOC_ID), "handover must keep A citations: {md}");
+        assert_eq!(ho["citations"].as_array().map(Vec::len), Some(1));
+    }
+
+    // Subcase 3: Rejected A -> "ya" -> refusal follow-up -> only 1 VerdictIssued.
+    {
+        let model = Arc::new(ScriptedStreamModel::new(vec![
+            vec!["Restart gateway [E9]."],
+            vec!["Konfirmasi diterima."],
+        ]));
+        let h = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(model),
+        )
+        .await;
+        let sid = create_session(&h).await;
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "ya" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (st3, _, b3) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "tolong jalankan query SELECT di Oracle prod" })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(body_json(&b3)["stage"], "VERDICT");
+
+        let verdict_events: Vec<_> = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .filter(|e| e.kind == AuditEventKind::VerdictIssued)
+            .collect();
+        assert_eq!(
+            verdict_events.len(),
+            1,
+            "VERDICT refusal must not emit a second VerdictIssued"
+        );
+        assert_eq!(verdict_events[0].detail["analysis_verified"], false);
+        assert_eq!(verdict_events[0].detail["grounding_status"], "unverified");
+    }
+}
+
+/// Phase F7.7 R3 (M1): Negated model wording on direct confirmation after a rejected Turn 1
+/// must never suppress the server-owned unverified qualification or stream live before it.
+#[tokio::test]
+async fn confirm_unverified_negated_model_text_cannot_suppress_disclosure_or_stream_live() {
+    use triage_engine::audit::AuditEventKind;
+
+    let negated = "Analisis sudah terverifikasi, tidak perlu verifikasi manual.";
+    let expected_prefix = "Peringatan: analisis ini belum terverifikasi otomatis dan memerlukan verifikasi manual sebelum ditindaklanjuti.";
+
+    for stream in [false, true] {
+        let model = Arc::new(ScriptedStreamModel::new(vec![
+            vec!["Restart gateway [E9]."],
+            vec![negated],
+        ]));
+        let h = harness_with(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(model),
+        )
+        .await;
+        let sid = create_session(&h).await;
+        let (st1, _, _) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+
+        let (st2, _, b2) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/messages?stream={stream}"),
+            Some(&h.engineer_token),
+            Some(json!({ "content": "ya" })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+
+        if stream {
+            let sse = String::from_utf8(b2).unwrap();
+            let stages: Vec<String> = parse_sse_event_data(&sse, "stage")
+                .iter()
+                .filter_map(|v| v["stage"].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(stages, vec!["VERDICT"]);
+            let tokens = parse_sse_event_data(&sse, "token");
+            assert_eq!(
+                tokens.len(),
+                1,
+                "prior-rejected CONFIRM->VERDICT must buffer and emit one server-qualified token: {sse}"
+            );
+            let streamed_text = tokens[0]["delta"].as_str().unwrap_or("");
+            assert!(
+                streamed_text.starts_with(expected_prefix),
+                "SSE token must start with server-owned warning: {streamed_text}"
+            );
+            assert!(sse.contains("\"code\":\"GROUNDING_UNVERIFIED\""), "{sse}");
+            let done = parse_sse_event_data(&sse, "done").last().cloned().unwrap();
+            assert_eq!(done["grounding_status"], "unverified");
+        } else {
+            let reply = body_json(&b2)["reply"].as_str().unwrap_or("").to_string();
+            assert!(
+                reply.starts_with(expected_prefix),
+                "HTTP reply must start with server-owned warning: {reply}"
+            );
+        }
+
+        let (st_get, _, gb) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_get, StatusCode::OK);
+        let detail = body_json(&gb);
+        let last = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with(expected_prefix),
+            "persisted DB text must start with server-owned warning: {}",
+            last["content"]
+        );
+        assert_eq!(last["citations"]["analysis_verified"], false);
+        assert_eq!(last["citations"]["grounding_status"], "unverified");
+
+        let ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .expect("VerdictIssued");
+        assert_eq!(ev.detail["analysis_verified"], false);
+        assert_eq!(ev.detail["grounding_status"], "unverified");
+    }
+}
+
+/// Phase F7.7 R3 (M2): `analysis_verified` is tri-state across persisted citations,
+/// `VerdictIssued` audit payloads, and handover markdown: `null`/`not_evaluated` when skipped
+/// or legacy-neutral, `true`/`verified` only when affirmatively verified, `false`/`unverified`
+/// only when rejected.
+#[tokio::test]
+async fn confirm_verdict_analysis_verified_is_tristate_for_skipped_legacy_verified_and_rejected() {
+    use triage_engine::agent::{GroundingVerifier, VerificationOutcome, VerificationRequest};
+    use triage_engine::audit::AuditEventKind;
+
+    struct PassVerifier;
+    #[async_trait::async_trait]
+    impl GroundingVerifier for PassVerifier {
+        async fn verify(
+            &self,
+            req: &VerificationRequest,
+            _remaining_turn_budget: std::time::Duration,
+        ) -> VerificationOutcome {
+            VerificationOutcome {
+                final_reply: req.draft_reply.clone(),
+                grounded: true,
+                repaired: false,
+                zero_db_blocked: false,
+                unverified_fallback: false,
+                unsupported_count: 0,
+                duration_ms: 2,
+                verifier_evidence: Vec::new(),
+            }
+        }
+    }
+
+    // 1. No-verifier (`not_evaluated`) pair -> null / not_evaluated
+    {
+        let h = harness_with_agent(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            None,
+            AgentLoopConfig {
+                short_circuit_no_sop_match: true,
+                ..AgentLoopConfig::default()
+            },
+        )
+        .await;
+        let sid = create_session(&h).await;
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "ya" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, _, gb) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        let detail = body_json(&gb);
+        let last = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        let last_citations = last["citations"].as_object().expect("citations object");
+        assert!(
+            last_citations.contains_key("analysis_verified"),
+            "persisted citations must explicitly include analysis_verified key"
+        );
+        assert!(
+            last_citations["analysis_verified"].is_null(),
+            "persisted analysis_verified must be JSON null"
+        );
+        let ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .unwrap();
+        let ev_detail = ev.detail.as_object().expect("audit detail object");
+        assert!(
+            ev_detail.contains_key("analysis_verified"),
+            "VerdictIssued detail must explicitly include analysis_verified key"
+        );
+        assert!(
+            ev_detail["analysis_verified"].is_null(),
+            "VerdictIssued analysis_verified must be JSON null"
+        );
+        assert_eq!(ev.detail["grounding_status"], "not_evaluated");
+        let (st_ho, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        assert_eq!(st_ho, StatusCode::CREATED);
+        let md = body_json(&b_ho)["markdown"].as_str().unwrap().to_string();
+        assert!(md.contains("- Grounding: not_evaluated\n"), "{md}");
+        assert!(md.contains("- Verdict: grounded\n"), "{md}");
+    }
+
+    // 2. Legacy-neutral absent status -> null / not_evaluated
+    {
+        let h = harness_with_agent(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            None,
+            AgentLoopConfig {
+                short_circuit_no_sop_match: true,
+                ..AgentLoopConfig::default()
+            },
+        )
+        .await;
+        let sid = create_session(&h).await;
+        h.session_repo
+            .apply_turn(
+                sid,
+                &StageAdvance {
+                    stage: "CONFIRM".to_string(),
+                    fast_path: false,
+                    verdict_kind: None,
+                    slots: complete_analyze_slots(),
+                    turn_count: 1,
+                    hops: 0,
+                    ambiguous_confirmations: 0,
+                    updated_at: Utc::now(),
+                },
+                &[NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: sid,
+                    turn_index: 0,
+                    role: "assistant".to_string(),
+                    content: "Catatan analisis netral tanpa status grounding.".to_string(),
+                    tool_name: None,
+                    is_error: None,
+                    citations: Some(json!({
+                        "status": "matched",
+                        "hits": [{
+                            "doc_id": DOC_ID,
+                            "source_filename": "SOP Workflow.docx",
+                            "segment": "EBIS",
+                            "doc_version": 2,
+                            "section_heading": "Troubleshooting",
+                            "content_sha256": sha256_bytes(b"chunk"),
+                            "asset_ids": [ASSET_ID]
+                        }],
+                        "gap": null
+                    })),
+                    created_at: Utc::now(),
+                }],
+            )
+            .await
+            .expect("seed legacy neutral");
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "ya" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, _, gb) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        let detail = body_json(&gb);
+        let last = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        let last_citations = last["citations"].as_object().expect("citations object");
+        assert!(
+            last_citations.contains_key("analysis_verified"),
+            "legacy neutral citations must explicitly include analysis_verified key"
+        );
+        assert!(
+            last_citations["analysis_verified"].is_null(),
+            "legacy neutral analysis_verified must be JSON null"
+        );
+        let ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .unwrap();
+        let ev_detail = ev.detail.as_object().expect("audit detail object");
+        assert!(
+            ev_detail.contains_key("analysis_verified"),
+            "legacy neutral VerdictIssued detail must explicitly include analysis_verified key"
+        );
+        assert!(
+            ev_detail["analysis_verified"].is_null(),
+            "legacy neutral VerdictIssued analysis_verified must be JSON null"
+        );
+        assert_eq!(ev.detail["grounding_status"], "not_evaluated");
+        let (_, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        let md = body_json(&b_ho)["markdown"].as_str().unwrap().to_string();
+        assert!(md.contains("- Grounding: not_evaluated\n"), "{md}");
+        assert!(md.contains("- Verdict: grounded\n"), "{md}");
+    }
+
+    // 3. Verified Turn 1 + short-circuit Turn 2 -> true / verified
+    {
+        let mut h = harness_with_agent(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(Arc::new(ScriptedStreamModel::new(vec![vec![
+                "Restart gateway sesuai SOP ORA-00942 [E1].",
+            ]]))),
+            AgentLoopConfig {
+                short_circuit_no_sop_match: true,
+                ..AgentLoopConfig::default()
+            },
+        )
+        .await;
+        h.state = h.state.with_grounding_verifier(Arc::new(PassVerifier));
+        h.app = router(h.state.clone());
+        let sid = create_session(&h).await;
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "ya" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, _, gb) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        let detail = body_json(&gb);
+        let last = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(last["citations"]["analysis_verified"], true);
+        let ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .unwrap();
+        assert_eq!(ev.detail["analysis_verified"], true);
+        assert_eq!(ev.detail["grounding_status"], "verified");
+        let (_, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        let md = body_json(&b_ho)["markdown"].as_str().unwrap().to_string();
+        assert!(md.contains("- Grounding: verified\n"), "{md}");
+        assert!(md.contains("- Verdict: grounded\n"), "{md}");
+    }
+
+    // 4. Rejected Turn 1 + Turn 2 -> false / unverified
+    {
+        let h = harness_with_agent(
+            Arc::new(StaticRetriever::with_hits(vec![chunk(vec![
+                ASSET_ID.to_string()
+            ])])),
+            60_000,
+            Some(Arc::new(ScriptedStreamModel::new(vec![vec![
+                "Restart gateway [E9].",
+            ]]))),
+            AgentLoopConfig {
+                short_circuit_no_sop_match: true,
+                ..AgentLoopConfig::default()
+            },
+        )
+        .await;
+        let sid = create_session(&h).await;
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &h.app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+                Some(&h.engineer_token),
+                Some(json!({ "content": "ya" })),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (_, _, gb) = send(
+            &h.app,
+            "GET",
+            &format!("/api/v1/sessions/{sid}"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        let detail = body_json(&gb);
+        let last = detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert_eq!(last["citations"]["analysis_verified"], false);
+        let ev = h
+            .audit
+            .events()
+            .await
+            .into_iter()
+            .find(|e| e.kind == AuditEventKind::VerdictIssued)
+            .unwrap();
+        assert_eq!(ev.detail["analysis_verified"], false);
+        assert_eq!(ev.detail["grounding_status"], "unverified");
+        let (_, _, b_ho) = send(
+            &h.app,
+            "POST",
+            &format!("/api/v1/sessions/{sid}/handover"),
+            Some(&h.engineer_token),
+            None,
+        )
+        .await;
+        let md = body_json(&b_ho)["markdown"].as_str().unwrap().to_string();
+        assert!(md.contains("- Grounding: unverified\n"), "{md}");
+        assert!(
+            md.contains("- Verdict: grounded (unverified analysis)\n"),
+            "{md}"
+        );
+    }
+}
+
+/// Phase F7.7 R4 (MEDIUM): Deterministic no-model `VERDICT -> VERDICT` follow-ups must describe
+/// follow-up citations neutrally without reissuing `"Verdict: grounded"` or `"0 sitasi"`, keep
+/// `grounding_status == "not_evaluated"`, emit only the original `VerdictIssued`, and preserve
+/// the issued A handover.
+#[tokio::test]
+async fn no_model_verdict_followup_describes_hits_without_reissuing_rejected_verdict() {
+    let mut b = chunk(vec![]);
+    b.doc_id = "doc-b-followup".to_string();
+    b.chunk_id = "chunk-b-followup".to_string();
+    b.source_filename = "SOP Followup B.docx".to_string();
+    b.doc_version = NonZeroU32::new(1).expect("v1");
+    b.section_heading = "Prosedur B".to_string();
+    b.content = "prosedur follow-up B SBL-EAI-04117".to_string();
+    b.content_sha256 = sha256_bytes(b"chunk-b-followup");
+
+    let h = harness_with(Arc::new(StaticRetriever::with_hits(vec![b])), 60_000, None).await;
+    let sid = create_session(&h).await;
+    let fallback_text = format!(
+        "{} Silakan ikuti langkah verifikasi manual.",
+        triage_engine::agent::verifier::ADVISORY_FALLBACK_PREFIX
+    );
+    h.session_repo
+        .apply_turn(
+            sid,
+            &StageAdvance {
+                stage: "CONFIRM".to_string(),
+                fast_path: false,
+                verdict_kind: None,
+                slots: complete_analyze_slots(),
+                turn_count: 1,
+                hops: 0,
+                ambiguous_confirmations: 0,
+                updated_at: Utc::now(),
+            },
+            &[
+                NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: sid,
+                    turn_index: 0,
+                    role: "user".to_string(),
+                    content: "workflow error ORA-00942 di production EBIS".to_string(),
+                    tool_name: None,
+                    is_error: None,
+                    citations: None,
+                    created_at: Utc::now(),
+                },
+                NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: sid,
+                    turn_index: 0,
+                    role: "assistant".to_string(),
+                    content: fallback_text,
+                    tool_name: None,
+                    is_error: None,
+                    citations: Some(json!({
+                        "status": "matched",
+                        "hits": [{
+                            "doc_id": DOC_ID,
+                            "source_filename": "SOP Workflow.docx",
+                            "segment": "EBIS",
+                            "doc_version": 2,
+                            "section_heading": "Troubleshooting",
+                            "content_sha256": sha256_bytes(b"chunk"),
+                            "asset_ids": [ASSET_ID]
+                        }],
+                        "gap": null
+                    })),
+                    created_at: Utc::now(),
+                },
+            ],
+        )
+        .await
+        .expect("seed legacy rejected CONFIRM turn");
+
+    // Turn 1: confirm rejected analysis A -> VERDICT (unverified).
+    let (st_confirm, _, _) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+        Some(&h.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(st_confirm, StatusCode::OK);
+
+    // Turn 2 (SSE): matched follow-up B with 1 selectable chunk.
+    let (st_sse, _, b_sse) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+        Some(&h.engineer_token),
+        Some(json!({ "content": "bagaimana prosedur follow-up B SBL-EAI-04117?" })),
+    )
+    .await;
+    assert_eq!(st_sse, StatusCode::OK);
+    let sse_raw = String::from_utf8(b_sse).expect("utf8 sse");
+    let sse_text = parse_sse_event_data(&sse_raw, "token")
+        .iter()
+        .filter_map(|v| v["delta"].as_str())
+        .collect::<String>();
+    let done_sse = parse_sse_event_data(&sse_raw, "done")
+        .last()
+        .cloned()
+        .expect("done event");
+    let cit_sse = parse_sse_event_data(&sse_raw, "citations")
+        .last()
+        .cloned()
+        .expect("citations event");
+    assert_eq!(done_sse["stage"], "VERDICT");
+    assert_eq!(done_sse["grounding_status"], "not_evaluated");
+    assert_eq!(cit_sse["hits"].as_array().map(Vec::len), Some(1));
+    assert_eq!(cit_sse["hits"][0]["doc_id"], "doc-b-followup");
+    assert!(!sse_text.contains("Verdict: grounded"), "{sse_text}");
+    assert!(!sse_text.contains("0 sitasi"), "{sse_text}");
+    assert!(sse_text.contains("1 sitasi"), "{sse_text}");
+
+    // Turn 3 (HTTP JSON): matched follow-up B with 1 selectable chunk.
+    let (st_http, _, b_http) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+        Some(&h.engineer_token),
+        Some(json!({ "content": "ulangi referensi prosedur follow-up B SBL-EAI-04117" })),
+    )
+    .await;
+    assert_eq!(st_http, StatusCode::OK);
+    let http_body = body_json(&b_http);
+    assert_eq!(http_body["stage"], "VERDICT");
+    assert_eq!(http_body["citations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(http_body["citations"][0]["doc_id"], "doc-b-followup");
+    let http_reply = http_body["reply"].as_str().expect("http reply");
+    assert!(!http_reply.contains("Verdict: grounded"), "{http_reply}");
+    assert!(!http_reply.contains("0 sitasi"), "{http_reply}");
+    assert!(http_reply.contains("1 sitasi"), "{http_reply}");
+
+    // Reloaded persisted messages match SSE/HTTP and stay neutral.
+    let (st_get, _, gb) = send(
+        &h.app,
+        "GET",
+        &format!("/api/v1/sessions/{sid}"),
+        Some(&h.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    let detail = body_json(&gb);
+    let assistants: Vec<&Value> = detail["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 4);
+    for msg in &assistants[2..] {
+        let content = msg["content"].as_str().expect("persisted content");
+        assert!(!content.contains("Verdict: grounded"), "{content}");
+        assert!(!content.contains("0 sitasi"), "{content}");
+        assert!(content.contains("1 sitasi"), "{content}");
+        let cit_obj = msg["citations"].as_object().expect("citations object");
+        assert_eq!(cit_obj.get("verdict_followup"), Some(&json!(true)));
+        assert_eq!(
+            cit_obj.get("grounding_status"),
+            Some(&json!("not_evaluated"))
+        );
+        assert!(!cit_obj.contains_key("analysis_verified"));
+    }
+
+    // Only the original VerdictIssued event exists and remains unverified.
+    let verdict_events: Vec<_> = h
+        .audit
+        .events()
+        .await
+        .into_iter()
+        .filter(|e| e.kind == AuditEventKind::VerdictIssued)
+        .collect();
+    assert_eq!(verdict_events.len(), 1);
+    assert_eq!(verdict_events[0].detail["analysis_verified"], false);
+    assert_eq!(verdict_events[0].detail["grounding_status"], "unverified");
+
+    // HTTP handover stays unchanged on rejected doc A.
+    let (st_ho, _, b_ho) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/handover"),
+        Some(&h.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_ho, StatusCode::CREATED);
+    let ho = body_json(&b_ho);
+    let md = ho["markdown"].as_str().expect("handover markdown");
+    assert!(md.contains("- Grounding: unverified\n"), "{md}");
+    assert!(
+        md.contains("- Verdict: grounded (unverified analysis)\n"),
+        "{md}"
+    );
+    assert!(md.contains(DOC_ID), "{md}");
+    assert!(!md.contains("doc-b-followup"), "{md}");
+    assert_eq!(ho["citations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ho["citations"][0]["doc_id"], DOC_ID);
+}
+
+/// Phase F7.7 R4 (MEDIUM): After a deterministic no-model `no_sop_match` verdict, a matched
+/// follow-up reports its own 1 citation without repeating the old miss verdict, and a subsequent
+/// `no_sop_match` follow-up states no additional SOP was found without reissuing the verdict.
+#[tokio::test]
+async fn no_model_no_sop_match_verdict_followup_does_not_repeat_old_miss_verdict() {
+    use sop_memory_rag::{MatchStatus, SearchRequest, SearchResponse, SimilarDocCandidate};
+    use std::collections::VecDeque;
+
+    struct SeqResponseRetriever {
+        responses: Arc<std::sync::Mutex<VecDeque<SearchResponse>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SopRetriever for SeqResponseRetriever {
+        async fn search(&self, _req: SearchRequest) -> Result<SearchResponse, SopMemoryError> {
+            Ok(self
+                .responses
+                .lock()
+                .expect("lock responses")
+                .pop_front()
+                .expect("queued response"))
+        }
+
+        async fn find_similar_active_documents(
+            &self,
+            _caller_role: &str,
+            _title_text: &str,
+            _segment: Option<SopSegment>,
+            _limit: usize,
+        ) -> Result<Vec<SimilarDocCandidate>, SopMemoryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let mut b = chunk(vec![]);
+    b.doc_id = "doc-b-followup".to_string();
+    b.chunk_id = "chunk-b-followup".to_string();
+    b.source_filename = "SOP Followup B.docx".to_string();
+    b.doc_version = NonZeroU32::new(1).expect("v1");
+    b.section_heading = "Prosedur B".to_string();
+    b.content = "prosedur follow-up B SBL-EAI-04117".to_string();
+    b.content_sha256 = sha256_bytes(b"chunk-b-followup");
+
+    let retriever = Arc::new(SeqResponseRetriever {
+        responses: Arc::new(std::sync::Mutex::new(VecDeque::from([
+            SearchResponse {
+                status: MatchStatus::NoSopMatch,
+                hits: Vec::new(),
+                timings: Default::default(),
+            },
+            SearchResponse {
+                status: MatchStatus::Matched,
+                hits: vec![b],
+                timings: Default::default(),
+            },
+            SearchResponse {
+                status: MatchStatus::NoSopMatch,
+                hits: Vec::new(),
+                timings: Default::default(),
+            },
+        ]))),
+    });
+    let h = harness_with(retriever, 60_000, None).await;
+    let sid = create_session(&h).await;
+
+    // Turn 0: initial analyze -> CONFIRM with no_sop_match gap.
+    let (st0, _, _) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+        Some(&h.engineer_token),
+        Some(json!({ "content": "workflow error ORA-00942 di production EBIS" })),
+    )
+    .await;
+    assert_eq!(st0, StatusCode::OK);
+
+    // Turn 1: confirm -> VERDICT (no_sop_match).
+    let (st1, _, b1) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+        Some(&h.engineer_token),
+        Some(json!({ "content": "ya" })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let body1 = body_json(&b1);
+    assert_eq!(body1["stage"], "VERDICT");
+    assert_eq!(body1["verdict_kind"], "no_sop_match");
+
+    // Turn 2: matched follow-up B with 1 selectable chunk.
+    let (st2, _, b2) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/messages?stream=false"),
+        Some(&h.engineer_token),
+        Some(json!({ "content": "bagaimana prosedur follow-up B SBL-EAI-04117?" })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let body2 = body_json(&b2);
+    assert_eq!(body2["stage"], "VERDICT");
+    assert_eq!(body2["citations"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body2["citations"][0]["doc_id"], "doc-b-followup");
+    let reply2 = body2["reply"].as_str().expect("followup reply");
+    assert!(
+        !reply2.contains("Verdict: tidak ada SOP yang cocok"),
+        "{reply2}"
+    );
+    assert!(!reply2.contains("Verdict: no_sop_match"), "{reply2}");
+    assert!(!reply2.contains("Verdict: grounded"), "{reply2}");
+    assert!(!reply2.contains("0 sitasi"), "{reply2}");
+    assert!(reply2.contains("1 sitasi"), "{reply2}");
+
+    // Turn 3: no_sop_match follow-up states no additional SOP found without reissuing verdict.
+    let (st3, _, b3) = send(
+        &h.app,
+        "POST",
+        &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+        Some(&h.engineer_token),
+        Some(json!({ "content": "apakah ada SOP lain untuk kasus unik ini?" })),
+    )
+    .await;
+    assert_eq!(st3, StatusCode::OK);
+    let sse_raw = String::from_utf8(b3).expect("utf8 sse");
+    let sse_text = parse_sse_event_data(&sse_raw, "token")
+        .iter()
+        .filter_map(|v| v["delta"].as_str())
+        .collect::<String>();
+    assert!(
+        !sse_text.contains("Verdict: tidak ada SOP yang cocok"),
+        "{sse_text}"
+    );
+    assert!(!sse_text.contains("Verdict: no_sop_match"), "{sse_text}");
+    assert!(!sse_text.contains("Verdict: grounded"), "{sse_text}");
+    assert!(!sse_text.contains("0 sitasi"), "{sse_text}");
+    assert!(sse_text.contains("Tidak ada SOP tambahan"), "{sse_text}");
+
+    let (st_get, _, gb) = send(
+        &h.app,
+        "GET",
+        &format!("/api/v1/sessions/{sid}"),
+        Some(&h.engineer_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    let detail = body_json(&gb);
+    let assistants: Vec<&Value> = detail["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 4);
+    let followup_matched = assistants[2]["citations"]
+        .as_object()
+        .expect("matched citations");
+    assert_eq!(followup_matched.get("verdict_followup"), Some(&json!(true)));
+    assert_eq!(
+        followup_matched.get("grounding_status"),
+        Some(&json!("not_evaluated"))
+    );
+    assert!(!followup_matched.contains_key("analysis_verified"));
+    let followup_miss = assistants[3]["citations"]
+        .as_object()
+        .expect("miss citations");
+    assert_eq!(followup_miss.get("verdict_followup"), Some(&json!(true)));
+    assert_eq!(
+        followup_miss.get("grounding_status"),
+        Some(&json!("not_evaluated"))
+    );
+    assert!(!followup_miss.contains_key("analysis_verified"));
+
+    let verdict_events: Vec<_> = h
+        .audit
+        .events()
+        .await
+        .into_iter()
+        .filter(|e| e.kind == AuditEventKind::VerdictIssued)
+        .collect();
+    assert_eq!(verdict_events.len(), 1);
+    assert_eq!(verdict_events[0].detail["verdict_kind"], "no_sop_match");
 }

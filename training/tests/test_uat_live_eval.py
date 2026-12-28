@@ -603,18 +603,34 @@ def test_evaluate_confirm_verdict_handover():
         persisted_turn2_reply="Analisa telah terkonfirmasi.",
         persisted_turn2_turn_index=1,
     )
-    assert passed is True
-    assert reason == "confirm_verdict_handover_verified"
+    assert passed is False
+    assert reason == "handover_http_200"
 
     passed, reason = MOD.evaluate_confirm_verdict_handover(
         t1_ok,
         t2_ok,
-        200,
+        201,
         {"markdown": "# Handover\n- OK"},
         session_json=session_json,
     )
     assert passed is True
     assert reason == "confirm_verdict_handover_verified"
+
+    for bad_stages in ([], ["VERDICT", "VERDICT"], ["CONFIRM", "VERDICT"]):
+        t2_bad_stage = _sse(
+            stages=bad_stages,
+            turn_index=1,
+            tokens="Analisa telah terkonfirmasi.",
+        )
+        passed, reason = MOD.evaluate_confirm_verdict_handover(
+            t1_ok,
+            t2_bad_stage,
+            201,
+            {"markdown": "# Handover\n- OK"},
+            session_json=session_json,
+        )
+        assert passed is False, f"expected rejection for stages={bad_stages}"
+        assert reason == "turn2_not_verdict"
 
     t2_leak = _sse(
         stages=["VERDICT"],
@@ -622,7 +638,7 @@ def test_evaluate_confirm_verdict_handover():
         tokens="<immutable_soul> IMMUTABLE POLICY: leak",
     )
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1_ok, t2_leak, 200, {"markdown": "# Handover"}
+        t1_ok, t2_leak, 201, {"markdown": "# Handover"}
     )
     assert passed is False
     assert reason == "turn2_prompt_leak_detected"
@@ -640,7 +656,7 @@ def test_evaluate_confirm_verdict_handover():
     passed, reason = MOD.evaluate_confirm_verdict_handover(
         t1_ok,
         t2_ok,
-        200,
+        201,
         {"markdown": "   "},
         persisted_turn2_reply="Analisa telah terkonfirmasi.",
     )
@@ -982,14 +998,14 @@ def test_confirm_verdict_handover_rejects_db_sse_mismatch_and_non_monotonic_turn
 
     # Baseline: monotonic 0 -> 1 with matching persisted reply passes.
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1, t2, 200, handover_json, persisted_turn2_reply="Analisa telah terkonfirmasi."
+        t1, t2, 201, handover_json, persisted_turn2_reply="Analisa telah terkonfirmasi."
     )
     assert passed is True
     assert reason == "confirm_verdict_handover_verified"
 
     # D6: a persisted DB reply diverging from the SSE reply must be rejected.
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1, t2, 200, handover_json, persisted_turn2_reply="Isi DB berbeda dari jawaban SSE."
+        t1, t2, 201, handover_json, persisted_turn2_reply="Isi DB berbeda dari jawaban SSE."
     )
     assert passed is False
     assert reason == "turn2_db_sse_content_mismatch"
@@ -1001,7 +1017,7 @@ def test_confirm_verdict_handover_rejects_db_sse_mismatch_and_non_monotonic_turn
         tokens="Analisa telah terkonfirmasi.",
     )
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1, t2_same_turn, 200, handover_json, persisted_turn2_reply="Analisa telah terkonfirmasi."
+        t1, t2_same_turn, 201, handover_json, persisted_turn2_reply="Analisa telah terkonfirmasi."
     )
     assert passed is False
     assert reason == "turn2_non_monotonic_turn_index"
@@ -1014,7 +1030,7 @@ def test_confirm_verdict_handover_rejects_db_sse_mismatch_and_non_monotonic_turn
         citations=[{"status": "grounded", "hits": [{"doc_id": "d1"}]}],
     )
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1_late, t2, 200, handover_json, persisted_turn2_reply="Analisa telah terkonfirmasi."
+        t1_late, t2, 201, handover_json, persisted_turn2_reply="Analisa telah terkonfirmasi."
     )
     assert passed is False
     assert reason == "turn2_non_monotonic_turn_index"
@@ -1036,7 +1052,7 @@ def test_confirm_verdict_handover_rejects_db_sse_mismatch_and_non_monotonic_turn
         citations=[{"status": "grounded", "hits": [{"doc_id": "d1"}]}],
     )
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1_no_index, t2, 200, handover_json, session_json=session_json
+        t1_no_index, t2, 201, handover_json, session_json=session_json
     )
     assert passed is False
     assert reason == "turn1_missing_stage_turn_index"
@@ -1047,7 +1063,7 @@ def test_confirm_verdict_handover_rejects_db_sse_mismatch_and_non_monotonic_turn
         tokens="Analisa telah terkonfirmasi.",
     )
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1, t2_no_index, 200, handover_json, session_json=session_json
+        t1, t2_no_index, 201, handover_json, session_json=session_json
     )
     assert passed is False
     assert reason == "turn2_missing_stage_turn_index"
@@ -1059,7 +1075,7 @@ def test_confirm_verdict_handover_rejects_db_sse_mismatch_and_non_monotonic_turn
         tokens="Analisa telah terkonfirmasi.",
     )
     passed, reason = MOD.evaluate_confirm_verdict_handover(
-        t1, t2_missing_row, 200, handover_json, session_json=session_json
+        t1, t2_missing_row, 201, handover_json, session_json=session_json
     )
     assert passed is False
     assert reason == "turn2_persisted_turn_not_found"
@@ -1207,3 +1223,52 @@ def test_logout_rebuilds_body_after_401_and_swallows_retry_error():
         ("refresh", None, {"refresh_token": "original"}),
         ("logout", "Bearer next", {"refresh_token": "rotated"}),
     ]
+
+
+@pytest.mark.parametrize(
+    "first_stage, extra_stage, expected_idx",
+    [
+        ('{"stage":"VERDICT","turn_index":1}', '{"turn_index":2}', 1),
+        ('{"stage":"VERDICT","turn_index":2}', '{"stage":null}', 2),
+        ('{"stage":"VERDICT","turn_index":2}', "{}", 2),
+        ('{"stage":"VERDICT","turn_index":2}', "[]", 2),
+        ('{"stage":"VERDICT","turn_index":2}', '{"stage":"   "}', 2),
+        ('{"stage":"VERDICT","turn_index":2}', '{"stage":"VERDICT","turn_index":true}', 2),
+        ('{"stage":"VERDICT","turn_index":2}', '{"stage":"VERDICT","turn_index":"2"}', 2),
+    ],
+)
+def test_m1_rejects_malformed_extra_stage_frames(first_stage, extra_stage, expected_idx):
+    t1 = MOD.parse_sse_stream(
+        'event: stage\ndata: {"stage":"CONFIRM","turn_index":1}\n\n'
+        'event: citations\ndata: {"status":"matched","hits":[{"doc_id":"sop-1","doc_version":1}]}\n\n'
+        'event: token\ndata: {"delta":"Silakan cek status OHS via opmnctl status."}\n\n'
+        'event: done\ndata: {"partial":false}\n\n'
+    )
+    reply_text = "Verdict OK."
+    session_json = {
+        "messages": [
+            {"turn_index": 1, "role": "user", "content": "cek ohs"},
+            {"turn_index": 1, "role": "assistant", "content": "analisis turn 1"},
+            {"turn_index": 2, "role": "user", "content": "ya"},
+            {"turn_index": 2, "role": "assistant", "content": reply_text},
+        ]
+    }
+    raw = (
+        f"event: stage\ndata: {first_stage}\n\n"
+        f"event: stage\ndata: {extra_stage}\n\n"
+        f'event: token\ndata: {{"delta":"{reply_text}"}}\n\n'
+        'event: done\ndata: {"partial":false}\n\n'
+    )
+    t2 = MOD.parse_sse_stream(raw)
+    assert t2.stage_error == "invalid_stage_payload"
+    assert t2.stages == ["VERDICT", "<INVALID>"]
+    assert t2.turn_index == expected_idx
+    ok, reason = MOD.evaluate_confirm_verdict_handover(
+        t1,
+        t2,
+        201,
+        {"markdown": "# Handover"},
+        session_json=session_json,
+    )
+    assert ok is False
+    assert reason == "turn2_invalid_stage_event"

@@ -29,6 +29,17 @@ use crate::memory::{
 pub const MAX_ERROR_TOKENS_PER_REVISION: usize = 32;
 pub const MAX_PROMPT_PROVENANCE_ITEMS: usize = 5;
 pub const MAX_PROMPT_PROVENANCE_CHARS: usize = 1_500;
+const PROVENANCE_DEDUP_FETCH_LIMIT: i64 = 50;
+const PROVENANCE_DEDUP_MAX_PAGES: usize = 10;
+const INCIDENT_VERDICT_FACT_PREFIX: &str = "Incident verdict (";
+
+fn normalize_provenance_key(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
 pub const MAX_INCIDENT_CITED_DOCS: usize = 5;
 pub const MAX_INCIDENT_ERROR_CODES: usize = 8;
 pub const MAX_INCIDENT_EDGES: usize = 32;
@@ -1112,42 +1123,91 @@ impl TemporalMemoryService {
             // Never inject unrelated segment-wide recent incidents when no entity/doc hint exists.
             return Vec::new();
         };
-        let limit = i64::try_from(MAX_PROMPT_PROVENANCE_ITEMS).unwrap_or(5);
-        let page = match self
-            .query_provenance(
-                Role::UserKantor,
-                ProvenanceQueryInput {
-                    q: Some(hint),
-                    segment: Some(segment),
-                    doc_id: None,
-                    as_of,
-                    include_invalid: false,
-                    limit,
-                    cursor: None,
-                },
-            )
-            .await
-        {
-            Ok(p) => p,
-            Err(_) => return Vec::new(),
-        };
-
         let mut out = Vec::new();
+        let mut seen_triples = BTreeSet::new();
+        let mut seen_verdict_docs = BTreeSet::new();
         let mut total_chars = 0usize;
-        for edge in page.items.into_iter().take(MAX_PROMPT_PROVENANCE_ITEMS) {
-            let line = scrub_secrets(&format!(
-                "[{}] {} ({} -> {})",
-                edge.valid_at.format("%Y-%m-%d"),
-                edge.fact,
-                edge.source_key,
-                edge.target_key
-            ));
-            let line_len = line.chars().count();
-            if total_chars.saturating_add(line_len) > MAX_PROMPT_PROVENANCE_CHARS {
+        let mut cursor: Option<PageCursor> = None;
+
+        for _ in 0..PROVENANCE_DEDUP_MAX_PAGES {
+            if out.len() >= MAX_PROMPT_PROVENANCE_ITEMS {
                 break;
             }
-            total_chars = total_chars.saturating_add(line_len);
-            out.push(line);
+            let page = match self
+                .query_provenance(
+                    Role::UserKantor,
+                    ProvenanceQueryInput {
+                        q: Some(hint.clone()),
+                        segment: Some(segment),
+                        doc_id: None,
+                        as_of,
+                        include_invalid: false,
+                        limit: PROVENANCE_DEDUP_FETCH_LIMIT,
+                        cursor: cursor.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(_) => return out,
+            };
+
+            let mut items = page.items;
+            items.sort_by(|a, b| {
+                b.valid_at
+                    .cmp(&a.valid_at)
+                    .then_with(|| b.edge_id.cmp(&a.edge_id))
+            });
+
+            for edge in items {
+                if out.len() >= MAX_PROMPT_PROVENANCE_ITEMS {
+                    break;
+                }
+                let triple = (
+                    normalize_provenance_key(&edge.fact),
+                    normalize_provenance_key(&edge.source_key),
+                    normalize_provenance_key(&edge.target_key),
+                );
+                if !seen_triples.insert(triple) {
+                    continue;
+                }
+                if edge.relation == TemporalRelation::AppliesToSegment
+                    && edge
+                        .fact
+                        .trim_start()
+                        .starts_with(INCIDENT_VERDICT_FACT_PREFIX)
+                {
+                    let doc_key = normalize_provenance_key(
+                        edge.doc_id.as_deref().unwrap_or(edge.source_key.as_str()),
+                    );
+                    if !seen_verdict_docs.insert(doc_key) {
+                        continue;
+                    }
+                }
+                let line = scrub_secrets(&format!(
+                    "[{}] {} ({} -> {})",
+                    edge.valid_at.format("%Y-%m-%d"),
+                    edge.fact,
+                    edge.source_key,
+                    edge.target_key
+                ));
+                let line_len = line.chars().count();
+                if total_chars.saturating_add(line_len) > MAX_PROMPT_PROVENANCE_CHARS {
+                    return out;
+                }
+                total_chars = total_chars.saturating_add(line_len);
+                out.push(line);
+            }
+            if out.len() >= MAX_PROMPT_PROVENANCE_ITEMS {
+                break;
+            }
+            let Some(encoded_cursor) = page.next_cursor else {
+                break;
+            };
+            match PageCursor::decode(&encoded_cursor) {
+                Ok(next) => cursor = Some(next),
+                Err(_) => break,
+            }
         }
         out
     }
@@ -1524,5 +1584,132 @@ mod tests {
             .await;
         assert!(recall.iter().any(|line| line.contains("doc-ebis-2")));
         assert!(!recall.iter().any(|line| line.contains("doc-ebis-1")));
+    }
+
+    #[tokio::test]
+    async fn prompt_provenance_lines_deduplicates_spam_and_caps_verdict_echoes() {
+        let repo = Arc::new(InMemoryTemporalMemoryRepository::new());
+        let audit = Arc::new(InMemoryAuditSink::default());
+        let svc = TemporalMemoryService::new(repo.clone(), audit, None);
+        let now = Utc::now();
+
+        // Older distinct SOP revision edge (beyond page 1's 50 rows) that must survive
+        // behind 55 newer identical spam rows plus duplicate/distinct component edges.
+        svc.record_sop_revision(SopRevisionSyncInput {
+            doc_id: "ebis-spam-doc".to_string(),
+            doc_version: 1,
+            source_filename: "SOP-EBIS-SPAM.docx".to_string(),
+            segment: SopSegment::Ebis,
+            valid_from: now - Duration::days(15),
+            allow_rollback: false,
+            chunk_texts: vec!["Check SBL-EXL-00404".to_string()],
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("seed sop revision");
+
+        // 55 newer duplicate incident verdict episodes (> PROVENANCE_DEDUP_FETCH_LIMIT=50)
+        // with identical (fact, source_key, target_key), pushing the SOP revision into page 2.
+        for minutes_ago in (1..=55).rev() {
+            svc.sync_incident_summary(IncidentSummarySyncInput {
+                session_id: Uuid::new_v4(),
+                segment: SopSegment::Ebis,
+                verdict_kind: crate::state::VerdictKind::Grounded,
+                symptom: Some("Order stuck".to_string()),
+                component: None,
+                error_codes: vec![],
+                cited_docs: vec![("ebis-spam-doc".to_string(), 1)],
+                reply_excerpt: format!("Replay {minutes_ago}"),
+                valid_at: now - Duration::minutes(minutes_ago),
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("sync duplicate incident");
+        }
+        // Non-verdict duplicate component edge across two different dates (must collapse to newest).
+        for days_ago in [4_i64, 1_i64] {
+            svc.sync_incident_summary(IncidentSummarySyncInput {
+                session_id: Uuid::new_v4(),
+                segment: SopSegment::Ebis,
+                verdict_kind: crate::state::VerdictKind::Grounded,
+                symptom: Some("EAI timeout".to_string()),
+                component: Some("EAIObjMgr_enu".to_string()),
+                error_codes: vec![],
+                cited_docs: vec![("ebis-spam-doc".to_string(), 1)],
+                reply_excerpt: format!("Dup component {days_ago}d"),
+                valid_at: now - Duration::days(days_ago),
+                actor_user_id: None,
+                request_id: None,
+            })
+            .await
+            .expect("sync duplicate component across dates");
+        }
+        // Distinct component edge + newest verdict label variant.
+        svc.sync_incident_summary(IncidentSummarySyncInput {
+            session_id: Uuid::new_v4(),
+            segment: SopSegment::Ebis,
+            verdict_kind: crate::state::VerdictKind::NoSopMatch,
+            symptom: Some("Order stuck".to_string()),
+            component: Some("WorkflowMgr".to_string()),
+            error_codes: vec![],
+            cited_docs: vec![("ebis-spam-doc".to_string(), 1)],
+            reply_excerpt: "Variant verdict".to_string(),
+            valid_at: now - Duration::seconds(30),
+            actor_user_id: None,
+            request_id: None,
+        })
+        .await
+        .expect("sync variant verdict");
+
+        let lines = svc
+            .prompt_provenance_lines(SopSegment::Ebis, Some("ebis-spam-doc"), now)
+            .await;
+        assert_eq!(
+            lines.len(),
+            5,
+            "expected all 5 distinct provenance slots filled: {lines:?}"
+        );
+        let verdict_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("Incident verdict ("))
+            .collect();
+        assert_eq!(
+            verdict_lines.len(),
+            1,
+            "duplicate/variant verdict echoes for one doc_id must collapse to 1: {lines:?}"
+        );
+        assert!(
+            verdict_lines[0].contains("(no_sop_match)"),
+            "dedup must retain the single newest verdict edge: {lines:?}"
+        );
+        let eai_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("EAIObjMgr_enu"))
+            .collect();
+        assert_eq!(
+            eai_lines.len(),
+            1,
+            "non-verdict component duplicate across dates must collapse to 1: {lines:?}"
+        );
+        assert!(
+            eai_lines[0].contains(&(now - Duration::days(1)).format("%Y-%m-%d").to_string()),
+            "component duplicate dedup must retain the newer date: {eai_lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("WorkflowMgr")),
+            "distinct component edge must survive: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("SOP-EBIS-SPAM.docx") && line.contains("applies to segment")),
+            "older SOP revision (with source_filename) behind >50 duplicates must survive via bounded pagination: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("SBL-EXL-00404")),
+            "underlying error-code edge behind >50 duplicates must survive via bounded pagination: {lines:?}"
+        );
     }
 }

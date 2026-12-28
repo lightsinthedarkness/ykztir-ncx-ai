@@ -20,18 +20,18 @@ use sop_memory_rag::{
 use crate::api::handlers::request_id_from;
 
 use crate::api::models::{
-    review_status_label, ArchiveDocumentResponse, AssetListQuery, AssetListResponse,
-    AssetSummaryDto, ConsistencyResponse, DocumentListQuery, DocumentListResponse,
-    DocumentSummaryDto, RegisterIngestResponse, ReviewAssetRequest, ReviewAssetResponse,
-    SimilarDocumentDto, SimilarDocumentQuery, SimilarDocumentResponse,
+    review_status_label, AdminPendingCountsResponse, ArchiveDocumentResponse, AssetDocPriorityDto,
+    AssetListQuery, AssetListResponse, AssetSummaryDto, ConsistencyResponse, DocumentListQuery,
+    DocumentListResponse, DocumentSummaryDto, RegisterIngestResponse, ReviewAssetRequest,
+    ReviewAssetResponse, SimilarDocumentDto, SimilarDocumentQuery, SimilarDocumentResponse,
 };
 use crate::api::state::ApiState;
 use crate::assets::{read_local_asset, validate_mime_type};
 use crate::audit::{AuditEvent, AuditEventKind};
 use crate::auth::middleware::RequireAdmin;
 use crate::db::repositories::assets::{
-    AssetScope, AssetUpsert, CaptionPublication, CaptionPublicationOutcome, ReviewDecision,
-    ReviewOutcome,
+    AssetCursor, AssetPriorityCursor, AssetScope, AssetSort, AssetUpsert, CaptionPublication,
+    CaptionPublicationOutcome, ReviewDecision, ReviewOutcome,
 };
 use crate::db::repositories::documents::DocumentPromotion;
 use crate::error::{TriageError, TriageErrorCode};
@@ -527,21 +527,51 @@ fn parse_review_decision(raw: &str) -> Result<ReviewDecision, TriageError> {
     }
 }
 
+pub async fn pending_counts(
+    State(state): State<ApiState>,
+    RequireAdmin(_principal): RequireAdmin,
+) -> Result<Json<AdminPendingCountsResponse>, TriageError> {
+    let pending_assets_count = state.assets.count_active_pending_sops().await?;
+    let open_gaps_count = state.gaps.count_open().await?;
+    Ok(Json(AdminPendingCountsResponse {
+        pending_assets_count,
+        open_gaps_count,
+    }))
+}
+
 pub async fn list_assets(
     State(state): State<ApiState>,
     RequireAdmin(_principal): RequireAdmin,
     Query(query): Query<AssetListQuery>,
 ) -> Result<Json<AssetListResponse>, TriageError> {
     let filter = query.filter()?;
-    let cursor = query.cursor()?;
+    let sort = query.sort()?;
+    let cursor = match (sort, query.cursor.as_deref()) {
+        (_, None) => None,
+        (AssetSort::Default, Some(raw)) => {
+            Some(AssetCursor::Default(crate::db::PageCursor::decode(raw)?))
+        }
+        (AssetSort::Priority, Some(raw)) => {
+            Some(AssetCursor::Priority(AssetPriorityCursor::decode(raw)?))
+        }
+    };
     let page = state
         .assets
-        .list_with_count(&filter, query.limit, cursor)
+        .list_with_options(
+            &filter,
+            sort,
+            query.include_doc_summary,
+            query.limit,
+            cursor,
+        )
         .await?;
     Ok(Json(AssetListResponse {
         total_matching: page.total_matching,
         items: page.items.into_iter().map(AssetSummaryDto::from).collect(),
         next_cursor: page.next_cursor,
+        doc_priority_summary: page
+            .doc_priority_summary
+            .map(|rows| rows.into_iter().map(AssetDocPriorityDto::from).collect()),
     }))
 }
 

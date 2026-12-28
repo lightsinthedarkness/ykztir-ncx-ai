@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sop_core::{
     scrub_secrets, EvidenceExclusionReason, EvidenceRecord, EvidenceStage,
     EvidenceTruncationReason, SopSegment, TurnEvidenceTrail,
@@ -16,7 +16,8 @@ use crate::agent::agent_loop::{
 };
 use crate::api::sse::CitationHit;
 use crate::config::AgentLoopConfig;
-use crate::db::repositories::sessions::StoredMessage;
+use crate::db::repositories::documents::DocumentRepository;
+use crate::db::repositories::sessions::{SessionRecord, SessionRepository, StoredMessage};
 use crate::error::{TriageError, TriageErrorCode};
 use crate::state::{Citation, RecordedGap};
 
@@ -26,6 +27,104 @@ pub(crate) struct StoredAnalysis {
     pub(crate) gap: Option<RecordedGap>,
     pub(crate) status: String,
     pub(crate) content: String,
+    pub(crate) grounding_unverified: bool,
+    pub(crate) grounding_status: Option<String>,
+    /// Tri-state verification flag: `Some(false)` when rejected/unverified, `Some(true)` only
+    /// when affirmatively verified, `None` when skipped/`not_evaluated`/legacy-absent.
+    pub(crate) analysis_verified: Option<bool>,
+}
+
+/// Qualified handover note built identically for HTTP and MCP entry points.
+pub(crate) struct BuiltHandover {
+    pub(crate) markdown: String,
+    pub(crate) hits: Vec<CitationHit>,
+    pub(crate) citations_json: Value,
+}
+
+pub(crate) fn format_segment_label(segment: Option<SopSegment>) -> &'static str {
+    match segment {
+        Some(SopSegment::Ebis) => "EBIS",
+        Some(SopSegment::Retail) => "RETAIL",
+        Some(SopSegment::Wibs) => "WIBS",
+        Some(SopSegment::General) => "GENERAL",
+        None => "-",
+    }
+}
+
+/// Resolves the verdict-issuing message, re-validates active document versions fail-closed,
+/// and renders deterministic secret-scrubbed handover markdown shared by HTTP and MCP.
+pub(crate) async fn build_verified_handover(
+    session: &SessionRecord,
+    sessions: &dyn SessionRepository,
+    documents: &dyn DocumentRepository,
+) -> Result<BuiltHandover, TriageError> {
+    let verdict_message = sessions.latest_verdict_message(session.session_id).await?;
+    let stored = verdict_message
+        .as_ref()
+        .map(parse_stored_analysis)
+        .transpose()?
+        .flatten();
+    let (stored_citations, analysis_verified, grounding_label) = match stored {
+        Some(analysis) => {
+            let label = match analysis.analysis_verified {
+                Some(false) => "unverified".to_string(),
+                Some(true) => "verified".to_string(),
+                None => analysis
+                    .grounding_status
+                    .unwrap_or_else(|| "not_evaluated".to_string()),
+            };
+            (analysis.citations, analysis.analysis_verified, label)
+        }
+        None => (Vec::new(), None, "not_evaluated".to_string()),
+    };
+    for cit in &stored_citations {
+        let cited_ver = i32::try_from(cit.doc_version.get()).unwrap_or(0);
+        match documents.get(&cit.doc_id).await? {
+            Some(doc) if !doc.is_archived && doc.active_version == cited_ver => {}
+            _ => {
+                return Err(TriageError::new(
+                    TriageErrorCode::StageConflict,
+                    "cited SOP version changed or is unavailable; re-verify session before generating handover",
+                ));
+            }
+        }
+    }
+    let hits: Vec<CitationHit> = stored_citations.iter().map(CitationHit::from).collect();
+    let verdict_line = match session.verdict_kind.as_deref() {
+        Some("grounded") if analysis_verified == Some(false) => {
+            "grounded (unverified analysis)".to_string()
+        }
+        Some(kind) => kind.to_string(),
+        None => "unknown".to_string(),
+    };
+    let citations_section = if hits.is_empty() {
+        "- none".to_string()
+    } else {
+        hits.iter()
+            .map(|hit| {
+                format!(
+                    "- {} v{} ({})",
+                    hit.doc_id, hit.doc_version, hit.content_sha256
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let markdown = scrub_secrets(&format!(
+        "# Handover Note - MO NCX Triage\n\n- Session: {}\n- Stage: {}\n- Verdict: {}\n- Grounding: {}\n- Segment: {}\n\n## Citations\n\n{}\n",
+        session.session_id,
+        session.stage,
+        verdict_line,
+        grounding_label,
+        format_segment_label(session.segment),
+        citations_section,
+    ));
+    let citations_json = json!(hits);
+    Ok(BuiltHandover {
+        markdown,
+        hits,
+        citations_json,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,16 +260,57 @@ pub(crate) fn parse_stored_analysis(
             gap: None,
             status,
             content: message.content.clone(),
+            grounding_unverified: true,
+            grounding_status: Some("unverified".to_string()),
+            analysis_verified: Some(false),
         }));
     }
     if citations.is_empty() && gap.is_none() {
         return Ok(None);
     }
+    let grounding_unverified = value
+        .get("grounding_status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "unverified")
+        || value
+            .get("unverified_fallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || value
+            .get("zero_db_blocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || value.get("analysis_verified").and_then(Value::as_bool) == Some(false)
+        || value
+            .get("analysis_unverified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || crate::agent::verifier::is_advisory_fallback_text(&message.content);
+    let grounding_status = if grounding_unverified {
+        Some("unverified".to_string())
+    } else {
+        value
+            .get("grounding_status")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let analysis_verified = if grounding_unverified {
+        Some(false)
+    } else if value.get("analysis_verified").and_then(Value::as_bool) == Some(true)
+        || grounding_status.as_deref() == Some("verified")
+    {
+        Some(true)
+    } else {
+        None
+    };
     Ok(Some(StoredAnalysis {
         citations,
         gap,
         status,
         content: message.content.clone(),
+        grounding_unverified,
+        grounding_status,
+        analysis_verified,
     }))
 }
 
@@ -434,5 +574,120 @@ mod tests {
                 .iter()
                 .all(|record| record.exclusion_reason == Some(reason)));
         }
+    }
+
+    #[test]
+    fn parse_stored_analysis_fails_closed_on_individual_and_conflicting_rejection_flags() {
+        use chrono::Utc;
+        use serde_json::json;
+
+        let make_msg = |citations: Value| StoredMessage {
+            message_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            turn_index: 0,
+            role: "assistant".to_string(),
+            content: "Catatan analisis netral tanpa prefiks fallback.".to_string(),
+            citations: Some(citations),
+            created_at: Utc::now(),
+        };
+        let hit = || {
+            json!({
+                "doc_id": "ebis-sop-1",
+                "source_filename": "sop.docx",
+                "segment": "EBIS",
+                "doc_version": 1,
+                "section_heading": "Ringkasan",
+                "content_sha256": "a".repeat(64),
+                "asset_ids": []
+            })
+        };
+
+        for (label, extra) in [
+            ("zero_db_blocked only", json!({ "zero_db_blocked": true })),
+            (
+                "unverified_fallback only",
+                json!({ "unverified_fallback": true }),
+            ),
+            (
+                "grounding_status unverified only",
+                json!({ "grounding_status": "unverified" }),
+            ),
+            (
+                "conflicting verified + zero_db_blocked",
+                json!({ "grounding_status": "verified", "zero_db_blocked": true }),
+            ),
+            (
+                "analysis_verified false only",
+                json!({ "analysis_verified": false }),
+            ),
+            (
+                "analysis_unverified true only",
+                json!({ "analysis_unverified": true }),
+            ),
+        ] {
+            let mut payload = json!({ "status": "matched", "hits": [hit()], "gap": null });
+            if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            let parsed = parse_stored_analysis(&make_msg(payload))
+                .expect("parse succeeds")
+                .expect("stored analysis present");
+            assert!(
+                parsed.grounding_unverified,
+                "expected grounding_unverified=true for {label}"
+            );
+            assert_eq!(
+                parsed.grounding_status.as_deref(),
+                Some("unverified"),
+                "expected normalized grounding_status=unverified for {label}"
+            );
+            assert_eq!(
+                parsed.analysis_verified,
+                Some(false),
+                "expected analysis_verified=Some(false) for {label}"
+            );
+        }
+
+        let clean = parse_stored_analysis(&make_msg(json!({
+            "status": "matched",
+            "hits": [hit()],
+            "gap": null,
+            "grounding_status": "verified",
+            "zero_db_blocked": false,
+            "unverified_fallback": false
+        })))
+        .expect("parse clean")
+        .expect("clean analysis present");
+        assert!(!clean.grounding_unverified);
+        assert_eq!(clean.grounding_status.as_deref(), Some("verified"));
+        assert_eq!(clean.analysis_verified, Some(true));
+
+        let not_evaluated = parse_stored_analysis(&make_msg(json!({
+            "status": "matched",
+            "hits": [hit()],
+            "gap": null,
+            "grounding_status": "not_evaluated"
+        })))
+        .expect("parse not_evaluated")
+        .expect("not_evaluated present");
+        assert!(!not_evaluated.grounding_unverified);
+        assert_eq!(
+            not_evaluated.grounding_status.as_deref(),
+            Some("not_evaluated")
+        );
+        assert_eq!(not_evaluated.analysis_verified, None);
+
+        let legacy_neutral = parse_stored_analysis(&make_msg(json!({
+            "status": "matched",
+            "hits": [hit()],
+            "gap": null
+        })))
+        .expect("parse legacy neutral")
+        .expect("legacy neutral present");
+        assert!(!legacy_neutral.grounding_unverified);
+        assert_eq!(legacy_neutral.grounding_status, None);
+        assert_eq!(legacy_neutral.analysis_verified, None);
     }
 }

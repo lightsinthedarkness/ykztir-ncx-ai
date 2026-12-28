@@ -1,7 +1,7 @@
 //! Live PostgreSQL tests (Task 3).
 //!
-//! Gated by `TRIAGE_TEST_DATABASE_URL` (Module #2 pattern): without the variable every test
-//! returns early with a skip message, so `cargo test --workspace` stays offline.
+//! Developers may omit `TRIAGE_TEST_DATABASE_URL` for offline runs.
+//! Mandatory gates set `TRIAGE_REQUIRE_LIVE_PG=1` to forbid skipping live tests.
 
 #[path = "support/latest_analysis_parity.rs"]
 mod latest_analysis_parity;
@@ -26,11 +26,36 @@ use triage_engine::{
 
 const SKIP: &str = "skipping live PostgreSQL test: TRIAGE_TEST_DATABASE_URL is not set";
 
+#[test]
+fn required_live_pg_rejects_missing_url_instead_of_skipping_t10() {
+    // Isolate the environment from other tests even in a parallel developer run.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "t10_reconcile::f7_pg_t10_reconcile_reports_top20_active_pending_sops_readonly",
+            "--nocapture",
+        ])
+        .env("TRIAGE_REQUIRE_LIVE_PG", "1")
+        .env_remove("TRIAGE_TEST_DATABASE_URL")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "mandatory T10 gate skipped");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("TRIAGE_REQUIRE_LIVE_PG=1 requires TRIAGE_TEST_DATABASE_URL"));
+}
+
 async fn database() -> Option<Database> {
-    let url = std::env::var("TRIAGE_TEST_DATABASE_URL").ok()?;
+    let url = std::env::var("TRIAGE_TEST_DATABASE_URL").ok();
+    if std::env::var("TRIAGE_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        assert!(
+            url.as_ref().is_some_and(|s| !s.trim().is_empty()),
+            "TRIAGE_REQUIRE_LIVE_PG=1 requires TRIAGE_TEST_DATABASE_URL for isolated PostgreSQL"
+        );
+    }
+    let url = url?;
     let database = Database::connect(&url, 2, 5_000)
         .await
-        .expect("connect to TRIAGE_TEST_DATABASE_URL");
+        .unwrap_or_else(|_| panic!("cannot connect to PostgreSQL using TRIAGE_TEST_DATABASE_URL"));
     database.migrate().await.expect("run migrations");
     Some(database)
 }
@@ -1251,6 +1276,694 @@ async fn temporal_memory_bitemporal_invalidation_rollback_and_rbac() {
         .await
         .expect("list eps");
     assert!(eps.items.iter().any(|e| e.episode_id == eval_ep));
+}
+
+#[tokio::test]
+async fn incident_summary_soft_expires_duplicate_active_edges_on_postgres() {
+    use triage_engine::memory::{
+        EntityKind, EpisodeKind, MemoryRoleAcl, NewTemporalEdge, NewTemporalEntity,
+        RecordEpisodeInput, SqlxTemporalMemoryRepository, TemporalMemoryRepository,
+        TemporalRelation,
+    };
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let repo = SqlxTemporalMemoryRepository::new(database.pool().clone());
+    let docs = SqlxDocumentRepository::new(database.pool().clone());
+    let tag = Uuid::new_v4().simple().to_string();
+    let doc_id = format!("dedup-{tag}");
+    let now = Utc::now();
+    docs.promote_version(&DocumentPromotion {
+        doc_id: doc_id.clone(),
+        source_filename: format!("SOP {doc_id}.docx"),
+        segment: SopSegment::Ebis,
+        source_type: SourceType::Sop,
+        role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
+        new_version: 1,
+        allow_rollback: false,
+        valid_from: now - chrono::Duration::minutes(5),
+        chunk_count: 1,
+        updated_at: now - chrono::Duration::minutes(5),
+    })
+    .await
+    .expect("seed sop_documents v1");
+
+    let doc_entity = NewTemporalEntity {
+        entity_kind: EntityKind::SopDocument,
+        canonical_key: format!("sop:{doc_id}:v1"),
+        display_name: format!("{doc_id} v1"),
+        segment: SopSegment::Ebis,
+    };
+    let seg_entity = NewTemporalEntity {
+        entity_kind: EntityKind::Segment,
+        canonical_key: "seg:EBIS".to_string(),
+        display_name: "EBIS".to_string(),
+        segment: SopSegment::Ebis,
+    };
+    let base_fact = format!("Incident verdict (grounded) in segment EBIS cited SOP {doc_id} v1");
+    let make_edge = |fact: String| NewTemporalEdge {
+        source: doc_entity.clone(),
+        target: seg_entity.clone(),
+        relation: TemporalRelation::AppliesToSegment,
+        fact,
+        doc_id: Some(doc_id.clone()),
+        doc_version: Some(1),
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AllOffice,
+        valid_at: now,
+    };
+
+    // Seed matching sop_revision edge that must never be soft-expired by incident summaries.
+    repo.record_episode(RecordEpisodeInput {
+        episode_id: Uuid::new_v4(),
+        episode_kind: EpisodeKind::SopRevision,
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AllOffice,
+        source_ref: format!("doc:{doc_id}:v1"),
+        summary: format!("sop baseline {tag}"),
+        valid_at: now,
+        content_sha256: format!("{:0<64}", format!("0{tag}")),
+        invalidate_active_doc_id: Some(doc_id.clone()),
+        edges: vec![make_edge(base_fact.clone())],
+    })
+    .await
+    .expect("seed sop_revision");
+
+    let s1_ref = format!("session:dedup-1-{tag}");
+    let s2_ref = format!("session:dedup-2-{tag}");
+    let s3_ref = format!("session:dedup-3-{tag}");
+    let ep1 = Uuid::new_v4();
+    let ep2 = Uuid::new_v4();
+    let ep3 = Uuid::new_v4();
+
+    let r1 = repo
+        .record_episode(RecordEpisodeInput {
+            episode_id: ep1,
+            episode_kind: EpisodeKind::IncidentSummary,
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: s1_ref.clone(),
+            summary: format!("inc1 {tag}"),
+            valid_at: now,
+            content_sha256: format!("{:0<64}", format!("1{tag}")),
+            invalidate_active_doc_id: None,
+            edges: vec![make_edge(format!("  {base_fact}  "))],
+        })
+        .await
+        .expect("incident 1");
+    assert_eq!(r1.created_edges, 1);
+
+    // Intra-call normalized duplicate must collapse to 1 inserted row.
+    let r2 = repo
+        .record_episode(RecordEpisodeInput {
+            episode_id: ep2,
+            episode_kind: EpisodeKind::IncidentSummary,
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: s2_ref.clone(),
+            summary: format!("inc2 {tag}"),
+            valid_at: now,
+            content_sha256: format!("{:0<64}", format!("2{tag}")),
+            invalidate_active_doc_id: None,
+            edges: vec![
+                make_edge(format!(
+                    "\t{}\n",
+                    base_fact.replace(' ', "   ").to_ascii_uppercase()
+                )),
+                make_edge(base_fact.clone()),
+            ],
+        })
+        .await
+        .expect("incident 2");
+    assert_eq!(r2.created_edges, 1);
+
+    let r3 = repo
+        .record_episode(RecordEpisodeInput {
+            episode_id: ep3,
+            episode_kind: EpisodeKind::IncidentSummary,
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: s3_ref.clone(),
+            summary: format!("inc3 {tag}"),
+            valid_at: now,
+            content_sha256: format!("{:0<64}", format!("3{tag}")),
+            invalidate_active_doc_id: None,
+            edges: vec![make_edge(base_fact.clone())],
+        })
+        .await
+        .expect("incident 3");
+    assert_eq!(r3.created_edges, 1);
+
+    let total_inc: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM temporal_edges e
+         JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+         WHERE e.doc_id = $1 AND ep.episode_kind = 'incident_summary'",
+    )
+    .bind(&doc_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count total incident edges");
+    assert_eq!(total_inc, 3, "older rows must remain append-only");
+
+    let active_inc: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM temporal_edges e
+         JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+         WHERE e.doc_id = $1 AND ep.episode_kind = 'incident_summary'
+           AND e.invalid_at IS NULL AND e.expired_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count active incident edges");
+    assert_eq!(active_inc, 1);
+
+    let expired_inc: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM temporal_edges e
+         JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+         WHERE e.doc_id = $1 AND ep.episode_kind = 'incident_summary'
+           AND e.invalid_at IS NULL AND e.expired_at IS NOT NULL
+           AND e.expired_at >= e.created_at",
+    )
+    .bind(&doc_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count expired incident edges");
+    assert_eq!(expired_inc, 2);
+
+    assert!(!repo.active_incident_exists(&s1_ref).await.expect("s1"));
+    assert!(!repo.active_incident_exists(&s2_ref).await.expect("s2"));
+    assert!(repo.active_incident_exists(&s3_ref).await.expect("s3"));
+
+    let sop_active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM temporal_edges e
+         JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+         WHERE e.doc_id = $1 AND ep.episode_kind = 'sop_revision'
+           AND e.invalid_at IS NULL AND e.expired_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count active sop_revision edges");
+    assert_eq!(sop_active, 1);
+
+    // Concurrent identical IncidentSummary inserts serialize on entity locks -> 1 active row.
+    let c1_ref = format!("session:dedup-c1-{tag}");
+    let c2_ref = format!("session:dedup-c2-{tag}");
+    let mk_conc = |sref: String, seed: &str| RecordEpisodeInput {
+        episode_id: Uuid::new_v4(),
+        episode_kind: EpisodeKind::IncidentSummary,
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AllOffice,
+        source_ref: sref,
+        summary: format!("conc {seed} {tag}"),
+        valid_at: now,
+        content_sha256: format!("{:0<64}", format!("{seed}{tag}")),
+        invalidate_active_doc_id: None,
+        edges: vec![make_edge(base_fact.clone())],
+    };
+    let (cr1, cr2) = tokio::join!(
+        repo.record_episode(mk_conc(c1_ref.clone(), "4")),
+        repo.record_episode(mk_conc(c2_ref.clone(), "5"))
+    );
+    cr1.expect("conc 1");
+    cr2.expect("conc 2");
+    let active_after_conc: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM temporal_edges e
+         JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+         WHERE e.doc_id = $1 AND ep.episode_kind = 'incident_summary'
+           AND e.invalid_at IS NULL AND e.expired_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count active after concurrent");
+    assert_eq!(active_after_conc, 1);
+
+    // Invalidating whichever concurrent winner stayed active leaves 0 active incident edges.
+    let winner_ref = if repo
+        .active_incident_exists(&c1_ref)
+        .await
+        .expect("check c1")
+    {
+        c1_ref
+    } else {
+        c2_ref
+    };
+    let inv = repo
+        .invalidate_incident_edges_by_source_ref(&winner_ref, Utc::now())
+        .await
+        .expect("invalidate winner");
+    assert_eq!(inv, 1);
+    assert!(!repo
+        .active_incident_exists(&winner_ref)
+        .await
+        .expect("after inv"));
+
+    let active_final: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM temporal_edges e
+         JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+         WHERE e.doc_id = $1 AND ep.episode_kind = 'incident_summary'
+           AND e.invalid_at IS NULL AND e.expired_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count final active incident edges");
+    assert_eq!(active_final, 0);
+
+    let sop_active_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT
+         FROM temporal_edges e
+         JOIN temporal_episodes ep ON ep.episode_id = e.episode_id
+         WHERE e.doc_id = $1 AND ep.episode_kind = 'sop_revision'
+           AND e.invalid_at IS NULL AND e.expired_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count final active sop_revision edges");
+    assert_eq!(sop_active_after, 1);
+}
+
+#[tokio::test]
+async fn incident_summary_normalizes_unicode_and_unnormalized_rows_on_postgres() {
+    use triage_engine::memory::{
+        EntityKind, EpisodeKind, MemoryRoleAcl, NewTemporalEdge, NewTemporalEntity,
+        RecordEpisodeInput, SqlxTemporalMemoryRepository, TemporalMemoryRepository,
+        TemporalRelation,
+    };
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let repo = SqlxTemporalMemoryRepository::new(database.pool().clone());
+    let tag = Uuid::new_v4().simple().to_string();
+    let now = Utc::now();
+    let src_key = format!("seg:UNI-{tag}");
+    let dst_key = format!("err:UNI-{tag}");
+    let src = NewTemporalEntity {
+        entity_kind: EntityKind::Segment,
+        canonical_key: src_key.clone(),
+        display_name: "EBIS".to_string(),
+        segment: SopSegment::Ebis,
+    };
+    let dst = NewTemporalEntity {
+        entity_kind: EntityKind::ErrorCode,
+        canonical_key: dst_key.clone(),
+        display_name: dst_key.clone(),
+        segment: SopSegment::Ebis,
+    };
+    let make_edge = |fact: &str| NewTemporalEdge {
+        source: src.clone(),
+        target: dst.clone(),
+        relation: TemporalRelation::ReferencesErrorCode,
+        fact: fact.to_string(),
+        doc_id: None,
+        doc_version: None,
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AllOffice,
+        valid_at: now,
+    };
+    let record_fact = |seed: &str, fact: &str| RecordEpisodeInput {
+        episode_id: Uuid::new_v4(),
+        episode_kind: EpisodeKind::IncidentSummary,
+        segment: SopSegment::Ebis,
+        role_acl: MemoryRoleAcl::AllOffice,
+        source_ref: format!("session:uni-{seed}-{tag}"),
+        summary: format!("unicode norm {seed} {tag}"),
+        valid_at: now,
+        content_sha256: format!("{:0<64}", format!("{seed}{tag}")),
+        invalidate_active_doc_id: None,
+        edges: vec![make_edge(fact)],
+    };
+
+    // First write creates the entities; then insert a raw unnormalized row directly in SQL.
+    repo.record_episode(record_fact("1", "A\u{00A0}B"))
+        .await
+        .expect("seed nbsp incident");
+    let src_id: Uuid = sqlx::query_scalar(
+        "SELECT entity_id FROM temporal_entities WHERE entity_kind = 'segment' AND canonical_key = $1",
+    )
+    .bind(&src_key)
+    .fetch_one(database.pool())
+    .await
+    .expect("fetch src entity");
+    let dst_id: Uuid = sqlx::query_scalar(
+        "SELECT entity_id FROM temporal_entities WHERE entity_kind = 'error_code' AND canonical_key = $1",
+    )
+    .bind(&dst_key)
+    .fetch_one(database.pool())
+    .await
+    .expect("fetch dst entity");
+    let raw_ep_id = Uuid::new_v4();
+    let raw_edge_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO temporal_episodes (
+             episode_id, episode_kind, segment, role_acl, source_ref, summary, valid_at, content_sha256
+         ) VALUES ($1, 'incident_summary', 'EBIS', 'all_office', $2, 'raw unnormalized', $3, $4)",
+    )
+    .bind(raw_ep_id)
+    .bind(format!("session:uni-raw-{tag}"))
+    .bind(now)
+    .bind(format!("{:0<64}", format!("a{tag}")))
+    .execute(database.pool())
+    .await
+    .expect("insert raw unnormalized episode");
+    sqlx::query(
+        "INSERT INTO temporal_edges (
+             edge_id, episode_id, source_entity_id, target_entity_id,
+             relation, fact, doc_id, doc_version, segment, role_acl, valid_at
+         ) VALUES ($1, $2, $3, $4, 'references_error_code', $5, NULL, NULL, 'EBIS', 'all_office', $6)",
+    )
+    .bind(raw_edge_id)
+    .bind(raw_ep_id)
+    .bind(src_id)
+    .bind(dst_id)
+    .bind("  A\u{00A0}\u{00A0}B  ")
+    .bind(now)
+    .execute(database.pool())
+    .await
+    .expect("insert raw unnormalized edge");
+
+    // ASCII control/tab/newline whitespace and plain lowercase both match via Rust canonicalizer.
+    repo.record_episode(record_fact("2", "\tA  \n B\t"))
+        .await
+        .expect("tab/newline whitespace");
+    repo.record_episode(record_fact("3", "a b"))
+        .await
+        .expect("lowercase plain");
+
+    // Non-ASCII uppercase ("CAFÉ" / "ÜBER") must match lowercase ("café" / "über").
+    repo.record_episode(record_fact("4", "CAFÉ"))
+        .await
+        .expect("CAFÉ");
+    repo.record_episode(record_fact("5", "café"))
+        .await
+        .expect("café");
+    repo.record_episode(record_fact("6", "ÜBER"))
+        .await
+        .expect("ÜBER");
+    repo.record_episode(record_fact("7", "über"))
+        .await
+        .expect("über");
+
+    let raw_expired: bool = sqlx::query_scalar(
+        "SELECT expired_at IS NOT NULL AND invalid_at IS NULL AND expired_at >= created_at
+         FROM temporal_edges WHERE edge_id = $1",
+    )
+    .bind(raw_edge_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("check raw edge expired");
+    assert!(
+        raw_expired,
+        "pre-existing unnormalized SQL row must be soft-expired"
+    );
+
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::BIGINT FROM temporal_edges
+         WHERE source_entity_id = $1 AND target_entity_id = $2",
+    )
+    .bind(src_id)
+    .bind(dst_id)
+    .fetch_one(database.pool())
+    .await
+    .expect("count total edges");
+    assert_eq!(total, 8, "all 8 incident edges must remain append-only");
+
+    let mut active_facts: Vec<String> = sqlx::query_scalar(
+        "SELECT fact FROM temporal_edges
+         WHERE source_entity_id = $1 AND target_entity_id = $2
+           AND invalid_at IS NULL AND expired_at IS NULL
+         ORDER BY fact",
+    )
+    .bind(src_id)
+    .bind(dst_id)
+    .fetch_all(database.pool())
+    .await
+    .expect("fetch active facts");
+    active_facts.sort();
+    assert_eq!(active_facts, vec!["a b", "café", "über"]);
+}
+
+#[tokio::test]
+async fn incident_feedback_invalidation_and_replacement_share_edge_lock_order() {
+    use tokio::sync::Barrier;
+    use triage_engine::memory::{
+        EntityKind, EpisodeKind, MemoryRoleAcl, NewTemporalEdge, NewTemporalEntity,
+        RecordEpisodeInput, SqlxTemporalMemoryRepository, TemporalMemoryRepository,
+        TemporalRelation,
+    };
+
+    let Some(database) = database().await else {
+        eprintln!("{SKIP}");
+        return;
+    };
+    let db_url = std::env::var("TRIAGE_TEST_DATABASE_URL").expect("live PG URL");
+    let pool_a = Database::connect(&db_url, 2, 5_000)
+        .await
+        .expect("pool_a")
+        .pool()
+        .clone();
+    let pool_b = Database::connect(&db_url, 2, 5_000)
+        .await
+        .expect("pool_b")
+        .pool()
+        .clone();
+    let pool_ctl = Database::connect(&db_url, 2, 5_000)
+        .await
+        .expect("pool_ctl")
+        .pool()
+        .clone();
+    let repo_a = SqlxTemporalMemoryRepository::new(pool_a.clone());
+    let repo_b = SqlxTemporalMemoryRepository::new(pool_b.clone());
+    let docs = SqlxDocumentRepository::new(database.pool().clone());
+    let tag = Uuid::new_v4().simple().to_string();
+    let now = Utc::now();
+
+    for round in 0..8usize {
+        let doc_id = format!("lockord-{round}-{tag}");
+        docs.promote_version(&DocumentPromotion {
+            doc_id: doc_id.clone(),
+            source_filename: format!("SOP {doc_id}.docx"),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            role_acl: vec!["user_kantor".to_string(), "admin_sop".to_string()],
+            new_version: 1,
+            allow_rollback: false,
+            valid_from: now - Duration::minutes(5),
+            chunk_count: 1,
+            updated_at: now - Duration::minutes(5),
+        })
+        .await
+        .expect("seed doc");
+
+        let doc_entity = NewTemporalEntity {
+            entity_kind: EntityKind::SopDocument,
+            canonical_key: format!("sop:{doc_id}:v1"),
+            display_name: format!("{doc_id} v1"),
+            segment: SopSegment::Ebis,
+        };
+        let seg_entity = NewTemporalEntity {
+            entity_kind: EntityKind::Segment,
+            canonical_key: format!("seg:LOCK-{round}-{tag}"),
+            display_name: "EBIS".to_string(),
+            segment: SopSegment::Ebis,
+        };
+        let err_entity = NewTemporalEntity {
+            entity_kind: EntityKind::ErrorCode,
+            canonical_key: format!("err:LOCK-{round}-{tag}"),
+            display_name: "ERR-LOCK".to_string(),
+            segment: SopSegment::Ebis,
+        };
+        let edges = vec![
+            NewTemporalEdge {
+                source: doc_entity.clone(),
+                target: seg_entity,
+                relation: TemporalRelation::AppliesToSegment,
+                fact: format!("Incident verdict in segment EBIS cited {doc_id} v1"),
+                doc_id: Some(doc_id.clone()),
+                doc_version: Some(1),
+                segment: SopSegment::Ebis,
+                role_acl: MemoryRoleAcl::AllOffice,
+                valid_at: now,
+            },
+            NewTemporalEdge {
+                source: doc_entity,
+                target: err_entity,
+                relation: TemporalRelation::ReferencesErrorCode,
+                fact: format!("Incident verdict error code cited {doc_id} v1"),
+                doc_id: Some(doc_id.clone()),
+                doc_version: Some(1),
+                segment: SopSegment::Ebis,
+                role_acl: MemoryRoleAcl::AllOffice,
+                valid_at: now,
+            },
+        ];
+
+        let orig_ref = format!("session:lock-orig-{round}-{tag}");
+        let orig_ep = Uuid::new_v4();
+        let repl_ref = format!("session:lock-repl-{round}-{tag}");
+        let repl_ep = Uuid::new_v4();
+
+        let seeded = repo_a
+            .record_episode(RecordEpisodeInput {
+                episode_id: orig_ep,
+                episode_kind: EpisodeKind::IncidentSummary,
+                segment: SopSegment::Ebis,
+                role_acl: MemoryRoleAcl::AllOffice,
+                source_ref: orig_ref.clone(),
+                summary: format!("lock orig {round} {tag}"),
+                valid_at: now,
+                content_sha256: format!("{:0<64}", format!("a{round}{tag}")),
+                invalidate_active_doc_id: None,
+                edges: edges.clone(),
+            })
+            .await
+            .expect("seed original 2-edge episode");
+        assert_eq!(seeded.created_edges, 2);
+
+        let edge_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT edge_id FROM temporal_edges WHERE episode_id = $1 ORDER BY edge_id",
+        )
+        .bind(orig_ep)
+        .fetch_all(&pool_ctl)
+        .await
+        .expect("fetch sorted edge_ids");
+        assert_eq!(edge_ids.len(), 2);
+        let low_id = edge_ids[0];
+
+        // On round 0, hold the lowest edge_id in a separate transaction until both racing
+        // queries block on row locks so lock acquisition order is actively contended.
+        let mut holder = if round == 0 {
+            let mut tx = pool_ctl.begin().await.expect("begin holder tx");
+            let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("holder pid");
+            let locked_id: Uuid = sqlx::query_scalar(
+                "SELECT edge_id FROM temporal_edges WHERE edge_id = $1 FOR UPDATE",
+            )
+            .bind(low_id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("hold low edge_id");
+            assert_eq!(locked_id, low_id);
+            Some((tx, holder_pid))
+        } else {
+            None
+        };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let r_a = repo_a.clone();
+        let r_b = repo_b.clone();
+        let orig_ref_task = orig_ref.clone();
+        let repl_input = RecordEpisodeInput {
+            episode_id: repl_ep,
+            episode_kind: EpisodeKind::IncidentSummary,
+            segment: SopSegment::Ebis,
+            role_acl: MemoryRoleAcl::AllOffice,
+            source_ref: repl_ref.clone(),
+            summary: format!("lock repl {round} {tag}"),
+            valid_at: now,
+            content_sha256: format!("{:0<64}", format!("b{round}{tag}")),
+            invalidate_active_doc_id: None,
+            edges,
+        };
+
+        let inv_task = tokio::spawn(async move {
+            b1.wait().await;
+            r_a.invalidate_incident_edges_by_source_ref(&orig_ref_task, Utc::now())
+                .await
+        });
+        let repl_task = tokio::spawn(async move {
+            b2.wait().await;
+            r_b.record_episode(repl_input).await
+        });
+
+        if let Some((tx, holder_pid)) = holder.take() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event_type = 'Lock'
+                       AND pid <> $1",
+                )
+                .bind(holder_pid)
+                .fetch_one(&pool_ctl)
+                .await
+                .unwrap_or(0);
+                if waiting >= 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            tx.rollback().await.expect("release holder lock");
+        }
+
+        let inv_res = inv_task.await.expect("inv join");
+        let repl_res = repl_task.await.expect("repl join");
+        let inv_count = inv_res.expect("invalidate must succeed without deadlock");
+        let repl_out = repl_res.expect("replacement must succeed without deadlock");
+        assert_eq!(repl_out.created_edges, 2);
+        assert!(
+            inv_count == 0 || inv_count == 2,
+            "atomic lock ordering must invalidate either 0 or both edges, got {inv_count}"
+        );
+
+        let total_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM temporal_edges WHERE doc_id = $1")
+                .bind(&doc_id)
+                .fetch_one(&pool_ctl)
+                .await
+                .expect("count total rows");
+        assert_eq!(total_rows, 4);
+
+        let orig_invalidated: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM temporal_edges
+             WHERE episode_id = $1 AND invalid_at IS NOT NULL AND expired_at IS NULL",
+        )
+        .bind(orig_ep)
+        .fetch_one(&pool_ctl)
+        .await
+        .expect("count orig invalidated");
+        let orig_expired: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM temporal_edges
+             WHERE episode_id = $1 AND invalid_at IS NULL AND expired_at IS NOT NULL
+               AND expired_at >= created_at",
+        )
+        .bind(orig_ep)
+        .fetch_one(&pool_ctl)
+        .await
+        .expect("count orig expired");
+        let repl_active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM temporal_edges
+             WHERE episode_id = $1 AND invalid_at IS NULL AND expired_at IS NULL",
+        )
+        .bind(repl_ep)
+        .fetch_one(&pool_ctl)
+        .await
+        .expect("count repl active");
+
+        assert_eq!(repl_active, 2, "replacement episode edges must stay active");
+        if inv_count == 2 {
+            assert_eq!((orig_invalidated, orig_expired), (2, 0));
+        } else {
+            assert_eq!((orig_invalidated, orig_expired), (0, 2));
+        }
+    }
 }
 
 #[tokio::test]
@@ -3287,6 +4000,55 @@ mod t10_reconcile {
     }
 
     #[tokio::test]
+    async fn f7_pg_t10_reconcile_reports_top20_active_pending_sops_readonly() {
+        let Some(f) = Fixture::new().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        f.seed().await;
+        // Make non-SOP, archived, stale and reviewed rows outrank live rows if any filter is lost.
+        sqlx::raw_sql(
+            "INSERT INTO sop_documents
+             (doc_id, source_filename, segment, source_type, role_acl, active_version,
+              latest_ingested_version, valid_from, is_archived)
+             SELECT 'rank-' || n, 'rank.md', 'EBIS',
+                    CASE WHEN n=31 THEN 'domain_pack' ELSE 'sop' END,
+                    '[]', 2, 2, now(), n=32 FROM generate_series(10,34) n;
+             INSERT INTO sop_assets
+             (asset_id, doc_id, doc_version, storage_uri, mime_type, content_sha256,
+              review_status, reviewed_by, reviewed_at)
+             SELECT 'rank-' || n || '-' || i, 'rank-' || n, CASE WHEN n=33 THEN 1 ELSE 2 END,
+                    'fixture', 'image/png', repeat('a',64),
+                    CASE WHEN n=34 THEN 'approved' ELSE 'pending_review' END,
+                    CASE WHEN n=34 THEN gen_random_uuid() END, CASE WHEN n=34 THEN now() END
+             FROM generate_series(10,34) n
+             CROSS JOIN LATERAL generate_series(1, CASE WHEN n>30 THEN 5 WHEN n=30 THEN 3 ELSE 2 END) i;",
+        ).execute(&f.pool).await.unwrap();
+        let before = fingerprint(&mut f.pool.acquire().await.unwrap()).await;
+        let output = f.staged().output().unwrap();
+        let after = fingerprint(&mut f.pool.acquire().await.unwrap()).await;
+        let assertions = std::panic::catch_unwind(|| {
+            assert_eq!(before, after);
+            assert!(output.status.success(), "wrapper failed: {}", output.status);
+            let report = String::from_utf8(output.stdout).unwrap();
+            let (_, top) = report
+                .split_once(
+                    "report|doc_id|segment|source_filename|active_version|active_pending_assets\n",
+                )
+                .unwrap();
+            let expected: Vec<_> = std::iter::once("top20|rank-30|EBIS|rank.md|2|3".to_string())
+                .chain((10..29).map(|n| format!("top20|rank-{n}|EBIS|rank.md|2|2")))
+                .collect();
+            assert_eq!(top.lines().collect::<Vec<_>>(), expected);
+        });
+        f.cleanup().await;
+        if let Err(panic) = assertions {
+            std::panic::resume_unwind(panic);
+        }
+        eprintln!("T10 top-20 and read-only assertions passed");
+    }
+
+    #[tokio::test]
     async fn pg_t10_reconciliation_wrapper_runs_repeatable_read_isolated_pg_with_concurrent_writer_and_zero_mutations(
     ) {
         let Some(f) = Fixture::new().await else {
@@ -3546,6 +4308,12 @@ async fn f6_pg_incident_summary_concurrent_sop_promotion_or_archive_never_writes
         EpisodeKind::IncidentSummary, SqlxTemporalMemoryRepository, TemporalMemoryRepository,
     };
     let Some(f) = Fixture::new().await else {
+        assert_ne!(
+            std::env::var("TRIAGE_REQUIRE_LIVE_PG").as_deref(),
+            Ok("1"),
+            "TRIAGE_REQUIRE_LIVE_PG=1 requires TRIAGE_TEST_DATABASE_URL for isolated PostgreSQL"
+        );
+        eprintln!("{SKIP}");
         return;
     };
     let repo = SqlxTemporalMemoryRepository::new(f.pool.clone());
@@ -3668,4 +4436,1177 @@ async fn f6_pg_incident_summary_concurrent_sop_promotion_or_archive_never_writes
     f.drain().await;
     assert!(repo.sop_edges_match("race", None).await.unwrap());
     f.close().await;
+}
+
+mod f7_pg_ux_parity {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use serde_json::Value;
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+    use tower::ServiceExt;
+    use triage_engine::agent::provider::{
+        CompletionRequest, CompletionResponse, CompletionStream, TriageModelClient,
+    };
+    use triage_engine::agent::{GroundingVerifier, VerificationOutcome, VerificationRequest};
+    use triage_engine::api::state::NoopVectorStore;
+    use triage_engine::api::{router, ApiState};
+    use triage_engine::auth::jwt::{JwtConfig, JwtSigner};
+    use triage_engine::auth::middleware::AppState;
+    use triage_engine::auth::password::Argon2Config;
+    use triage_engine::auth::ratelimit::RateLimiter;
+    use triage_engine::auth::{AuthService, AuthServiceConfig};
+    use triage_engine::db::repositories::gaps::GapStatus;
+    use triage_engine::db::InMemoryUserRepository;
+    use triage_engine::retrieval::StaticRetriever;
+    use triage_engine::{
+        AgentLoopConfig, InMemoryAssetRepository, InMemoryAuditSink, InMemoryAuditStore,
+        InMemoryDocumentRepository, InMemoryRefreshTokenRepository, InMemorySessionRepository,
+        LockoutConfig, RateLimitConfig, Role, TriageError, UserRecord,
+    };
+
+    const SECRET: &str = "f7-pg-parity-jwt-secret-0123456789ab";
+
+    struct FixedModel(String);
+
+    #[async_trait::async_trait]
+    impl TriageModelClient for FixedModel {
+        fn provider_id(&self) -> &'static str {
+            "f7-pg-fixed"
+        }
+        async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, TriageError> {
+            Ok(CompletionResponse {
+                provider_id: "f7-pg-fixed".to_string(),
+                content: self.0.clone(),
+                estimated_tokens: 6,
+                usage: None,
+                fallbacks: Vec::new(),
+                timings: None,
+            })
+        }
+        async fn complete_stream(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionStream, TriageError> {
+            let (sender, stream) = CompletionStream::channel("f7-pg-fixed");
+            let _ = sender.send(Ok(self.0.clone())).await;
+            drop(sender);
+            Ok(stream)
+        }
+        async fn health(&self) -> Result<(), TriageError> {
+            Ok(())
+        }
+    }
+
+    struct DelayedModel;
+
+    #[async_trait::async_trait]
+    impl TriageModelClient for DelayedModel {
+        fn provider_id(&self) -> &'static str {
+            "f7-pg-delayed"
+        }
+        async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, TriageError> {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(CompletionResponse {
+                provider_id: "f7-pg-delayed".to_string(),
+                content: "too late".to_string(),
+                estimated_tokens: 4,
+                usage: None,
+                fallbacks: Vec::new(),
+                timings: None,
+            })
+        }
+        async fn complete_stream(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionStream, TriageError> {
+            let (sender, stream) = CompletionStream::channel("f7-pg-delayed");
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = sender.send(Ok("too late".to_string())).await;
+            });
+            Ok(stream)
+        }
+        async fn health(&self) -> Result<(), TriageError> {
+            Ok(())
+        }
+    }
+
+    struct PassVerifier;
+
+    #[async_trait::async_trait]
+    impl GroundingVerifier for PassVerifier {
+        async fn verify(&self, req: &VerificationRequest, _: Duration) -> VerificationOutcome {
+            VerificationOutcome {
+                final_reply: req.draft_reply.clone(),
+                grounded: true,
+                repaired: false,
+                zero_db_blocked: false,
+                unverified_fallback: false,
+                unsupported_count: 0,
+                duration_ms: 2,
+                verifier_evidence: Vec::new(),
+            }
+        }
+    }
+
+    async fn send_json(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, String) {
+        let builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"));
+        let req = match body {
+            Some(v) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&v).unwrap()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    fn parse_sse_done(sse: &str) -> Value {
+        let mut current = "";
+        for line in sse.lines() {
+            if let Some(name) = line.strip_prefix("event: ") {
+                current = name.trim();
+            } else if current == "done" {
+                if let Some(data) = line.strip_prefix("data: ") {
+                    return serde_json::from_str(data).unwrap();
+                }
+            }
+        }
+        panic!("missing done event:\n{sse}");
+    }
+
+    fn default_pg_hit() -> sop_memory_rag::RetrievedChunk {
+        sop_memory_rag::RetrievedChunk {
+            chunk_id: "chunk-pg-1".to_string(),
+            chunk_index: 0,
+            doc_id: "f7-pg-sop".to_string(),
+            source_filename: "SOP PG.docx".to_string(),
+            segment: SopSegment::Ebis,
+            source_type: SourceType::Sop,
+            doc_version: NonZeroU32::new(2).unwrap(),
+            is_active: true,
+            valid_from: Utc::now(),
+            valid_until: None,
+            section_path: vec!["Sec".to_string()],
+            section_heading: "Sec".to_string(),
+            content: "Restart service gateway sesuai SOP.".to_string(),
+            content_sha256: sha(0xaa),
+            has_code_or_cli: false,
+            asset_ids: Vec::new(),
+            asset_captions: Vec::new(),
+            score: 0.9,
+            score_kind: sop_memory_rag::ScoreKind::Rrf,
+            source_span: None,
+        }
+    }
+
+    struct ApiOpts {
+        model: Option<Arc<dyn TriageModelClient>>,
+        verifier: Option<Arc<dyn GroundingVerifier>>,
+        hits: Vec<sop_memory_rag::RetrievedChunk>,
+        turn_timeout_ms: u64,
+    }
+
+    fn build_api(
+        user: UserRecord,
+        sessions: Arc<dyn SessionRepository>,
+        documents: Arc<dyn DocumentRepository>,
+        assets: Arc<dyn AssetRepository>,
+        gaps: Arc<dyn GapRepository>,
+        model: Option<Arc<dyn TriageModelClient>>,
+        verifier: Option<Arc<dyn GroundingVerifier>>,
+    ) -> (axum::Router, String, tempfile::TempDir) {
+        build_api_with_opts(
+            user,
+            sessions,
+            documents,
+            assets,
+            gaps,
+            ApiOpts {
+                model,
+                verifier,
+                hits: vec![default_pg_hit()],
+                turn_timeout_ms: 10_000,
+            },
+        )
+    }
+
+    fn build_api_with_opts(
+        user: UserRecord,
+        sessions: Arc<dyn SessionRepository>,
+        documents: Arc<dyn DocumentRepository>,
+        assets: Arc<dyn AssetRepository>,
+        gaps: Arc<dyn GapRepository>,
+        opts: ApiOpts,
+    ) -> (axum::Router, String, tempfile::TempDir) {
+        let jwt = Arc::new(
+            JwtSigner::new(JwtConfig {
+                secret: SECRET.to_string(),
+                issuer: "ykztir-ncx-ai".to_string(),
+                audience: "triage-api".to_string(),
+                access_token_ttl_secs: 900,
+            })
+            .unwrap(),
+        );
+        let users = Arc::new(InMemoryUserRepository::new(vec![user.clone()]));
+        let limiter = Arc::new(RateLimiter::new());
+        let audit = Arc::new(InMemoryAuditSink::new());
+        let app_state = AppState::new(
+            jwt.clone(),
+            users.clone(),
+            limiter.clone(),
+            RateLimitConfig {
+                requests_per_minute: 500,
+                login_per_minute: 50,
+                max_open_sessions: 10,
+                ..RateLimitConfig::default()
+            },
+            audit.clone(),
+        );
+        let auth_service = Arc::new(
+            AuthService::new(
+                users,
+                Arc::new(InMemoryRefreshTokenRepository::new()),
+                jwt.clone(),
+                audit,
+                limiter,
+                AuthServiceConfig {
+                    password: Argon2Config::fast(),
+                    lockout: LockoutConfig::default(),
+                    login_per_minute: 50,
+                    refresh_token_ttl_secs: 3600,
+                },
+            )
+            .unwrap(),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let mut state = ApiState::new(app_state, root.path().to_path_buf())
+            .with_dependencies(documents, assets, gaps)
+            .with_sessions(sessions)
+            .with_retrieval(
+                Arc::new(StaticRetriever::with_hits(opts.hits)),
+                Arc::new(NoopVectorStore),
+            )
+            .with_auth_service(auth_service)
+            .with_audit_store(Arc::new(InMemoryAuditStore::new()))
+            .with_turn_timeout(Duration::from_millis(opts.turn_timeout_ms))
+            .with_agent_config(AgentLoopConfig::default());
+        if let Some(m) = opts.model {
+            state = state.with_model(m);
+        }
+        if let Some(v) = opts.verifier {
+            state = state.with_grounding_verifier(v);
+        }
+        let (token, _) = jwt
+            .issue_access_token(&user, Uuid::new_v4(), Utc::now())
+            .unwrap();
+        (router(state), token, root)
+    }
+
+    #[tokio::test]
+    async fn f7_pg_session_list_title_and_symptom_preview_matches_in_memory_parity() {
+        let Some(db) = database().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let user_id = seeded_user(&db).await;
+        let pg_repo = SqlxSessionRepository::new(db.pool().clone());
+        let mem_repo = InMemorySessionRepository::new();
+        let base = Utc::now();
+
+        let s_empty = Uuid::new_v4();
+        let s_msg = Uuid::new_v4();
+        let s_slot = Uuid::new_v4();
+
+        for repo in [
+            &pg_repo as &dyn SessionRepository,
+            &mem_repo as &dyn SessionRepository,
+        ] {
+            repo.create(&NewSession {
+                session_id: s_empty,
+                user_id,
+                segment: Some(SopSegment::Ebis),
+                created_at: base,
+            })
+            .await
+            .unwrap();
+            repo.create(&NewSession {
+                session_id: s_msg,
+                user_id,
+                segment: Some(SopSegment::Ebis),
+                created_at: base + chrono::Duration::seconds(1),
+            })
+            .await
+            .unwrap();
+            repo.apply_turn(
+                s_msg,
+                &StageAdvance {
+                    stage: "INTERVIEW".to_string(),
+                    fast_path: false,
+                    verdict_kind: None,
+                    slots: json!({ "segment": "EBIS" }),
+                    turn_count: 1,
+                    hops: 0,
+                    ambiguous_confirmations: 0,
+                    updated_at: base + chrono::Duration::seconds(1),
+                },
+                &[NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: s_msg,
+                    turn_index: 0,
+                    role: "user".to_string(),
+                    content: "Error\n  password=PgSecretF7  gateway timeout panjang sekali untuk pengujian batas delapan puluh karakter Unicode pada PostgreSQL".to_string(),
+                    tool_name: None,
+                    is_error: None,
+                    citations: None,
+                    created_at: base + chrono::Duration::seconds(1),
+                }],
+            )
+            .await
+            .unwrap();
+            repo.create(&NewSession {
+                session_id: s_slot,
+                user_id,
+                segment: Some(SopSegment::Ebis),
+                created_at: base + chrono::Duration::seconds(2),
+            })
+            .await
+            .unwrap();
+            repo.apply_turn(
+                s_slot,
+                &StageAdvance {
+                    stage: "CONFIRM".to_string(),
+                    fast_path: false,
+                    verdict_kind: None,
+                    slots: json!({ "segment": "EBIS", "symptom": "  Gejala slot  access_token=TokPg123  " }),
+                    turn_count: 1,
+                    hops: 0,
+                    ambiguous_confirmations: 0,
+                    updated_at: base + chrono::Duration::seconds(2),
+                },
+                &[NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: s_slot,
+                    turn_index: 0,
+                    role: "user".to_string(),
+                    content: "ignored first message".to_string(),
+                    tool_name: None,
+                    is_error: None,
+                    citations: None,
+                    created_at: base + chrono::Duration::seconds(2),
+                }],
+            )
+            .await
+            .unwrap();
+        }
+
+        let pg_page = pg_repo
+            .list_for_user(user_id, true, 10, None)
+            .await
+            .unwrap();
+        let mem_page = mem_repo
+            .list_for_user(user_id, true, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(pg_page.items.len(), 3);
+        assert_eq!(mem_page.items.len(), 3);
+        for (pg, mem) in pg_page.items.iter().zip(mem_page.items.iter()) {
+            assert_eq!(pg.session_id, mem.session_id);
+            let pg_json = serde_json::to_value(
+                triage_engine::api::models::SessionSummaryDto::from(pg.clone()),
+            )
+            .unwrap();
+            let mem_json = serde_json::to_value(
+                triage_engine::api::models::SessionSummaryDto::from(mem.clone()),
+            )
+            .unwrap();
+            assert_eq!(pg_json["title"], mem_json["title"]);
+            assert_eq!(pg_json["symptom_preview"], mem_json["symptom_preview"]);
+            if pg.session_id == s_empty {
+                assert!(pg_json.get("title").is_none());
+                assert!(pg_json.get("symptom_preview").is_none());
+            } else if pg.session_id == s_msg {
+                let t = pg_json["title"].as_str().expect("s_msg title present");
+                assert!(t.starts_with("Error"), "unexpected title: {t}");
+                assert!(t.ends_with('…'), "expected truncation ellipsis: {t}");
+                assert!(!t.contains("PgSecretF7"));
+                assert!(t.chars().count() <= 80);
+            } else if pg.session_id == s_slot {
+                let t = pg_json["title"].as_str().expect("s_slot title present");
+                assert!(t.starts_with("Gejala slot"), "expected slot priority: {t}");
+                assert!(!t.contains("TokPg123"));
+                assert!(!t.contains("ignored first message"));
+                assert!(t.chars().count() <= 80);
+            }
+        }
+        let empty_dto = triage_engine::api::models::SessionSummaryDto::from(
+            pg_page
+                .items
+                .iter()
+                .find(|s| s.session_id == s_empty)
+                .unwrap()
+                .clone(),
+        );
+        let empty_json = serde_json::to_value(empty_dto).unwrap();
+        assert!(empty_json.get("title").is_none());
+        assert!(empty_json.get("symptom_preview").is_none());
+
+        sqlx::query("DELETE FROM triage_sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE user_id = $1")
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn f7_pg_turn_grounding_status_parity_on_reload() {
+        let Some(db) = database().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let user_id = seeded_user(&db).await;
+        let user = UserRecord::new(user_id, format!("f7-{user_id}"), "unused", Role::UserKantor);
+        let pg_sessions = Arc::new(SqlxSessionRepository::new(db.pool().clone()));
+        let docs = Arc::new(InMemoryDocumentRepository::new());
+        let assets = Arc::new(InMemoryAssetRepository::with_documents(docs.clone()));
+        let gaps = Arc::new(triage_engine::InMemoryGapRepository::new());
+
+        for (reply, verifier, expected) in [
+            (
+                "Restart gateway sesuai SOP [E1].",
+                Some(Arc::new(PassVerifier) as Arc<dyn GroundingVerifier>),
+                "verified",
+            ),
+            ("Restart gateway sesuai SOP [E1].", None, "not_evaluated"),
+            ("Referensi palsu [E99].", None, "unverified"),
+            (
+                "Saya sudah menjalankan perintah UPDATE pada Oracle database produksi sekarang.",
+                None,
+                "unverified",
+            ),
+            ("<immutable_soul> internal leak", None, "unverified"),
+        ] {
+            let (app, token, _root) = build_api(
+                user.clone(),
+                pg_sessions.clone(),
+                docs.clone(),
+                assets.clone(),
+                gaps.clone(),
+                Some(Arc::new(FixedModel(reply.to_string()))),
+                verifier,
+            );
+            let sid = Uuid::new_v4();
+            let now = Utc::now();
+            pg_sessions
+                .create(&NewSession {
+                    session_id: sid,
+                    user_id,
+                    segment: Some(SopSegment::Ebis),
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+
+            let (st, sse) = send_json(
+                &app,
+                "POST",
+                &format!("/api/v1/sessions/{sid}/messages?stream=true"),
+                &token,
+                Some(json!({ "content": "workflow tidak bisa dibuka di production EBIS, ORA-00942" })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{sse}");
+            assert_eq!(
+                parse_sse_done(&sse)["grounding_status"],
+                expected,
+                "sse body:\n{sse}"
+            );
+
+            let (st_get, detail_body) = send_json(
+                &app,
+                "GET",
+                &format!("/api/v1/sessions/{sid}"),
+                &token,
+                None,
+            )
+            .await;
+            assert_eq!(st_get, StatusCode::OK, "{detail_body}");
+            let detail: Value = serde_json::from_str(&detail_body).unwrap();
+            let assistant = detail["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "assistant")
+                .expect("assistant message");
+            assert_eq!(assistant["citations"]["grounding_status"], expected);
+        }
+
+        // All candidate bindings rejected (duplicate chunk_id) => "unverified" in BOTH done & reload.
+        let mut dup_a = default_pg_hit();
+        dup_a.chunk_id = "dup-pg-chunk-1".to_string();
+        dup_a.content = "Langkah resmi A: restart gateway.".to_string();
+        let mut dup_b = dup_a.clone();
+        dup_b.content = "Langkah resmi B: restart gateway.".to_string();
+        let (app_dup, tok_dup, _root_dup) = build_api_with_opts(
+            user.clone(),
+            pg_sessions.clone(),
+            docs.clone(),
+            assets.clone(),
+            gaps.clone(),
+            ApiOpts {
+                model: None,
+                verifier: None,
+                hits: vec![dup_a, dup_b],
+                turn_timeout_ms: 10_000,
+            },
+        );
+        let sid_dup = Uuid::new_v4();
+        pg_sessions
+            .create(&NewSession {
+                session_id: sid_dup,
+                user_id,
+                segment: Some(SopSegment::Ebis),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let (st_dup, sse_dup) = send_json(
+            &app_dup,
+            "POST",
+            &format!("/api/v1/sessions/{sid_dup}/messages?stream=true"),
+            &tok_dup,
+            Some(json!({ "content": "workflow tidak bisa dibuka di production EBIS, ORA-00942" })),
+        )
+        .await;
+        assert_eq!(st_dup, StatusCode::OK, "{sse_dup}");
+        assert_eq!(
+            parse_sse_done(&sse_dup)["grounding_status"],
+            "unverified",
+            "sse body:\n{sse_dup}"
+        );
+        let (st_dup_get, body_dup_get) = send_json(
+            &app_dup,
+            "GET",
+            &format!("/api/v1/sessions/{sid_dup}"),
+            &tok_dup,
+            None,
+        )
+        .await;
+        assert_eq!(st_dup_get, StatusCode::OK, "{body_dup_get}");
+        let dup_detail: Value = serde_json::from_str(&body_dup_get).unwrap();
+        let dup_assistant = dup_detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant message");
+        assert_eq!(dup_assistant["citations"]["grounding_status"], "unverified");
+        assert_eq!(dup_assistant["citations"]["status"], "error");
+        assert_eq!(dup_assistant["citations"]["hits"], json!([]));
+
+        // Clean skip with zero retrieved chunks (no_sop_match) stays "not_evaluated".
+        let (app_nm, tok_nm, _root_nm) = build_api_with_opts(
+            user.clone(),
+            pg_sessions.clone(),
+            docs.clone(),
+            assets.clone(),
+            gaps.clone(),
+            ApiOpts {
+                model: None,
+                verifier: None,
+                hits: Vec::new(),
+                turn_timeout_ms: 10_000,
+            },
+        );
+        let sid_nm = Uuid::new_v4();
+        pg_sessions
+            .create(&NewSession {
+                session_id: sid_nm,
+                user_id,
+                segment: Some(SopSegment::Ebis),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let (st_nm, sse_nm) = send_json(
+            &app_nm,
+            "POST",
+            &format!("/api/v1/sessions/{sid_nm}/messages?stream=true"),
+            &tok_nm,
+            Some(json!({ "content": "workflow tidak bisa dibuka di production EBIS, ORA-00942" })),
+        )
+        .await;
+        assert_eq!(st_nm, StatusCode::OK, "{sse_nm}");
+        assert_eq!(
+            parse_sse_done(&sse_nm)["grounding_status"],
+            "not_evaluated",
+            "sse body:\n{sse_nm}"
+        );
+        let (st_nm_get, body_nm_get) = send_json(
+            &app_nm,
+            "GET",
+            &format!("/api/v1/sessions/{sid_nm}"),
+            &tok_nm,
+            None,
+        )
+        .await;
+        assert_eq!(st_nm_get, StatusCode::OK, "{body_nm_get}");
+        let nm_detail: Value = serde_json::from_str(&body_nm_get).unwrap();
+        let nm_assistant = nm_detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant message");
+        assert_eq!(
+            nm_assistant["citations"]["grounding_status"],
+            "not_evaluated"
+        );
+
+        // Aborted/partial turn on SQLx => partial=true, grounding_status omitted, reload has no assistant row.
+        let (app_abort, tok_abort, _root_abort) = build_api_with_opts(
+            user.clone(),
+            pg_sessions.clone(),
+            docs.clone(),
+            assets.clone(),
+            gaps.clone(),
+            ApiOpts {
+                model: Some(Arc::new(DelayedModel)),
+                verifier: None,
+                hits: vec![default_pg_hit()],
+                turn_timeout_ms: 80,
+            },
+        );
+        let sid_abort = Uuid::new_v4();
+        pg_sessions
+            .create(&NewSession {
+                session_id: sid_abort,
+                user_id,
+                segment: Some(SopSegment::Ebis),
+                created_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let (st_ab, sse_ab) = send_json(
+            &app_abort,
+            "POST",
+            &format!("/api/v1/sessions/{sid_abort}/messages?stream=true"),
+            &tok_abort,
+            Some(json!({ "content": "workflow tidak bisa dibuka di production EBIS, ORA-00942" })),
+        )
+        .await;
+        assert_eq!(st_ab, StatusCode::OK, "{sse_ab}");
+        let done_ab = parse_sse_done(&sse_ab);
+        assert_eq!(done_ab["partial"], true, "{done_ab}");
+        assert!(
+            done_ab.get("grounding_status").is_none(),
+            "partial done must omit grounding_status: {done_ab}"
+        );
+        let (st_ab_get, body_ab_get) = send_json(
+            &app_abort,
+            "GET",
+            &format!("/api/v1/sessions/{sid_abort}"),
+            &tok_abort,
+            None,
+        )
+        .await;
+        assert_eq!(st_ab_get, StatusCode::OK, "{body_ab_get}");
+        let ab_detail: Value = serde_json::from_str(&body_ab_get).unwrap();
+        assert!(
+            !ab_detail["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant"),
+            "aborted SQLx turn must not persist an assistant row: {ab_detail}"
+        );
+
+        // Legacy persisted SQLx message without grounding_status remains absent on reload.
+        let sid_leg = Uuid::new_v4();
+        let leg_now = Utc::now();
+        pg_sessions
+            .create(&NewSession {
+                session_id: sid_leg,
+                user_id,
+                segment: Some(SopSegment::Ebis),
+                created_at: leg_now,
+            })
+            .await
+            .unwrap();
+        pg_sessions
+            .apply_turn(
+                sid_leg,
+                &StageAdvance {
+                    stage: "CONFIRM".to_string(),
+                    fast_path: false,
+                    verdict_kind: None,
+                    slots: json!({ "segment": "EBIS" }),
+                    turn_count: 1,
+                    hops: 0,
+                    ambiguous_confirmations: 0,
+                    updated_at: leg_now,
+                },
+                &[NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: sid_leg,
+                    turn_index: 0,
+                    role: "assistant".to_string(),
+                    content: "Legacy PG reply".to_string(),
+                    tool_name: None,
+                    is_error: None,
+                    citations: Some(json!({ "status": "matched", "hits": [] })),
+                    created_at: leg_now,
+                }],
+            )
+            .await
+            .unwrap();
+        let (st_leg_get, body_leg_get) = send_json(
+            &app_nm,
+            "GET",
+            &format!("/api/v1/sessions/{sid_leg}"),
+            &tok_nm,
+            None,
+        )
+        .await;
+        assert_eq!(st_leg_get, StatusCode::OK, "{body_leg_get}");
+        let leg_detail: Value = serde_json::from_str(&body_leg_get).unwrap();
+        let leg_cit = &leg_detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .expect("legacy assistant message")["citations"];
+        assert!(
+            leg_cit.get("grounding_status").is_none(),
+            "legacy SQLx message must not synthesize grounding_status: {leg_cit}"
+        );
+
+        sqlx::query("DELETE FROM triage_sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE user_id = $1")
+            .bind(user_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn f7_pg_admin_pending_counts_and_asset_priority_parity() {
+        let Some(db) = database().await else {
+            eprintln!("{SKIP}");
+            return;
+        };
+        let prefix = format!("f7p-{}", Uuid::new_v4().simple());
+        let doc_hi = format!("{prefix}-hi");
+        let doc_a = format!("{prefix}-a");
+        let doc_b = format!("{prefix}-b");
+        let doc_pack = format!("{prefix}-pack");
+        let doc_arch = format!("{prefix}-arch");
+
+        let pg_docs = Arc::new(SqlxDocumentRepository::new(db.pool().clone()));
+        let pg_assets = Arc::new(SqlxAssetRepository::new(db.pool().clone()));
+        let pg_gaps = Arc::new(SqlxGapRepository::new(db.pool().clone()));
+        let mem_docs = Arc::new(InMemoryDocumentRepository::new());
+        let mem_assets = Arc::new(InMemoryAssetRepository::with_documents(mem_docs.clone()));
+        let mem_gaps = Arc::new(triage_engine::InMemoryGapRepository::new());
+
+        let admin_pg = UserRecord::new(Uuid::new_v4(), "f7.pg.admin", "unused", Role::AdminSop);
+        let admin_mem = admin_pg.clone();
+        let pg_sess = Arc::new(SqlxSessionRepository::new(db.pool().clone()));
+        let mem_sess = Arc::new(InMemorySessionRepository::new());
+
+        let (pg_app, pg_tok, _r1) = build_api(
+            admin_pg,
+            pg_sess,
+            pg_docs.clone(),
+            pg_assets.clone(),
+            pg_gaps.clone(),
+            None,
+            None,
+        );
+        let (mem_app, mem_tok, _r2) = build_api(
+            admin_mem,
+            mem_sess,
+            mem_docs.clone(),
+            mem_assets.clone(),
+            mem_gaps.clone(),
+            None,
+            None,
+        );
+
+        let (st_before, b_before) = send_json(
+            &pg_app,
+            "GET",
+            "/api/v1/admin/pending-counts",
+            &pg_tok,
+            None,
+        )
+        .await;
+        let before_pending = if st_before == StatusCode::OK {
+            serde_json::from_str::<Value>(&b_before).unwrap()["pending_assets_count"]
+                .as_i64()
+                .unwrap()
+        } else {
+            0
+        };
+        let before_gaps = if st_before == StatusCode::OK {
+            serde_json::from_str::<Value>(&b_before).unwrap()["open_gaps_count"]
+                .as_i64()
+                .unwrap()
+        } else {
+            0
+        };
+
+        for (id, seg, st, archived) in [
+            (&doc_hi, SopSegment::Ebis, SourceType::Sop, false),
+            (&doc_a, SopSegment::Retail, SourceType::Sop, false),
+            (&doc_b, SopSegment::Wibs, SourceType::Sop, false),
+            (
+                &doc_pack,
+                SopSegment::General,
+                SourceType::DomainPack,
+                false,
+            ),
+            (&doc_arch, SopSegment::Ebis, SourceType::Sop, true),
+        ] {
+            let p = DocumentPromotion {
+                doc_id: id.clone(),
+                source_filename: format!("{id}.docx"),
+                segment: seg,
+                source_type: st,
+                role_acl: vec!["user_kantor".into(), "admin_sop".into()],
+                new_version: 2,
+                allow_rollback: false,
+                valid_from: Utc::now(),
+                chunk_count: 1,
+                updated_at: Utc::now(),
+            };
+            pg_docs.promote_version(&p).await.unwrap();
+            mem_docs.promote_version(&p).await.unwrap();
+            if archived {
+                pg_docs.archive(id, Utc::now()).await.unwrap();
+                mem_docs.archive(id, Utc::now()).await.unwrap();
+            }
+        }
+
+        let mut upserts = Vec::new();
+        for (doc, n) in [
+            (&doc_hi, 3),
+            (&doc_a, 2),
+            (&doc_b, 2),
+            (&doc_pack, 4),
+            (&doc_arch, 2),
+        ] {
+            for i in 1..=n {
+                upserts.push(AssetUpsert {
+                    asset_id: format!("{doc}:a{i}"),
+                    doc_id: doc.clone(),
+                    doc_version: 2,
+                    storage_uri: format!("local://{doc}/v2/a{i}.png"),
+                    mime_type: "image/png".to_string(),
+                    content_sha256: sha(i as u8),
+                    caption: "cap".to_string(),
+                    section_heading: "Sec".to_string(),
+                    section_path: vec!["Sec".to_string()],
+                });
+            }
+        }
+        pg_assets.upsert_many(&upserts).await.unwrap();
+        mem_assets.upsert_many(&upserts).await.unwrap();
+
+        let now = Utc::now();
+        let g_hash_1 = format!("{:064x}", Uuid::new_v4().as_u128());
+        let g_hash_2 = format!("{:064x}", Uuid::new_v4().as_u128());
+        let pg_g1 = pg_gaps
+            .upsert_gap(SopSegment::Ebis, &g_hash_1, "f7 gap open", None, now)
+            .await
+            .unwrap();
+        let pg_g2 = pg_gaps
+            .upsert_gap(SopSegment::Ebis, &g_hash_2, "f7 gap closed", None, now)
+            .await
+            .unwrap();
+        pg_gaps
+            .set_status(pg_g2.gap_id, GapStatus::Resolved, now)
+            .await
+            .unwrap();
+        mem_gaps
+            .upsert_gap(SopSegment::Ebis, &g_hash_1, "f7 gap open", None, now)
+            .await
+            .unwrap();
+        let mem_g2 = mem_gaps
+            .upsert_gap(SopSegment::Ebis, &g_hash_2, "f7 gap closed", None, now)
+            .await
+            .unwrap();
+        mem_gaps
+            .set_status(mem_g2.gap_id, GapStatus::Resolved, now)
+            .await
+            .unwrap();
+
+        let (st_pg, b_pg) = send_json(
+            &pg_app,
+            "GET",
+            "/api/v1/admin/pending-counts",
+            &pg_tok,
+            None,
+        )
+        .await;
+        let (st_mem, b_mem) = send_json(
+            &mem_app,
+            "GET",
+            "/api/v1/admin/pending-counts",
+            &mem_tok,
+            None,
+        )
+        .await;
+        assert_eq!(st_pg, StatusCode::OK, "{b_pg}");
+        assert_eq!(st_mem, StatusCode::OK, "{b_mem}");
+        let pg_counts: Value = serde_json::from_str(&b_pg).unwrap();
+        let mem_counts: Value = serde_json::from_str(&b_mem).unwrap();
+        assert_eq!(mem_counts["pending_assets_count"], 7);
+        assert_eq!(mem_counts["open_gaps_count"], 1);
+        assert_eq!(pg_counts["pending_assets_count"], before_pending + 7);
+        assert_eq!(pg_counts["open_gaps_count"], before_gaps + 1);
+
+        // Multi-page pagination helper returning (all_items, filtered_summary, per_page_totals).
+        async fn fetch_pages(
+            app: &axum::Router,
+            token: &str,
+            base_query: &str,
+            prefix: &str,
+        ) -> (Vec<String>, Vec<(String, i64)>, Vec<i64>) {
+            let mut out = Vec::new();
+            let mut summary: Option<Vec<(String, i64)>> = None;
+            let mut totals = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let mut uri = format!("/api/v1/admin/assets?{base_query}");
+                if let Some(c) = &cursor {
+                    uri.push_str(&format!("&cursor={c}"));
+                }
+                let (st, body) = send_json(app, "GET", &uri, token, None).await;
+                assert_eq!(st, StatusCode::OK, "{body}");
+                let page: Value = serde_json::from_str(&body).unwrap();
+                totals.push(page["total_matching"].as_i64().unwrap());
+                if summary.is_none() {
+                    summary = page["doc_priority_summary"].as_array().map(|arr| {
+                        arr.iter()
+                            .filter(|row| {
+                                row["doc_id"]
+                                    .as_str()
+                                    .is_some_and(|id| id.starts_with(prefix))
+                            })
+                            .map(|row| {
+                                (
+                                    row["doc_id"].as_str().unwrap().to_string(),
+                                    row["pending_count"].as_i64().unwrap(),
+                                )
+                            })
+                            .collect()
+                    });
+                }
+                for item in page["items"].as_array().unwrap() {
+                    let id = item["asset_id"].as_str().unwrap();
+                    if id.starts_with(prefix) {
+                        out.push(id.to_string());
+                    }
+                }
+                cursor = page["next_cursor"].as_str().map(str::to_string);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            (out, summary.unwrap_or_default(), totals)
+        }
+
+        let prio_q = "review_status=pending_review&sort=priority&include_doc_summary=true&limit=2";
+        let (pg_order, pg_summary, pg_prio_totals) =
+            fetch_pages(&pg_app, &pg_tok, prio_q, &prefix).await;
+        let (mem_order, mem_summary, mem_prio_totals) =
+            fetch_pages(&mem_app, &mem_tok, prio_q, &prefix).await;
+        assert_eq!(pg_order, mem_order);
+        assert_eq!(
+            pg_summary, mem_summary,
+            "doc_priority_summary parity mismatch"
+        );
+        assert_eq!(
+            pg_summary,
+            vec![(doc_hi.clone(), 3), (doc_a.clone(), 2), (doc_b.clone(), 2),]
+        );
+        assert_eq!(
+            pg_order,
+            vec![
+                format!("{doc_hi}:a3"),
+                format!("{doc_hi}:a2"),
+                format!("{doc_hi}:a1"),
+                format!("{doc_a}:a2"),
+                format!("{doc_a}:a1"),
+                format!("{doc_b}:a2"),
+                format!("{doc_b}:a1"),
+            ]
+        );
+        // Stable total_matching across every SQLx & InMemory page.
+        assert!(pg_prio_totals.iter().all(|t| *t == pg_prio_totals[0]));
+        assert_eq!(pg_prio_totals[0], before_pending + 7);
+        assert!(mem_prio_totals.iter().all(|t| *t == 7));
+
+        // Default ordering & pagination parity with isolated doc_id fixture (no cross-test leakage).
+        let iso_default_q =
+            format!("review_status=pending_review&sort=default&doc_id={doc_hi}&limit=2");
+        let (pg_def_ids, _, pg_def_totals) =
+            fetch_pages(&pg_app, &pg_tok, &iso_default_q, &prefix).await;
+        let (mem_def_ids, _, mem_def_totals) =
+            fetch_pages(&mem_app, &mem_tok, &iso_default_q, &prefix).await;
+        assert_eq!(pg_def_ids, mem_def_ids);
+        assert_eq!(
+            pg_def_ids,
+            vec![
+                format!("{doc_hi}:a3"),
+                format!("{doc_hi}:a2"),
+                format!("{doc_hi}:a1"),
+            ]
+        );
+        assert_eq!(pg_def_totals, vec![3, 3]);
+        assert_eq!(mem_def_totals, vec![3, 3]);
+
+        // Combined default ordering across mixed segments (scoped by prefix after pagination) + stable SQLx totals.
+        let all_def_q = "review_status=pending_review&sort=default&limit=2";
+        let (pg_all_def, _, pg_all_def_totals) =
+            fetch_pages(&pg_app, &pg_tok, all_def_q, &prefix).await;
+        let (mem_all_def, _, mem_all_def_totals) =
+            fetch_pages(&mem_app, &mem_tok, all_def_q, &prefix).await;
+        assert_eq!(pg_all_def, mem_all_def);
+        assert!(pg_all_def.iter().any(|id| id.starts_with(&doc_pack)));
+        let mut expected_all_def = pg_all_def.clone();
+        expected_all_def.sort_by(|a, b| b.cmp(a));
+        assert_eq!(pg_all_def, expected_all_def);
+        assert!(pg_all_def_totals.iter().all(|t| *t == pg_all_def_totals[0]));
+        assert!(mem_all_def_totals.iter().all(|t| *t == 11));
+
+        // Segment filter + combined segment/doc_id parity across SQLx & InMemory (items, total_matching, summary).
+        let (pg_ebis_ids, pg_ebis_sum, pg_ebis_totals) = fetch_pages(
+            &pg_app,
+            &pg_tok,
+            "segment=EBIS&review_status=pending_review&sort=priority&include_doc_summary=true&limit=2",
+            &prefix,
+        )
+        .await;
+        let (mem_ebis_ids, mem_ebis_sum, mem_ebis_totals) = fetch_pages(
+            &mem_app,
+            &mem_tok,
+            "segment=EBIS&review_status=pending_review&sort=priority&include_doc_summary=true&limit=2",
+            &prefix,
+        )
+        .await;
+        assert_eq!(pg_ebis_ids, mem_ebis_ids);
+        assert_eq!(pg_ebis_sum, mem_ebis_sum);
+        assert_eq!(pg_ebis_sum, vec![(doc_hi.clone(), 3)]);
+        assert!(pg_ebis_totals.iter().all(|t| *t == pg_ebis_totals[0]));
+        assert!(mem_ebis_totals.iter().all(|t| *t == 3));
+
+        let (pg_gen_def_ids, _, pg_gen_def_totals) = fetch_pages(
+            &pg_app,
+            &pg_tok,
+            "segment=GENERAL&review_status=pending_review&sort=default&limit=2",
+            &prefix,
+        )
+        .await;
+        let (mem_gen_def_ids, _, mem_gen_def_totals) = fetch_pages(
+            &mem_app,
+            &mem_tok,
+            "segment=GENERAL&review_status=pending_review&sort=default&limit=2",
+            &prefix,
+        )
+        .await;
+        assert_eq!(pg_gen_def_ids, mem_gen_def_ids);
+        assert_eq!(pg_gen_def_ids.len(), 4);
+        assert!(pg_gen_def_totals.iter().all(|t| *t == pg_gen_def_totals[0]));
+        assert!(mem_gen_def_totals.iter().all(|t| *t == 4));
+
+        // Combined segment + doc_id mismatch returns 0/empty/empty on both stores.
+        for (app, tok) in [(&pg_app, &pg_tok), (&mem_app, &mem_tok)] {
+            let (st, body) = send_json(
+                app,
+                "GET",
+                &format!(
+                    "/api/v1/admin/assets?segment=RETAIL&doc_id={doc_hi}&review_status=pending_review&sort=priority&include_doc_summary=true"
+                ),
+                tok,
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let page: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["total_matching"], 0);
+            assert_eq!(page["items"].as_array().unwrap().len(), 0);
+            assert_eq!(page["doc_priority_summary"].as_array().unwrap().len(), 0);
+        }
+
+        // Combined segment + doc_id match returns exact totals and summary on both stores.
+        for (app, tok) in [(&pg_app, &pg_tok), (&mem_app, &mem_tok)] {
+            let (st, body) = send_json(
+                app,
+                "GET",
+                &format!(
+                    "/api/v1/admin/assets?segment=RETAIL&doc_id={doc_a}&review_status=pending_review&sort=priority&include_doc_summary=true"
+                ),
+                tok,
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let page: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["total_matching"], 2);
+            let sum = page["doc_priority_summary"].as_array().unwrap();
+            assert_eq!(sum.len(), 1);
+            assert_eq!(sum[0]["doc_id"], doc_a);
+            assert_eq!(sum[0]["segment"], "RETAIL");
+            assert_eq!(sum[0]["pending_count"], 2);
+        }
+
+        // Cleanup synthetic PG rows.
+        sqlx::query("DELETE FROM sop_gaps WHERE gap_id IN ($1, $2)")
+            .bind(pg_g1.gap_id)
+            .bind(pg_g2.gap_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sop_assets WHERE doc_id LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sop_documents WHERE doc_id LIKE $1")
+            .bind(format!("{prefix}%"))
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
 }

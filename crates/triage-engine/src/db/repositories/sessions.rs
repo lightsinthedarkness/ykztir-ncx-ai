@@ -86,6 +86,29 @@ impl SessionRecord {
     }
 }
 
+/// Maximum Unicode characters returned in session sidebar `title` / `symptom_preview`.
+pub const MAX_SESSION_TITLE_CHARS: usize = 80;
+
+/// Scrubs secrets, normalizes whitespace to a single line, and bounds to
+/// `MAX_SESSION_TITLE_CHARS` Unicode characters (with trailing `…` if truncated).
+pub fn build_session_preview(raw: &str) -> Option<String> {
+    let scrubbed = sop_core::scrub_secrets(raw);
+    let normalized = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let char_count = normalized.chars().count();
+    if char_count <= MAX_SESSION_TITLE_CHARS {
+        return Some(normalized);
+    }
+    let mut out: String = normalized
+        .chars()
+        .take(MAX_SESSION_TITLE_CHARS - 1)
+        .collect();
+    out.push('…');
+    Some(out)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSummary {
     pub session_id: Uuid,
@@ -95,6 +118,8 @@ pub struct SessionSummary {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
+    pub title: Option<String>,
+    pub symptom_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -229,6 +254,15 @@ pub trait SessionRepository: Send + Sync {
         &self,
         session_id: Uuid,
     ) -> Result<Option<StoredMessage>, TriageError>;
+    /// Returns the verdict-issuing assistant message for handover generation.
+    ///
+    /// Skips `verdict_followup: true` rows (follow-up turns and refusals after `VERDICT`) so
+    /// post-verdict retrieval hits, misses, or errors never overwrite the issued verdict state,
+    /// and prefers rows carrying an explicit `analysis_verified` key over legacy pre-F7.7-R3 rows.
+    async fn latest_verdict_message(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<StoredMessage>, TriageError>;
     async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -291,6 +325,9 @@ fn is_valid_analysis_citations(value: &Value) -> bool {
     {
         return true;
     }
+    if obj.get("inherited_analysis").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
     if obj
         .get("hits")
         .and_then(Value::as_array)
@@ -317,6 +354,22 @@ fn is_valid_analysis_citations(value: &Value) -> bool {
         }
     }
     false
+}
+
+fn is_valid_verdict_citations(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.get("verdict_followup").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    is_valid_analysis_citations(value)
+}
+
+fn has_analysis_verified_key(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("analysis_verified"))
 }
 
 // ---------------------------------------------------------------- PostgreSQL
@@ -369,6 +422,16 @@ impl SqlxSessionRepository {
                 Some(raw) => Some(parse_segment(&raw)?),
                 None => None,
             };
+            let slot_symptom: Option<String> = row.get("slot_symptom");
+            let first_user_message: Option<String> = row.get("first_user_message");
+            let preview = slot_symptom
+                .as_deref()
+                .and_then(build_session_preview)
+                .or_else(|| {
+                    first_user_message
+                        .as_deref()
+                        .and_then(build_session_preview)
+                });
             items.push(SessionSummary {
                 session_id: row.get("session_id"),
                 stage: row.get("stage"),
@@ -377,6 +440,8 @@ impl SqlxSessionRepository {
                 created_at: row.get("created_at"),
                 updated_at: row.get("updated_at"),
                 closed_at: row.get("closed_at"),
+                title: preview.clone(),
+                symptom_preview: preview,
             });
         }
         let next_cursor = if rows.len() as i64 > limit {
@@ -671,22 +736,27 @@ impl SessionRepository for SqlxSessionRepository {
                AND ( \
                    (jsonb_typeof(citations->'status') = 'string' \
                     AND citations->>'status' IN ('error', 'stale_version')) \
-                   OR CASE \
-                       WHEN jsonb_typeof(citations->'hits') = 'array' \
-                       THEN jsonb_array_length(citations->'hits') > 0 \
-                       ELSE FALSE \
-                   END \
-                   OR (jsonb_typeof(citations->'gap') = 'object' \
-                       AND jsonb_typeof(citations->'gap'->'gap_id') = 'string' \
-                       AND citations->'gap'->>'gap_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
-                       AND jsonb_typeof(citations->'gap'->'segment') = 'string' \
-                       AND citations->'gap'->>'segment' IN ('EBIS', 'RETAIL', 'WIBS', 'GENERAL') \
-                       AND CASE \
-                           WHEN jsonb_typeof(citations->'gap'->'occurrence_count') = 'number' \
-                            AND citations->'gap'->>'occurrence_count' ~ '^-?[0-9]+$' \
-                           THEN (citations->'gap'->>'occurrence_count')::numeric BETWEEN -2147483648 AND 2147483647 \
-                           ELSE FALSE \
-                       END) \
+                   OR ( \
+                       citations->'inherited_analysis' IS DISTINCT FROM 'true'::jsonb \
+                       AND ( \
+                           CASE \
+                               WHEN jsonb_typeof(citations->'hits') = 'array' \
+                               THEN jsonb_array_length(citations->'hits') > 0 \
+                               ELSE FALSE \
+                           END \
+                           OR (jsonb_typeof(citations->'gap') = 'object' \
+                               AND jsonb_typeof(citations->'gap'->'gap_id') = 'string' \
+                               AND citations->'gap'->>'gap_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                               AND jsonb_typeof(citations->'gap'->'segment') = 'string' \
+                               AND citations->'gap'->>'segment' IN ('EBIS', 'RETAIL', 'WIBS', 'GENERAL') \
+                               AND CASE \
+                                   WHEN jsonb_typeof(citations->'gap'->'occurrence_count') = 'number' \
+                                    AND citations->'gap'->>'occurrence_count' ~ '^-?[0-9]+$' \
+                                   THEN (citations->'gap'->>'occurrence_count')::numeric BETWEEN -2147483648 AND 2147483647 \
+                                   ELSE FALSE \
+                               END) \
+                       ) \
+                   ) \
                ) \
              ORDER BY turn_index DESC, created_at DESC, message_id DESC \
              LIMIT 1",
@@ -695,6 +765,64 @@ impl SessionRepository for SqlxSessionRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(|err| map_db_error("latest analysis message", err))?;
+        Ok(row.map(|row| {
+            let citations: Option<Json<Value>> = row.get("citations");
+            StoredMessage {
+                message_id: row.get("message_id"),
+                session_id: row.get("session_id"),
+                turn_index: row.get("turn_index"),
+                role: row.get("role"),
+                content: row.get("content"),
+                citations: citations.map(|value| value.0),
+                created_at: row.get("created_at"),
+            }
+        }))
+    }
+
+    async fn latest_verdict_message(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<StoredMessage>, TriageError> {
+        let row = sqlx::query(
+            "SELECT message_id, session_id, turn_index, role, content, citations, created_at \
+             FROM triage_messages \
+             WHERE session_id = $1 \
+               AND role = 'assistant' \
+               AND citations IS NOT NULL \
+               AND jsonb_typeof(citations) = 'object' \
+               AND citations->'verdict_followup' IS DISTINCT FROM 'true'::jsonb \
+               AND ( \
+                   (jsonb_typeof(citations->'status') = 'string' \
+                    AND citations->>'status' IN ('error', 'stale_version')) \
+                   OR ( \
+                       citations->'inherited_analysis' IS DISTINCT FROM 'true'::jsonb \
+                       AND ( \
+                           CASE \
+                               WHEN jsonb_typeof(citations->'hits') = 'array' \
+                               THEN jsonb_array_length(citations->'hits') > 0 \
+                               ELSE FALSE \
+                           END \
+                           OR (jsonb_typeof(citations->'gap') = 'object' \
+                               AND jsonb_typeof(citations->'gap'->'gap_id') = 'string' \
+                               AND citations->'gap'->>'gap_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                               AND jsonb_typeof(citations->'gap'->'segment') = 'string' \
+                               AND citations->'gap'->>'segment' IN ('EBIS', 'RETAIL', 'WIBS', 'GENERAL') \
+                               AND CASE \
+                                   WHEN jsonb_typeof(citations->'gap'->'occurrence_count') = 'number' \
+                                    AND citations->'gap'->>'occurrence_count' ~ '^-?[0-9]+$' \
+                                   THEN (citations->'gap'->>'occurrence_count')::numeric BETWEEN -2147483648 AND 2147483647 \
+                                   ELSE FALSE \
+                               END) \
+                       ) \
+                   ) \
+               ) \
+             ORDER BY jsonb_exists(citations, 'analysis_verified') DESC, turn_index DESC, created_at DESC, message_id DESC \
+             LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| map_db_error("latest verdict message", err))?;
         Ok(row.map(|row| {
             let citations: Option<Json<Value>> = row.get("citations");
             StoredMessage {
@@ -724,11 +852,20 @@ impl SessionRepository for SqlxSessionRepository {
             ),
             None => (None, None),
         };
-        let rows = sqlx::query("SELECT session_id, user_id, segment, stage, fast_path, verdict_kind, slots, turn_count, hops, created_at, updated_at, closed_at FROM triage_sessions \
-             WHERE user_id = $1 \
-               AND ($2::bool OR closed_at IS NULL) \
-               AND ($3::timestamptz IS NULL OR (created_at, session_id) < ($3::timestamptz, $4::uuid)) \
-             ORDER BY created_at DESC, session_id DESC LIMIT $5")
+        let rows = sqlx::query(
+            "SELECT s.session_id, s.user_id, s.segment, s.stage, s.fast_path, s.verdict_kind, \
+                    s.slots, s.turn_count, s.hops, s.created_at, s.updated_at, s.closed_at, \
+                    NULLIF(btrim(s.slots->>'symptom'), '') AS slot_symptom, \
+                    (SELECT m.content FROM triage_messages m \
+                     WHERE m.session_id = s.session_id AND m.role = 'user' \
+                     ORDER BY m.turn_index ASC, m.created_at ASC, m.message_id ASC \
+                     LIMIT 1) AS first_user_message \
+             FROM triage_sessions s \
+             WHERE s.user_id = $1 \
+               AND ($2::bool OR s.closed_at IS NULL) \
+               AND ($3::timestamptz IS NULL OR (s.created_at, s.session_id) < ($3::timestamptz, $4::uuid)) \
+             ORDER BY s.created_at DESC, s.session_id DESC LIMIT $5",
+        )
         .bind(user_id)
         .bind(include_closed)
         .bind(cursor_ts)
@@ -994,6 +1131,50 @@ impl SessionRepository for InMemorySessionRepository {
         Ok(best)
     }
 
+    async fn latest_verdict_message(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<StoredMessage>, TriageError> {
+        let best = self
+            .messages
+            .lock()
+            .await
+            .iter()
+            .filter(|message| {
+                message.session_id == session_id
+                    && message.role == "assistant"
+                    && message
+                        .citations
+                        .as_ref()
+                        .is_some_and(is_valid_verdict_citations)
+            })
+            .max_by(|left, right| {
+                let left_issued = left
+                    .citations
+                    .as_ref()
+                    .is_some_and(has_analysis_verified_key);
+                let right_issued = right
+                    .citations
+                    .as_ref()
+                    .is_some_and(has_analysis_verified_key);
+                left_issued
+                    .cmp(&right_issued)
+                    .then_with(|| left.turn_index.cmp(&right.turn_index))
+                    .then_with(|| left.created_at.cmp(&right.created_at))
+                    .then_with(|| left.message_id.cmp(&right.message_id))
+            })
+            .map(|message| StoredMessage {
+                message_id: message.message_id,
+                session_id: message.session_id,
+                turn_index: message.turn_index,
+                role: message.role.clone(),
+                content: message.content.clone(),
+                citations: message.citations.clone(),
+                created_at: message.created_at,
+            });
+        Ok(best)
+    }
+
     async fn list_for_user(
         &self,
         user_id: Uuid,
@@ -1009,21 +1190,37 @@ impl SessionRepository for InMemorySessionRepository {
             )),
             None => None,
         };
-        let mut items: Vec<SessionSummary> = self
-            .sessions
-            .lock()
-            .await
+        let sessions = self.sessions.lock().await;
+        let messages = self.messages.lock().await;
+        let mut items: Vec<SessionSummary> = sessions
             .iter()
             .filter(|session| session.user_id == user_id)
             .filter(|session| include_closed || session.closed_at.is_none())
-            .map(|session| SessionSummary {
-                session_id: session.session_id,
-                stage: session.stage.clone(),
-                segment: session.segment,
-                turn_count: session.turn_count,
-                created_at: session.created_at,
-                updated_at: session.updated_at,
-                closed_at: session.closed_at,
+            .map(|session| {
+                let slot_symptom = session.slots.get("symptom").and_then(|v| v.as_str());
+                let preview = slot_symptom.and_then(build_session_preview).or_else(|| {
+                    messages
+                        .iter()
+                        .filter(|m| m.session_id == session.session_id && m.role == "user")
+                        .min_by(|a, b| {
+                            a.turn_index
+                                .cmp(&b.turn_index)
+                                .then_with(|| a.created_at.cmp(&b.created_at))
+                                .then_with(|| a.message_id.cmp(&b.message_id))
+                        })
+                        .and_then(|m| build_session_preview(&m.content))
+                });
+                SessionSummary {
+                    session_id: session.session_id,
+                    stage: session.stage.clone(),
+                    segment: session.segment,
+                    turn_count: session.turn_count,
+                    created_at: session.created_at,
+                    updated_at: session.updated_at,
+                    closed_at: session.closed_at,
+                    title: preview.clone(),
+                    symptom_preview: preview,
+                }
             })
             .filter(|summary| match &cursor_key {
                 Some((timestamp, id)) => {
@@ -1033,6 +1230,8 @@ impl SessionRepository for InMemorySessionRepository {
                 None => true,
             })
             .collect();
+        drop(messages);
+        drop(sessions);
         items.sort_by(|left, right| {
             right.created_at.cmp(&left.created_at).then_with(|| {
                 right

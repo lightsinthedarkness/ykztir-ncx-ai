@@ -72,6 +72,7 @@ pub fn router(state: ApiState) -> Router {
             post(admin::archive_document),
         )
         .route("/api/v1/assets/{asset_id}", get(assets::user_asset))
+        .route("/api/v1/admin/pending-counts", get(admin::pending_counts))
         .route("/api/v1/admin/assets", get(admin::list_assets))
         .route(
             "/api/v1/admin/assets/bulk-review",

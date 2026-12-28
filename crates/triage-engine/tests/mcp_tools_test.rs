@@ -522,8 +522,151 @@ async fn mcp_handover_requires_owner_and_verdict() {
     let markdown = structured["markdown"].as_str().expect("markdown");
     assert!(markdown.contains("Handover Note"));
     assert!(markdown.contains("VERDICT"));
+    assert!(markdown.contains("- Grounding: not_evaluated\n"));
     assert!(!markdown.contains("local://"));
     assert_eq!(harness.sessions.handovers().await.len(), 1);
+}
+
+#[tokio::test]
+async fn mcp_handover_qualifies_rejected_verified_and_not_evaluated_verdicts() {
+    use triage_engine::db::repositories::sessions::NewMessage;
+
+    let harness = harness(8_192).await;
+    let seed_verdict_case =
+        |analysis_verified: Value, grounding_status: &str, include_verified_followup: bool| {
+            let sessions = harness.sessions.clone();
+            let owner_id = harness.engineer.user_id;
+            let grounding_status = grounding_status.to_string();
+            async move {
+                let sid = make_session(&sessions, owner_id, "VERDICT").await;
+                let hit = json!({
+                    "doc_id": DOC_ID,
+                    "source_filename": "SOP Workflow.docx",
+                    "segment": "EBIS",
+                    "doc_version": 2,
+                    "section_heading": "Troubleshooting",
+                    "content_sha256": sha256_bytes(b"chunk"),
+                    "asset_ids": []
+                });
+                let mut messages = vec![NewMessage {
+                    message_id: Uuid::new_v4(),
+                    session_id: sid,
+                    turn_index: 1,
+                    role: "assistant".to_string(),
+                    content: "verdict issued".to_string(),
+                    tool_name: None,
+                    is_error: None,
+                    citations: Some(json!({
+                        "status": "matched",
+                        "hits": [hit],
+                        "gap": null,
+                        "grounding_status": grounding_status,
+                        "analysis_verified": analysis_verified
+                    })),
+                    created_at: Utc::now(),
+                }];
+                if include_verified_followup {
+                    messages.push(NewMessage {
+                        message_id: Uuid::new_v4(),
+                        session_id: sid,
+                        turn_index: 2,
+                        role: "assistant".to_string(),
+                        content: "follow-up verified B".to_string(),
+                        tool_name: None,
+                        is_error: None,
+                        citations: Some(json!({
+                            "status": "matched",
+                            "hits": [{
+                                "doc_id": "doc-followup-b",
+                                "source_filename": "SOP B.docx",
+                                "segment": "EBIS",
+                                "doc_version": 1,
+                                "section_heading": "B",
+                                "content_sha256": sha256_bytes(b"chunk-b"),
+                                "asset_ids": []
+                            }],
+                            "gap": null,
+                            "grounding_status": "verified",
+                            "verdict_followup": true
+                        })),
+                        created_at: Utc::now(),
+                    });
+                }
+                sessions
+                    .apply_turn(
+                        sid,
+                        &StageAdvance {
+                            stage: "VERDICT".to_string(),
+                            fast_path: false,
+                            verdict_kind: Some("grounded".to_string()),
+                            slots: json!({ "symptom": "workflow error" }),
+                            turn_count: if include_verified_followup { 3 } else { 2 },
+                            hops: 0,
+                            ambiguous_confirmations: 0,
+                            updated_at: Utc::now(),
+                        },
+                        &messages,
+                    )
+                    .await
+                    .expect("seed verdict messages");
+                sid
+            }
+        };
+
+    let rejected_sid = seed_verdict_case(json!(false), "unverified", true).await;
+    let verified_sid = seed_verdict_case(json!(true), "verified", false).await;
+    let unevaluated_sid = seed_verdict_case(json!(null), "not_evaluated", false).await;
+
+    let cases = [
+        (
+            rejected_sid,
+            "- Grounding: unverified\n",
+            "- Verdict: grounded (unverified analysis)\n",
+        ),
+        (
+            verified_sid,
+            "- Grounding: verified\n",
+            "- Verdict: grounded\n",
+        ),
+        (
+            unevaluated_sid,
+            "- Grounding: not_evaluated\n",
+            "- Verdict: grounded\n",
+        ),
+    ];
+    for (sid, expected_grounding, expected_verdict) in cases {
+        let res = harness
+            .registry
+            .call_now(
+                TOOL_HANDOVER_NOTE_GENERATE,
+                &json!({ "session_id": sid }),
+                &harness.engineer,
+            )
+            .await;
+        assert!(res.observation.ok, "{}", res.observation.message);
+        let returned_md = res.structured.expect("structured")["markdown"]
+            .as_str()
+            .expect("markdown")
+            .to_string();
+        let stored = harness
+            .sessions
+            .handovers()
+            .await
+            .into_iter()
+            .find(|h| h.session_id == sid)
+            .expect("stored handover");
+        for md in [&returned_md, &stored.markdown] {
+            assert!(md.contains(expected_grounding), "missing grounding: {md}");
+            assert!(md.contains(expected_verdict), "missing verdict: {md}");
+            assert!(md.contains(DOC_ID), "missing cited doc: {md}");
+            assert!(
+                !md.contains("doc-followup-b"),
+                "verdict follow-up B must not leak into handover: {md}"
+            );
+        }
+        assert_eq!(stored.citations.as_array().map(Vec::len), Some(1));
+        assert_eq!(stored.citations[0]["doc_id"], DOC_ID);
+    }
 }
 
 #[tokio::test]

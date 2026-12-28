@@ -11,10 +11,98 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::db::repositories::{parse_review_status, review_status_to_str};
+use crate::db::repositories::{
+    parse_review_status, parse_segment, review_status_to_str, segment_to_str,
+};
 use crate::db::{clamp_limit, map_db_error, Page, PageCursor};
 use crate::error::{TriageError, TriageErrorCode};
-use sop_core::AssetReviewStatus;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sop_core::{AssetReviewStatus, SopSegment, SourceType};
+
+pub const TOP_DOC_PRIORITY_LIMIT: i64 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AssetSort {
+    #[default]
+    Default,
+    Priority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetPriorityCursor {
+    pub v: u8,
+    pub pending_count: i64,
+    pub doc_id: String,
+    pub asset_id: String,
+}
+
+impl AssetPriorityCursor {
+    pub fn new(pending_count: i64, doc_id: String, asset_id: String) -> Self {
+        Self {
+            v: 1,
+            pending_count,
+            doc_id,
+            asset_id,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        let raw = serde_json::to_vec(self).unwrap_or_default();
+        URL_SAFE_NO_PAD.encode(raw)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, TriageError> {
+        let bytes = URL_SAFE_NO_PAD.decode(raw.trim()).map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "priority cursor is not valid base64url",
+            )
+        })?;
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "priority cursor is malformed",
+            )
+        })?;
+        if cursor.v != 1
+            || cursor.pending_count < 0
+            || cursor.doc_id.is_empty()
+            || cursor.asset_id.is_empty()
+        {
+            return Err(TriageError::new(
+                TriageErrorCode::InvalidArgument,
+                "priority cursor is invalid",
+            ));
+        }
+        Ok(cursor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetCursor {
+    Default(PageCursor),
+    Priority(AssetPriorityCursor),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetDocPriority {
+    pub doc_id: String,
+    pub source_filename: String,
+    pub segment: SopSegment,
+    pub doc_version: i32,
+    pub pending_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetListPage {
+    pub items: Vec<AssetSummary>,
+    pub next_cursor: Option<String>,
+    pub total_matching: i64,
+    pub doc_priority_summary: Option<Vec<AssetDocPriority>>,
+}
 
 pub const SHA256_HEX_LEN: usize = 64;
 pub const SUPPORTED_MIME_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
@@ -106,6 +194,7 @@ pub struct AssetSummary {
 pub struct AssetFilter {
     pub review_status: Option<AssetReviewStatus>,
     pub doc_id: Option<String>,
+    pub segment: Option<SopSegment>,
     pub exclude_archived: bool,
     pub active_version_only: bool,
 }
@@ -115,6 +204,7 @@ impl Default for AssetFilter {
         Self {
             review_status: None,
             doc_id: None,
+            segment: None,
             exclude_archived: true,
             active_version_only: true,
         }
@@ -409,6 +499,15 @@ pub trait AssetRepository: Send + Sync {
         limit: i64,
         cursor: Option<PageCursor>,
     ) -> Result<AssetPageWithCount, TriageError>;
+    async fn list_with_options(
+        &self,
+        filter: &AssetFilter,
+        sort: AssetSort,
+        include_doc_summary: bool,
+        limit: i64,
+        cursor: Option<AssetCursor>,
+    ) -> Result<AssetListPage, TriageError>;
+    async fn count_active_pending_sops(&self) -> Result<i64, TriageError>;
     async fn count(&self, filter: &AssetFilter) -> Result<i64, TriageError>;
     async fn decide_review(
         &self,
@@ -558,7 +657,8 @@ macro_rules! asset_query {
             WHERE ($1::text IS NULL OR a.review_status=$1)
               AND ($2::text IS NULL OR a.doc_id=$2)
               AND (NOT $3 OR NOT d.is_archived)
-              AND (NOT $4 OR a.doc_version=d.active_version) ",
+              AND (NOT $4 OR a.doc_version=d.active_version)
+              AND ($5::text IS NULL OR d.segment=$5) ",
             $tail
         )
     };
@@ -634,6 +734,7 @@ impl SqlxAssetRepository {
             .bind(filter.doc_id.as_deref())
             .bind(filter.exclude_archived)
             .bind(filter.active_version_only)
+            .bind(filter.segment.map(segment_to_str))
             .fetch_one(conn)
             .await
             .map_err(|err| map_db_error("count assets", err))
@@ -776,38 +877,244 @@ impl AssetRepository for SqlxAssetRepository {
         limit: i64,
         cursor: Option<PageCursor>,
     ) -> Result<AssetPageWithCount, TriageError> {
+        let page = self
+            .list_with_options(
+                filter,
+                AssetSort::Default,
+                false,
+                limit,
+                cursor.map(AssetCursor::Default),
+            )
+            .await?;
+        Ok(AssetPageWithCount {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            total_matching: page.total_matching,
+        })
+    }
+
+    async fn count_active_pending_sops(&self) -> Result<i64, TriageError> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) \
+             FROM sop_assets a \
+             INNER JOIN sop_documents d ON d.doc_id = a.doc_id \
+             WHERE d.source_type = 'sop' \
+               AND NOT d.is_archived \
+               AND a.doc_version = d.active_version \
+               AND a.review_status = 'pending_review'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_db_error("count active pending sop assets", e))
+    }
+
+    async fn list_with_options(
+        &self,
+        filter: &AssetFilter,
+        sort: AssetSort,
+        include_doc_summary: bool,
+        limit: i64,
+        cursor: Option<AssetCursor>,
+    ) -> Result<AssetListPage, TriageError> {
         let limit = clamp_limit(limit);
         let mut tx = self
             .pool
             .begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(|e| map_db_error("begin asset snapshot", e))?;
-        let rows=sqlx::query(asset_query!("SELECT a.asset_id,a.doc_id,a.doc_version,a.mime_type,a.content_sha256,a.caption,
-              a.section_heading,a.review_status,d.is_archived,a.doc_version=d.active_version AS is_active_version",
-              "AND ($5::text IS NULL OR a.asset_id < $5) ORDER BY a.asset_id DESC LIMIT $6"))
-            .bind(filter.review_status.map(review_status_to_str)).bind(filter.doc_id.as_deref())
-            .bind(filter.exclude_archived).bind(filter.active_version_only)
-            .bind(cursor.map(|c|c.id)).bind(limit+1).fetch_all(&mut *tx).await.map_err(|e|map_db_error("list assets",e))?;
-        let total = Self::count_on(&mut tx, filter).await?;
+        let (items, next_cursor, total) = match sort {
+            AssetSort::Default => {
+                let cursor_id = match cursor {
+                    Some(AssetCursor::Default(c)) => Some(c.id),
+                    Some(AssetCursor::Priority(_)) => {
+                        return Err(TriageError::new(
+                            TriageErrorCode::InvalidArgument,
+                            "cursor mode does not match sort=default",
+                        ))
+                    }
+                    None => None,
+                };
+                let rows = sqlx::query(asset_query!(
+                    "SELECT a.asset_id,a.doc_id,a.doc_version,a.mime_type,a.content_sha256,a.caption,
+                      a.section_heading,a.review_status,d.is_archived,a.doc_version=d.active_version AS is_active_version",
+                    "AND ($6::text IS NULL OR a.asset_id < $6) ORDER BY a.asset_id DESC LIMIT $7"
+                ))
+                .bind(filter.review_status.map(review_status_to_str))
+                .bind(filter.doc_id.as_deref())
+                .bind(filter.exclude_archived)
+                .bind(filter.active_version_only)
+                .bind(filter.segment.map(segment_to_str))
+                .bind(cursor_id)
+                .bind(limit + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| map_db_error("list assets", e))?;
+                let total = Self::count_on(&mut tx, filter).await?;
+                let mut items = Vec::with_capacity(rows.len());
+                for row in rows {
+                    items.push(AssetSummary {
+                        asset_id: row.get("asset_id"),
+                        doc_id: row.get("doc_id"),
+                        doc_version: row.get("doc_version"),
+                        mime_type: row.get("mime_type"),
+                        content_sha256: row.get("content_sha256"),
+                        caption: row.get("caption"),
+                        section_heading: row.get("section_heading"),
+                        review_status: parse_review_status(&row.get::<String, _>("review_status"))?,
+                        doc_is_archived: row.get("is_archived"),
+                        is_active_version: row.get("is_active_version"),
+                    });
+                }
+                let page = finish_page(items, limit, total);
+                (page.items, page.next_cursor, page.total_matching)
+            }
+            AssetSort::Priority => {
+                let p_cursor = match cursor {
+                    Some(AssetCursor::Priority(c)) => Some(c),
+                    Some(AssetCursor::Default(_)) => {
+                        return Err(TriageError::new(
+                            TriageErrorCode::InvalidArgument,
+                            "cursor mode does not match sort=priority",
+                        ))
+                    }
+                    None => None,
+                };
+                let c_cnt = p_cursor.as_ref().map(|c| c.pending_count);
+                let c_doc = p_cursor.as_ref().map(|c| c.doc_id.as_str());
+                let c_asset = p_cursor.as_ref().map(|c| c.asset_id.as_str());
+                let rows = sqlx::query(
+                    "WITH pending_counts AS ( \
+                       SELECT a2.doc_id, COUNT(*)::bigint AS pending_count \
+                       FROM sop_assets a2 \
+                       INNER JOIN sop_documents d2 ON d2.doc_id = a2.doc_id \
+                       WHERE d2.source_type = 'sop' \
+                         AND NOT d2.is_archived \
+                         AND a2.doc_version = d2.active_version \
+                         AND a2.review_status = 'pending_review' \
+                       GROUP BY a2.doc_id \
+                     ) \
+                     SELECT a.asset_id, a.doc_id, a.doc_version, a.mime_type, a.content_sha256, \
+                            a.caption, a.section_heading, a.review_status, d.is_archived, \
+                            (a.doc_version = d.active_version) AS is_active_version, \
+                            COALESCE(pc.pending_count, 0)::bigint AS doc_pending_count \
+                     FROM sop_assets a \
+                     INNER JOIN sop_documents d ON d.doc_id = a.doc_id \
+                     LEFT JOIN pending_counts pc ON pc.doc_id = a.doc_id \
+                     WHERE d.source_type = 'sop' \
+                       AND NOT d.is_archived \
+                       AND a.doc_version = d.active_version \
+                       AND ($1::text IS NULL OR a.review_status = $1) \
+                       AND ($2::text IS NULL OR a.doc_id = $2) \
+                       AND ($3::text IS NULL OR d.segment = $3) \
+                       AND ($4::bigint IS NULL OR \
+                            COALESCE(pc.pending_count, 0) < $4 OR \
+                            (COALESCE(pc.pending_count, 0) = $4 AND a.doc_id > $5) OR \
+                            (COALESCE(pc.pending_count, 0) = $4 AND a.doc_id = $5 AND a.asset_id < $6)) \
+                     ORDER BY doc_pending_count DESC, a.doc_id ASC, a.asset_id DESC \
+                     LIMIT $7",
+                )
+                .bind(filter.review_status.map(review_status_to_str))
+                .bind(filter.doc_id.as_deref())
+                .bind(filter.segment.map(segment_to_str))
+                .bind(c_cnt)
+                .bind(c_doc)
+                .bind(c_asset)
+                .bind(limit + 1)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| map_db_error("list prioritized assets", e))?;
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) \
+                     FROM sop_assets a \
+                     INNER JOIN sop_documents d ON d.doc_id = a.doc_id \
+                     WHERE d.source_type = 'sop' \
+                       AND NOT d.is_archived \
+                       AND a.doc_version = d.active_version \
+                       AND ($1::text IS NULL OR a.review_status = $1) \
+                       AND ($2::text IS NULL OR a.doc_id = $2) \
+                       AND ($3::text IS NULL OR d.segment = $3)",
+                )
+                .bind(filter.review_status.map(review_status_to_str))
+                .bind(filter.doc_id.as_deref())
+                .bind(filter.segment.map(segment_to_str))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_db_error("count prioritized assets", e))?;
+                let more = rows.len() > limit as usize;
+                let mut pairs = Vec::with_capacity(rows.len());
+                for row in rows {
+                    pairs.push((
+                        row.get::<i64, _>("doc_pending_count"),
+                        AssetSummary {
+                            asset_id: row.get("asset_id"),
+                            doc_id: row.get("doc_id"),
+                            doc_version: row.get("doc_version"),
+                            mime_type: row.get("mime_type"),
+                            content_sha256: row.get("content_sha256"),
+                            caption: row.get("caption"),
+                            section_heading: row.get("section_heading"),
+                            review_status: parse_review_status(
+                                &row.get::<String, _>("review_status"),
+                            )?,
+                            doc_is_archived: row.get("is_archived"),
+                            is_active_version: row.get("is_active_version"),
+                        },
+                    ));
+                }
+                pairs.truncate(limit as usize);
+                let next_cursor = pairs.last().filter(|_| more).map(|(cnt, last)| {
+                    AssetPriorityCursor::new(*cnt, last.doc_id.clone(), last.asset_id.clone())
+                        .encode()
+                });
+                let items = pairs.into_iter().map(|(_, s)| s).collect();
+                (items, next_cursor, total)
+            }
+        };
+        let doc_priority_summary = if include_doc_summary {
+            let summary_rows = sqlx::query(
+                "SELECT d.doc_id, d.source_filename, d.segment, d.active_version, \
+                        COUNT(*)::bigint AS pending_count \
+                 FROM sop_assets a \
+                 INNER JOIN sop_documents d ON d.doc_id = a.doc_id \
+                 WHERE d.source_type = 'sop' \
+                   AND NOT d.is_archived \
+                   AND a.doc_version = d.active_version \
+                   AND a.review_status = 'pending_review' \
+                   AND ($1::text IS NULL OR d.doc_id = $1) \
+                   AND ($2::text IS NULL OR d.segment = $2) \
+                 GROUP BY d.doc_id, d.source_filename, d.segment, d.active_version \
+                 ORDER BY pending_count DESC, d.doc_id ASC \
+                 LIMIT $3",
+            )
+            .bind(filter.doc_id.as_deref())
+            .bind(filter.segment.map(segment_to_str))
+            .bind(TOP_DOC_PRIORITY_LIMIT)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_db_error("doc priority summary", e))?;
+            let mut summary = Vec::with_capacity(summary_rows.len());
+            for row in summary_rows {
+                summary.push(AssetDocPriority {
+                    doc_id: row.get("doc_id"),
+                    source_filename: row.get("source_filename"),
+                    segment: parse_segment(&row.get::<String, _>("segment"))?,
+                    doc_version: row.get("active_version"),
+                    pending_count: row.get("pending_count"),
+                });
+            }
+            Some(summary)
+        } else {
+            None
+        };
         tx.commit()
             .await
             .map_err(|e| map_db_error("commit asset snapshot", e))?;
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            items.push(AssetSummary {
-                asset_id: row.get("asset_id"),
-                doc_id: row.get("doc_id"),
-                doc_version: row.get("doc_version"),
-                mime_type: row.get("mime_type"),
-                content_sha256: row.get("content_sha256"),
-                caption: row.get("caption"),
-                section_heading: row.get("section_heading"),
-                review_status: parse_review_status(&row.get::<String, _>("review_status"))?,
-                doc_is_archived: row.get("is_archived"),
-                is_active_version: row.get("is_active_version"),
-            });
-        }
-        Ok(finish_page(items, limit, total))
+        Ok(AssetListPage {
+            items,
+            next_cursor,
+            total_matching: total,
+            doc_priority_summary,
+        })
     }
 
     async fn apply_review(
@@ -904,12 +1211,13 @@ impl AssetRepository for SqlxAssetRepository {
         let capped = limit.clamp(1, 500) as i64;
         let rows = sqlx::query(asset_query!(
             "SELECT a.asset_id",
-            "AND a.content_sha256=$5 ORDER BY a.asset_id ASC LIMIT $6"
+            "AND a.content_sha256=$6 ORDER BY a.asset_id ASC LIMIT $7"
         ))
         .bind("pending_review")
         .bind(doc_id)
         .bind(scope.exclude_archived)
         .bind(scope.active_version_only)
+        .bind(None::<&str>)
         .bind(content_sha256)
         .bind(capped)
         .fetch_all(&self.pool)
@@ -1117,41 +1425,269 @@ impl AssetRepository for InMemoryAssetRepository {
         limit: i64,
         cursor: Option<PageCursor>,
     ) -> Result<AssetPageWithCount, TriageError> {
-        let scope = AssetScope {
-            exclude_archived: filter.exclude_archived,
-            active_version_only: filter.active_version_only,
-        };
+        let page = self
+            .list_with_options(
+                filter,
+                AssetSort::Default,
+                false,
+                limit,
+                cursor.map(AssetCursor::Default),
+            )
+            .await?;
+        Ok(AssetPageWithCount {
+            items: page.items,
+            next_cursor: page.next_cursor,
+            total_matching: page.total_matching,
+        })
+    }
+
+    async fn count_active_pending_sops(&self) -> Result<i64, TriageError> {
         let assets = self.assets.lock().await;
-        let mut total = 0;
-        let mut items = Vec::new();
+        let mut count = 0i64;
         for a in assets.iter() {
-            if filter.review_status.is_some_and(|s| a.review_status != s)
-                || filter.doc_id.as_ref().is_some_and(|id| a.doc_id != *id)
-            {
+            if a.review_status != AssetReviewStatus::PendingReview {
                 continue;
             }
-            let Some(doc) = self.document(a).await?.filter(|d| d.admits(a, scope)) else {
+            let Some(repo) = &self.documents else {
+                count += 1;
                 continue;
             };
-            total += 1;
-            if cursor.as_ref().is_some_and(|c| a.asset_id >= c.id) {
+            if let Some(doc) = repo.get(&a.doc_id).await? {
+                if doc.source_type == SourceType::Sop
+                    && !doc.is_archived
+                    && a.doc_version == doc.active_version
+                {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    async fn list_with_options(
+        &self,
+        filter: &AssetFilter,
+        sort: AssetSort,
+        include_doc_summary: bool,
+        limit: i64,
+        cursor: Option<AssetCursor>,
+    ) -> Result<AssetListPage, TriageError> {
+        use std::collections::HashMap;
+        let limit = clamp_limit(limit);
+        let assets = self.assets.lock().await;
+
+        let mut doc_cache: HashMap<String, Option<(SourceType, String, SopSegment, i32, bool)>> =
+            HashMap::new();
+        for a in assets.iter() {
+            if doc_cache.contains_key(&a.doc_id) {
                 continue;
             }
-            items.push(AssetSummary {
-                asset_id: a.asset_id.clone(),
-                doc_id: a.doc_id.clone(),
-                doc_version: a.doc_version,
-                mime_type: a.mime_type.clone(),
-                content_sha256: a.content_sha256.clone(),
-                caption: a.caption.clone(),
-                section_heading: a.section_heading.clone(),
-                review_status: a.review_status,
-                doc_is_archived: doc.archived,
-                is_active_version: a.doc_version == doc.version,
-            });
+            let entry = if let Some(repo) = &self.documents {
+                repo.get(&a.doc_id).await?.map(|d| {
+                    (
+                        d.source_type,
+                        d.source_filename,
+                        d.segment,
+                        d.active_version,
+                        d.is_archived,
+                    )
+                })
+            } else {
+                Some((
+                    SourceType::Sop,
+                    format!("{}.docx", a.doc_id),
+                    SopSegment::General,
+                    a.doc_version,
+                    false,
+                ))
+            };
+            doc_cache.insert(a.doc_id.clone(), entry);
         }
-        items.sort_by(|a, b| b.asset_id.cmp(&a.asset_id));
-        Ok(finish_page(items, clamp_limit(limit), total))
+
+        // Compute active pending counts per active non-archived `source_type = 'sop'` document.
+        let mut pending_counts: HashMap<String, i64> = HashMap::new();
+        for a in assets.iter() {
+            if a.review_status != AssetReviewStatus::PendingReview {
+                continue;
+            }
+            if let Some(Some((source_type, _, _, active_ver, archived))) = doc_cache.get(&a.doc_id)
+            {
+                if *source_type == SourceType::Sop && !*archived && a.doc_version == *active_ver {
+                    *pending_counts.entry(a.doc_id.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let (items, next_cursor, total) = match sort {
+            AssetSort::Default => {
+                let page_cursor = match cursor {
+                    Some(AssetCursor::Default(c)) => Some(c),
+                    Some(AssetCursor::Priority(_)) => {
+                        return Err(TriageError::new(
+                            TriageErrorCode::InvalidArgument,
+                            "cursor mode does not match sort=default",
+                        ))
+                    }
+                    None => None,
+                };
+                let scope = AssetScope {
+                    exclude_archived: filter.exclude_archived,
+                    active_version_only: filter.active_version_only,
+                };
+                let mut total = 0;
+                let mut items = Vec::new();
+                for a in assets.iter() {
+                    if filter.review_status.is_some_and(|s| a.review_status != s)
+                        || filter.doc_id.as_ref().is_some_and(|id| a.doc_id != *id)
+                    {
+                        continue;
+                    }
+                    let Some(Some((_, _, segment, active_ver, archived))) =
+                        doc_cache.get(&a.doc_id)
+                    else {
+                        continue;
+                    };
+                    if filter.segment.is_some_and(|seg| *segment != seg)
+                        || (scope.exclude_archived && *archived)
+                        || (scope.active_version_only && a.doc_version != *active_ver)
+                    {
+                        continue;
+                    }
+                    total += 1;
+                    if page_cursor.as_ref().is_some_and(|c| a.asset_id >= c.id) {
+                        continue;
+                    }
+                    items.push(AssetSummary {
+                        asset_id: a.asset_id.clone(),
+                        doc_id: a.doc_id.clone(),
+                        doc_version: a.doc_version,
+                        mime_type: a.mime_type.clone(),
+                        content_sha256: a.content_sha256.clone(),
+                        caption: a.caption.clone(),
+                        section_heading: a.section_heading.clone(),
+                        review_status: a.review_status,
+                        doc_is_archived: *archived,
+                        is_active_version: a.doc_version == *active_ver,
+                    });
+                }
+                items.sort_by(|a, b| b.asset_id.cmp(&a.asset_id));
+                let page = finish_page(items, limit, total);
+                (page.items, page.next_cursor, page.total_matching)
+            }
+            AssetSort::Priority => {
+                let p_cursor = match cursor {
+                    Some(AssetCursor::Priority(c)) => Some(c),
+                    Some(AssetCursor::Default(_)) => {
+                        return Err(TriageError::new(
+                            TriageErrorCode::InvalidArgument,
+                            "cursor mode does not match sort=priority",
+                        ))
+                    }
+                    None => None,
+                };
+                let mut total = 0;
+                let mut pairs: Vec<(i64, AssetSummary)> = Vec::new();
+                for a in assets.iter() {
+                    if filter.review_status.is_some_and(|s| a.review_status != s)
+                        || filter.doc_id.as_ref().is_some_and(|id| a.doc_id != *id)
+                    {
+                        continue;
+                    }
+                    let Some(Some((source_type, _, segment, active_ver, archived))) =
+                        doc_cache.get(&a.doc_id)
+                    else {
+                        continue;
+                    };
+                    if filter.segment.is_some_and(|seg| *segment != seg)
+                        || *source_type != SourceType::Sop
+                        || *archived
+                        || a.doc_version != *active_ver
+                    {
+                        continue;
+                    }
+                    total += 1;
+                    let cnt = pending_counts.get(&a.doc_id).copied().unwrap_or(0);
+                    if let Some(c) = &p_cursor {
+                        let after = cnt < c.pending_count
+                            || (cnt == c.pending_count && a.doc_id > c.doc_id)
+                            || (cnt == c.pending_count
+                                && a.doc_id == c.doc_id
+                                && a.asset_id < c.asset_id);
+                        if !after {
+                            continue;
+                        }
+                    }
+                    pairs.push((
+                        cnt,
+                        AssetSummary {
+                            asset_id: a.asset_id.clone(),
+                            doc_id: a.doc_id.clone(),
+                            doc_version: a.doc_version,
+                            mime_type: a.mime_type.clone(),
+                            content_sha256: a.content_sha256.clone(),
+                            caption: a.caption.clone(),
+                            section_heading: a.section_heading.clone(),
+                            review_status: a.review_status,
+                            doc_is_archived: *archived,
+                            is_active_version: true,
+                        },
+                    ));
+                }
+                pairs.sort_by(|(ca, a), (cb, b)| {
+                    cb.cmp(ca)
+                        .then_with(|| a.doc_id.cmp(&b.doc_id))
+                        .then_with(|| b.asset_id.cmp(&a.asset_id))
+                });
+                let more = pairs.len() > limit as usize;
+                pairs.truncate(limit as usize);
+                let next_cursor = pairs.last().filter(|_| more).map(|(cnt, last)| {
+                    AssetPriorityCursor::new(*cnt, last.doc_id.clone(), last.asset_id.clone())
+                        .encode()
+                });
+                let items = pairs.into_iter().map(|(_, s)| s).collect();
+                (items, next_cursor, total)
+            }
+        };
+
+        let doc_priority_summary = if include_doc_summary {
+            let mut summary: Vec<AssetDocPriority> = pending_counts
+                .into_iter()
+                .filter(|(doc_id, _)| filter.doc_id.as_ref().is_none_or(|f| f == doc_id))
+                .filter_map(|(doc_id, pending_count)| {
+                    let Some(Some((_, source_filename, segment, active_ver, _))) =
+                        doc_cache.get(&doc_id)
+                    else {
+                        return None;
+                    };
+                    if filter.segment.is_some_and(|seg| *segment != seg) {
+                        return None;
+                    }
+                    Some(AssetDocPriority {
+                        doc_id,
+                        source_filename: source_filename.clone(),
+                        segment: *segment,
+                        doc_version: *active_ver,
+                        pending_count,
+                    })
+                })
+                .collect();
+            summary.sort_by(|a, b| {
+                b.pending_count
+                    .cmp(&a.pending_count)
+                    .then_with(|| a.doc_id.cmp(&b.doc_id))
+            });
+            summary.truncate(TOP_DOC_PRIORITY_LIMIT as usize);
+            Some(summary)
+        } else {
+            None
+        };
+
+        Ok(AssetListPage {
+            items,
+            next_cursor,
+            total_matching: total,
+            doc_priority_summary,
+        })
     }
 
     async fn count(&self, filter: &AssetFilter) -> Result<i64, TriageError> {

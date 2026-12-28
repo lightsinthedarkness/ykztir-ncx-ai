@@ -922,4 +922,409 @@ pub async fn assert_latest_analysis_parity(repo: &dyn SessionRepository, user_id
             .is_none(),
         "float occurrence_count must be rejected identically by SQL and in-memory predicates"
     );
+
+    // 6c. Clarification-only turns marked `inherited_analysis: true` must be skipped identically
+    //     by both PostgreSQL and InMemory `latest_analysis_message`, while non-true values
+    //     (`false`, string `"true"`, `null`) remain eligible and `error`/`stale_version` rows
+    //     still act as hard boundaries even if `inherited_analysis: true` is present.
+    let inherited_session = Uuid::new_v4();
+    repo.create(&NewSession {
+        session_id: inherited_session,
+        user_id,
+        segment: Some(SopSegment::Ebis),
+        created_at: base,
+    })
+    .await
+    .expect("create inherited_analysis session");
+    let root_id = Uuid::new_v4();
+    repo.apply_turn(
+        inherited_session,
+        &stage_advance("CONFIRM", 1, base + Duration::seconds(500)),
+        &[msg(
+            root_id,
+            inherited_session,
+            0,
+            "assistant",
+            "original analysis",
+            Some(json!({
+                "status": "matched",
+                "hits": [citation_hit_json("ebis-root", 1, false)],
+                "gap": null,
+                "grounding_status": "unverified"
+            })),
+            base + Duration::seconds(500),
+        )],
+    )
+    .await
+    .expect("seed root analysis");
+    for (turn, extra) in [
+        (
+            1,
+            json!({ "inherited_analysis": true, "grounding_status": "not_evaluated" }),
+        ),
+        (
+            2,
+            json!({ "inherited_analysis": true, "analysis_unverified": true, "grounding_status": "not_evaluated" }),
+        ),
+    ] {
+        let mut payload = json!({
+            "status": "matched",
+            "hits": [citation_hit_json("ebis-root", 1, false)],
+            "gap": null
+        });
+        if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let ts = base + Duration::seconds(500 + i64::from(turn));
+        repo.apply_turn(
+            inherited_session,
+            &stage_advance("CONFIRM", turn + 1, ts),
+            &[msg(
+                Uuid::new_v4(),
+                inherited_session,
+                turn,
+                "assistant",
+                "Konfirmasi belum jelas; mohon jawab ya atau tidak.",
+                Some(payload),
+                ts,
+            )],
+        )
+        .await
+        .expect("seed inherited clarification");
+    }
+    let got_root = repo
+        .latest_analysis_message(inherited_session)
+        .await
+        .expect("latest_analysis_message skips inherited_analysis=true")
+        .expect("root analysis returned");
+    assert_eq!(
+        got_root.message_id, root_id,
+        "inherited_analysis:true clarification rows must be skipped"
+    );
+    for (turn, val) in [(3, json!(false)), (4, json!("true")), (5, json!(null))] {
+        let expected_id = Uuid::new_v4();
+        let ts = base + Duration::seconds(500 + i64::from(turn));
+        repo.apply_turn(
+            inherited_session,
+            &stage_advance("CONFIRM", turn + 1, ts),
+            &[msg(
+                expected_id,
+                inherited_session,
+                turn,
+                "assistant",
+                "non-boolean inherited_analysis",
+                Some(json!({
+                    "status": "matched",
+                    "hits": [citation_hit_json("ebis-root", 1, false)],
+                    "gap": null,
+                    "inherited_analysis": val
+                })),
+                ts,
+            )],
+        )
+        .await
+        .expect("seed non-true inherited_analysis row");
+        let got = repo
+            .latest_analysis_message(inherited_session)
+            .await
+            .expect("latest_analysis_message non-true inherited_analysis")
+            .expect("row returned");
+        assert_eq!(
+            got.message_id, expected_id,
+            "only boolean inherited_analysis:true may be skipped (value={val})"
+        );
+    }
+    let error_boundary_id = Uuid::new_v4();
+    repo.apply_turn(
+        inherited_session,
+        &stage_advance("CONFIRM", 7, base + Duration::seconds(510)),
+        &[msg(
+            error_boundary_id,
+            inherited_session,
+            6,
+            "assistant",
+            "error boundary",
+            Some(json!({
+                "status": "error",
+                "hits": [],
+                "gap": null,
+                "inherited_analysis": true
+            })),
+            base + Duration::seconds(510),
+        )],
+    )
+    .await
+    .expect("seed error boundary with inherited_analysis=true");
+    assert_eq!(
+        repo.latest_analysis_message(inherited_session)
+            .await
+            .expect("error boundary lookup")
+            .expect("error boundary present")
+            .message_id,
+        error_boundary_id,
+        "status=error must remain a hard boundary even if inherited_analysis=true"
+    );
+
+    // 6d. `latest_verdict_message` skips `verdict_followup: true` rows even when they carry
+    //     `analysis_verified` at the same key-presence priority as the issued verdict (matched
+    //     hits, gap, `status=error`, or `status=stale_version`), skips boolean `true` in a
+    //     keyless history while preserving non-boolean/false values, and selects unmarked
+    //     boundary rows (`error` / `stale_version`) in a keyless history.
+    let verdict_session = Uuid::new_v4();
+    repo.create(&NewSession {
+        session_id: verdict_session,
+        user_id,
+        segment: Some(SopSegment::Ebis),
+        created_at: base,
+    })
+    .await
+    .expect("create verdict parity session");
+    let issued_id = Uuid::new_v4();
+    repo.apply_turn(
+        verdict_session,
+        &stage_advance("VERDICT", 1, base + Duration::seconds(600)),
+        &[msg(
+            issued_id,
+            verdict_session,
+            0,
+            "assistant",
+            "issued unverified verdict A",
+            Some(json!({
+                "status": "matched",
+                "hits": [citation_hit_json("ebis-a", 1, false)],
+                "gap": null,
+                "grounding_status": "unverified",
+                "analysis_verified": false
+            })),
+            base + Duration::seconds(600),
+        )],
+    )
+    .await
+    .expect("seed issued verdict A");
+    for (turn, payload) in [
+        (
+            1,
+            json!({
+                "status": "matched",
+                "hits": [citation_hit_json("ebis-b", 1, false)],
+                "gap": null,
+                "grounding_status": "verified",
+                "analysis_verified": true,
+                "verdict_followup": true
+            }),
+        ),
+        (
+            2,
+            json!({
+                "status": "no_sop_match",
+                "hits": [],
+                "gap": {
+                    "gap_id": Uuid::new_v4().to_string(),
+                    "segment": "EBIS",
+                    "occurrence_count": 1
+                },
+                "grounding_status": "not_evaluated",
+                "analysis_verified": null,
+                "verdict_followup": true
+            }),
+        ),
+        (
+            3,
+            json!({
+                "status": "error",
+                "hits": [],
+                "gap": null,
+                "analysis_verified": false,
+                "verdict_followup": true
+            }),
+        ),
+        (
+            4,
+            json!({
+                "status": "stale_version",
+                "hits": [],
+                "gap": null,
+                "analysis_verified": true,
+                "verdict_followup": true
+            }),
+        ),
+    ] {
+        let ts = base + Duration::seconds(600 + i64::from(turn));
+        repo.apply_turn(
+            verdict_session,
+            &stage_advance("VERDICT", turn + 1, ts),
+            &[msg(
+                Uuid::new_v4(),
+                verdict_session,
+                turn,
+                "assistant",
+                "verdict follow-up",
+                Some(payload),
+                ts,
+            )],
+        )
+        .await
+        .expect("seed verdict follow-up");
+    }
+    assert_eq!(
+        repo.latest_verdict_message(verdict_session)
+            .await
+            .expect("latest_verdict_message skips verdict_followup")
+            .expect("issued verdict returned")
+            .message_id,
+        issued_id,
+        "verdict_followup:true rows at the same analysis_verified key priority (verified hits, gap, error, or stale_version) must never replace the issued verdict"
+    );
+
+    let legacy_verdict_session = Uuid::new_v4();
+    repo.create(&NewSession {
+        session_id: legacy_verdict_session,
+        user_id,
+        segment: Some(SopSegment::Ebis),
+        created_at: base,
+    })
+    .await
+    .expect("create legacy verdict parity session");
+    let mut last_legacy_id = Uuid::nil();
+    for (turn, val) in [(0, json!(false)), (1, json!("true")), (2, json!(null))] {
+        let expected_id = Uuid::new_v4();
+        let ts = base + Duration::seconds(700 + i64::from(turn));
+        repo.apply_turn(
+            legacy_verdict_session,
+            &stage_advance("VERDICT", turn + 1, ts),
+            &[msg(
+                expected_id,
+                legacy_verdict_session,
+                turn,
+                "assistant",
+                "legacy non-boolean verdict_followup",
+                Some(json!({
+                    "status": "matched",
+                    "hits": [citation_hit_json("ebis-legacy", 1, false)],
+                    "gap": null,
+                    "verdict_followup": val
+                })),
+                ts,
+            )],
+        )
+        .await
+        .expect("seed legacy verdict row");
+        assert_eq!(
+            repo.latest_verdict_message(legacy_verdict_session)
+                .await
+                .expect("legacy latest_verdict_message")
+                .expect("legacy row returned")
+                .message_id,
+            expected_id,
+            "only boolean verdict_followup:true may be skipped (value={val})"
+        );
+        last_legacy_id = expected_id;
+    }
+    let skipped_bool_true_ts = base + Duration::seconds(703);
+    repo.apply_turn(
+        legacy_verdict_session,
+        &stage_advance("VERDICT", 4, skipped_bool_true_ts),
+        &[msg(
+            Uuid::new_v4(),
+            legacy_verdict_session,
+            3,
+            "assistant",
+            "legacy boolean true verdict_followup",
+            Some(json!({
+                "status": "matched",
+                "hits": [citation_hit_json("ebis-legacy-skipped", 1, false)],
+                "gap": null,
+                "verdict_followup": true
+            })),
+            skipped_bool_true_ts,
+        )],
+    )
+    .await
+    .expect("seed legacy boolean true verdict_followup");
+    assert_eq!(
+        repo.latest_verdict_message(legacy_verdict_session)
+            .await
+            .expect("legacy latest_verdict_message skips boolean true")
+            .expect("legacy non-boolean row still returned")
+            .message_id,
+        last_legacy_id,
+        "boolean verdict_followup:true must be skipped even in a keyless history"
+    );
+
+    let keyless_boundary_session = Uuid::new_v4();
+    repo.create(&NewSession {
+        session_id: keyless_boundary_session,
+        user_id,
+        segment: Some(SopSegment::Ebis),
+        created_at: base,
+    })
+    .await
+    .expect("create keyless boundary parity session");
+    repo.apply_turn(
+        keyless_boundary_session,
+        &stage_advance("VERDICT", 1, base + Duration::seconds(800)),
+        &[msg(
+            Uuid::new_v4(),
+            keyless_boundary_session,
+            0,
+            "assistant",
+            "keyless matched row",
+            Some(json!({
+                "status": "matched",
+                "hits": [citation_hit_json("ebis-keyless", 1, false)],
+                "gap": null
+            })),
+            base + Duration::seconds(800),
+        )],
+    )
+    .await
+    .expect("seed keyless matched row");
+    for (turn, payload) in [
+        (
+            1,
+            json!({
+                "status": "error",
+                "hits": [],
+                "gap": null
+            }),
+        ),
+        (
+            2,
+            json!({
+                "status": "stale_version",
+                "hits": [],
+                "gap": null,
+                "inherited_analysis": true
+            }),
+        ),
+    ] {
+        let boundary_id = Uuid::new_v4();
+        let ts = base + Duration::seconds(800 + i64::from(turn));
+        repo.apply_turn(
+            keyless_boundary_session,
+            &stage_advance("VERDICT", turn + 1, ts),
+            &[msg(
+                boundary_id,
+                keyless_boundary_session,
+                turn,
+                "assistant",
+                "unmarked boundary row",
+                Some(payload),
+                ts,
+            )],
+        )
+        .await
+        .expect("seed keyless boundary row");
+        assert_eq!(
+            repo.latest_verdict_message(keyless_boundary_session)
+                .await
+                .expect("keyless boundary latest_verdict_message")
+                .expect("boundary row returned")
+                .message_id,
+            boundary_id,
+            "unmarked error/stale_version boundary rows must remain eligible in a keyless history (turn={turn})"
+        );
+    }
 }

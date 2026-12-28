@@ -156,6 +156,16 @@ pub struct ToolResultEvent {
     pub summary: String,
 }
 
+/// Server-owned final grounding status emitted in SSE `done` and persisted in
+/// `triage_messages.citations.grounding_status` (SPEC-F7 D6 / C04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundingStatus {
+    Verified,
+    Unverified,
+    NotEvaluated,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DoneEvent {
@@ -165,6 +175,8 @@ pub struct DoneEvent {
     pub verdict_kind: Option<String>,
     pub audit_seq: Option<i64>,
     pub partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_status: Option<GroundingStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -298,6 +310,7 @@ pub fn terminal_events(events: &mut Vec<SseEvent>, request_id: &str, done: DoneE
         let mut done = done;
         done.request_id = request_id.to_string();
         done.partial = true;
+        done.grounding_status = None;
         events.push(SseEvent::Done(done));
     }
 }
@@ -316,6 +329,7 @@ pub fn error_and_done(
         SseEvent::Done(DoneEvent {
             request_id: request_id.to_string(),
             partial: true,
+            grounding_status: None,
             ..done
         }),
     ]
@@ -371,6 +385,7 @@ mod tests {
             verdict_kind: Some("VERDICT".to_string()),
             audit_seq: Some(42),
             partial: false,
+            grounding_status: Some(GroundingStatus::Verified),
         };
         let events = vec![
             SseEvent::Stage(StageEvent {

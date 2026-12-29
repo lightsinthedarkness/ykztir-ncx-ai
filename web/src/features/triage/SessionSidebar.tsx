@@ -178,12 +178,14 @@ export function SessionSidebar({
         ref={sidebarRef}
         className={styles.sidebar + " " + styles.sidebarCollapsed}
         aria-label="Riwayat sesi"
+        data-collapsed="true"
       >
         <button
           ref={toggleBtnRef}
           type="button"
           className={styles.collapseButton}
           aria-label="Buka riwayat sesi"
+          aria-expanded={!effectiveCollapsed}
           title="Buka riwayat sesi"
           onClick={() => {
             restoreFocusRef.current = "toggle";
@@ -209,7 +211,7 @@ export function SessionSidebar({
   }
 
   return (
-    <aside ref={sidebarRef} className={styles.sidebar} aria-label="Riwayat sesi">
+    <aside ref={sidebarRef} className={styles.sidebar} aria-label="Riwayat sesi" data-collapsed="false">
       <div className={styles.sidebarPrimaryRow}>
         <button
           ref={newSessionBtnRef}
@@ -224,6 +226,7 @@ export function SessionSidebar({
           type="button"
           className={styles.collapseButton}
           aria-label="Lipat riwayat sesi"
+          aria-expanded={!effectiveCollapsed}
           title="Lipat riwayat sesi"
           onClick={() => {
             restoreFocusRef.current = "toggle";

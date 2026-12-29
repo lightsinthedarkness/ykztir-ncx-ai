@@ -95,6 +95,8 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # actions/setup-node v4.4.0
         with:
           node-version: "24"
+      - name: Gate template nginx (struktur & urutan location — bukan runtime nginx)
+        run: node --test infra/nginx/check-template.test.mjs
       - name: Pin pnpm 10.6.2 via corepack
         run: |
           set -euo pipefail

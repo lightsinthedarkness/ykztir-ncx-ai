@@ -171,6 +171,20 @@ describe("HandoverModal", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    ["null", { citations: null }],
+    ["omitted", {}],
+    ["an object", { citations: { hits: [hit()] } }],
+  ] as const)("renders the handover without cards when citations are %s", async (_, fields) => {
+    const response = Response.json({ handover_id: "h-1", markdown: "## Ringkasan", ...fields });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+    render(<HandoverModal sessionId="s-1" onClose={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "Ringkasan" })).toBeTruthy();
+    expect(screen.queryByText(/^Sumber SOP \(/)).toBeNull();
+    expect(screen.queryByLabelText("Ringkasan verifikasi SOP")).toBeNull();
+  });
+
   it("renders safe markdown, approved citations and copies the raw markdown", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -184,6 +198,8 @@ describe("HandoverModal", () => {
     render(<HandoverModal sessionId="s-1" onClose={onClose} />);
 
     expect(await screen.findByRole("heading", { name: "Ringkasan" })).toBeTruthy();
+    expect(screen.getByText("Sumber SOP (1 dokumen · 1 referensi)")).toBeTruthy();
+    expect(screen.getByLabelText("Ringkasan verifikasi SOP")).toBeTruthy();
     expect(screen.getAllByText("SOP HTTPS.docx").length).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getByRole("button", { name: "Salin Markdown" }));
 

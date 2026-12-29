@@ -778,9 +778,14 @@ describe("SessionSidebar", () => {
     expect(screen.getByText("Sesi 11111111")).toBeTruthy();
     expect(screen.queryByText("Sesi 22222222")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Lipat riwayat sesi" }));
+    const toggle = screen.getByRole("button", { name: "Lipat riwayat sesi" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(toggle);
     expect(screen.queryByRole("searchbox", { name: "Cari sesi" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Buka riwayat sesi" }));
+    const reopen = screen.getByRole("button", { name: "Buka riwayat sesi" });
+    expect(reopen.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(reopen);
+    expect(screen.getByRole("button", { name: "Lipat riwayat sesi" }).getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
   });
 
@@ -799,6 +804,7 @@ describe("SessionSidebar", () => {
     expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
 
     const collapseBtn = screen.getByRole("button", { name: "Lipat riwayat sesi" });
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
     collapseBtn.focus();
     fireEvent.keyDown(collapseBtn, { key: "b", ctrlKey: true, shiftKey: true });
     expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
@@ -808,10 +814,13 @@ describe("SessionSidebar", () => {
     // Valid Ctrl+B collapses and moves focus to the reopen button; second press expands and restores focus.
     fireEvent.keyDown(collapseBtn, { key: "b", ctrlKey: true });
     const reopenBtn = screen.getByRole("button", { name: "Buka riwayat sesi" });
+    expect(reopenBtn.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(reopenBtn);
 
     fireEvent.keyDown(reopenBtn, { key: "b", ctrlKey: true });
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Lipat riwayat sesi" }));
+    const expanded = screen.getByRole("button", { name: "Lipat riwayat sesi" });
+    expect(expanded.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(expanded);
   });
 
   it("restores focus across desktop-mobile breakpoint changes when focus stays in sidebar", () => {

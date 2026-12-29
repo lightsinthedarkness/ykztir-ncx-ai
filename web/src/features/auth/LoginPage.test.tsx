@@ -58,6 +58,17 @@ describe("LoginPage", () => {
     expect(document.activeElement).toBe(screen.getByLabelText("Username"));
   });
 
+  it("reveals and hides the password with the visibility toggle", () => {
+    renderLogin();
+    const password = screen.getByLabelText("Password");
+    expect(password.getAttribute("type")).toBe("password");
+    fireEvent.click(screen.getByRole("button", { name: "Tampilkan" }));
+    expect(password.getAttribute("type")).toBe("text");
+    fireEvent.click(screen.getByRole("button", { name: "Sembunyikan" }));
+    expect(password.getAttribute("type")).toBe("password");
+    expect(screen.getByRole("button", { name: "Tampilkan" })).toBeTruthy();
+  });
+
   it("logs in user_kantor and lands on /triage", async () => {
     const login = vi.spyOn(api, "login").mockResolvedValue(engineer);
     renderLogin();

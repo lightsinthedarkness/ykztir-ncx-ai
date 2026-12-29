@@ -80,6 +80,9 @@ export function HandoverModal({ sessionId, onClose }: HandoverModalProps) {
     };
   }, [sessionId]);
 
+  const citations =
+    state.status === "ready" && Array.isArray(state.data.citations) ? state.data.citations : [];
+
   return (
     <div
       className={mdStyles.backdrop}
@@ -112,8 +115,8 @@ export function HandoverModal({ sessionId, onClose }: HandoverModalProps) {
             <div className={styles.handoverBody}>
               <SafeMarkdown markdown={state.data.markdown} />
             </div>
-            {state.data.citations.length === 0 ? null : (
-              <CitationCardList citations={{ status: "matched", hits: state.data.citations }} />
+            {citations.length === 0 ? null : (
+              <CitationCardList citations={{ status: "matched", hits: citations }} />
             )}
             <div className={styles.handoverBar}>
               <button

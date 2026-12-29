@@ -813,6 +813,55 @@ describe("SessionSidebar", () => {
     fireEvent.keyDown(reopenBtn, { key: "b", ctrlKey: true });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Lipat riwayat sesi" }));
   });
+
+  it("restores focus across desktop-mobile breakpoint changes when focus stays in sidebar", () => {
+    const originalMatchMedia = window.matchMedia;
+    let mobile = false;
+    const listeners = new Set<() => void>();
+    window.matchMedia = ((query: string) => ({
+      get matches() {
+        return query.includes("900px") ? mobile : false;
+      },
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, cb: () => void) => {
+        listeners.add(cb);
+      },
+      removeEventListener: (_type: string, cb: () => void) => {
+        listeners.delete(cb);
+      },
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => true,
+    })) as unknown as typeof window.matchMedia;
+    const setMobile = (next: boolean) => {
+      mobile = next;
+      act(() => {
+        for (const cb of listeners) {
+          cb();
+        }
+      });
+    };
+    try {
+      render(<SessionSidebar {...base} sessions={[summary()]} />);
+      const collapseBtn = screen.getByRole("button", { name: "Lipat riwayat sesi" });
+      collapseBtn.focus();
+      fireEvent.click(collapseBtn);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Buka riwayat sesi" }));
+
+      // Narrow to mobile: effectiveCollapsed becomes false, focus lands on Sesi Baru.
+      setMobile(true);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Sesi Baru" }));
+
+      // Focus an expanded session control on mobile, then widen back to collapsed desktop.
+      const sessionBtn = screen.getByRole("button", { name: "Sesi 11111111" });
+      sessionBtn.focus();
+      setMobile(false);
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Buka riwayat sesi" }));
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });
 
 describe("GuidedEmptyState", () => {

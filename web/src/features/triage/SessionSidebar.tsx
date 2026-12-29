@@ -92,7 +92,8 @@ export function SessionSidebar({
   const [query, setQuery] = useState("");
   const sidebarRef = useRef<HTMLElement | null>(null);
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
-  const restoreFocusRef = useRef(false);
+  const newSessionBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusRef = useRef<"toggle" | "new" | null>(null);
   const effectiveCollapsed = !isMobile && collapsed;
 
   useEffect(() => {
@@ -100,7 +101,12 @@ export function SessionSidebar({
       return;
     }
     const mq = window.matchMedia(MOBILE_MEDIA_QUERY);
-    const update = () => setIsMobile(mq.matches);
+    const update = () => {
+      if (sidebarRef.current?.contains(document.activeElement)) {
+        restoreFocusRef.current = mq.matches ? "new" : "toggle";
+      }
+      setIsMobile(mq.matches);
+    };
     update();
     mq.addEventListener("change", update);
     return () => mq.removeEventListener("change", update);
@@ -127,7 +133,7 @@ export function SessionSidebar({
         }
         event.preventDefault();
         if (sidebarRef.current?.contains(document.activeElement)) {
-          restoreFocusRef.current = true;
+          restoreFocusRef.current = "toggle";
         }
         setCollapsed((prev) => !prev);
       }
@@ -137,9 +143,14 @@ export function SessionSidebar({
   }, [isMobile]);
 
   useEffect(() => {
-    if (restoreFocusRef.current) {
-      restoreFocusRef.current = false;
-      toggleBtnRef.current?.focus();
+    const target = restoreFocusRef.current;
+    if (target !== null) {
+      restoreFocusRef.current = null;
+      if (target === "new" && !effectiveCollapsed) {
+        newSessionBtnRef.current?.focus();
+      } else {
+        toggleBtnRef.current?.focus();
+      }
     }
   }, [effectiveCollapsed]);
 
@@ -175,7 +186,7 @@ export function SessionSidebar({
           aria-label="Buka riwayat sesi"
           title="Buka riwayat sesi"
           onClick={() => {
-            restoreFocusRef.current = true;
+            restoreFocusRef.current = "toggle";
             setCollapsed(false);
           }}
         >
@@ -200,7 +211,12 @@ export function SessionSidebar({
   return (
     <aside ref={sidebarRef} className={styles.sidebar} aria-label="Riwayat sesi">
       <div className={styles.sidebarPrimaryRow}>
-        <button type="button" className={styles.newSessionButton} onClick={onNewSession}>
+        <button
+          ref={newSessionBtnRef}
+          type="button"
+          className={styles.newSessionButton}
+          onClick={onNewSession}
+        >
           Sesi Baru
         </button>
         <button
@@ -210,7 +226,7 @@ export function SessionSidebar({
           aria-label="Lipat riwayat sesi"
           title="Lipat riwayat sesi"
           onClick={() => {
-            restoreFocusRef.current = true;
+            restoreFocusRef.current = "toggle";
             setCollapsed(true);
           }}
         >

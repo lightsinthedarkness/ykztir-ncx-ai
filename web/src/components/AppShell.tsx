@@ -278,7 +278,7 @@ export function AppShell() {
               aria-pressed={theme === "dark"}
               onClick={toggleTheme}
             >
-              {theme === "dark" ? "Mode Terang" : "Mode Gelap"}
+              Mode Gelap
             </button>
             <button
               type="button"

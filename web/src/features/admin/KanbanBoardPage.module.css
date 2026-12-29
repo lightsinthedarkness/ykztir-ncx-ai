@@ -64,6 +64,19 @@
   gap: var(--space-1);
 }
 
+.viewTabActive {
+  min-height: 34px;
+  padding: 6px var(--space-3);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
 .automationBar {
   display: flex;
   flex-wrap: wrap;
@@ -74,15 +87,12 @@
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  box-shadow: var(--shadow-1);
 }
 
 .automationLabel {
   font-size: var(--text-xs);
   font-weight: 700;
   color: var(--text-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .automationActions {
@@ -92,14 +102,14 @@
 }
 
 .autoTriggerButton {
-  padding: var(--space-1) var(--space-3);
+  padding: 4px var(--space-3);
   font: inherit;
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--info-fg);
   background: var(--info-bg);
   border: 1px solid var(--border-subtle);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 
@@ -132,28 +142,30 @@
 
 .board {
   display: grid;
-  grid-template-columns: repeat(5, minmax(230px, 1fr));
+  grid-template-columns: repeat(5, minmax(236px, 1fr));
   gap: var(--space-3);
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
-  padding-bottom: var(--space-2);
+  scroll-snap-type: x proximity;
+  padding-bottom: var(--space-3);
 }
 
 .column {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  min-height: 320px;
+  min-height: 360px;
   padding: var(--space-3);
+  scroll-snap-align: start;
   background: var(--surface-sunken);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
 }
 
 .columnDropActive {
   border-color: var(--accent);
-  background: var(--info-bg);
+  background: var(--accent-subtle);
 }
 
 .columnWipWarn {
@@ -259,31 +271,28 @@
   padding: var(--space-3);
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
-  border-left: 3px solid var(--border-strong);
   border-radius: var(--radius-md);
-  box-shadow: var(--shadow-1);
-  transition: transform 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+  transition: border-color 140ms ease;
 }
 
 .card:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-2);
+  border-color: var(--border-strong);
 }
 
 .cardPrioUrgent {
-  border-left-color: var(--danger-fg);
+  border-color: var(--danger-border);
 }
 
 .cardPrioHigh {
-  border-left-color: var(--warn-fg);
+  border-color: var(--warn-border);
 }
 
 .cardPrioMedium {
-  border-left-color: var(--accent);
+  border-color: var(--border-subtle);
 }
 
 .cardPrioLow {
-  border-left-color: var(--border-strong);
+  border-color: var(--border-subtle);
 }
 
 .cardSelected {
@@ -475,7 +484,7 @@
   color: var(--text-muted);
 }
 
-/* Vibe-Kanban Split Assistant Pane */
+/* Split AI Assistant Pane */
 .assistantPane {
   position: sticky;
   top: var(--space-4);
@@ -487,8 +496,7 @@
   overflow-y: auto;
   padding: var(--space-4);
   background: var(--surface-raised);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   box-shadow: var(--shadow-2);
 }
 

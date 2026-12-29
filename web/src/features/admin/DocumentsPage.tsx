@@ -305,7 +305,14 @@ export function DocumentsPage() {
                     {doc.is_archived ? "arsip" : "aktif"}
                   </span>
                 </td>
-                <td className={styles.muted}>{doc.updated_at}</td>
+                <td className={styles.muted}>
+                  {Number.isFinite(Date.parse(doc.updated_at))
+                    ? new Intl.DateTimeFormat("id-ID", {
+                        dateStyle: "medium",
+                        timeStyle: "short",
+                      }).format(new Date(doc.updated_at))
+                    : doc.updated_at}
+                </td>
                 <td>
                   <div className={styles.actions}>
                     <button

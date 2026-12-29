@@ -13,7 +13,6 @@
   width: min(100vw, 560px);
   height: 100%;
   background: var(--surface-raised);
-  border-left: 1px solid var(--border-strong);
   box-shadow: var(--shadow-2);
   color: var(--text-primary);
   overflow: hidden;
@@ -87,10 +86,8 @@
 
 .sectionTitle {
   margin: 0;
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
   color: var(--text-secondary);
 }
 

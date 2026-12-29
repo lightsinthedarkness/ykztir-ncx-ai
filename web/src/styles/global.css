@@ -7,7 +7,19 @@
 html,
 body {
   height: 100%;
-  scroll-padding-top: 72px;
+  scroll-padding-top: 24px;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
 }
 
 body {
@@ -18,20 +30,23 @@ body {
   font-size: var(--text-base);
   line-height: var(--line-height);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
   overflow-x: clip;
 }
 
 h1,
 h2,
 h3 {
-  margin: 0 0 var(--space-3);
-  line-height: 1.25;
+  margin: 0 0 var(--space-2);
+  line-height: 1.22;
+  letter-spacing: -0.025em;
   text-wrap: balance;
 }
 
 h1 {
   font-size: var(--text-xl);
-  letter-spacing: -0.02em;
+  font-weight: 700;
 }
 
 button,
@@ -42,12 +57,29 @@ textarea {
   touch-action: manipulation;
 }
 
+input,
+textarea {
+  caret-color: var(--accent);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+select {
+  color: var(--text-primary);
+  background-color: var(--surface-raised);
+}
+
 p {
   margin: 0 0 var(--space-3);
 }
 
 a {
   color: var(--accent);
+  text-underline-offset: 3px;
 }
 
 :focus-visible {

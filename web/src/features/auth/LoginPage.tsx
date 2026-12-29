@@ -12,6 +12,13 @@ import { safeNext } from "../../lib/auth/safe-next";
 import { describeLoginError } from "./login-errors";
 import styles from "./LoginPage.module.css";
 
+const WORKFLOW_STEPS = [
+  { num: "01", label: "Info Kendala" },
+  { num: "02", label: "Cari SOP" },
+  { num: "03", label: "Konfirmasi" },
+  { num: "04", label: "Solusi Final" },
+] as const;
+
 export function LoginPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -87,41 +94,55 @@ export function LoginPage() {
 
   return (
     <div className={styles.page}>
-      <div className={styles.frame}>
-        <aside className={styles.showcase} aria-label="Ringkasan Platform MO NCX AI">
-          <div className={styles.brandRow}>
-            <span className={styles.emblem} aria-hidden="true">
-              NCX
-            </span>
-            <span className={styles.brandLabel}>MO NCX · Internal AI</span>
-          </div>
+      <aside className={styles.showcase} aria-label="Ringkasan Platform MO NCX AI">
+        <div className={styles.brandRow}>
+          <span className={styles.emblem} aria-hidden="true">
+            NX
+          </span>
+          <span className={styles.brandLabel} translate="no">
+            MO NCX Operations
+          </span>
+        </div>
+
+        <div className={styles.heroBlock}>
           <h2 className={styles.showcaseTitle}>
-            Triage SOP &amp; Otomasi Operasi Berbasis Bukti
+            Triage Insiden &amp; Pencarian SOP Berbasis Bukti
           </h2>
           <p className={styles.showcaseText}>
-            Asisten SOP intranet 100% on-premises untuk segmen EBIS, RETAIL, WIBS, dan GENERAL —
-            terhubung dengan Papan Kanban &amp; Visual Workflow DAG.
+            Konsol intranet 100% on-premises untuk engineer EBIS, RETAIL, WIBS, dan GENERAL.
+            Setiap rekomendasi tertaut ke dokumen SOP resmi yang sudah disetujui.
           </p>
-          <ul className={styles.featureList}>
-            <li className={styles.featureItem}>
-              <span className={styles.featureDot} aria-hidden="true" />
-              <span>Hybrid RAG dengan sitasi dokumen &amp; halaman SOP</span>
-            </li>
-            <li className={styles.featureItem}>
-              <span className={styles.featureDot} aria-hidden="true" />
-              <span>Advisory-Only &amp; Zero Direct DB / Zero SSH (ADR-002)</span>
-            </li>
-            <li className={styles.featureItem}>
-              <span className={styles.featureDot} aria-hidden="true" />
-              <span>Kanban Kolaboratif, Live SSE &amp; Investigasi AI</span>
-            </li>
-          </ul>
-        </aside>
+          <ol className={styles.pipeline} aria-label="Alur triage empat tahap">
+            {WORKFLOW_STEPS.map((step) => (
+              <li key={step.num} className={styles.pipelineStep}>
+                <span className={styles.pipelineNum}>{step.num}</span>
+                <span className={styles.pipelineLabel}>{step.label}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
 
+        <ul className={styles.featureList}>
+          <li className={styles.featureItem}>
+            <span className={styles.featureDot} aria-hidden="true" />
+            <span>Sitasi dokumen &amp; versi SOP terverifikasi</span>
+          </li>
+          <li className={styles.featureItem}>
+            <span className={styles.featureDot} aria-hidden="true" />
+            <span>Advisory-only tanpa koneksi DB atau SSH produksi</span>
+          </li>
+          <li className={styles.featureItem}>
+            <span className={styles.featureDot} aria-hidden="true" />
+            <span>Kanban kolaboratif &amp; alur workflow teraudit</span>
+          </li>
+        </ul>
+      </aside>
+
+      <div className={styles.cardPane}>
         <main className={styles.card}>
           <div className={styles.cardHeader}>
             <h1>Login Kantor</h1>
-            <p className={styles.lead}>Portal Triage SOP - MO NCX</p>
+            <p className={styles.lead}>Portal Triage SOP — MO NCX</p>
           </div>
           <p className={styles.notice}>
             Sesi disimpan hanya di memori browser. Memuat ulang halaman berarti login ulang.
@@ -141,7 +162,7 @@ export function LoginPage() {
                 autoComplete="username"
                 autoCapitalize="none"
                 spellCheck={false}
-                placeholder="Masukkan username kantor"
+                placeholder="mis. nama.engineer…"
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
                 required
@@ -155,7 +176,7 @@ export function LoginPage() {
                   name="password"
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
-                  placeholder="Masukkan password"
+                  placeholder="Masukkan password…"
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
                   required
@@ -164,7 +185,6 @@ export function LoginPage() {
                   type="button"
                   className={styles.togglePw}
                   onClick={() => setShowPassword((prev) => !prev)}
-                  aria-pressed={showPassword}
                 >
                   {showPassword ? "Sembunyikan" : "Tampilkan"}
                 </button>

@@ -203,28 +203,34 @@ export function AutomationPage() {
       ) : null}
 
       <section className={styles.section} aria-label="Status Memori Bi-Temporal">
-        <h2 className={styles.sectionTitle}>Memori Bi-Temporal &amp; Provenance (F7)</h2>
+        <h2 className={styles.sectionTitle}>Memori Bi-Temporal &amp; Provenance</h2>
         {memoryHealth !== null ? (
           <div className={styles.kpiGrid}>
             <div className={styles.kpiCard}>
               <span className={styles.kpiLabel}>Backend</span>
-              <span className={styles.kpiValue}>{memoryHealth.backend}</span>
+              <span className={styles.kpiValueText}>{memoryHealth.backend}</span>
             </div>
             <div className={styles.kpiCard}>
               <span className={styles.kpiLabel}>Edge Aktif</span>
-              <span className={styles.kpiValue}>{memoryHealth.active_edges}</span>
+              <span className={styles.kpiValue}>
+                {new Intl.NumberFormat("id-ID").format(memoryHealth.active_edges)}
+              </span>
             </div>
             <div className={styles.kpiCard}>
               <span className={styles.kpiLabel}>Edge Terinvalidasi</span>
-              <span className={styles.kpiValue}>{memoryHealth.invalidated_edges}</span>
+              <span className={styles.kpiValue}>
+                {new Intl.NumberFormat("id-ID").format(memoryHealth.invalidated_edges)}
+              </span>
             </div>
             <div className={styles.kpiCard}>
               <span className={styles.kpiLabel}>Total Episode</span>
-              <span className={styles.kpiValue}>{memoryHealth.total_episodes}</span>
+              <span className={styles.kpiValue}>
+                {new Intl.NumberFormat("id-ID").format(memoryHealth.total_episodes)}
+              </span>
             </div>
             <div className={styles.kpiCard}>
               <span className={styles.kpiLabel}>Graphiti Sidecar</span>
-              <span className={styles.kpiValue}>
+              <span className={styles.kpiValueText}>
                 {memoryHealth.sidecar_configured
                   ? memoryHealth.sidecar_reachable
                     ? "Aktif"
@@ -237,13 +243,13 @@ export function AutomationPage() {
       </section>
 
       <section className={styles.section} aria-label="Otomasi Pengetahuan Non-DB">
-        <h2 className={styles.sectionTitle}>Otomasi Pengetahuan Non-DB (F8)</h2>
+        <h2 className={styles.sectionTitle}>Otomasi Pengetahuan Non-DB</h2>
         <div className={styles.actionRow}>
           {(Object.keys(WORKFLOW_LABEL) as AutomationWorkflowKind[]).map((kind) => (
             <button
               key={kind}
               type="button"
-              className={adminStyles.buttonPrimary}
+              className={adminStyles.button}
               disabled={runningWorkflow !== null}
               onClick={() => void triggerWorkflow(kind)}
             >
@@ -303,7 +309,7 @@ export function AutomationPage() {
 
       <section className={styles.section} aria-label="Antrean Persetujuan Otomasi">
         <div className={styles.cardHeader}>
-          <h2 className={styles.sectionTitle}>Antrean Persetujuan Draft Otomasi (F8)</h2>
+          <h2 className={styles.sectionTitle}>Antrean Persetujuan Draft Otomasi</h2>
           <div className={adminStyles.field}>
             <label htmlFor="approval-status-filter">Filter status</label>
             <select
@@ -378,7 +384,7 @@ export function AutomationPage() {
       </section>
 
       <section className={styles.section} aria-label="Usulan Perbaikan Skill Hermes">
-        <h2 className={styles.sectionTitle}>Usulan Perbaikan Skill (Loop 2 Hermes / F6)</h2>
+        <h2 className={styles.sectionTitle}>Usulan Perbaikan Skill</h2>
         {proposals.length === 0 ? (
           <p>Belum ada usulan perbaikan skill.</p>
         ) : (
@@ -440,7 +446,7 @@ export function AutomationPage() {
       </section>
 
       <section className={styles.section} aria-label="Episode Memori Bi-Temporal Terbaru">
-        <h2 className={styles.sectionTitle}>Episode Provenance Terbaru (F7)</h2>
+        <h2 className={styles.sectionTitle}>Episode Provenance Terbaru</h2>
         {/* eslint-disable jsx-a11y/no-noninteractive-tabindex -- scrollable table wrapper must be keyboard-reachable (axe scrollable-region-focusable) */}
         <div
           className={adminStyles.tableWrap}

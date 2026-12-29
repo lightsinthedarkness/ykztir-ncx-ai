@@ -201,7 +201,7 @@ export function WorkflowCanvas({
       >
         <Background />
         <Controls />
-        <MiniMap />
+        {graph.nodes.length > 6 ? <MiniMap /> : null}
       </ReactFlow>
     </div>
   );

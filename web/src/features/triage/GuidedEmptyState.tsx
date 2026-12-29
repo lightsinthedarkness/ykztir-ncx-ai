@@ -155,11 +155,10 @@ export function GuidedEmptyState({
   return (
     <section className={styles.empty} aria-label="Mulai triage">
       <div className={styles.heroHeader}>
-        <span className={styles.heroEyebrow}>Buku Panduan SOP AI · Advisory-Only</span>
         <h2 className={styles.heroTitle}>Mulai Triage SOP</h2>
         <p className={styles.heroSubtitle}>
-          Tanyakan prosedur NCX, kode error ORA-/SBL-, atau gejala kendala — AI membantu belajar
-          dan menelusuri SOP resmi yang disetujui.
+          Tanyakan prosedur NCX, kode error ORA-/SBL-, atau gejala kendala. Jawaban bersifat
+          advisory-only dan ditautkan langsung ke dokumen SOP resmi yang disetujui.
         </p>
       </div>
       {limitNotice === null ? null : (

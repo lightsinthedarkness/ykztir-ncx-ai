@@ -250,16 +250,27 @@ export function AuditPage() {
                 <td>
                   <span className={styles.badge}>{record.event_type}</span>
                 </td>
-                <td className={styles.mono} title={record.actor_user_id ?? undefined}>
+                <td className={styles.mono + " " + styles.nowrap} title={record.actor_user_id ?? undefined}>
                   {record.actor_user_id ?? "—"}
                 </td>
-                <td className={styles.mono} title={record.session_id ?? undefined}>
-                  {record.session_id ?? "—"}
+                <td className={styles.mono + " " + styles.nowrap} title={record.session_id ?? undefined}>
+                  {record.session_id === null
+                    ? "—"
+                    : record.session_id.length > 8
+                      ? record.session_id.slice(0, 8) + "…"
+                      : record.session_id}
                 </td>
-                <td className={styles.mono} title={record.request_id}>
+                <td className={styles.mono + " " + styles.nowrap} title={record.request_id}>
                   {record.request_id}
                 </td>
-                <td className={styles.muted}>{record.recorded_at}</td>
+                <td className={styles.muted + " " + styles.nowrap} title={record.recorded_at}>
+                  {Number.isFinite(Date.parse(record.recorded_at))
+                    ? new Intl.DateTimeFormat("id-ID", {
+                        dateStyle: "medium",
+                        timeStyle: "short",
+                      }).format(new Date(record.recorded_at))
+                    : record.recorded_at}
+                </td>
                 <td className={styles.mono} title={record.record_hash}>
                   {record.record_hash.slice(0, 12) + "..."}
                 </td>

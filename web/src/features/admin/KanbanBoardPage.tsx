@@ -558,7 +558,7 @@ export function KanbanBoardPage() {
           group="Automation"
           groupTo="/admin/board"
           title="Papan Kanban"
-          description="Workspace operasi dan otomasi bergaya Vibe-Kanban (advisory-only) untuk melacak tindak lanjut."
+          description="Workspace operasi dan otomasi (advisory-only) untuk melacak tindak lanjut."
           titleBadge={
             <span
               className={liveBadgeClass(liveState)}
@@ -573,14 +573,16 @@ export function KanbanBoardPage() {
         <div className={styles.viewToggle}>
           <button
             type="button"
-            className={viewMode === "board" ? adminStyles.buttonPrimary : adminStyles.button}
+            className={viewMode === "board" ? styles.viewTabActive : adminStyles.button}
+            aria-pressed={viewMode === "board"}
             onClick={() => setViewMode("board")}
           >
             Papan Kanban
           </button>
           <button
             type="button"
-            className={viewMode === "table" ? adminStyles.buttonPrimary : adminStyles.button}
+            className={viewMode === "table" ? styles.viewTabActive : adminStyles.button}
+            aria-pressed={viewMode === "table"}
             onClick={() => setViewMode("table")}
           >
             Tabel
@@ -597,7 +599,7 @@ export function KanbanBoardPage() {
           </button>
           <button
             type="button"
-            className={assistantOpen ? adminStyles.buttonPrimary : adminStyles.button}
+            className={assistantOpen ? styles.viewTabActive : adminStyles.button}
             aria-pressed={assistantOpen}
             onClick={() => setAssistantOpen((prev) => !prev)}
           >

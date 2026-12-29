@@ -1,59 +1,89 @@
 /*
- * OpenDesign tokens — Modern Enterprise Dark/Light (Linear/Raycast-inspired Obsidian/Slate
- * + Indigo/Amber palette calibrated for offline intranet & WCAG 2.2 AA contrast).
- * Single source of truth for colour, spacing, radius and type. Zero inline styles (`style-src 'self'`).
+ * Codex Desktop design tokens — soft graphite dark mode (default) & crisp neutral light mode.
+ * Monochrome chrome with strictly semantic status colors, whisper-thin hairlines, generous rounded
+ * geometry, zero inline styles (CSP `style-src 'self'`), offline self-hosted fonts, WCAG 2.2 AA.
  */
 :root {
   color-scheme: light;
-  /* Surfaces (Porcelain / Slate architectural neutral) */
-  --surface-canvas: #f6f7fb;
-  --surface-raised: #ffffff;
-  --surface-sunken: #eceff5;
 
-  /* Borders */
-  --border-subtle: #e2e6f0;
-  --border-strong: #cbd2e1;
-  --border-control: #64748b; /* >= 4.6:1 on white (WCAG 1.4.11) */
+  /* Surfaces — Codex Desktop Light */
+  --surface-canvas: #ffffff;
+  --surface-raised: #fafafa;
+  --surface-sunken: #f4f4f4;
+  --surface-hover: #ececec;
+  --surface-user-bubble: #f3f3f3;
+  --surface-composer: #ffffff;
+
+  /* Quiet tonal navigation sidebar */
+  --rail-bg: #f9f9f9;
+  --rail-bg-elevated: #ffffff;
+  --rail-border: rgba(0, 0, 0, 0.07);
+  --rail-text: #0d0d0d;
+  --rail-text-muted: #5d5d5d; /* >= 6.3:1 on #f9f9f9 */
+  --rail-hover: #efefef;
+  --rail-active-bg: #eaeaea;
+  --rail-active-fg: #0d0d0d;
+  --rail-accent: #0d0d0d;
+  --rail-badge-bg: #e5b567;
+  --rail-badge-fg: #1c1304;
+  --showcase-title-fg: #0d0d0d;
+
+  /* Whisper-thin hairlines */
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.13);
+  --border-control: #6e6e6e; /* ~5.1:1 on white (WCAG 1.4.11) */
 
   /* Text */
-  --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #475569; /* >= 6.6:1 on --surface-sunken (WCAG 1.4.3) */
+  --text-primary: #0d0d0d;
+  --text-secondary: #3f3f46;
+  --text-muted: #5d5d5d; /* >= 5.9:1 on #f4f4f4 (WCAG 1.4.3) */
 
-  /* Accent (Enterprise Indigo calibrated for WCAG 2.2 AA >= 7.0:1 on sunken & 8.2:1 with white fg) */
-  --accent: #4338ca;
-  --accent-hover: #3730a3;
-  --focus-ring: #4338ca;
-  /* Modal scrim behind dialogs. */
-  --surface-scrim: rgba(15, 23, 42, 0.68);
-  /* Text on --accent; 8.2:1 contrast on #4338ca. */
+  /* Primary Accent — Monochrome Codex Ink */
+  --accent: #0d0d0d;
+  --accent-hover: #262626;
+  --accent-subtle: #efefef;
+  --focus-ring: #0d0d0d;
   --accent-fg: #ffffff;
 
-  /* Semantic */
-  --ok-fg: #065f46;
-  --ok-bg: #d1fae5;
-  --warn-fg: #92400e;
-  --warn-bg: #fef3c7;
-  --danger-fg: #b91c1c;
-  --danger-bg: #fee2e2;
-  --info-fg: #3730a3;
-  --info-bg: #eef2ff;
+  /* Modal scrim */
+  --surface-scrim: rgba(0, 0, 0, 0.45);
+
+  /* Semantic — reserved strictly for meaning/state */
+  --ok-fg: #116329;
+  --ok-bg: #e6f4ea;
+  --ok-border: #86c79a;
+  --warn-fg: #7c4a03;
+  --warn-bg: #fef6e4;
+  --warn-border: #e3c07b;
+  --danger-fg: #a41d22;
+  --danger-bg: #fdecec;
+  --danger-border: #e2a2a5;
+  --info-fg: #0550ae;
+  --info-bg: #eaf2fd;
+  --info-border: #9bc0ec;
 
   /* Triage stages */
-  --stage-interview: #475569;
-  --stage-interview-bg: #eef0f6;
-  --stage-analyze: #4338ca;
-  --stage-analyze-bg: #eef2ff;
-  --stage-confirm: #92400e;
-  --stage-confirm-bg: #fef3c7;
-  --stage-verdict: #065f46;
-  --stage-verdict-bg: #d1fae5;
+  --stage-interview: #5d5d5d;
+  --stage-interview-bg: #f4f4f4;
+  --stage-analyze: #0550ae;
+  --stage-analyze-bg: #eaf2fd;
+  --stage-confirm: #7c4a03;
+  --stage-confirm-bg: #fef6e4;
+  --stage-verdict: #116329;
+  --stage-verdict-bg: #e6f4ea;
 
-  /* Code */
-  --code-bg: #0f172a;
-  --code-fg: #e2e8f0;
+  /* Code surface — adapts gently with theme like Codex Desktop */
+  --code-bg: #fafafa;
+  --code-fg: #1f2328;
+  --code-header-bg: #f4f4f4;
+  --code-header-border: rgba(0, 0, 0, 0.06);
+  --code-muted: #5d5d5d;
+  --code-btn-bg: #ffffff;
+  --code-btn-border: rgba(0, 0, 0, 0.14);
+  --code-btn-hover: #ebebeb;
+  --code-ok-fg: #116329;
 
-  /* Spacing */
+  /* Spacing scale */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -63,76 +93,109 @@
   --space-7: 48px;
   --space-8: 64px;
 
-  /* Radius (Linear/Raycast crisp precision geometry) */
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  /* Soft harmonious Codex geometry */
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 22px;
+  --radius-pill: 999px;
 
-  /* Typography */
+  /* Typography — rem-based so browser root font scaling works for accessibility */
   --font-sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono Variable", ui-monospace, "Cascadia Mono", monospace;
-  --text-xs: 12px;
-  --text-sm: 13px;
-  --text-base: 14px;
-  --text-md: 16px;
-  --text-lg: 18px;
-  --text-xl: 22px;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.875rem;
+  --text-md: 0.9375rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: 1.75rem;
   --line-height: 1.5;
 
-  /* Elevation */
-  --shadow-1: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
-  --shadow-2: 0 12px 32px rgba(15, 23, 42, 0.1), 0 2px 6px rgba(15, 23, 42, 0.05);
+  /* Whisper-soft floating elevation */
+  --shadow-1: 0 2px 10px rgba(0, 0, 0, 0.045);
+  --shadow-2: 0 12px 34px rgba(0, 0, 0, 0.1), 0 2px 6px rgba(0, 0, 0, 0.05);
 }
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  /* Obsidian / Slate dark surfaces */
-  --surface-canvas: #0b0e14;
-  --surface-raised: #131722;
-  --surface-sunken: #0f121b;
 
-  --border-subtle: #232938;
-  --border-strong: #333c52;
-  --border-control: #6b7694; /* >= 3.9:1 on --surface-raised (WCAG 1.4.11) */
+  /* Surfaces — Codex Desktop Dark (soft graphite, zero harsh OLED glare) */
+  --surface-canvas: #212121;
+  --surface-raised: #1b1b1b;
+  --surface-sunken: #171717;
+  --surface-hover: #2c2c2c;
+  --surface-user-bubble: #2f2f2f;
+  --surface-composer: #2f2f2f;
 
-  --text-primary: #f1f5f9;
-  --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
+  /* Borderless soft-dark navigation sidebar */
+  --rail-bg: #171717;
+  --rail-bg-elevated: #212121;
+  --rail-border: rgba(255, 255, 255, 0.06);
+  --rail-text: #ececec;
+  --rail-text-muted: #a3a3a3; /* >= 7.1:1 on #171717 */
+  --rail-hover: #232323;
+  --rail-active-bg: #2a2a2a;
+  --rail-active-fg: #f5f5f5;
+  --rail-accent: #ececec;
+  --rail-badge-bg: #e5b567;
+  --rail-badge-fg: #1a1204;
+  --showcase-title-fg: #f5f5f5;
 
-  /* Luminous Indigo on Obsidian (>= 7.0:1 contrast with #0b0e14 fg) */
-  --accent: #818cf8;
-  --accent-hover: #a5b4fc;
-  --focus-ring: #a5b4fc;
-  --surface-scrim: rgba(4, 6, 12, 0.82);
-  --accent-fg: #0b0e14;
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --border-control: #787878; /* >= 3.6:1 on #212121 (WCAG 1.4.11) */
 
-  --ok-fg: #34d399;
-  --ok-bg: #0c291e;
-  --warn-fg: #fbbf24;
-  --warn-bg: #2b1e07;
-  --danger-fg: #fca5a5;
-  --danger-bg: #2d1215;
-  --info-fg: #a5b4fc;
-  --info-bg: #1e1b4b;
+  --text-primary: #ececec;
+  --text-secondary: #c4c4c4;
+  --text-muted: #a0a0a0; /* >= 6.1:1 on #212121 */
 
-  --stage-interview: #94a3b8;
-  --stage-interview-bg: #1b202e;
-  --stage-analyze: #818cf8;
-  --stage-analyze-bg: #1e1b4b;
-  --stage-confirm: #fbbf24;
-  --stage-confirm-bg: #2b1e07;
-  --stage-verdict: #34d399;
-  --stage-verdict-bg: #0c291e;
+  /* Primary Accent — crisp monochrome light ink on graphite (14.5:1) */
+  --accent: #ececec;
+  --accent-hover: #ffffff;
+  --accent-subtle: #2e2e2e;
+  --focus-ring: #d4d4d4;
+  --accent-fg: #171717;
 
-  --code-bg: #080a0f;
-  --code-fg: #e2e8f0;
+  --surface-scrim: rgba(0, 0, 0, 0.72);
 
-  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.5);
-  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.65);
+  /* Semantic — restrained & readable */
+  --ok-fg: #4ade80;
+  --ok-bg: #14261c;
+  --ok-border: #265339;
+  --warn-fg: #e5b567;
+  --warn-bg: #282012;
+  --warn-border: #5c451e;
+  --danger-fg: #f87171;
+  --danger-bg: #2c1616;
+  --danger-border: #5e2a2a;
+  --info-fg: #93c5fd;
+  --info-bg: #162130;
+  --info-border: #2c4464;
+
+  --stage-interview: #a3a3a3;
+  --stage-interview-bg: #262626;
+  --stage-analyze: #93c5fd;
+  --stage-analyze-bg: #162130;
+  --stage-confirm: #e5b567;
+  --stage-confirm-bg: #282012;
+  --stage-verdict: #4ade80;
+  --stage-verdict-bg: #14261c;
+
+  --code-bg: #141414;
+  --code-fg: #eaeaea;
+  --code-header-bg: #181818;
+  --code-header-border: rgba(255, 255, 255, 0.06);
+  --code-muted: #9a9a9a;
+  --code-btn-bg: #242424;
+  --code-btn-border: rgba(255, 255, 255, 0.12);
+  --code-btn-hover: #303030;
+  --code-ok-fg: #4ade80;
+
+  --shadow-1: 0 2px 10px rgba(0, 0, 0, 0.32);
+  --shadow-2: 0 14px 36px rgba(0, 0, 0, 0.55);
 }
 
-/* Visually hidden, still announced by screen readers. Used by the Copy fallback so no
- * inline style is ever needed (CSP-safe). */
+/* Visually hidden, still announced by screen readers (CSP-safe, no inline styles). */
 .sr-only {
   position: absolute;
   width: 1px;

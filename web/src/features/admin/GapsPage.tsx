@@ -214,7 +214,14 @@ export function GapsPage() {
                   <td>
                     <span className={styles.badge}>{STATUS_LABEL[gap.status]}</span>
                   </td>
-                  <td className={styles.muted}>{gap.updated_at}</td>
+                  <td className={styles.muted}>
+                    {Number.isFinite(Date.parse(gap.updated_at))
+                      ? new Intl.DateTimeFormat("id-ID", {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        }).format(new Date(gap.updated_at))
+                      : gap.updated_at}
+                  </td>
                   <td>
                     <div className={styles.actions}>
                       <select

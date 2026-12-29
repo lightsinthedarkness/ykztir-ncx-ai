@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SessionSummaryDto } from "../../lib/api/types";
 import styles from "./triage.module.css";
 
@@ -54,6 +54,23 @@ function formatRelativeTime(iso: string): string {
   return String(diffDays) + " hari lalu";
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+const MOBILE_MEDIA_QUERY = "(max-width: 900px)";
+
+function readIsMobile(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+}
+
 /** Compact, collapsible session history with human titles, relative timestamps, and symptom search. */
 export function SessionSidebar({
   sessions,
@@ -71,7 +88,60 @@ export function SessionSidebar({
 }: SessionSidebarProps) {
   const [confirmCloseAll, setConfirmCloseAll] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [isMobile, setIsMobile] = useState<boolean>(readIsMobile);
   const [query, setQuery] = useState("");
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreFocusRef = useRef(false);
+  const effectiveCollapsed = !isMobile && collapsed;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia(MOBILE_MEDIA_QUERY);
+    const update = () => setIsMobile(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.repeat ||
+        event.isComposing ||
+        event.shiftKey ||
+        event.altKey ||
+        isMobile
+      ) {
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "b") {
+        if (isEditableTarget(event.target) || isEditableTarget(document.activeElement)) {
+          return;
+        }
+        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) {
+          return;
+        }
+        event.preventDefault();
+        if (sidebarRef.current?.contains(document.activeElement)) {
+          restoreFocusRef.current = true;
+        }
+        setCollapsed((prev) => !prev);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [isMobile]);
+
+  useEffect(() => {
+    if (restoreFocusRef.current) {
+      restoreFocusRef.current = false;
+      toggleBtnRef.current?.focus();
+    }
+  }, [effectiveCollapsed]);
 
   const openCount = sessions.filter((s) => s.closed_at === null).length;
   const trimmedQuery = query.trim().toLowerCase();
@@ -91,15 +161,23 @@ export function SessionSidebar({
           return hay.includes(trimmedQuery);
         });
 
-  if (collapsed) {
+  if (effectiveCollapsed) {
     return (
-      <aside className={styles.sidebar + " " + styles.sidebarCollapsed} aria-label="Riwayat sesi">
+      <aside
+        ref={sidebarRef}
+        className={styles.sidebar + " " + styles.sidebarCollapsed}
+        aria-label="Riwayat sesi"
+      >
         <button
+          ref={toggleBtnRef}
           type="button"
           className={styles.collapseButton}
           aria-label="Buka riwayat sesi"
           title="Buka riwayat sesi"
-          onClick={() => setCollapsed(false)}
+          onClick={() => {
+            restoreFocusRef.current = true;
+            setCollapsed(false);
+          }}
         >
           »
         </button>
@@ -120,17 +198,21 @@ export function SessionSidebar({
   }
 
   return (
-    <aside className={styles.sidebar} aria-label="Riwayat sesi">
+    <aside ref={sidebarRef} className={styles.sidebar} aria-label="Riwayat sesi">
       <div className={styles.sidebarPrimaryRow}>
         <button type="button" className={styles.newSessionButton} onClick={onNewSession}>
           Sesi Baru
         </button>
         <button
+          ref={toggleBtnRef}
           type="button"
           className={styles.collapseButton}
           aria-label="Lipat riwayat sesi"
           title="Lipat riwayat sesi"
-          onClick={() => setCollapsed(true)}
+          onClick={() => {
+            restoreFocusRef.current = true;
+            setCollapsed(true);
+          }}
         >
           «
         </button>

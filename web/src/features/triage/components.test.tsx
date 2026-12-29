@@ -783,6 +783,36 @@ describe("SessionSidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Buka riwayat sesi" }));
     expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
   });
+
+  it("handles Ctrl+B safely with editable/repeat/shift guards and restores toggle focus", () => {
+    const many = Array.from({ length: 6 }, (_, i) =>
+      summary({
+        session_id: `${String(i + 1).repeat(8)}-0000-0000-0000-000000000000`,
+      }),
+    );
+    render(<SessionSidebar {...base} sessions={many} />);
+    const search = screen.getByRole("searchbox", { name: "Cari sesi" });
+    search.focus();
+
+    // Ignored inside editable search input, with Shift, or on repeat keydown.
+    fireEvent.keyDown(search, { key: "b", ctrlKey: true });
+    expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
+
+    const collapseBtn = screen.getByRole("button", { name: "Lipat riwayat sesi" });
+    collapseBtn.focus();
+    fireEvent.keyDown(collapseBtn, { key: "b", ctrlKey: true, shiftKey: true });
+    expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
+    fireEvent.keyDown(collapseBtn, { key: "b", ctrlKey: true, repeat: true });
+    expect(screen.getByRole("searchbox", { name: "Cari sesi" })).toBeTruthy();
+
+    // Valid Ctrl+B collapses and moves focus to the reopen button; second press expands and restores focus.
+    fireEvent.keyDown(collapseBtn, { key: "b", ctrlKey: true });
+    const reopenBtn = screen.getByRole("button", { name: "Buka riwayat sesi" });
+    expect(document.activeElement).toBe(reopenBtn);
+
+    fireEvent.keyDown(reopenBtn, { key: "b", ctrlKey: true });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Lipat riwayat sesi" }));
+  });
 });
 
 describe("GuidedEmptyState", () => {

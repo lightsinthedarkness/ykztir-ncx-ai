@@ -312,7 +312,7 @@ export function AssetsReviewPage() {
               >
                 <AuthenticatedImage
                   src={previewSrc}
-                  alt={asset.section_heading}
+                  alt={asset.section_heading?.trim() || asset.asset_id}
                   className={styles.previewImage}
                   onStateChange={(nextState) => {
                     setPreviewState((previous) =>

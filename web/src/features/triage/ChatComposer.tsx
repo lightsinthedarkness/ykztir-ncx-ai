@@ -58,7 +58,7 @@ export function ChatComposer({
         className={styles.textarea}
         value={value}
         disabled={disabled || streaming}
-        placeholder="Tanya langkah SOP, tulis kode error ORA-/SBL-, atau jelaskan gejala... (Enter / Ctrl+Enter kirim)"
+        placeholder="Tanya langkah SOP, tulis kode error ORA-/SBL-, atau jelaskan gejala…"
         aria-invalid={overLimit}
         aria-describedby={showCounter ? "composer-counter" : undefined}
         onChange={(event) => setValue(event.target.value)}
@@ -78,7 +78,7 @@ export function ChatComposer({
             </span>
           ) : null}
           <span className={styles.kbdHint} aria-hidden="true">
-            <kbd>/</kbd> fokus · <kbd>Ctrl+Enter</kbd> kirim
+            <kbd>/</kbd> fokus · <kbd>Enter</kbd> kirim · <kbd>Shift+Enter</kbd> baris baru
           </span>
         </div>
         <div className={styles.filters}>

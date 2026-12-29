@@ -1,12 +1,12 @@
 # UAT Owner Walkthrough — Phase F7 (`ykztir-ncx-ai`)
 
-- **Date:** `2026-12-27` (Asia/Jakarta)
-- **Baseline Commit:** `2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7` (`main`, working tree includes Phase F7.1–F7.4; **uncommitted, not deployed to live UAT yet**)
-- **UAT Access URL (after Owner approves deploy):** `http://100.125.114.51:8080/app` (or `https://100.125.114.51/app`, Tailscale-only, CPU-only `lightvela-vm`)
+- **Date:** `2026-12-29` (Asia/Jakarta)
+- **Baseline Commit:** `5337933` (`main`, pushed to `origin/main`; Phase F7.1–F7.8 **LIVE on UAT `lightvela-vm`**)
+- **UAT Access URL:** `http://100.125.114.51:8080/app` (or `https://100.125.114.51/app`, Tailscale-only, CPU-only 2 vCPU `lightvela-vm`)
 - **Production Deploy:** **NO** (strictly UAT only, gated on Owner written sign-off)
 
 > [!IMPORTANT]
-> Binary `triage-api` and `web/dist` currently live on `lightvela-vm` have **NOT** been replaced with the F7.1–F7.4 working tree yet. Replacement awaits Owner approval of live deploy and resolution of `OWNER DECISION #3` (`E2E_PERF_USERS`).
+> Wave 3c (`triage-api` SHA-256 `be21afc826eed70516dd6e5330032f0be37c3d872add51748e1982b49d477277` + F7.4 `web/dist` `397,334 B`, `19` offline files) is **LIVE on `lightvela-vm`** (`smoke 4/4`, `recall 41/41`, T10 read-only exit `0`, tightened `uat-live-eval.py 17/17 PASS`, disk `/` `46%` / `25G` free). Human curation, `120` holdout validation, `OD-1`, and Section 6 sign-off remain **Owner-only**. *(Observability note: `oracle-vm` is decommissioned / unrelated; `TRIAGE_LANGFUSE_HOST` was removed from `triage.env` and `TRIAGE_OTLP_ENDPOINT` is unset, so OTel tracing is currently a no-op — see `crates/triage-engine/src/telemetry.rs:164`.)*
 
 ---
 
@@ -52,7 +52,7 @@ Verify friendly role badges (`Admin SOP` / `User Kantor`), separate primary `Aud
 | **Live F7.2/F7.5 Matched Profiling (`AC-F7-07`)** | Not run on F7 candidate | Not yet run | **Blocked / Pending Owner** — `blocked — Owner decision (E2E_PERF_USERS not provided)` (4 distinct usernames required). |
 | **Live P5 Compaction Probe (`p5_compaction_16turn_probe.mjs`)** | Not run on F7 candidate | Not yet run | **Blocked / Pending Owner** — requires `E2E_BASE_URL` **+ both user credentials (`E2E_USER_USERNAME`/`E2E_USER_PASSWORD`) AND admin credentials (`E2E_ADMIN_USERNAME`/`E2E_ADMIN_PASSWORD`)** (`p5_compaction_16turn_probe.mjs:21-23,794-800`) **and two reviewed same-segment active SOP topics** via `--topics-file <reviewed.json>` (`:25,394`). Pass = `mode == "live"`, `metrics.turns_completed == 18`, all 6 gates `true`, top-level `passed == true`. Note: the historical `"16-turn"` label denotes **18 actual turns** (`A:1–6 → B:7–12 → A:13–18`). |
 | **Seeded Isolated Playwright E2E (`e2e:isolated`)** | Not run against isolated live stores | Guard unit tests `8/8` pass (**historical F7.5 baseline**); the `F76-06`-era rerun reports `node --test` **`10/10`** (`f76-reaudit-astra-high.md`); live run pending | **Blocked / Pending Owner** — `blocked — isolated Qdrant/PG endpoint unavailable`. |
-| **Read-Only Langfuse HTTP GET** | Phase O1 verified `50` observations / `13` traces | Not checked in this shell | **Blocked / Pending Owner** — `blocked — Owner direction required / credentials not in shell` (no SSH to `oracle-vm`). |
+| **Read-Only Langfuse HTTP GET** | Phase O1 verified `50` observations / `13` traces (historical) | **Decommissioned** (`oracle-vm` unrelated; `TRIAGE_LANGFUSE_HOST` removed from `triage.env`) | **No-Op (OFF)** — `TRIAGE_OTLP_ENDPOINT` is unset (`telemetry.rs:164`); pick a new self-hosted local OTel target before prod. |
 
 ---
 
@@ -64,7 +64,7 @@ Verify friendly role badges (`Admin SOP` / `User Kantor`), separate primary `Aud
    - Via Orca: `orca tab profile create` then launch with `--profile colab`.
    - Or Chromium: `--user-data-dir="%LOCALAPPDATA%\ykztir-colab-profile"`.
 2. **Sign into Google once** and optionally store `HF_TOKEN` in **Colab Secrets** (read optionally; never printed).
-3. **Run notebooks with `AUTO_MOUNT_DRIVE = False`** and `INCLUDE_OPS_REAL = True`, verifying `PINNED_REF = "2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7"`:
+3. **Run notebooks with `AUTO_MOUNT_DRIVE = False`** and `INCLUDE_OPS_REAL = True`, verifying `PINNED_REF = "2f9bd7e3092ce37f27f2793bbbe560b20d1fdde7"` *(update only when deliberately re-pinning notebooks to a newer commit after SOP curation + holdout validation)*:
    - `training/colab/raft_unsloth_qwen3_1_7b_gguf.ipynb` -> `/content/exports/mo-ncx-qwen3-1.7b-raft/` + `.sha256`
    - `training/colab/stage2_unsloth_sft_grpo_qwen3.ipynb` -> `/content/exports/mo-ncx-qwen3-grpo-run2-lora.zip` + `.sha256`
    - `training/colab/finetune_bgem3_flagembedding_onnx.ipynb` -> `/content/exports/bge-m3-mo-ncx-onnx-int8.tar.gz` + `.sha256` + `bgem3_eval_comparison.json`
@@ -82,17 +82,17 @@ Verify friendly role badges (`Admin SOP` / `User Kantor`), separate primary `Aud
    - **Optional:** `E2E_ISOLATED_QDRANT_HTTP_URL` — defaults to the gRPC origin if omitted; when set, must use the **same scheme**, the **exact same resolved IP set**, and either **equal ports OR the standard `6334` (gRPC) / `6333` (REST) pair** (arbitrary port pairs and scheme mismatches fail closed — `:35-36,762-766`); `E2E_SEEDED_PROMPT` — optional real SSE turn smoke; `E2E_ASSETS_ROOT` / `E2E_ASSETS_DIR` — optional asset-root override (`:785-790`, child env mapping `:832,2480`); `E2E_LIVE_UAT_URL` / `E2E_LIVE_UAT_HOSTS` / `E2E_LIVE_UAT_ALIASES` — live UAT denylist guard inputs (`buildLiveHostSet` at `:356`).
 
    With the mandatory set (plus any applicable conditional inputs) supplied, live seeded Playwright + axe checks can run at `1280px` & `390px`.
-4. **Approve UAT live deploy on `lightvela-vm`:** Confirm binary/dist backup & replacement and service restart on `lightvela-vm` (disk `/` currently `5.6G` free, `88%`).
+4. **UAT live deploy on `lightvela-vm` (DONE — Wave 3c `be21afc8...`):** Binary/dist swapped and verified live (`17/17`, `smoke 4/4`, `recall 41/41`, `6/6` services `active`, disk `/` `46%` / `25G` free). No further deploy required to begin Owner manual UAT.
 5. **Refresh the read-only Top-20 before curation:** re-run the read-only curation accelerator (`infra/scripts/reconcile-t10-assets.{sh,sql}`, Query #7 Top-20 active SOP documents by `pending_review` count) on staging/VM so the Owner's curation list is current (`SPEC-F7:373`). Curation itself stays human: `2,908` `pending_review` SOP screenshots, with `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md:42-43` kept unchecked until done.
 6. **Document review:** Owner/SME review of the 12 anonymized `KB-OPS-*` runbook docs and the `KB-OPS-05` v3 advisory wording before any curation sprint.
 7. **Production CA / GPU decisions:** approve or defer the production CA certificate and GPU hosting decision for the `ops_real` Colab training run (notebooks currently `ready, unverified`; `probe4`/`kb-ops-07` re-verification pending).
 8. **Human validation of `120` holdout cases** (`evals/holdout_dataset/cases.yaml`, currently `human_validated: false` on all 120).
 9. **Sign Section 6 of `docs/runbooks/UAT-SIGNOFF-CHECKLIST.md`:** `Section 6` (lines `81-87`, `MO NCX Engineer (UAT)`, `Admin SOP Lead`, `System Owner`) remains **blank** and must stay blank until go-live; no mass approval, production authorization or sign-off is implied by this walkthrough.
-10. **Langfuse read-only HTTP GET:** required check per `OWNER DECISION #1` (`SPEC-F7` §2.1 #1, `D9.5`) — run a **read-only HTTP GET** (`GET /api/public/v2/observations`, per `docs/runbooks/LANGFUSE-ORACLE-VM.md`) to correlate non-empty trace IDs and time window against `journalctl -u ykztir-triage-api`, **or** keep it an explicit block pending Owner direction. No SSH to `oracle-vm`, and no touching containers/services/config on any other host; provide Langfuse API credentials in the shell to unblock.
+10. **Self-hosted observability target (replaces decommissioned `oracle-vm` Langfuse):** `oracle-vm` is unrelated to `ykztir-ncx-ai`, stale `TRIAGE_LANGFUSE_HOST` has been removed from `triage.env`, and `TRIAGE_OTLP_ENDPOINT` is unset (`telemetry.rs:164` → OTel no-op). Choose a separate self-hosted local OTel/trace backend before production.
 
 > [!NOTE]
 > **Removed from this list:** the former item *"Triage `gitleaks --no-git` synthetic fixture constant"* — **`F76-06` is closed engineering work** (`f76-reaudit-astra-high.md`: `node --test` `10/10`, both `gitleaks` scans exit `0`, `no leaks found`). No scanner exception and no Owner action is required.
 >
-> **`F76-01`..`F76-07` are `APPROVED` (`0C/0H/0M/1L/1I`)** per `C:/Users/Administrator/.orca-pipeline/f7/f76-r5-reaudit-astra-high.md` (line-ref drift above updated to match `Select-String`).
+> **`F76-01`..`F76-07` are `APPROVED` (`0C/0H/0M/1L/1I`)** per `C:/Users/Administrator/.orca-pipeline/f7/f76-r5-reaudit-astra-high.md`.
 >
-> **Wave 3 UAT deploy attempt (`2026-12-28`, `f7-uat-deploy-report.md`):** F7 candidate (`1ff45e5c...`) + `web/dist` (`397,334 B`, `19` offline files) built, swapped, passed `onprem-uat-smoke.sh` (`4/4`), live `retrieval_recall --expected-cases 41` (`41/41`, `MRR@5 0.987805`, `NCX-SOP-009`/`031` rank `1`, `corpus_mismatch_count=0`), and read-only T10 reconciliation (`exit 0`). `uat-live-eval.py` returned **`14/17`** (`segment_ebis`, `grounded_slot_triage`, `confirm_verdict_handover` hit `GROUNDING_UNVERIFIED`, `695` chars, `109–110s`), triggering clean auto-rollback to pre-F7 `ad6ac6fa...` (`6/6` units active, HTTP `200`). **Follow-up root-cause probe against restored pre-F7 `ad6ac6fa...` reproduced the identical `GROUNDING_UNVERIFIED` fallback (`117.81s`, session `9cb25712...`, identical 4 chunk IDs as F7 `884c0dc4...` and Dec 24 `52b5216c...`)** — confirming this is a **pre-existing** EBIS advisory/guard condition, not an F7 code regression. Awaiting Owner direction on whether to promote F7 immediately (tracking the pre-existing EBIS prompt separately) or resolve the EBIS draft first.
+> **Wave 3 → Wave 3b → Wave 3c resolution (`2026-12-28`, `f77-uat-deploy-report.md` & `f78-uat-deploy-report.md`):** Wave 3 initially caught a pre-existing EBIS `GROUNDING_UNVERIFIED` condition (`14/17`) and rolled back cleanly. **F7.7** (Astra High R4 `APPROVED` `0C/0H/0M/0L/1I`) resolved the root causes (reject logging, bounded dedup, Turn-1→Turn-2 anti-poisoning, shared HTTP+MCP handover, `ERROR-PLAYBOOK.md`) and deployed **Wave 3b `17/17`**. **F7.8** (Astra High R2 `APPROVED` `0C/0H/0M/2L/0I`) added write-side `ERR-002` dedup with shared `normalize_edge_fact`, ascending `edge_id` locking, and tightened fail-closed `uat-live-eval.py`, and deployed **Wave 3c `17/17`** (`triage-api` `be21afc8...`, `active_total 239->164`, disk `/` `46%` / `25G` free).
